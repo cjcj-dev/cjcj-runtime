@@ -6,7 +6,7 @@ package rt_eh_test
 
 import rt_eh.*
 import rt_loader.{loaderRegisterImage, loaderUnregisterImage}
-import rt_mem.{rawReadU64}
+import rt_mem.{rawReadU64, rawWriteU8}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -195,10 +195,45 @@ func testSafepointPageAndSegvClassifier(): Unit {
     safepointPageDestroy()
 }
 
+func testEhScanLsdaAndPersonalityStubs(): Unit {
+    // `ehEndCatch` and `ehPersonalityV0` must execute with zero heap / zero faults.
+    ehEndCatch()
+    checkEqI32("ehPersonalityV0 == 0", ehPersonalityV0(), 0i32)
+
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap synthetic LSDA page", r.isOk())
+    let page = r.valU64()
+
+    // Cleanup-only DWARF LSDA with `@TType Encoding = 0xFF (DW_EH_PE_omit)` — no classInfoOffset ULEB!
+    //   +0: lpStartEncoding = 0xFF
+    //   +1: ttypeEncoding   = 0xFF (DW_EH_PE_omit)
+    //   +2: callSiteEncoding = 0x01 (ULEB128)
+    //   +3: callSiteTableLength = 4
+    //   +4..+7: start=0x10, len=0x20, lp=0x50, action=0 (cleanup)
+    rawWriteU8(page + 0u64, 0xFFu8)
+    rawWriteU8(page + 1u64, 0xFFu8)
+    rawWriteU8(page + 2u64, 0x01u8)
+    rawWriteU8(page + 3u64, 4u8)
+    rawWriteU8(page + 4u64, 0x10u8)
+    rawWriteU8(page + 5u64, 0x20u8)
+    rawWriteU8(page + 6u64, 0x50u8)
+    rawWriteU8(page + 7u64, 0x00u8)
+
+    let lsdaPtr = unsafe { CPointer<UInt8>() + Int64(page) }
+    let outIdxPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(page + 256u64)) }
+    let outLpPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(page + 264u64)) }
+    let isCaught = ehScanLsda(lsdaPtr, 0x400000u64, 0x400018u64, 0u64, outIdxPtr, outLpPtr)
+    check("DW_EH_PE_omit cleanup isCaught == false", !isCaught)
+    check("DW_EH_PE_omit cleanup landingPad == 0x400050", rawReadU64(page + 264u64) == 0x400050u64)
+
+    let _ = sysMunmap(page, 4096u64)
+}
+
 main(): Int64 {
     testLiveStackUnwindAndDecode()
     testExceptionWrapperAndThreadIsolation()
     testSafepointPageAndSegvClassifier()
+    testEhScanLsdaAndPersonalityStubs()
     println("[rt_eh_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

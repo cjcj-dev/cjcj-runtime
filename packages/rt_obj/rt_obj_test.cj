@@ -625,6 +625,24 @@ unsafe func testVarIntAndStackMapFindRowAndBitmaps(): Unit {
     check(ss1.nextSlotAddr() == fp - 24 - 123 * 8, "WAH post-run literal bit 30 at slot 123")
     check(ss1.nextSlotAddr() == 0, "WAH <5 trailing bits stop")
     check(e1.baseSlotRow.countSlots(8) == 33u32, "WAH total slots == 31 + 2 = 33")
+
+    // Verify freestanding scalar `rtStackMapDecodePrologue` & `rtStackMapDecodeLineNum` entrypoints.
+    let outRegs = LibC.malloc<UInt32>(count: 8)
+    let outOffs = LibC.malloc<UInt32>(count: 8)
+    let savedCnt = rtStackMapDecodePrologue(sm.buf, outRegs, outOffs, 8u32)
+    check(savedCnt == 3u32, "rtStackMapDecodePrologue count == 3")
+    check(outRegs.read(0) == 0u32 && outOffs.read(0) == 1u32, "rtStackMapDecodePrologue pair 0 == (0,1)")
+    check(outRegs.read(1) == 2u32 && outOffs.read(1) == 2u32, "rtStackMapDecodePrologue pair 1 == (2,2)")
+    check(outRegs.read(2) == 4u32 && outOffs.read(2) == 3u32, "rtStackMapDecodePrologue pair 2 == (4,3)")
+    check(rtStackMapDecodePrologue(CPointer<UInt8>(), outRegs, outOffs, 8u32) == 0u32, "rtStackMapDecodePrologue null -> 0")
+    LibC.free(outOffs)
+    LibC.free(outRegs)
+
+    check(rtStackMapDecodeLineNum(sm.buf, startPC, startPC + 0x10, true) == 101u32, "rtStackMapDecodeLineNum row 0 == 101")
+    check(rtStackMapDecodeLineNum(sm.buf, startPC, startPC + 0x24, true) == 205u32, "rtStackMapDecodeLineNum row 1 == 205")
+    check(rtStackMapDecodeLineNum(sm.buf, startPC, startPC + 0x7C, true) == 515u32, "rtStackMapDecodeLineNum row 4 == 515")
+    check(rtStackMapDecodeLineNum(sm.buf, startPC, startPC + 0x30, true) == 0u32, "rtStackMapDecodeLineNum miss -> 0")
+    check(rtStackMapDecodeLineNum(CPointer<UInt8>(), startPC, startPC + 0x10, true) == 0u32, "rtStackMapDecodeLineNum null -> 0")
     sm.destroy()
 
     // 6d. Uncompressed plain `SlotTableView` (>32-bit multi-chunk bitmap, `slotFormat = 0`).
@@ -820,6 +838,55 @@ unsafe func testPureCangjieAbiRtObjEntrypoints(): Unit {
     s.typeKind = TYPE_KIND_VARRAY; tiSuper.write(0, s)
     check(rtObjIsReflectUnsupportedType(superPtr) && !rtObjIsReflectUnsupportedType(classPtr), "rtObjIsReflectUnsupportedType")
 
+    // Verify `rtObjIsWrapperClassForAutoEnv`, `rtObjGet{NumOf,}FunctionSignatureTypes`, and `typeInfoIsClassSubTypeEh`.
+    let cwName = LibC.malloc<UInt8>(count: 16)
+    // "p:$Cw$env\0"
+    cwName.write(0, 112u8); cwName.write(1, 58u8); cwName.write(2, 36u8); cwName.write(3, 67u8)
+    cwName.write(4, 119u8); cwName.write(5, 36u8); cwName.write(6, 101u8); cwName.write(7, 0u8)
+    c.typeInfoName = cwName
+    tiClass.write(0, c)
+    check(rtObjIsWrapperClassForAutoEnv(classPtr), "rtObjIsWrapperClassForAutoEnv matches :$Cw$")
+    c.typeInfoName = nameBuf
+    tiClass.write(0, c)
+    check(!rtObjIsWrapperClassForAutoEnv(classPtr), "rtObjIsWrapperClassForAutoEnv rejects non-wrapper")
+    check(!rtObjIsWrapperClassForAutoEnv(CPointer<Unit>()), "rtObjIsWrapperClassForAutoEnv null -> false")
+
+    // Function signature: `tiFunc.typeArgs[0] = tiSig`, where `tiSig.typeArgsNum = 3`, `tiSig.typeArgs = sigTypes`.
+    let tiSig = LibC.malloc<TypeInfoRaw>(count: 1)
+    let sigTypes = LibC.malloc<CPointer<TypeInfoRaw>>(count: 3)
+    var sigVal = TypeInfoRaw()
+    sigVal.typeKind = TYPE_KIND_TUPLE
+    sigVal.typeArgsNum = 3u8
+    sigVal.typeArgs = sigTypes
+    tiSig.write(0, sigVal)
+    let fnArgsBuf = LibC.malloc<CPointer<TypeInfoRaw>>(count: 1)
+    fnArgsBuf.write(0, tiSig)
+    f.typeArgs = fnArgsBuf
+    tiFunc.write(0, f)
+    check(rtObjGetNumOfFunctionSignatureTypes(funcPtr) == 3u32, "rtObjGetNumOfFunctionSignatureTypes direct FUNC == 3")
+    check(rtObjGetNumOfFunctionSignatureTypes(closurePtr) == 3u32, "rtObjGetNumOfFunctionSignatureTypes closure super FUNC == 3")
+    check(rtObjGetNumOfFunctionSignatureTypes(classPtr) == 0u32, "rtObjGetNumOfFunctionSignatureTypes non-func == 0")
+    check(rtObjGetFunctionSignatureTypes(funcPtr).toUIntNative() == sigTypes.toUIntNative(), "rtObjGetFunctionSignatureTypes direct FUNC")
+    check(rtObjGetFunctionSignatureTypes(closurePtr).toUIntNative() == sigTypes.toUIntNative(), "rtObjGetFunctionSignatureTypes closure")
+    check(rtObjGetFunctionSignatureTypes(classPtr).isNull(), "rtObjGetFunctionSignatureTypes non-func -> null")
+
+    // Static-GI (`uuid == 0`) exception subtype check via `typeInfoIsClassSubTypeEh`.
+    let giTis = LibC.malloc<TypeInfoRaw>(count: 3)
+    memset(CPointer<Unit>(giTis), 0, 3 * TI64_TOTAL_SIZE)
+    let giBaseA = giTis + 0
+    let giBaseB = giTis + 1
+    let giSub = giTis + 2
+    var g0 = TypeInfoRaw(); g0.typeKind = TYPE_KIND_CLASS; g0.typeInfoName = cwName; giBaseA.write(0, g0)
+    var g1 = TypeInfoRaw(); g1.typeKind = TYPE_KIND_CLASS; g1.typeInfoName = cwName; giBaseB.write(0, g1)
+    var g2 = TypeInfoRaw(); g2.typeKind = TYPE_KIND_CLASS; g2.typeInfoName = nameBuf; g2.superOrComponent = giBaseA; giSub.write(0, g2)
+    check(typeInfoIsClassSubTypeEh(giSub, giBaseB), "typeInfoIsClassSubTypeEh matches static_gi (uuid=0) by super name")
+    check(!typeInfoIsClassSubTypeEh(giBaseA, giSub), "typeInfoIsClassSubTypeEh rejects reverse static_gi")
+
+    LibC.free(giTis)
+    LibC.free(fnArgsBuf)
+    LibC.free(sigTypes)
+    LibC.free(tiSig)
+    LibC.free(cwName)
     LibC.free(objBuf)
     LibC.free(argsBuf)
     LibC.free(nameBuf)

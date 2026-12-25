@@ -254,7 +254,7 @@ public struct LsdaHeaderView {
                 let idx = UInt64(typeIdxDec.value)
                 let catchTi = readCatchTypeInfo(idx)
                 // Null `catchTi` represents a catch-all clause (`EhTable.cpp:205-209`).
-                if (catchTi.isNull() || typeInfoIsClassSubTypeFast(thrownTypeInfo, catchTi)) {
+                if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
                     return idx
                 }
             }
@@ -388,7 +388,7 @@ public unsafe func lsdaMatchActionChain(
         if (typeIdxDec.value > 0) {
             let idx = UInt64(typeIdxDec.value)
             let catchTi = lsdaReadCatchTypeInfo(h, idx)
-            if (catchTi.isNull() || typeInfoIsClassSubTypeFast(thrownTypeInfo, catchTi)) {
+            if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
                 return idx
             }
         }

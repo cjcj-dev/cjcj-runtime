@@ -274,3 +274,107 @@ public func cjCompactFuncMapDecode(entryAddr: UInt64): CjTableRange {
     }
     return CjTableRange.make(entryAddr + UInt64(startRel), entryAddr + UInt64(descRel))
 }
+
+// ---------------------------------------------------------------------------
+// Scalar-Register Freestanding Leaf Queries for `CjFile.cpp`
+// (Zero struct-return / `.ti` dependencies across x86_64 and AArch64)
+// ---------------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderTableBegin(hdr: UInt64, idx: Int64): UInt64 {
+    if (hdr == 0u64 || idx < 0 || idx >= CJ_TABLE_COUNT) {
+        return 0u64
+    }
+    return rawReadU64(hdr + CJ_HDR_OFF_TABLES + UInt64(idx) * CJ_TABLE_RANGE_BYTES)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderTableSize(hdr: UInt64, idx: Int64): UInt32 {
+    if (hdr == 0u64 || idx < 0 || idx >= CJ_TABLE_COUNT) {
+        return 0u32
+    }
+    let p = hdr + CJ_HDR_OFF_TABLES + UInt64(idx) * CJ_TABLE_RANGE_BYTES
+    let b = rawReadU64(p)
+    let e = rawReadU64(p + 8u64)
+    if (b != 0u64 && e > b) {
+        return UInt32(e - b)
+    }
+    return 0u32
+}
+
+// Packs `CJGCFlagsTable` (`CjFile.cpp:18-25`) into a single 32-bit word:
+//   bits [0..7]   = withSafepoint
+//   bits [8..15]  = withBarrier
+//   bits [16..23] = hasStackPointerMap
+//   bits [24..31] = stackGrowConfig
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderReadGcFlagsPacked(hdr: UInt64): UInt32 {
+    let b = cjHeaderTableBegin(hdr, CJ_TABLE_GC_FLAGS)
+    let sz = cjHeaderTableSize(hdr, CJ_TABLE_GC_FLAGS)
+    if (b == 0u64 || sz < 4u32) {
+        return 0u32
+    }
+    return UInt32(rawReadU8(b)) |
+        (UInt32(rawReadU8(b + 1u64)) << 8) |
+        (UInt32(rawReadU8(b + 2u64)) << 16) |
+        (UInt32(rawReadU8(b + 3u64)) << 24)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderValidateGcFlags(hdr: UInt64): Int32 {
+    let packed = cjHeaderReadGcFlagsPacked(hdr)
+    let withSafepoint = UInt8(packed & 0xFFu32)
+    let withBarrier = UInt8((packed >> 8) & 0xFFu32)
+    let hasStackPointerMap = UInt8((packed >> 16) & 0xFFu32)
+    let stackGrowConfig = UInt8((packed >> 24) & 0xFFu32)
+    if (withSafepoint != 1u8 || withBarrier != 1u8) {
+        return CJ_GCFLAGS_ERR_NO_SAFEPOINT_OR_BARRIER
+    }
+    if (hasStackPointerMap > 1u8) {
+        return CJ_GCFLAGS_ERR_BAD_STACK_PTR_MAP
+    }
+    if (stackGrowConfig > 1u8) {
+        return CJ_GCFLAGS_ERR_BAD_STACK_GROW
+    }
+    return CJ_GCFLAGS_OK
+}
+
+// `CjFile.cpp:233-243` (`CJFile::GetSDKVersion`): returns the NUL-terminated SDK
+// version pointer stored at `*header->sdkVersion.begin`, or null if absent/invalid.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderSdkVersionCStr(hdr: UInt64): CPointer<UInt8> {
+    if (!cjHeaderIsValid(hdr)) {
+        return CPointer<UInt8>()
+    }
+    let p = hdr + CJ_HDR_OFF_SDK_VERSION
+    let b = rawReadU64(p)
+    let e = rawReadU64(p + 8u64)
+    if (b == 0u64 || e <= b || (e - b) < 8u64) {
+        return CPointer<UInt8>()
+    }
+    let cstrAddr = rawReadU64(b)
+    if (cstrAddr == 0u64) {
+        return CPointer<UInt8>()
+    }
+    return unsafe { CPointer<UInt8>() + Int64(cstrAddr) }
+}

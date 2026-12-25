@@ -5,7 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
-import rt_mem.{rawReadU64, rawWriteU32}
+import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -114,8 +114,196 @@ func testHeaderValidationAndGcFlags(): Unit {
     // Null funcDesc decode
     let (nullSt, _) = decodeToString(0u64, FUNC_DESC_STR_NAME)
     checkEqI32("null desc decode status", nullSt, FD_DECODE_NULL_DESC)
+    check("null funcDescDecodeAtOffset == 0", funcDescDecodeAtOffset(0u64, 8u32, CPointer<UInt8>(), 0) == 0)
+
+    // Packed GCFlags + table helpers + SDK version C-string helper
+    rawWriteU64(page + CJ_HDR_OFF_SDK_VERSION, page + 512u64)
+    rawWriteU64(page + CJ_HDR_OFF_SDK_VERSION + 8u64, page + 520u64)
+    rawWriteU64(page + 512u64, page + 600u64)
+    rawWriteU8(page + 600u64, 48u8) // '0'
+    rawWriteU8(page + 601u64, 0u8)
+    let sdkCstr = cjHeaderSdkVersionCStr(page)
+    check("cjHeaderSdkVersionCStr non-null", !sdkCstr.isNull() && unsafe { sdkCstr.read(0) } == 48u8)
+
+    let gcTblOff = CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GC_FLAGS) * 16u64
+    rawWriteU64(page + gcTblOff, page + 700u64)
+    rawWriteU64(page + gcTblOff + 8u64, page + 704u64)
+    rawWriteU8(page + 700u64, 1u8)
+    rawWriteU8(page + 701u64, 1u8)
+    rawWriteU8(page + 702u64, 1u8)
+    rawWriteU8(page + 703u64, 0u8)
+    checkEqU64("cjHeaderTableBegin(GC_FLAGS)", cjHeaderTableBegin(page, CJ_TABLE_GC_FLAGS), page + 700u64)
+    checkEqU64("cjHeaderTableSize(GC_FLAGS)", UInt64(cjHeaderTableSize(page, CJ_TABLE_GC_FLAGS)), 4u64)
+    checkEqU64("cjHeaderReadGcFlagsPacked", UInt64(cjHeaderReadGcFlagsPacked(page)), 0x0001_0101u64)
+    checkEqI32("cjHeaderValidateGcFlags OK", cjHeaderValidateGcFlags(page), CJ_GCFLAGS_OK)
 
     let _ = sysMunmap(page, 4096u64)
+}
+
+@OverflowWrapping
+func writeRel64(slotAddr: UInt64, targetAddr: UInt64): Unit {
+    if (targetAddr == 0u64) {
+        rawWriteU64(slotAddr, 0u64)
+    } else {
+        rawWriteU64(slotAddr, targetAddr - slotAddr)
+    }
+}
+
+@OverflowWrapping
+func testReflectMetadataDecoders(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap synthetic reflect arena", r.isOk())
+    let base = r.valU64()
+
+    // Strings in arena
+    // +64: "myMethod\0", +80: "param0\0", +96: "instF\0", +112: "statF\0", +128: "CtorA\0"
+    rawWriteU8(base + 64u64, 109u8); rawWriteU8(base + 65u64, 0u8) // "m"
+    rawWriteU8(base + 80u64, 112u8); rawWriteU8(base + 81u64, 0u8) // "p"
+    rawWriteU8(base + 96u64, 105u8); rawWriteU8(base + 97u64, 0u8) // "i"
+    rawWriteU8(base + 112u64, 115u8); rawWriteU8(base + 113u64, 0u8) // "s"
+    rawWriteU8(base + 128u64, 67u8); rawWriteU8(base + 129u64, 0u8) // "C"
+
+    // Super TypeInfo at +256 (`fieldNum = 1`), Field TypeInfo at +384, Class TypeInfo at +512
+    let superTi = base + 256u64
+    let fieldTi = base + 384u64
+    let classTi = base + 512u64
+    rawWriteU8(superTi + TI_OFF_TYPE, UInt8(META_KIND_CLASS))
+    rawWriteU8(superTi + TI_OFF_FIELD_NUM, 1u8) // super has 1 field -> child's fieldIdx=1 maps to local idx 0!
+    rawWriteU8(fieldTi + TI_OFF_TYPE, 8u8) // Int64
+
+    // Fields array at +640: [superFieldTi, fieldTi]
+    let fieldsArr = base + 640u64
+    rawWriteU64(fieldsArr + 0u64, superTi)
+    rawWriteU64(fieldsArr + 8u64, fieldTi)
+
+    // InstanceFieldInfo (16B) at +704: modifier=0x11, fieldIdx=1
+    let instFi = base + 704u64
+    rawWriteU32(instFi + IFI_OFF_MODIFIER, 0x11u32)
+    rawWriteU32(instFi + IFI_OFF_FIELD_IDX, 1u32)
+
+    // StaticFieldInfo (40B) at +736: name->+112, modifier=0x22, type=fieldTi
+    let statFi = base + 736u64
+    writeRel64(statFi + SFI_OFF_NAME, base + 112u64)
+    rawWriteU32(statFi + SFI_OFF_MODIFIER, 0x22u32)
+    rawWriteU64(statFi + SFI_OFF_TYPE, fieldTi)
+
+    // ParameterInfo (32B) at +800: name->+80, index=3, type=fieldTi
+    let paramInfo = base + 800u64
+    writeRel64(paramInfo + PI_OFF_NAME, base + 80u64)
+    rawWriteU32(paramInfo + PI_OFF_INDEX, 3u32)
+    rawWriteU64(paramInfo + PI_OFF_TYPE, fieldTi)
+
+    // GenericParameterInfo array at +848: [fieldTi]
+    let genParamArr = base + 848u64
+    rawWriteU64(genParamArr, fieldTi)
+
+    // MethodInfo (64B) at +896: name->+64, modifier=0x33, actualCnt=2, genericCnt=1, entryPoint=0x401000, genericParams->+848
+    let instMi = base + 896u64
+    writeRel64(instMi + MI_OFF_NAME, base + 64u64)
+    rawWriteU32(instMi + MI_OFF_MODIFIER, 0x33u32)
+    rawWriteU8(instMi + MI_OFF_ACTUAL_PARAM_CNT, 2u8)
+    rawWriteU8(instMi + MI_OFF_GENERIC_PARAM_CNT, 1u8)
+    rawWriteU64(instMi + MI_OFF_ENTRYPOINT, 0x401000u64)
+    writeRel64(instMi + MI_OFF_GENERIC_PARAMS, genParamArr)
+
+    // Abstract MethodInfo (64B) at +976 (`entryPoint == 0`)
+    let statMi = base + 976u64
+    writeRel64(statMi + MI_OFF_NAME, base + 64u64)
+    rawWriteU64(statMi + MI_OFF_ENTRYPOINT, 0u64)
+
+    // FieldNames DataRefOffset64 array at +1056: slot 0 -> +96 ("i")
+    let fieldNamesArr = base + 1056u64
+    writeRel64(fieldNamesArr, base + 96u64)
+
+    // ReflectInfo (40B header + 4 trailing DataRefOffset64 slots) at +1120
+    let ri = base + 1120u64
+    writeRel64(ri + RI_OFF_FIELD_NAMES, fieldNamesArr)
+    rawWriteU32(ri + RI_OFF_MODIFIER, META_MODIFIER_BOXCLASS | 0x04u32)
+    rawWriteU8(ri + RI_OFF_INST_FIELD_CNT, 1u8)
+    rawWriteU8(ri + RI_OFF_STAT_FIELD_CNT, 1u8)
+    rawWriteU32(ri + RI_OFF_INST_METHOD_CNT, 1u32)
+    rawWriteU32(ri + RI_OFF_STAT_METHOD_CNT, 1u32)
+    writeRel64(ri + RI_OFF_BASE + 0u64, instFi)
+    writeRel64(ri + RI_OFF_BASE + 8u64, statFi)
+    writeRel64(ri + RI_OFF_BASE + 16u64, instMi)
+    writeRel64(ri + RI_OFF_BASE + 24u64, statMi)
+
+    // Populate `classTi`
+    rawWriteU8(classTi + TI_OFF_TYPE, UInt8(META_KIND_CLASS))
+    rawWriteU8(classTi + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(classTi + TI_OFF_FIELDS, fieldsArr)
+    rawWriteU64(classTi + TI_OFF_SUPER, superTi)
+    rawWriteU64(classTi + TI_OFF_REFLECT, ri)
+
+    // Enum TypeInfo at +1280, EnumInfo at +1408, EnumCtorInfo (16B) at +1504
+    let enumTi = base + 1280u64
+    let ei = base + 1408u64
+    let ctor0 = base + 1504u64
+    writeRel64(ctor0, base + 128u64) // "C"
+    writeRel64(ei + EI_OFF_CTORS, ctor0)
+    rawWriteU32(ei + EI_OFF_MODIFIER, 0x55u32)
+    rawWriteU32(ei + EI_OFF_CTOR_CNT, 1u32)
+    rawWriteU32(ei + EI_OFF_INST_METHOD_CNT, 1u32)
+    rawWriteU32(ei + EI_OFF_STAT_METHOD_CNT, 1u32)
+    writeRel64(ei + EI_OFF_BASE + 0u64, instMi)
+    writeRel64(ei + EI_OFF_BASE + 8u64, statMi)
+    rawWriteU8(enumTi + TI_OFF_TYPE, UInt8(META_KIND_ENUM))
+    rawWriteU8(enumTi + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(enumTi + TI_OFF_REFLECT, ei)
+
+    let classPtr = CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(classTi) })
+    let enumPtr = CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(enumTi) })
+    let paramPtr = CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(paramInfo) })
+
+    checkEqU64("loaderGetTypeInfoModifier", UInt64(loaderGetTypeInfoModifier(classPtr)), UInt64(META_MODIFIER_BOXCLASS | 0x04u32))
+    check("loaderIsBox true", loaderIsBox(classPtr))
+    check("loaderIsBox false on enum", !loaderIsBox(enumPtr))
+    checkEqU64("loaderGetQualifiedNameLength == 0", UInt64(loaderGetQualifiedNameLength(classPtr)), 0u64)
+    loaderGetQualifiedName(classPtr, CPointer<UInt8>())
+
+    checkEqU64("loaderGetNumOfInstanceFieldInfos == 1", UInt64(loaderGetNumOfInstanceFieldInfos(classPtr)), 1u64)
+    checkEqU64("loaderGetNumOfStaticFieldInfos == 1", UInt64(loaderGetNumOfStaticFieldInfos(classPtr)), 1u64)
+    checkEqU64("loaderGetNumOfInstanceMethodInfos == 1", UInt64(loaderGetNumOfInstanceMethodInfos(classPtr)), 1u64)
+    checkEqU64("loaderGetNumOfStaticMethodInfos == 1", UInt64(loaderGetNumOfStaticMethodInfos(classPtr)), 1u64)
+
+    let gotInstFi = loaderGetInstanceFieldInfo(classPtr, 0u32)
+    let gotStatFi = loaderGetStaticFieldInfo(classPtr, 0u32)
+    let gotInstMi = loaderGetInstanceMethodInfo(classPtr, 0u32)
+    let gotStatMi = loaderGetStaticMethodInfo(classPtr, 0u32)
+    checkEqU64("loaderGetInstanceFieldInfo addr", UInt64(gotInstFi.toUIntNative()), instFi)
+    checkEqU64("loaderGetStaticFieldInfo addr", UInt64(gotStatFi.toUIntNative()), statFi)
+    checkEqU64("loaderGetInstanceMethodInfo addr", UInt64(gotInstMi.toUIntNative()), instMi)
+    checkEqU64("loaderGetStaticMethodInfo addr", UInt64(gotStatMi.toUIntNative()), statMi)
+
+    checkEqU64("loaderGetInstanceFieldModifier", UInt64(loaderGetInstanceFieldModifier(gotInstFi)), 0x11u64)
+    check("loaderGetInstanceFieldName == 'i'", unsafe { loaderGetInstanceFieldName(gotInstFi, classPtr).read(0) } == 105u8)
+    checkEqU64("loaderGetInstanceFieldType", UInt64(loaderGetInstanceFieldType(gotInstFi, classPtr).toUIntNative()), fieldTi)
+
+    checkEqU64("loaderGetStaticFieldModifier", UInt64(loaderGetStaticFieldModifier(gotStatFi)), 0x22u64)
+    check("loaderGetStaticFieldName == 's'", unsafe { loaderGetStaticFieldName(gotStatFi).read(0) } == 115u8)
+    checkEqU64("loaderGetStaticFieldType", UInt64(loaderGetStaticFieldType(gotStatFi).toUIntNative()), fieldTi)
+
+    check("loaderGetMethodName == 'm'", unsafe { loaderGetMethodName(gotInstMi).read(0) } == 109u8)
+    checkEqU64("loaderGetMethodModifier", UInt64(loaderGetMethodModifier(gotInstMi)), 0x33u64)
+    check("loaderMethodEntryPointIsNull false", !loaderMethodEntryPointIsNull(gotInstMi))
+    check("loaderMethodEntryPointIsNull true", loaderMethodEntryPointIsNull(gotStatMi))
+    checkEqU64("loaderGetNumOfActualParameters == 2", UInt64(loaderGetNumOfActualParameters(gotInstMi)), 2u64)
+    checkEqU64("loaderGetNumOfGenericParameters == 1", UInt64(loaderGetNumOfGenericParameters(gotInstMi)), 1u64)
+    checkEqU64("loaderGetGenericParameterInfo(0)", UInt64(loaderGetGenericParameterInfo(gotInstMi, 0u32).toUIntNative()), fieldTi)
+    check("loaderGetGenericParameterInfo(1) OOB -> null", loaderGetGenericParameterInfo(gotInstMi, 1u32).isNull())
+
+    check("loaderGetParameterName == 'p'", unsafe { loaderGetParameterName(paramPtr).read(0) } == 112u8)
+    checkEqU64("loaderGetParameterIndex == 3", UInt64(loaderGetParameterIndex(paramPtr)), 3u64)
+    checkEqU64("loaderGetParameterType", UInt64(loaderGetParameterType(paramPtr).toUIntNative()), fieldTi)
+
+    checkEqU64("loaderGetNumOfEnumConstructorInfos == 1", UInt64(loaderGetNumOfEnumConstructorInfos(enumPtr)), 1u64)
+    let gotCtor = loaderGetEnumConstructorInfo(enumPtr, 0u32)
+    checkEqU64("loaderGetEnumConstructorInfo(0)", UInt64(gotCtor.toUIntNative()), ctor0)
+    check("loaderGetEnumConstructorName == 'C'", unsafe { loaderGetEnumConstructorName(gotCtor).read(0) } == 67u8)
+    checkEqU64("enum loaderGetInstanceMethodInfo", UInt64(loaderGetInstanceMethodInfo(enumPtr, 0u32).toUIntNative()), instMi)
+    checkEqU64("enum loaderGetStaticMethodInfo", UInt64(loaderGetStaticMethodInfo(enumPtr, 0u32).toUIntNative()), statMi)
+
+    let _ = sysMunmap(base, 4096u64)
 }
 
 func testLiveSelfImageAndOracle(): Unit {
@@ -227,6 +415,7 @@ func testLiveSelfImageAndOracle(): Unit {
 
 main(): Int64 {
     testHeaderValidationAndGcFlags()
+    testReflectMetadataDecoders()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {

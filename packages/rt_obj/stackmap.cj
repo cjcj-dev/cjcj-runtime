@@ -1167,3 +1167,244 @@ public unsafe func decodeFrameEntryInPlace(
     }
     return entry
 }
+
+// =============================================================================
+// 7. Freestanding Pure-Cangjie StackMap Entrypoints (Zero `.ti` Struct Methods)
+// =============================================================================
+// Used directly by `libcangjie-runtime.so` (`EhFrameInfo.h:RestoreToCallerContext`
+// and `StackMetadataHelper.cpp:GetLineNumber`) under `--freestanding -O2` with
+// zero heap vector allocations and zero TypeInfo metadata dependencies.
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+func smReadBits(base: CPointer<UInt8>, bitCursor: UInt64, bitLen: UInt32): UInt32 {
+    if (bitLen == 0u32) {
+        return 0u32
+    }
+    let p = unsafe { base + Int64(bitCursor >> 3) }
+    let pos = bitCursor & 7u64
+    let pack = unsafe {
+        UInt64(p.read(0)) |
+        (UInt64(p.read(1)) << 8) |
+        (UInt64(p.read(2)) << 16) |
+        (UInt64(p.read(3)) << 24) |
+        (UInt64(p.read(4)) << 32)
+    }
+    let shifted = pack >> pos
+    if (bitLen >= 32u32) {
+        return UInt32(shifted & 0xFFFF_FFFFu64)
+    }
+    return UInt32(shifted & ((1u64 << UInt64(bitLen & 31u32)) - 1u64))
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+func smVarIntValue(base: CPointer<UInt8>, bitCursor: UInt64): UInt32 {
+    let tag = smReadBits(base, bitCursor, VARINT_TAG_LEN)
+    if (tag <= VARINT_MAX_INLINE_TAG) {
+        return tag
+    }
+    let p = bitCursor + UInt64(VARINT_TAG_LEN)
+    if (tag == VARINT_TAG_U8) {
+        return smReadBits(base, p, 8u32)
+    }
+    if (tag == VARINT_TAG_U16) {
+        return smReadBits(base, p, 16u32)
+    }
+    if (tag == VARINT_TAG_U24) {
+        return smReadBits(base, p, 24u32)
+    }
+    return smReadBits(base, p, 32u32)
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+func smVarIntBitLen(base: CPointer<UInt8>, bitCursor: UInt64): UInt64 {
+    let tag = smReadBits(base, bitCursor, VARINT_TAG_LEN)
+    if (tag <= VARINT_MAX_INLINE_TAG) {
+        return 4u64
+    }
+    if (tag == VARINT_TAG_U8) {
+        return 12u64
+    }
+    if (tag == VARINT_TAG_U16) {
+        return 20u64
+    }
+    if (tag == VARINT_TAG_U24) {
+        return 28u64
+    }
+    return 36u64
+}
+
+// Decodes `FramePrologue` (`StackMapTable.h:227-269`, `EhFrameInfo.h:117-121`)
+// directly into caller stack arrays `outRegIdx[0..n)` and `outSlotOff[0..n)`
+// without allocating `std::vector<uint32_t>` during exception stack unwinding.
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func rtStackMapDecodePrologue(
+    stackMapPtr: CPointer<UInt8>,
+    outRegIdx: CPointer<UInt32>,
+    outSlotOff: CPointer<UInt32>,
+    cap: UInt32
+): UInt32 {
+    if (stackMapPtr.isNull()) {
+        return 0u32
+    }
+    var cur: UInt64 = 0u64
+    cur += smVarIntBitLen(stackMapPtr, cur) // frameSize
+    cur += smVarIntBitLen(stackMapPtr, cur) // slotFormat
+    let bm = smVarIntValue(stackMapPtr, cur)
+    cur += smVarIntBitLen(stackMapPtr, cur) // calleeSavedBitmap
+
+    var mask = bm
+    var regIdx: UInt32 = 0u32
+    var count: UInt32 = 0u32
+    while (mask != 0u32) {
+        if ((mask & 1u32) != 0u32) {
+            let off = smVarIntValue(stackMapPtr, cur)
+            cur += smVarIntBitLen(stackMapPtr, cur)
+            if (count < cap) {
+                if (!outRegIdx.isNull()) {
+                    outRegIdx.write(Int64(count), regIdx)
+                }
+                if (!outSlotOff.isNull()) {
+                    outSlotOff.write(Int64(count), off)
+                }
+            }
+            count += 1u32
+        }
+        mask >>= 1
+        regIdx += 1u32
+    }
+    return if (count <= cap) { count } else { cap }
+}
+
+// Decodes the source line number for `(startPC, framePC)` directly from a function's
+// `cjmeta_stackmap` bitstream (`StackMetadataHelper::GetLineNumber`, `StackMetadataHelper.cpp:16-28`).
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func rtStackMapDecodeLineNum(
+    stackMapPtr: CPointer<UInt8>,
+    startPC: UIntNative,
+    framePC: UIntNative,
+    hasStackPointerMap: Bool
+): UInt32 {
+    if (stackMapPtr.isNull() || framePC < startPC) {
+        return 0u32
+    }
+    var cur: UInt64 = 0u64
+    cur += smVarIntBitLen(stackMapPtr, cur) // frameSize
+    let slotFormat = smVarIntValue(stackMapPtr, cur)
+    cur += smVarIntBitLen(stackMapPtr, cur)
+    var mask = smVarIntValue(stackMapPtr, cur)
+    cur += smVarIntBitLen(stackMapPtr, cur)
+    while (mask != 0u32) {
+        if ((mask & 1u32) != 0u32) {
+            cur += smVarIntBitLen(stackMapPtr, cur)
+        }
+        mask >>= 1
+    }
+
+    // `StackMapTable::Init()` (`StackMapTable.h:616-647`)
+    let recordNum = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    if (recordNum == 0u32) {
+        return 0u32
+    }
+    let regBitsLen = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    let slotBitsLen = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    let lineNumBitsLen = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    let derivePtrBitsLen = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+
+    var rowBits: UInt64 = UInt64(STACKMAP_PC_OFF_BITS) + UInt64(regBitsLen) + UInt64(slotBitsLen) +
+        UInt64(lineNumBitsLen) + UInt64(derivePtrBitsLen)
+    if (hasStackPointerMap) {
+        let s0 = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+        let s1 = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+        rowBits += UInt64(s0) + UInt64(s1)
+    }
+    if (stackMapHasOopSlot(slotFormat)) {
+        let o0 = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+        let o1 = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+        rowBits += UInt64(o0) + UInt64(o1)
+    }
+    let padBits = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    let framesData = cur + UInt64(padBits)
+
+    // L7 single-pass binary search (`StackMapTable::FindRow`, `StackMapTable.h:532-567`)
+    let targetOff = UInt32(framePC - startPC)
+    var left: UInt32 = 0u32
+    var right: UInt32 = recordNum - 1u32
+    let leftOff = smReadBits(stackMapPtr, framesData, STACKMAP_PC_OFF_BITS)
+    let rightOff = smReadBits(stackMapPtr, framesData + UInt64(right) * rowBits, STACKMAP_PC_OFF_BITS)
+    if (targetOff < leftOff || targetOff > rightOff) {
+        return 0u32
+    }
+    var found = false
+    var foundRow: UInt32 = 0u32
+    if (leftOff == targetOff) {
+        found = true
+        foundRow = left
+    } else if (rightOff == targetOff) {
+        found = true
+        foundRow = right
+    } else {
+        while (left <= right) {
+            let mid = (left + right) >> 1
+            let midOff = smReadBits(stackMapPtr, framesData + UInt64(mid) * rowBits, STACKMAP_PC_OFF_BITS)
+            if (midOff == targetOff) {
+                found = true
+                foundRow = mid
+                break
+            }
+            if (midOff < targetOff) {
+                left = mid + 1u32
+            } else {
+                if (mid == 0u32) {
+                    break
+                }
+                right = mid - 1u32
+            }
+        }
+    }
+    if (!found || lineNumBitsLen == 0u32) {
+        return 0u32
+    }
+
+    let lineIdxPos = framesData + UInt64(foundRow) * rowBits + UInt64(STACKMAP_PC_OFF_BITS) +
+        UInt64(regBitsLen) + UInt64(slotBitsLen)
+    let lineNumIdx = smReadBits(stackMapPtr, lineIdxPos, lineNumBitsLen)
+    if (lineNumIdx == 0u32) {
+        return 0u32
+    }
+
+    // Advance past `StackMapTable`, `RegTable`, and `SlotTable` to `LineNumTable`.
+    var tCur = framesData + rowBits * UInt64(recordNum)
+    let regRecs = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    let regRowBits = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    tCur += UInt64(regRecs) * UInt64(regRowBits)
+
+    let slotRecs = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    let baseOffBits = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    let bitMapBits = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    tCur += UInt64(slotRecs) * (UInt64(baseOffBits) + UInt64(bitMapBits))
+
+    let lineRecs = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    let lineBits = smVarIntValue(stackMapPtr, tCur); tCur += smVarIntBitLen(stackMapPtr, tCur)
+    if (lineNumIdx > lineRecs || lineBits == 0u32) {
+        return 0u32
+    }
+    return smReadBits(stackMapPtr, tCur + UInt64(lineNumIdx - 1u32) * UInt64(lineBits), lineBits)
+}

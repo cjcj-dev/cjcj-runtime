@@ -1068,7 +1068,35 @@ public unsafe func typeInfoGetSuperAcquire(ti: CPointer<TypeInfoRaw>): CPointer<
 
 // Fast lock-free class hierarchy subtype walk (`MClass.cpp:1612-1658`, HotSpot `klass.inline.hpp:121-131`).
 // Reads `targetUuid` once and acquires `uuid` (`IsSuperReady`) at each superclass hop
-// before dereferencing its `superTypeInfo`.
+// before dereferencing its `superTypeInfo`. Also falls back to pointer identity and
+// NUL-terminated `typeInfoName` comparison when an un-registered `static_gi` carries `uuid == 0`.
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func typeInfoNameEquals(a: CPointer<UInt8>, b: CPointer<UInt8>): Bool {
+    if (a.toUIntNative() == b.toUIntNative()) {
+        return !a.isNull()
+    }
+    if (a.isNull() || b.isNull()) {
+        return false
+    }
+    var i: Int64 = 0
+    while (true) {
+        let ca = a.read(i)
+        let cb = b.read(i)
+        if (ca != cb) {
+            return false
+        }
+        if (ca == 0u8) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
@@ -1113,6 +1141,65 @@ public unsafe func typeInfoIsClassSubTypeFast(
             return false
         }
         if (curUuid == targetUuid) {
+            return true
+        }
+        curSuper = typeInfoGetSuperAcquire(curSuper)
+    }
+    return false
+}
+
+// Exception-handler class subtype matcher (`EhTable.cpp:206`, `MClass.cpp:1609-1655`).
+// Unlike concurrent generic construction where `typeInfoIsClassSubTypeFast` must gate
+// on `IsSuperReady` (`uuid != 0`), an active thrown exception object and a compiled LSDA
+// `@TType` catch target are already completely constructed immutable class `TypeInfo`s
+// (including pre-baked `static_gi` generic exception classes whose `uuid` may still be `0`
+// before lazy `TypeInfoManager` registration). Matches by pointer identity, `uuid` equality
+// when both `uuid != 0`, or NUL-terminated `typeInfoName` equality when either `uuid == 0`.
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func typeInfoIsClassSubTypeEh(
+    sub: CPointer<TypeInfoRaw>,
+    target: CPointer<TypeInfoRaw>
+): Bool {
+    if (sub.isNull() || target.isNull()) {
+        return false
+    }
+    if (sub.toUIntNative() == target.toUIntNative()) {
+        return true
+    }
+    let subVal = sub.read(0)
+    if (subVal.typeKind == TYPE_KIND_NOTHING) {
+        return true
+    }
+    let targetUuid = typeInfoGetUuidAcquire(target)
+    let subUuid = typeInfoGetUuidAcquire(sub)
+    if (targetUuid != 0u32 && subUuid != 0u32 && subUuid == targetUuid) {
+        return true
+    }
+    let targetVal = target.read(0)
+    if ((targetUuid == 0u32 || subUuid == 0u32) &&
+        typeInfoNameEquals(subVal.typeInfoName, targetVal.typeInfoName)) {
+        return true
+    }
+    if (!subVal.isClass() || !targetVal.isClass()) {
+        return false
+    }
+    var curSuper = typeInfoGetSuperAcquire(sub)
+    if (!curSuper.isNull() && curSuper.read(0).typeKind == TYPE_KIND_FUNC) {
+        return false
+    }
+    while (!curSuper.isNull()) {
+        if (curSuper.toUIntNative() == target.toUIntNative()) {
+            return true
+        }
+        let curUuid = typeInfoGetUuidAcquire(curSuper)
+        if (targetUuid != 0u32 && curUuid != 0u32) {
+            if (curUuid == targetUuid) {
+                return true
+            }
+        } else if (typeInfoNameEquals(curSuper.read(0).typeInfoName, targetVal.typeInfoName)) {
             return true
         }
         curSuper = typeInfoGetSuperAcquire(curSuper)
@@ -1265,4 +1352,102 @@ public func rtObjGetTypeArgs(ti: CPointer<Unit>): CPointer<Unit> {
 @OverflowWrapping
 public func rtObjGetSuperTypeInfo(ti: CPointer<Unit>): CPointer<Unit> {
     return unsafe { CPointer<CPointer<Unit>>(CPointer<UInt8>(ti) + Int64(TI64_SUPER_OFFSET)).read() }
+}
+
+// `CompilerCalls.cpp:485-497` (`MCC_IsWrapperClassForAutoEnv`): checks whether
+// `ti->GetName()` contains `":$Cw$"` at the first `':'` separator without libc `strchr`/`strncmp`.
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsWrapperClassForAutoEnv(ti: CPointer<Unit>): Bool {
+    if (ti.isNull()) {
+        return false
+    }
+    let name = rtObjGetTypeName(ti)
+    if (name.isNull()) {
+        return false
+    }
+    var i: Int64 = 0
+    while (true) {
+        let b = unsafe { name.read(i) }
+        if (b == 0u8) {
+            return false
+        }
+        if (b == 58u8) { // ':'
+            return unsafe {
+                name.read(i + 1) == 36u8 &&  // '$'
+                name.read(i + 2) == 67u8 &&  // 'C'
+                name.read(i + 3) == 119u8 && // 'w'
+                name.read(i + 4) == 36u8     // '$'
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// `CompilerCalls.cpp:1881-1899` (`MCC_GetNumOfFunctionSignatureTypes`).
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetNumOfFunctionSignatureTypes(funcTi: CPointer<Unit>): UInt32 {
+    if (funcTi.isNull()) {
+        return 0u32
+    }
+    var ti = CPointer<Unit>()
+    if (typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(funcTi) + Int64(TI64_TYPE_OFFSET)).read() })) {
+        ti = funcTi
+    } else {
+        let sup = rtObjGetSuperTypeInfo(funcTi)
+        if (!sup.isNull() && typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(sup) + Int64(TI64_TYPE_OFFSET)).read() })) {
+            ti = sup
+        } else {
+            return 0u32
+        }
+    }
+    let argsPtr = CPointer<CPointer<Unit>>(rtObjGetTypeArgs(ti))
+    if (argsPtr.isNull()) {
+        return 0u32
+    }
+    let funcType = unsafe { argsPtr.read(0) }
+    if (funcType.isNull()) {
+        return 0u32
+    }
+    return UInt32(unsafe { (CPointer<UInt8>(funcType) + Int64(TI64_TYPE_ARGS_NUM_OFFSET)).read(0) })
+}
+
+// `CompilerCalls.cpp:1901-1919` (`MCC_GetFunctionSignatureTypes`).
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetFunctionSignatureTypes(funcTi: CPointer<Unit>): CPointer<Unit> {
+    if (funcTi.isNull()) {
+        return CPointer<Unit>()
+    }
+    var ti = CPointer<Unit>()
+    if (typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(funcTi) + Int64(TI64_TYPE_OFFSET)).read() })) {
+        ti = funcTi
+    } else {
+        let sup = rtObjGetSuperTypeInfo(funcTi)
+        if (!sup.isNull() && typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(sup) + Int64(TI64_TYPE_OFFSET)).read() })) {
+            ti = sup
+        } else {
+            return CPointer<Unit>()
+        }
+    }
+    let argsPtr = CPointer<CPointer<Unit>>(rtObjGetTypeArgs(ti))
+    if (argsPtr.isNull()) {
+        return CPointer<Unit>()
+    }
+    let funcType = unsafe { argsPtr.read(0) }
+    if (funcType.isNull()) {
+        return CPointer<Unit>()
+    }
+    return rtObjGetTypeArgs(funcType)
 }

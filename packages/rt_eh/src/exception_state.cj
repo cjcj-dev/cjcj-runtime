@@ -178,3 +178,21 @@ public func ehClearWrapper(wrapper: UInt64): Unit {
     rawWriteU64(wrapper + EH_SLOT_OFF_FATAL, 0u64)
     rawWriteU64(wrapper + EH_SLOT_OFF_TRACE_COUNT, 0u64)
 }
+
+// `CompilerCalls.cpp:790` (`CJ_MCC_EndCatch` / `MCC_EndCatch`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func ehEndCatch(): Unit {}
+
+// `CompilerCalls.cpp:3154` (`__ccc_personality_v0`: Cangjie frame LSDA personality anchor).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func ehPersonalityV0(): Int32 {
+    return 0i32
+}

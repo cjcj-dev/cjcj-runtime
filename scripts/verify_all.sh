@@ -218,6 +218,9 @@ expected_rt_obj = [
     "_CN6rt_obj29rtObjIsReflectUnsupportedTypeHPu",
     "_CN6rt_obj16rtObjGetTypeArgsHPu",
     "_CN6rt_obj21rtObjGetSuperTypeInfoHPu",
+    "_CN6rt_obj29rtObjIsWrapperClassForAutoEnvHPu",
+    "_CN6rt_obj35rtObjGetNumOfFunctionSignatureTypesHPu",
+    "_CN6rt_obj30rtObjGetFunctionSignatureTypesHPu",
 ]
 rt_obj_syms = set(
     line.split()[2]

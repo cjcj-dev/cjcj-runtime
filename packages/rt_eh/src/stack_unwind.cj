@@ -125,3 +125,29 @@ public func ehLookupLandingPad(callSitePc: UInt64, thrownTiAddr: UInt64): EhScan
     let tiPtr = unsafe { CPointer<TypeInfoRaw>(CPointer<UInt8>() + Int64(thrownTiAddr)) }
     return unsafe { scanEhTable(ehPtr, UIntNative(startPc), UIntNative(callSitePc + 1u64), tiPtr) }
 }
+
+// Direct scalar-register LSDA scanner entry for `Exception/EhTable.cpp` (`EHTable::ScanEHTable`):
+// scans `lsda` (`CJ_except_table`) for `(funcStartPC, returnPC, thrownTiAddr)`, writes
+// `typeIndex` and `landingPad` into caller pointers (when non-null), and returns `isCaught`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehScanLsda(
+    lsda: CPointer<UInt8>,
+    funcStartPC: UInt64,
+    returnPC: UInt64,
+    thrownTiAddr: UInt64,
+    outTypeIdx: CPointer<UInt64>,
+    outLandingPad: CPointer<UInt64>
+): Bool {
+    let tiPtr = unsafe { CPointer<TypeInfoRaw>(CPointer<UInt8>() + Int64(thrownTiAddr)) }
+    let res = unsafe { scanEhTable(lsda, UIntNative(funcStartPC), UIntNative(returnPC), tiPtr) }
+    if (!outTypeIdx.isNull()) {
+        unsafe { outTypeIdx.write(0, res.typeIndex) }
+    }
+    if (!outLandingPad.isNull()) {
+        unsafe { outLandingPad.write(0, UInt64(res.landingPad)) }
+    }
+    return res.isCaught
+}

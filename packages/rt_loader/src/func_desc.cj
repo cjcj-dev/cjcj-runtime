@@ -323,3 +323,21 @@ public func funcDescDecodeString(desc: UInt64, which: Int32, out: CPointer<UInt8
     let strAddr = desc + UInt64(rawReadU32(desc + fieldOff))
     return strPoolDecode(strAddr, funcDescDictBase(desc), out, cap)
 }
+
+// Scalar-return entry for `MFuncDesc::GetStringFromDict(U32 offset)` (`ObjectModel/MFunc.cpp:211-220`),
+// where `strRelOff` is the already-loaded `U32` displacement (`name`, `directory`, or `filename`)
+// relative to `desc`. Returns the full decoded string byte length (`0` when empty or null).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func funcDescDecodeAtOffset(desc: UInt64, strRelOff: UInt32, out: CPointer<UInt8>, cap: Int64): Int64 {
+    if (desc == 0u64) {
+        if (cap > 0 && !out.isNull()) {
+            unsafe { out.write(0, 0u8) }
+        }
+        return 0
+    }
+    let res = strPoolDecode(desc + UInt64(strRelOff), funcDescDictBase(desc), out, cap)
+    return res.len
+}
