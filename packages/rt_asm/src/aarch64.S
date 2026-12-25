@@ -270,4 +270,27 @@ cj_atomic_fence_acq: dmb ishld; ret
 cj_atomic_fence_rel:
 cj_atomic_fence_seqcst: dmb ish; ret
 
+// cj_sync_set_hooks / cj_sync_hook_call: see x86_64.S.
+    .globl  cj_sync_set_hooks
+cj_sync_set_hooks: adrp x9, g_cj_sync_hooks; str x0, [x9, :lo12:g_cj_sync_hooks]; ret
+
+    .globl  cj_sync_hook_call
+cj_sync_hook_call:
+    .cfi_startproc
+    stp     x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov     x29, sp
+    adrp    x9, g_cj_sync_hooks; ldr x9, [x9, :lo12:g_cj_sync_hooks]
+    cbz     x9, 1f
+    ldr     x9, [x9, x0, lsl #3]
+    mov     x0, x1; mov x1, x2; mov x2, x3
+    blr     x9; b 2f
+1:  mov     x0, #0
+2:  ldp     x29, x30, [sp], #16; ret
+    .cfi_endproc
+    .local  g_cj_sync_hooks
+    .comm   g_cj_sync_hooks, 8, 8
+
     .section .note.GNU-stack,"",@progbits

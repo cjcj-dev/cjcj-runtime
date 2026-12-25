@@ -262,4 +262,29 @@ cj_atomic_fence_rel: retq
     .globl  cj_atomic_fence_seqcst
 cj_atomic_fence_seqcst: mfence; retq
 
+// cj_sync_hook_call(op, a0, a1, a2): table[op](a0, a1, a2), or 0 with no table.
+// Keeps an %rbp frame so the stack of a cjthread parked in a hook stays walkable.
+    .globl  cj_sync_set_hooks
+cj_sync_set_hooks: movq %rdi, g_cj_sync_hooks(%rip); retq
+
+    .globl  cj_sync_hook_call
+cj_sync_hook_call:
+    .cfi_startproc
+    pushq   %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq    %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    andq    $-16, %rsp
+    movq    g_cj_sync_hooks(%rip), %rax
+    testq   %rax, %rax; je 1f
+    movq    (%rax,%rdi,8), %rax
+    movq    %rsi, %rdi; movq %rdx, %rsi; movq %rcx, %rdx
+    callq   *%rax
+1:  movq    %rbp, %rsp; popq %rbp
+    .cfi_def_cfa %rsp, 8
+    retq
+    .cfi_endproc
+    .lcomm  g_cj_sync_hooks, 8
+
     .section .note.GNU-stack,"",@progbits
