@@ -699,8 +699,8 @@ public func rtApiGetTlabZeroedBytes(): UInt64 {
 }
 
 // =============================================================================
-// 8. Stage-B Unmangled `@C` Exports (`CJCJ_MRT_*` / `CJCJ_MCC_*`)
-//    Exact ABI signatures matching `CompilerCalls.h` & `Cangjie.h`
+// 8. Minimal OS/C-Bootstrap Boundary (`cjstart` Init / Fini ONLY)
+//    All other Layer 4 entrypoints (`rtApi*`) use direct Pure-Cangjie ABI!
 // =============================================================================
 
 @C
@@ -719,112 +719,4 @@ public func CJCJ_MRT_CjRuntimeInit(): Int32 {
 @NoWriteBarrierRec
 public func CJCJ_MRT_CjRuntimeFini(): Int32 {
     return if (rtApiShutdown()) { 0i32 } else { -1i32 }
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_NewObject(klass: CPointer<TypeInfoRaw>, size: UInt32): UInt64 {
-    return rtApiNewObject(klass, size)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_NewArray(arrayTi: CPointer<TypeInfoRaw>, nElems: Int64, elemBytes: UInt32): UInt64 {
-    return rtApiNewArray(arrayTi, nElems, elemBytes)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_GetObjClass(objAddr: UInt64): CPointer<TypeInfoRaw> {
-    return rtApiGetObjClass(objAddr)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_IsSubType(sub: CPointer<TypeInfoRaw>, sup: CPointer<TypeInfoRaw>): Bool {
-    return rtApiIsSubType(sub, sup)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_LoadBarrierOnOopFieldPreloaded(preloadedRaw: UInt64, slotAddr: UInt64): UInt64 {
-    return rtApiLoadBarrierPreloaded(preloadedRaw, slotAddr)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_StoreBarrierOnHeapField(slotAddr: UInt64): Unit {
-    let _ = rtApiStoreBarrierOnHeapField(slotAddr)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_WriteRefField(slotAddr: UInt64, targetObjAddr: UInt64): Unit {
-    rtApiWriteRefField(slotAddr, targetObjAddr)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_ReadRefField(slotAddr: UInt64): UInt64 {
-    return rtApiReadRefField(slotAddr)
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_InvokeGC(): UInt64 {
-    return rtApiRequestMinorCycle()
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_GetAllocatedHeapSize(): UInt64 {
-    return rtApiGetAllocatedHeapSize()
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_GetGCCount(): UInt64 {
-    return rtApiGetGCCount()
-}
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func CJCJ_MCC_GetCJThreadNumber(): UInt64 {
-    return rtApiGetActiveTaskCount()
 }

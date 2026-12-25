@@ -1119,3 +1119,150 @@ public unsafe func typeInfoIsClassSubTypeFast(
     }
     return false
 }
+
+// =============================================================================
+// 7. Canonical Pure-Cangjie ABI Entrypoints (Zero `@C`, Direct Native-CC)
+// =============================================================================
+// Exported directly from `libcangjie-runtime.{so,a}` and `rt_obj.cjo` when
+// `CJCJ_SELFHOST_RUNTIME=ON`. Both `cjc` CodeGen (via mangled `_CN6rt_obj*`
+// symbols) and `stdlib` (`import rt_obj.*` with `@Frozen` cross-package
+// inlining) call these with zero FFI / `@C` wrapper / saferegion overhead.
+//
+// C++ anchors: `CompilerCalls.cpp:475-482, 1805-1880`, `MClass.inline.h:84-274`,
+// `StateWord.h:57-66`.
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetObjClass(obj: CPointer<Unit>): CPointer<Unit> {
+    let addr = stateWordBitsTypeInfoAddr(unsafe { CPointer<UInt64>(obj).read() })
+    return CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(addr) })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetTypeForAny(obj: CPointer<Unit>): CPointer<Unit> {
+    let addr = stateWordBitsTypeInfoAddr(unsafe { CPointer<UInt64>(obj).read() })
+    return CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(addr) })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetTypeName(ti: CPointer<Unit>): CPointer<UInt8> {
+    return unsafe { CPointer<CPointer<UInt8>>(CPointer<UInt8>(ti) + Int64(TI64_NAME_OFFSET)).read() }
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsInterface(ti: CPointer<Unit>): Bool {
+    return typeKindIsInterface(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsClass(ti: CPointer<Unit>): Bool {
+    return typeKindIsClass(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsStruct(ti: CPointer<Unit>): Bool {
+    return typeKindIsStruct(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsPrimitive(ti: CPointer<Unit>): Bool {
+    return typeKindIsPrimitiveType(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsGeneric(ti: CPointer<Unit>): Bool {
+    return typeKindIsGeneric(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsEnum(ti: CPointer<Unit>): Bool {
+    let k = unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() }
+    return typeKindIsEnum(k) || typeKindIsTempEnum(k)
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsFunction(ti: CPointer<Unit>): Bool {
+    if (typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })) {
+        return true
+    }
+    let sup = unsafe { CPointer<CPointer<Unit>>(CPointer<UInt8>(ti) + Int64(TI64_SUPER_OFFSET)).read() }
+    if (sup.isNull()) {
+        return false
+    }
+    return typeKindIsFunc(unsafe { CPointer<Int8>(CPointer<UInt8>(sup) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsTuple(ti: CPointer<Unit>): Bool {
+    return typeKindIsTuple(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjIsReflectUnsupportedType(ti: CPointer<Unit>): Bool {
+    return typeKindIsReflectUnsupportedType(unsafe { CPointer<Int8>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_OFFSET)).read() })
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetTypeArgs(ti: CPointer<Unit>): CPointer<Unit> {
+    return unsafe { CPointer<CPointer<Unit>>(CPointer<UInt8>(ti) + Int64(TI64_TYPE_ARGS_OFFSET)).read() }
+}
+
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func rtObjGetSuperTypeInfo(ti: CPointer<Unit>): CPointer<Unit> {
+    return unsafe { CPointer<CPointer<Unit>>(CPointer<UInt8>(ti) + Int64(TI64_SUPER_OFFSET)).read() }
+}

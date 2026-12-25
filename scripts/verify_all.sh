@@ -184,6 +184,51 @@ for lib, prefix, strict_arith in checks:
 
 if failed:
     sys.exit(1)
+
+# Pure-Cangjie ABI Export Hygiene Guard:
+# Verify ZERO non-bootstrap @C CJCJ_MCC_*/CJCJ_MRT_* wrappers across all native
+# runtime archives (only CJCJ_MRT_CjRuntimeInit/Fini are allowed on the cjstart
+# C-bootstrap boundary) and verify all 14 canonical _CN6rt_obj* exports exist.
+allowed_c_bootstrap = {"CJCJ_MRT_CjRuntimeInit", "CJCJ_MRT_CjRuntimeFini"}
+extra_c_wrappers = []
+for lib, _, _ in checks:
+    nm_out = subprocess.check_output(["nm", "--defined-only", "-g", f"{build_dir}/{lib}"], text=True)
+    for line in nm_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "T":
+            sym = parts[2]
+            if (sym.startswith("CJCJ_MCC_") or sym.startswith("CJCJ_MRT_")) and sym not in allowed_c_bootstrap:
+                extra_c_wrappers.append(f"{lib}:{sym}")
+if extra_c_wrappers:
+    print(f"ERROR: non-bootstrap @C wrappers found: {extra_c_wrappers}", file=sys.stderr)
+    sys.exit(1)
+
+expected_rt_obj = [
+    "_CN6rt_obj16rtObjGetObjClassHPu",
+    "_CN6rt_obj18rtObjGetTypeForAnyHPu",
+    "_CN6rt_obj16rtObjGetTypeNameHPu",
+    "_CN6rt_obj16rtObjIsInterfaceHPu",
+    "_CN6rt_obj12rtObjIsClassHPu",
+    "_CN6rt_obj13rtObjIsStructHPu",
+    "_CN6rt_obj16rtObjIsPrimitiveHPu",
+    "_CN6rt_obj14rtObjIsGenericHPu",
+    "_CN6rt_obj11rtObjIsEnumHPu",
+    "_CN6rt_obj15rtObjIsFunctionHPu",
+    "_CN6rt_obj12rtObjIsTupleHPu",
+    "_CN6rt_obj29rtObjIsReflectUnsupportedTypeHPu",
+    "_CN6rt_obj16rtObjGetTypeArgsHPu",
+    "_CN6rt_obj21rtObjGetSuperTypeInfoHPu",
+]
+rt_obj_syms = set(
+    line.split()[2]
+    for line in subprocess.check_output(["nm", "--defined-only", "-g", f"{build_dir}/librt_obj.a"], text=True).splitlines()
+    if len(line.split()) >= 3 and line.split()[1] == "T"
+)
+missing_rt_obj = [s for s in expected_rt_obj if s not in rt_obj_syms]
+if missing_rt_obj:
+    print(f"ERROR: missing canonical pure-Cangjie rt_obj exports: {missing_rt_obj}", file=sys.stderr)
+    sys.exit(1)
+print(f"  Pure-Cangjie ABI guard: non_bootstrap_@C_wrappers=0, canonical_rt_obj_exports={len(expected_rt_obj)}/{len(expected_rt_obj)}")
 PYEOF
 
 echo "[9/9] Linking & running ALL 7 package test suites + L0->L4 E2E test..."

@@ -1,5 +1,6 @@
 // Comprehensive Single-Threaded & Multi-Threaded Test Suite for `rt_sync`
-// (`CJMutex`, `CJFuture`, `CJMonitor`, `CJWaitQueue`, `CJMultiConditionMonitor`, `CJCJ_MRT_Sleep`).
+// (`CJMutex`, `CJFuture`, `CJMonitor`, `CJWaitQueue`, `CJMultiConditionMonitor`, `syncSleepNanos`)
+// via Direct Pure-Cangjie ABI (zero `@C` wrappers, zero `foreign func`).
 
 package rt_sync_test
 
@@ -36,26 +37,26 @@ func testMutexReentrantAndContended(): Unit {
     let mtx = page
     let counterAddr = page + 128u64
 
-    let rc = unsafe { CJCJ_MCC_MutexInit(mtx) }
+    let rc = syncMutexInit(mtx)
     check("MutexInit rc==0", rc == 0i32)
-    check("initial CheckStatus == false", !(unsafe { CJCJ_MCC_MutexCheckStatus(mtx) }))
-    check("TryLock succeeds", unsafe { CJCJ_MCC_MutexTryLock(mtx) })
+    check("initial CheckStatus == false", !syncMutexCheckStatus(mtx))
+    check("TryLock succeeds", syncMutexTryLock(mtx))
     check("LOCKED bit == 4 (LLVM opt ABI)", (rawReadU64(mtx + CJ_MUTEX_OFF_STATE) & MUTEX_STATE_LOCKED) == 4u64)
-    check("CheckStatus == true after TryLock", unsafe { CJCJ_MCC_MutexCheckStatus(mtx) })
+    check("CheckStatus == true after TryLock", syncMutexCheckStatus(mtx))
 
     // Reentrant lock depth 3
-    unsafe { CJCJ_MCC_MutexLock(mtx) }
-    check("TryLock reentrant succeeds", unsafe { CJCJ_MCC_MutexTryLock(mtx) })
+    syncMutexLock(mtx)
+    check("TryLock reentrant succeeds", syncMutexTryLock(mtx))
     checkEqU64("ownCount == 3", rawReadU64(mtx + CJ_MUTEX_OFF_OWN_COUNT), 3u64)
 
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+    syncMutexUnlock(mtx)
     checkEqU64("ownCount == 2", rawReadU64(mtx + CJ_MUTEX_OFF_OWN_COUNT), 2u64)
-    check("still held at depth 2", unsafe { CJCJ_MCC_MutexCheckStatus(mtx) })
+    check("still held at depth 2", syncMutexCheckStatus(mtx))
 
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+    syncMutexUnlock(mtx)
+    syncMutexUnlock(mtx)
     checkEqU64("ownCount == 0", rawReadU64(mtx + CJ_MUTEX_OFF_OWN_COUNT), 0u64)
-    check("CheckStatus == false after full unlock", !(unsafe { CJCJ_MCC_MutexCheckStatus(mtx) }))
+    check("CheckStatus == false after full unlock", !syncMutexCheckStatus(mtx))
 
     // 6-thread contended increment stress: 6 * 2000 == 12000 exact!
     rawWriteU64(counterAddr, 0u64)
@@ -65,10 +66,10 @@ func testMutexReentrantAndContended(): Unit {
         let f = spawn {
             var k: Int64 = 0
             while (k < 2000) {
-                unsafe { CJCJ_MCC_MutexLock(mtx) }
+                syncMutexLock(mtx)
                 let cur = rawReadU64(counterAddr)
                 rawWriteU64(counterAddr, cur + 1u64)
-                unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+                syncMutexUnlock(mtx)
                 k = k + 1
             }
         }
@@ -79,7 +80,7 @@ func testMutexReentrantAndContended(): Unit {
         f.get()
     }
     checkEqU64("6x2000 contended mutex counter == 12000", rawReadU64(counterAddr), 12000u64)
-    check("mutex unlocked after stress", !(unsafe { CJCJ_MCC_MutexCheckStatus(mtx) }))
+    check("mutex unlocked after stress", !syncMutexCheckStatus(mtx))
 
     let _ = sysMunmap(page, 4096u64)
 }
@@ -89,41 +90,41 @@ func testFutureTimeoutAndNotifyAll(): Unit {
     check("mmap future page", r.isOk())
     let fut = r.valU64()
 
-    unsafe { CJCJ_MCC_FutureInit(fut) }
-    check("FutureIsComplete initial == false", !(unsafe { CJCJ_MCC_FutureIsComplete(fut) }))
+    syncFutureInit(fut)
+    check("FutureIsComplete initial == false", !syncFutureIsComplete(fut))
 
     // Short timed wait (10ms) must return promptly without hanging
     let t0 = syncMonotonicNanos()
-    unsafe { CJCJ_MRT_FutureWait(fut, 10_000_000) }
+    syncFutureWait(fut, 10_000_000)
     let elapsed = syncMonotonicNanos() - t0
-    check("FutureWait(10ms) timed out cleanly", !(unsafe { CJCJ_MCC_FutureIsComplete(fut) }))
+    check("FutureWait(10ms) timed out cleanly", !syncFutureIsComplete(fut))
     check("FutureWait(10ms) waited >= 5ms", elapsed >= 5_000_000u64)
 
     // Spawn 3 waiters, then notifyAll from producer thread
     let wokenAddr = fut + 256u64
     rawWriteU64(wokenAddr, 0u64)
     let mtx = fut + 512u64
-    let _ = unsafe { CJCJ_MCC_MutexInit(mtx) }
+    let _ = syncMutexInit(mtx)
 
     let waiters = ArrayList<Future<Unit>>()
     var i: Int64 = 0
     while (i < 3) {
         waiters.add(spawn {
-            unsafe { CJCJ_MRT_FutureWait(fut, 5_000_000_000) }
-            if (unsafe { CJCJ_MCC_FutureIsComplete(fut) }) {
-                unsafe { CJCJ_MCC_MutexLock(mtx) }
+            syncFutureWait(fut, 5_000_000_000)
+            if (syncFutureIsComplete(fut)) {
+                syncMutexLock(mtx)
                 rawWriteU64(wokenAddr, rawReadU64(wokenAddr) + 1u64)
-                unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+                syncMutexUnlock(mtx)
             }
         })
         i = i + 1
     }
-    unsafe { CJCJ_MRT_Sleep(15_000_000) } // 15ms so waiters park
-    unsafe { CJCJ_MCC_FutureNotifyAll(fut) }
+    syncSleepNanos(15_000_000) // 15ms so waiters park
+    syncFutureNotifyAll(fut)
     for (w in waiters) {
         w.get()
     }
-    check("FutureIsComplete == true after NotifyAll", unsafe { CJCJ_MCC_FutureIsComplete(fut) })
+    check("FutureIsComplete == true after NotifyAll", syncFutureIsComplete(fut))
     checkEqU64("all 3 future waiters woke", rawReadU64(wokenAddr), 3u64)
 
     let _ = sysMunmap(fut, 4096u64)
@@ -140,68 +141,68 @@ func testMonitorAndMultiCondition(): Unit {
     let wqB = page + 512u64
     let flagAddr = page + 640u64
 
-    let _ = unsafe { CJCJ_MCC_MutexInit(mtx) }
+    let _ = syncMutexInit(mtx)
     rawWriteU64(mon + CJ_MONITOR_OFF_MUTEX_PTR, mtx)
-    check("WaitQueueForMonitorInit == 0", unsafe { CJCJ_MCC_WaitQueueForMonitorInit(mon) } == 0i32)
+    check("WaitQueueForMonitorInit == 0", syncWaitQueueForMonitorInit(mon) == 0i32)
 
     // Timed wait with reentrant lock depth 2 must return false & preserve ownCount==2
-    unsafe { CJCJ_MCC_MutexLock(mtx) }
-    unsafe { CJCJ_MCC_MutexLock(mtx) }
-    let wRes = unsafe { CJCJ_MCC_MonitorWait(mon, 10_000_000) }
+    syncMutexLock(mtx)
+    syncMutexLock(mtx)
+    let wRes = syncMonitorWait(mon, 10_000_000)
     check("MonitorWait timed out -> false", !wRes)
     checkEqU64("ownCount preserved == 2 after MonitorWait", rawReadU64(mtx + CJ_MUTEX_OFF_OWN_COUNT), 2u64)
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+    syncMutexUnlock(mtx)
+    syncMutexUnlock(mtx)
 
     // Producer-consumer handoff via MonitorWait + MonitorNotify
     rawWriteU64(flagAddr, 0u64)
     let consumer = spawn {
-        unsafe { CJCJ_MCC_MutexLock(mtx) }
+        syncMutexLock(mtx)
         while (rawReadU64(flagAddr) == 0u64) {
-            let _ = unsafe { CJCJ_MCC_MonitorWait(mon, 5_000_000_000) }
+            let _ = syncMonitorWait(mon, 5_000_000_000)
         }
         let v = rawReadU64(flagAddr)
-        unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+        syncMutexUnlock(mtx)
         return v
     }
-    unsafe { CJCJ_MRT_Sleep(15_000_000) }
-    unsafe { CJCJ_MCC_MutexLock(mtx) }
+    syncSleepNanos(15_000_000)
+    syncMutexLock(mtx)
     rawWriteU64(flagAddr, 777u64)
-    unsafe { CJCJ_MCC_MonitorNotify(mon) }
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+    syncMonitorNotify(mon)
+    syncMutexUnlock(mtx)
     checkEqU64("MonitorNotify delivered payload 777", consumer.get(), 777u64)
 
     // MultiConditionMonitor: two independent wait queues (wqA vs wqB)
     rawWriteU64(mcm + CJ_MCM_OFF_MUTEX_PTR, mtx)
-    check("WaitQueueInit A == 0", unsafe { CJCJ_MCC_WaitQueueInit(wqA) } == 0i32)
-    check("WaitQueueInit B == 0", unsafe { CJCJ_MCC_WaitQueueInit(wqB) } == 0i32)
+    check("WaitQueueInit A == 0", syncWaitQueueInit(wqA) == 0i32)
+    check("WaitQueueInit B == 0", syncWaitQueueInit(wqB) == 0i32)
     let flagA = page + 768u64
     let flagB = page + 800u64
     rawWriteU64(flagA, 0u64)
     rawWriteU64(flagB, 0u64)
 
     let waiterA = spawn {
-        unsafe { CJCJ_MCC_MutexLock(mtx) }
+        syncMutexLock(mtx)
         while (rawReadU64(flagA) == 0u64) {
-            let _ = unsafe { CJCJ_MCC_MultiConditionMonitorWait(mcm, wqA, 5_000_000_000) }
+            let _ = syncMultiConditionMonitorWait(mcm, wqA, 5_000_000_000)
         }
         let v = rawReadU64(flagA)
-        unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+        syncMutexUnlock(mtx)
         return v
     }
     let waiterB = spawn {
-        unsafe { CJCJ_MCC_MutexLock(mtx) }
-        let woke = unsafe { CJCJ_MCC_MultiConditionMonitorWait(mcm, wqB, 40_000_000) }
+        syncMutexLock(mtx)
+        let woke = syncMultiConditionMonitorWait(mcm, wqB, 40_000_000)
         let v = if (woke) { rawReadU64(flagB) } else { 999u64 }
-        unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+        syncMutexUnlock(mtx)
         return v
     }
-    unsafe { CJCJ_MRT_Sleep(10_000_000) }
+    syncSleepNanos(10_000_000)
     // Notify ONLY wqA; wqB must NOT be woken and must time out -> 999
-    unsafe { CJCJ_MCC_MutexLock(mtx) }
+    syncMutexLock(mtx)
     rawWriteU64(flagA, 123u64)
-    unsafe { CJCJ_MCC_MultiConditionMonitorNotifyAll(mcm, wqA) }
-    unsafe { CJCJ_MCC_MutexUnlock(mtx) }
+    syncMultiConditionMonitorNotifyAll(mcm, wqA)
+    syncMutexUnlock(mtx)
     checkEqU64("MultiCondition wqA woken -> 123", waiterA.get(), 123u64)
     checkEqU64("MultiCondition wqB NOT woken by wqA -> 999", waiterB.get(), 999u64)
 

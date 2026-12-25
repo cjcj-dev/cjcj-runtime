@@ -751,6 +751,81 @@ unsafe func testEhLsdaScanner(): Unit {
     LibC.free(buf)
 }
 
+unsafe func testPureCangjieAbiRtObjEntrypoints(): Unit {
+    let tis = LibC.malloc<TypeInfoRaw>(count: 4)
+    memset(CPointer<Unit>(tis), 0, 4 * TI64_TOTAL_SIZE)
+    let tiSuper = tis + 0
+    let tiClass = tis + 1
+    let tiFunc = tis + 2
+    let tiClosure = tis + 3
+
+    let nameBuf = LibC.malloc<UInt8>(count: 8)
+    nameBuf.write(0, 68u8) // 'D'
+    nameBuf.write(1, 0u8)
+    let argsBuf = LibC.malloc<CPointer<TypeInfoRaw>>(count: 2)
+    argsBuf.write(0, tiSuper)
+
+    var s = TypeInfoRaw()
+    s.typeKind = TYPE_KIND_CLASS
+    tiSuper.write(0, s)
+
+    var c = TypeInfoRaw()
+    c.typeInfoName = nameBuf
+    c.typeKind = TYPE_KIND_CLASS
+    c.typeArgs = argsBuf
+    c.superOrComponent = tiSuper
+    tiClass.write(0, c)
+
+    var f = TypeInfoRaw()
+    f.typeKind = TYPE_KIND_FUNC
+    tiFunc.write(0, f)
+
+    var cl = TypeInfoRaw()
+    cl.typeKind = TYPE_KIND_CLASS
+    cl.superOrComponent = tiFunc
+    tiClosure.write(0, cl)
+
+    let objBuf = LibC.malloc<UInt64>(count: 2)
+    initObjectHeaderRelease(objBuf.toUIntNative(), UInt64(tiClass.toUIntNative()), false)
+
+    let objPtr = CPointer<Unit>(objBuf)
+    let classPtr = CPointer<Unit>(tiClass)
+    let superPtr = CPointer<Unit>(tiSuper)
+    let funcPtr = CPointer<Unit>(tiFunc)
+    let closurePtr = CPointer<Unit>(tiClosure)
+
+    check(rtObjGetObjClass(objPtr).toUIntNative() == tiClass.toUIntNative(), "rtObjGetObjClass decodes tiClass")
+    check(rtObjGetTypeForAny(objPtr).toUIntNative() == tiClass.toUIntNative(), "rtObjGetTypeForAny decodes tiClass")
+    check(rtObjGetTypeName(classPtr).toUIntNative() == nameBuf.toUIntNative(), "rtObjGetTypeName reads name ptr")
+    check(rtObjGetTypeArgs(classPtr).toUIntNative() == argsBuf.toUIntNative(), "rtObjGetTypeArgs reads args ptr")
+    check(rtObjGetSuperTypeInfo(classPtr).toUIntNative() == superPtr.toUIntNative(), "rtObjGetSuperTypeInfo reads super")
+    check(rtObjIsClass(classPtr) && !rtObjIsStruct(classPtr) && !rtObjIsInterface(classPtr), "rtObjIsClass predicate")
+    check(rtObjIsFunction(funcPtr) && rtObjIsFunction(closurePtr) && !rtObjIsFunction(classPtr), "rtObjIsFunction direct + closure super")
+
+    // Exercise remaining TypeKind predicates on tiSuper slot
+    s.typeKind = TYPE_KIND_INTERFACE; tiSuper.write(0, s)
+    check(rtObjIsInterface(superPtr) && !rtObjIsClass(superPtr), "rtObjIsInterface")
+    s.typeKind = TYPE_KIND_STRUCT; tiSuper.write(0, s)
+    check(rtObjIsStruct(superPtr), "rtObjIsStruct")
+    s.typeKind = TYPE_KIND_INT64; tiSuper.write(0, s)
+    check(rtObjIsPrimitive(superPtr), "rtObjIsPrimitive")
+    s.typeKind = TYPE_KIND_GENERIC_TI; tiSuper.write(0, s)
+    check(rtObjIsGeneric(superPtr), "rtObjIsGeneric")
+    s.typeKind = TYPE_KIND_ENUM; tiSuper.write(0, s)
+    check(rtObjIsEnum(superPtr), "rtObjIsEnum(ENUM)")
+    s.typeKind = TYPE_KIND_TEMP_ENUM; tiSuper.write(0, s)
+    check(rtObjIsEnum(superPtr), "rtObjIsEnum(TEMP_ENUM)")
+    s.typeKind = TYPE_KIND_TUPLE; tiSuper.write(0, s)
+    check(rtObjIsTuple(superPtr), "rtObjIsTuple")
+    s.typeKind = TYPE_KIND_VARRAY; tiSuper.write(0, s)
+    check(rtObjIsReflectUnsupportedType(superPtr) && !rtObjIsReflectUnsupportedType(classPtr), "rtObjIsReflectUnsupportedType")
+
+    LibC.free(objBuf)
+    LibC.free(argsBuf)
+    LibC.free(nameBuf)
+    LibC.free(tis)
+}
+
 main(): Int64 {
     unsafe {
         testAbiLayoutsAndOffsets()
@@ -760,6 +835,7 @@ main(): Int64 {
         testCompactFuncMap3()
         testVarIntAndStackMapFindRowAndBitmaps()
         testEhLsdaScanner()
+        testPureCangjieAbiRtObjEntrypoints()
     }
     println("rt_obj_test: passed=${g_passedChecks} failed=${g_failedChecks}")
     return if (g_failedChecks == 0 && g_passedChecks > 0) { 0 } else { 1 }

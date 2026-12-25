@@ -1,6 +1,6 @@
 // Comprehensive Unit & Live-ELF Integration Test Suite for `rt_loader`
-// (`cj_file_header.cj`, `func_desc.cj`, `image_registry.cj`, `elf_image.cj`,
-//  `type_info.cj`, `loader_c_api.cj`).
+// (`cj_file_header.cj`, `func_desc.cj`, `image_registry.cj`, `elf_image.cj`, `type_info.cj`)
+// via Direct Pure-Cangjie ABI.
 
 package rt_loader_test
 
@@ -131,7 +131,7 @@ func testLiveSelfImageAndOracle(): Unit {
     let scratchRes = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap scratch page", scratchRes.isOk())
     let scratch = scratchRes.valU64()
-    let elfHdr = unsafe { CJCJ_MRT_LocateMainMetadataHeader(scratch) }
+    let elfHdr = elfLocateMainMetadataHeader(scratch)
     checkEqU64("ELF self-discovery == _CJMetadataStart", elfHdr, symHdr)
     let _ = sysMunmap(scratch, 4096u64)
 
@@ -139,12 +139,12 @@ func testLiveSelfImageAndOracle(): Unit {
     let gf = cjHeaderGcFlags(symHdr)
     checkEqI32("live binary gcflags OK", cjGcFlagsCheck(gf), CJ_GCFLAGS_OK)
 
-    // Register via C-ABI and verify idempotency
-    unsafe { CJCJ_MRT_LibraryOnLoad(symHdr, true) }
-    checkEqU64("live image count == 1", unsafe { CJCJ_MRT_GetLiveImageCount() }, 1u64)
+    // Register via Pure-Cangjie ABI and verify idempotency
+    let _ = loaderRegisterImage(symHdr)
+    checkEqU64("live image count == 1", loaderLiveImageCount(), 1u64)
     let idxAgain = loaderRegisterImage(symHdr)
     check("duplicate register returns existing slot 0", idxAgain == 0)
-    checkEqU64("live image count still 1 after dup", unsafe { CJCJ_MRT_GetLiveImageCount() }, 1u64)
+    checkEqU64("live image count still 1 after dup", loaderLiveImageCount(), 1u64)
 
     // Inspect function ranges built from cjmeta_funcmap3
     let slot = loaderImageSlot(symHdr)
@@ -163,12 +163,12 @@ func testLiveSelfImageAndOracle(): Unit {
     let firstPC = rawReadU64(arr)
     let firstEnd = rawReadU64(arr + 8u64)
     let firstDesc = rawReadU64(arr + 16u64)
-    checkEqU64("FindFuncDesc(firstPC) exact", unsafe { CJCJ_MRT_FindFuncDesc(firstPC) }, firstDesc)
-    checkEqU64("FindFuncStart(firstPC) exact", unsafe { CJCJ_MRT_FindFuncStart(firstPC) }, firstPC)
+    checkEqU64("FindFuncDesc(firstPC) exact", loaderFindFuncDesc(firstPC), firstDesc)
+    checkEqU64("FindFuncStart(firstPC) exact", loaderFindFuncStart(firstPC), firstPC)
     if (firstEnd > firstPC + 1u64) {
-        checkEqU64("FindFuncDesc(firstPC+1) interior", unsafe { CJCJ_MRT_FindFuncDesc(firstPC + 1u64) }, firstDesc)
+        checkEqU64("FindFuncDesc(firstPC+1) interior", loaderFindFuncDesc(firstPC + 1u64), firstDesc)
     }
-    checkEqU64("FindFuncDesc(0) == 0", unsafe { CJCJ_MRT_FindFuncDesc(0u64) }, 0u64)
+    checkEqU64("FindFuncDesc(0) == 0", loaderFindFuncDesc(0u64), 0u64)
 
     // Scan decoded function names to verify our own test function & filename appear
     var foundSelfFunc = false
@@ -205,9 +205,9 @@ func testLiveSelfImageAndOracle(): Unit {
         releaseArrayRawData(h)
     }
     check("found rt_loader_test:LoaderTestKlass TypeInfo", foundTi != 0u64)
-    check("loaderIsStaticTypeInfo(foundTi) == true", unsafe { CJCJ_MRT_IsStaticTypeInfo(foundTi) })
-    check("loaderIsStaticTypeInfo(foundTi+8) == false", !(unsafe { CJCJ_MRT_IsStaticTypeInfo(foundTi + 8u64) }))
-    check("loaderIsStaticTypeInfo(0) == false", !(unsafe { CJCJ_MRT_IsStaticTypeInfo(0u64) }))
+    check("loaderIsStaticTypeInfo(foundTi) == true", loaderIsStaticTypeInfo(foundTi))
+    check("loaderIsStaticTypeInfo(foundTi+8) == false", !loaderIsStaticTypeInfo(foundTi + 8u64))
+    check("loaderIsStaticTypeInfo(0) == false", !loaderIsStaticTypeInfo(0u64))
 
     // Static GC roots & global init funcs
     check("gc roots table readable", cjImageGcRootCount(symHdr) > 0u64)
@@ -217,11 +217,11 @@ func testLiveSelfImageAndOracle(): Unit {
         check("first global init func non-null", cjImageGlobalInitFunc(symHdr, 0u64) != 0u64)
     }
 
-    // Unload via C-ABI and confirm lookup returns 0
-    unsafe { CJCJ_MRT_LibraryUnLoad(symHdr) }
-    checkEqU64("live image count == 0 after unload", unsafe { CJCJ_MRT_GetLiveImageCount() }, 0u64)
-    checkEqU64("FindFuncDesc after unload == 0", unsafe { CJCJ_MRT_FindFuncDesc(firstPC) }, 0u64)
-    check("IsStaticTypeInfo after unload == false", !(unsafe { CJCJ_MRT_IsStaticTypeInfo(foundTi) }))
+    // Unload via Pure-Cangjie ABI and confirm lookup returns 0
+    let _ = loaderUnregisterImage(symHdr)
+    checkEqU64("live image count == 0 after unload", loaderLiveImageCount(), 0u64)
+    checkEqU64("FindFuncDesc after unload == 0", loaderFindFuncDesc(firstPC), 0u64)
+    check("IsStaticTypeInfo after unload == false", !loaderIsStaticTypeInfo(foundTi))
     check("double unload returns false", !loaderUnregisterImage(symHdr))
 }
 
