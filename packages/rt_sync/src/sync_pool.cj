@@ -8,8 +8,9 @@
 //   +24  tsNsec    : Int64   (KernelTimespec.tvNsec)
 //   +32  nowSec    : Int64   (scratch KernelTimespec for CLOCK_MONOTONIC)
 //   +40  nowNsec   : Int64
-//   +48  reserved  : UInt64
-//   +56  reserved2 : UInt64
+//   +48  busy      : UInt32  (active parked-waiter pin count; Sync.h:24,31)
+//   +52  flags     : UInt32  (reserved node flags)
+//   +56  ownerSlot : UInt64  (optional off-heap GC handle slot; Sync.h:23,30)
 //
 // Zero managed heap allocation, zero libc, 100% `@NoHeapAlloc` & `--freestanding`-clean.
 
@@ -29,6 +30,7 @@ import rt_mem.{
     futexMutexInit,
     futexMutexLock,
     futexMutexUnlock,
+    atomicLoadAcquireU32,
     atomicCasValU64,
     atomicLoadAcquireU64,
     rawReadU64,
@@ -42,20 +44,25 @@ public const SYNC_NODE_OFF_WAITERS: UInt64 = 4u64
 public const SYNC_NODE_OFF_NEXT: UInt64 = 8u64
 public const SYNC_NODE_OFF_TS: UInt64 = 16u64
 public const SYNC_NODE_OFF_NOW: UInt64 = 32u64
+public const SYNC_NODE_OFF_BUSY: UInt64 = 48u64
+public const SYNC_NODE_OFF_FLAGS: UInt64 = 52u64
+public const SYNC_NODE_OFF_OWNER_HANDLE: UInt64 = 56u64
 
 // Slab size: 64 KiB = 1024 nodes per slab (grows on demand via anonymous mmap).
 const SYNC_SLAB_BYTES: UInt64 = 65536u64
 const SYNC_SLAB_NODES: UInt64 = 1024u64
 
-// Pool header layout (64 bytes in a dedicated anonymous page):
-//   +0  lock     : FutexMutex (4B)
-//   +8  freelist : UInt64
+// Pool header layout (in a dedicated 4096-byte anonymous page):
+//   +0  lock       : FutexMutex (4B)
+//   +8  freelist   : UInt64
 //   +16 totalAllocated : UInt64
 //   +24 totalInUse     : UInt64
+//   +64 saferegionCtrl : UInt64 (lazy CAS-published off-heap SyncSaferegionControl page)
 const POOL_OFF_LOCK: UInt64 = 0u64
 const POOL_OFF_FREELIST: UInt64 = 8u64
 const POOL_OFF_ALLOCATED: UInt64 = 16u64
 const POOL_OFF_INUSE: UInt64 = 24u64
+const POOL_OFF_SAFEREGION: UInt64 = 64u64
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -214,4 +221,17 @@ public func syncGetOrAllocNode(slotAddr: UInt64): UInt64 {
     }
     syncNodeFree(fresh)
     return prev
+}
+
+// Returns the active parked-waiter pin count on an off-heap `SyncWaitNode` (`Sync.h:24,31`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func syncNodeBusyCount(node: UInt64): UInt32 {
+    if (node == 0u64) {
+        return 0u32
+    }
+    return atomicLoadAcquireU32(syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY))
 }

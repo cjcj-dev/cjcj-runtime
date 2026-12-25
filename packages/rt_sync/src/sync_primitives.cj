@@ -99,6 +99,8 @@ func currentTidU64(): UInt64 {
 }
 
 // Acquires 1 permit from a futex semaphore stored at `node + SYNC_NODE_OFF_FUTEX`.
+// Enters GC saferegion for the blocking `osAddrWait32` syscall and leaves saferegion
+// before returning so callers never stall ZGC STW handshakes or touch moved heap state.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -115,9 +117,11 @@ func semAcquire(node: UInt64): Unit {
             continue
         }
         let _ = atomicFetchAddU32(wPtr, 1u32)
-        // Re-check before sleeping to avoid missed wakeup
+        // Re-check before entering saferegion & sleeping to avoid missed wakeup.
         if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
+            let srTok = syncEnterSaferegion()
             let _ = osAddrWait32(semPtr, 0u32, 0u64)
+            syncLeaveSaferegion(srTok)
         }
         let _ = atomicFetchSubU32(wPtr, 1u32)
     }
@@ -137,7 +141,10 @@ func semRelease(node: UInt64): Unit {
     }
 }
 
-// Waits on `uaddr` while `*uaddr == expected` with relative timeout `timeoutNs` (`<= 0` = infinite).
+// Waits on off-heap `uaddr` while `*uaddr == expected` with relative timeout `timeoutNs`
+// (`<= 0` = infinite). Allocates/frees off-heap timespec scratch OUTSIDE saferegion (never
+// holding `poolLock` across a GC pause), enters saferegion for the entire blocking futex
+// syscall, and leaves saferegion before returning.
 // Returns `true` if woken (or value already changed), `false` if timed out (`-ETIMEDOUT`).
 @OverflowWrapping
 @NoHeapAlloc
@@ -145,20 +152,26 @@ func semRelease(node: UInt64): Unit {
 @NoWriteBarrierRec
 func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: Int64): Bool {
     if (timeoutNs <= 0) {
+        let srTok = syncEnterSaferegion()
         let _ = osAddrWait32(uaddr, expected, 0u64)
+        syncLeaveSaferegion(srTok)
         return true
     }
     // Borrow a per-waiter off-heap scratch node for the KernelTimespec (zero contention).
     let scratch = syncNodeAlloc()
     if (scratch == 0u64) {
+        let srTok = syncEnterSaferegion()
         let _ = osAddrWait32(uaddr, expected, 0u64)
+        syncLeaveSaferegion(srTok)
         return true
     }
     let tsPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_TS)
     let ns = UInt64(timeoutNs)
     rawWriteU64(scratch + SYNC_NODE_OFF_TS, ns / 1000000000u64)
     rawWriteU64(scratch + SYNC_NODE_OFF_TS + 8u64, ns % 1000000000u64)
+    let srTok = syncEnterSaferegion()
     let rc = osAddrWaitTimed32(uaddr, expected, tsPtr)
+    syncLeaveSaferegion(srTok)
     syncNodeFree(scratch)
     return rc != -SYS_ETIMEDOUT
 }
@@ -178,19 +191,24 @@ public func syncMonotonicNanos(): UInt64 {
     return ns
 }
 
-// Nanosecond sleep (`CJ_MRT_Sleep`).
+// Nanosecond sleep (`CJ_MRT_Sleep`) with full GC saferegion transition around the blocking
+// kernel `nanosleep`/`sched_yield` syscall so ZGC STW handshakes never stall on sleepers.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncSleepNanos(nanos: Int64): Unit {
     if (nanos <= 0) {
+        let srTok = syncEnterSaferegion()
         sysSchedYield()
+        syncLeaveSaferegion(srTok)
         return
     }
     let scratch = syncNodeAlloc()
     if (scratch == 0u64) {
+        let srTok = syncEnterSaferegion()
         sysSchedYield()
+        syncLeaveSaferegion(srTok)
         return
     }
     let ns = UInt64(nanos)
@@ -198,8 +216,19 @@ public func syncSleepNanos(nanos: Int64): Unit {
     rawWriteU64(scratch + SYNC_NODE_OFF_TS + 8u64, ns % 1000000000u64)
     let reqPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_TS)
     let remPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_NOW)
+    let srTok = syncEnterSaferegion()
     let _ = sysNanosleep(reqPtr, remPtr)
+    syncLeaveSaferegion(srTok)
     syncNodeFree(scratch)
+}
+
+// Explicit saferegion-annotated sleep entrypoint (alias of saferegion-safe `syncSleepNanos`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncSleepNanosSaferegion(nanos: Int64): Unit {
+    syncSleepNanos(nanos)
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +353,9 @@ public func syncMutexLockSlowCount(mutexAddr: UInt64, count: UInt64, tid: UInt64
         // `waitNative == 0` and drop the wakeup.
         let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
         if (waitNode == 0u64) {
+            let srTok = syncEnterSaferegion()
             sysSchedYield()
+            syncLeaveSaferegion(srTok)
             continue
         }
         if (!queued) {
@@ -333,7 +364,10 @@ public func syncMutexLockSlowCount(mutexAddr: UInt64, count: UInt64, tid: UInt64
             }
             queued = true
         }
+        let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
+        let _ = atomicFetchAddU32(busyPtr, 1u32)
         semAcquire(waitNode)
+        let _ = atomicFetchSubU32(busyPtr, 1u32)
         spins = 0u32
     }
 }
@@ -442,17 +476,19 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     atomicFenceSeqCst()
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
+    let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
     let deadline = if (timeoutNs > 0) { syncMonotonicNanos() + UInt64(timeoutNs) } else { 0u64 }
+    let _ = atomicFetchAddU32(busyPtr, 1u32)
     while (!syncFutureIsComplete(futureAddr)) {
         let seq = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
         if (syncFutureIsComplete(futureAddr)) {
-            return
+            break
         }
         var rem = timeoutNs
         if (timeoutNs > 0) {
             let now = syncMonotonicNanos()
             if (now >= deadline) {
-                return
+                break
             }
             rem = Int64(deadline - now)
         }
@@ -460,9 +496,10 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
         let ok = futexWaitMaybeTimed(seqPtr, seq, rem)
         let _ = atomicFetchSubU32(wPtr, 1u32)
         if (!ok) {
-            return
+            break
         }
     }
+    let _ = atomicFetchSubU32(busyPtr, 1u32)
 }
 
 @OverflowWrapping
@@ -540,6 +577,8 @@ func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool
     }
     let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
+    let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
+    let _ = atomicFetchAddU32(busyPtr, 1u32)
     let seqBefore = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
     let _ = atomicFetchAddU32(wPtr, 1u32)
 
@@ -551,6 +590,7 @@ func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool
 
     // Re-acquire mutex with original reentrant depth before returning
     syncMutexLockCount(mutexAddr, savedCount)
+    let _ = atomicFetchSubU32(busyPtr, 1u32)
     if (!woken) {
         return false
     }
@@ -651,4 +691,389 @@ public func syncMultiConditionMonitorNotifyAll(mcmAddr: UInt64, wqAddr: UInt64):
     }
     let node = atomicLoadAcquireU64(syncAddrToU64Ptr(wqAddr + CJ_WQ_OFF_WAIT_NATIVE))
     condNotifyNode(node, true)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Moving-GC-Safe Reference Handle Entrypoints (`Sync.cpp:387-432, 612-615, 856-968`)
+//
+// Invariant:
+//   - Every blocking slow path copies/allocates its off-heap `SyncWaitNode` pointer
+//     and pins `busy` BEFORE entering saferegion.
+//   - While in saferegion (blocked in Linux `futex`), ONLY off-heap `SyncWaitNode`
+//     memory is accessed; ZERO movable managed heap addresses are held or read.
+//   - After leaving saferegion (which waits for any active GC STW pause / handshake),
+//     the live managed object address is ALWAYS re-resolved via `syncResolveObjHandle`
+//     before reading or writing any managed field.
+// ---------------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func resolveMutexTarget(handleSlot: UInt64, ownerFieldOffset: UInt64): UInt64 {
+    let base = syncResolveObjHandle(handleSlot)
+    if (base == 0u64) {
+        return 0u64
+    }
+    if (ownerFieldOffset == 0u64) {
+        return base
+    }
+    return syncResolveObjHandle(base + ownerFieldOffset)
+}
+
+// Moving-GC-safe mutex slow path: re-resolves the live `CJMutex` address from
+// `handleSlot` (and optional `ownerFieldOffset`, e.g., `CJMonitor::mutexPtr`) on
+// EVERY iteration and after EVERY saferegion park (`Sync.cpp:612-615`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func mutexLockSlowResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count: UInt64, tid: UInt64): Unit {
+    if (handleSlot == 0u64 || count == 0u64) {
+        return
+    }
+    var spins = 0u32
+    var queued = false
+    while (true) {
+        let mutexAddr = resolveMutexTarget(handleSlot, ownerFieldOffset)
+        if (mutexAddr == 0u64) {
+            return
+        }
+        let ownerPtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER)
+        if (!queued && atomicLoadAcquireU64(ownerPtr) == tid) {
+            rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT) + count)
+            return
+        }
+        let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
+        let cur = atomicLoadAcquireU64(statePtr)
+        if ((cur & MUTEX_STATE_LOCKED) != 0u64 && (cur & MUTEX_STATE_STARVING) == 0u64 && spins < MUTEX_SPIN_BUDGET) {
+            cpuPause()
+            spins = spins + 1u32
+            continue
+        }
+        if ((cur & MUTEX_STATE_LOCKED) == 0u64) {
+            var desired = cur | MUTEX_STATE_LOCKED
+            if (queued && cur >= MUTEX_STATE_WAITER_UNIT) {
+                desired = desired - MUTEX_STATE_WAITER_UNIT
+            }
+            if (atomicCasBoolU64(statePtr, cur, desired)) {
+                rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
+                atomicStoreReleaseU64(ownerPtr, tid)
+                return
+            }
+            continue
+        }
+        // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
+        let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
+        if (waitNode == 0u64) {
+            let srTok = syncEnterSaferegion()
+            sysSchedYield()
+            syncLeaveSaferegion(srTok)
+            continue
+        }
+        if (!queued) {
+            if (!atomicCasBoolU64(statePtr, cur, cur + MUTEX_STATE_WAITER_UNIT)) {
+                continue
+            }
+            queued = true
+        }
+        let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
+        let _ = atomicFetchAddU32(busyPtr, 1u32)
+        // Only off-heap `waitNode` is touched in saferegion; `mutexAddr` is dead past here.
+        semAcquire(waitNode)
+        let _ = atomicFetchSubU32(busyPtr, 1u32)
+        spins = 0u32
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func mutexLockCountResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count: UInt64): Unit {
+    if (handleSlot == 0u64 || count == 0u64) {
+        return
+    }
+    let mutexAddr = resolveMutexTarget(handleSlot, ownerFieldOffset)
+    if (mutexAddr == 0u64) {
+        return
+    }
+    let tid = currentTidU64()
+    let ownerPtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER)
+    if (atomicLoadAcquireU64(ownerPtr) == tid) {
+        rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT) + count)
+        return
+    }
+    let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
+    if (atomicCasBoolU64(statePtr, 0u64, MUTEX_STATE_LOCKED)) {
+        rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
+        atomicStoreReleaseU64(ownerPtr, tid)
+        return
+    }
+    mutexLockSlowResolved(handleSlot, ownerFieldOffset, count, tid)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexCheckStatusSafe(mutexHandleSlot: UInt64): Bool {
+    return syncMutexCheckStatus(syncResolveObjHandle(mutexHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexTryLockSafe(mutexHandleSlot: UInt64): Bool {
+    return syncMutexTryLock(syncResolveObjHandle(mutexHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexLockCountSafe(mutexHandleSlot: UInt64, count: UInt64): Unit {
+    mutexLockCountResolved(mutexHandleSlot, 0u64, count)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexLockSlowCountSafe(mutexHandleSlot: UInt64, count: UInt64, tid: UInt64): Unit {
+    mutexLockSlowResolved(mutexHandleSlot, 0u64, count, tid)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexLockSafe(mutexHandleSlot: UInt64): Unit {
+    mutexLockCountResolved(mutexHandleSlot, 0u64, 1u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexLockSlowPathSafe(mutexHandleSlot: UInt64): Unit {
+    if (mutexHandleSlot == 0u64) {
+        return
+    }
+    mutexLockSlowResolved(mutexHandleSlot, 0u64, 1u64, currentTidU64())
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexUnlockCountSafe(mutexHandleSlot: UInt64, count: UInt64): Unit {
+    syncMutexUnlockCount(syncResolveObjHandle(mutexHandleSlot), count)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMutexUnlockSafe(mutexHandleSlot: UInt64): Unit {
+    syncMutexUnlockCount(syncResolveObjHandle(mutexHandleSlot), 1u64)
+}
+
+// Moving-GC-safe `CJFuture` operations (`Sync.cpp:387-450`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncFutureIsCompleteSafe(futureHandleSlot: UInt64): Bool {
+    return syncFutureIsComplete(syncResolveObjHandle(futureHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit {
+    if (futureHandleSlot == 0u64) {
+        return
+    }
+    var futureAddr = syncResolveObjHandle(futureHandleSlot)
+    if (futureAddr == 0u64 || syncFutureIsComplete(futureAddr)) {
+        return
+    }
+    // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
+    let node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
+    if (node == 0u64) {
+        return
+    }
+    atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32, MEMORY_ORDER_SEQ_CST)
+    atomicFenceSeqCst()
+    let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
+    let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
+    let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
+    let deadline = if (timeoutNs > 0) { syncMonotonicNanos() + UInt64(timeoutNs) } else { 0u64 }
+    let _ = atomicFetchAddU32(busyPtr, 1u32)
+    while (true) {
+        // Re-resolve live `CJFuture` address after every saferegion transition.
+        futureAddr = syncResolveObjHandle(futureHandleSlot)
+        if (futureAddr == 0u64 || syncFutureIsComplete(futureAddr)) {
+            break
+        }
+        let seq = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
+        if (syncFutureIsComplete(futureAddr)) {
+            break
+        }
+        var rem = timeoutNs
+        if (timeoutNs > 0) {
+            let now = syncMonotonicNanos()
+            if (now >= deadline) {
+                break
+            }
+            rem = Int64(deadline - now)
+        }
+        let _ = atomicFetchAddU32(wPtr, 1u32)
+        // Only off-heap `seqPtr` / scratch timespec are touched while in saferegion.
+        let ok = futexWaitMaybeTimed(seqPtr, seq, rem)
+        let _ = atomicFetchSubU32(wPtr, 1u32)
+        if (!ok) {
+            break
+        }
+    }
+    let _ = atomicFetchSubU32(busyPtr, 1u32)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncFutureNotifyAllSafe(futureHandleSlot: UInt64): Unit {
+    syncFutureNotifyAll(syncResolveObjHandle(futureHandleSlot))
+}
+
+// Shared moving-GC-safe condvar wait (`Sync.cpp:856-886`):
+// Unlocks the currently resolved mutex, parks inside saferegion on off-heap `waitNode`,
+// leaves saferegion, then re-acquires the mutex by re-resolving `ownerHandleSlot`
+// (+ optional `ownerFieldOffset`) so relocation during condvar wait OR during mutex
+// re-acquisition never touches a stale managed address.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func condWaitResolved(
+    ownerHandleSlot: UInt64,
+    ownerFieldOffset: UInt64,
+    waitNode: UInt64,
+    timeoutNs: Int64
+): Bool {
+    if (ownerHandleSlot == 0u64 || waitNode == 0u64 || timeoutNs <= 0) {
+        return false
+    }
+    let mutexAddrBefore = resolveMutexTarget(ownerHandleSlot, ownerFieldOffset)
+    if (mutexAddrBefore == 0u64) {
+        return false
+    }
+    let savedCount = rawReadU64(mutexAddrBefore + CJ_MUTEX_OFF_OWN_COUNT)
+    if (savedCount == 0u64) {
+        return false
+    }
+    let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
+    let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
+    let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
+    let _ = atomicFetchAddU32(busyPtr, 1u32)
+    let seqBefore = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
+    let _ = atomicFetchAddU32(wPtr, 1u32)
+
+    // Fully release mutex BEFORE entering saferegion.
+    syncMutexUnlockCount(mutexAddrBefore, savedCount)
+
+    // Park strictly on off-heap `waitNode` inside saferegion.
+    let woken = futexWaitMaybeTimed(seqPtr, seqBefore, timeoutNs)
+    let _ = atomicFetchSubU32(wPtr, 1u32)
+
+    // Re-acquire mutex via live handle resolution (safe across multiple relocations!).
+    mutexLockCountResolved(ownerHandleSlot, ownerFieldOffset, savedCount)
+    let _ = atomicFetchSubU32(busyPtr, 1u32)
+    if (!woken) {
+        return false
+    }
+    return atomicLoadU32(seqPtr, MEMORY_ORDER_RELAXED) != seqBefore
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncCondWaitOnNodeSafe(mutexHandleSlot: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool {
+    return condWaitResolved(mutexHandleSlot, 0u64, waitNode, timeoutNs)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMonitorWaitSafe(monitorHandleSlot: UInt64, timeoutNs: Int64): Bool {
+    if (monitorHandleSlot == 0u64 || timeoutNs <= 0) {
+        return false
+    }
+    let monitorAddr = syncResolveObjHandle(monitorHandleSlot)
+    if (monitorAddr == 0u64) {
+        return false
+    }
+    // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
+    let node = syncGetOrAllocNode(monitorAddr + CJ_MONITOR_OFF_WAIT_NATIVE)
+    return condWaitResolved(monitorHandleSlot, CJ_MONITOR_OFF_MUTEX_PTR, node, timeoutNs)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMonitorNotifySafe(monitorHandleSlot: UInt64): Unit {
+    syncMonitorNotify(syncResolveObjHandle(monitorHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMonitorNotifyAllSafe(monitorHandleSlot: UInt64): Unit {
+    syncMonitorNotifyAll(syncResolveObjHandle(monitorHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMultiConditionMonitorWaitSafe(
+    mcmHandleSlot: UInt64,
+    wqHandleSlot: UInt64,
+    timeoutNs: Int64
+): Bool {
+    if (mcmHandleSlot == 0u64 || wqHandleSlot == 0u64 || timeoutNs <= 0) {
+        return false
+    }
+    let wqAddr = syncResolveObjHandle(wqHandleSlot)
+    if (wqAddr == 0u64) {
+        return false
+    }
+    // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
+    let node = syncGetOrAllocNode(wqAddr + CJ_WQ_OFF_WAIT_NATIVE)
+    return condWaitResolved(mcmHandleSlot, CJ_MCM_OFF_MUTEX_PTR, node, timeoutNs)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMultiConditionMonitorNotifySafe(mcmHandleSlot: UInt64, wqHandleSlot: UInt64): Unit {
+    syncMultiConditionMonitorNotify(syncResolveObjHandle(mcmHandleSlot), syncResolveObjHandle(wqHandleSlot))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncMultiConditionMonitorNotifyAllSafe(mcmHandleSlot: UInt64, wqHandleSlot: UInt64): Unit {
+    syncMultiConditionMonitorNotifyAll(syncResolveObjHandle(mcmHandleSlot), syncResolveObjHandle(wqHandleSlot))
 }
