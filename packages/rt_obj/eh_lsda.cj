@@ -124,6 +124,7 @@ public struct EhScanResult {
     public var hasLandingPad: Bool = false
 }
 
+@C
 public struct LsdaHeaderView {
     public var valid: Bool = false
     public var lpStartEncoding: UInt8 = TTYPE_ENC_OMIT
@@ -271,6 +272,139 @@ public struct LsdaHeaderView {
     }
 }
 
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func lsdaDecode(lsda: CPointer<UInt8>): LsdaHeaderView {
+    var h = LsdaHeaderView()
+    if (lsda.isNull()) {
+        return h
+    }
+    let noLimit = CPointer<UInt8>()
+    var cur = lsda
+    h.lpStartEncoding = cur.read(0)
+    cur = cur + 1
+    h.ttypeEncoding = cur.read(0)
+    cur = cur + 1
+
+    if (h.ttypeEncoding != TTYPE_ENC_OMIT) {
+        let classInfoOff = readUleb128(cur, noLimit)
+        if (!classInfoOff.valid) {
+            return h
+        }
+        cur = classInfoOff.nextPtr
+        h.exceptionTypeStart = cur + Int64(classInfoOff.value)
+    }
+
+    h.callSiteEncoding = cur.read(0)
+    cur = cur + 1
+    let csLen = readUleb128(cur, noLimit)
+    if (!csLen.valid) {
+        return h
+    }
+    h.callSiteTableStart = csLen.nextPtr
+    h.callSiteTableEnd = h.callSiteTableStart + Int64(csLen.value)
+    h.actionTableStart = h.callSiteTableEnd
+    h.valid = true
+    return h
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func lsdaReadCatchTypeInfo(h: LsdaHeaderView, typeIndex: UInt64): CPointer<TypeInfoRaw> {
+    if (typeIndex == 0u64 || h.exceptionTypeStart.isNull()) {
+        return CPointer<TypeInfoRaw>()
+    }
+    let baseAddr = h.exceptionTypeStart.toUIntNative()
+    if (h.ttypeEncoding == TTYPE_ENC_ABS_PTR) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 8
+        let tiAddr = ptrFromAddr<UInt64>(slotAddr).read(0)
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
+    }
+    if (h.ttypeEncoding == TTYPE_ENC_UDATA4) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 4
+        let tiAddr = UInt64(ptrFromAddr<UInt32>(slotAddr).read(0))
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
+    }
+    if (h.ttypeEncoding == TTYPE_ENC_INDIR_PCREL_SDATA4) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 4
+        let rel = ptrFromAddr<Int32>(slotAddr).read(0)
+        if (rel == 0i32) {
+            return CPointer<TypeInfoRaw>()
+        }
+        let indAddr = UIntNative(Int64(slotAddr) + Int64(rel))
+        let tiAddr = ptrFromAddr<UInt64>(indAddr).read(0)
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
+    }
+    if (h.ttypeEncoding == TTYPE_ENC_INDIR_PCREL_SDATA8) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 8
+        let rel = ptrFromAddr<Int64>(slotAddr).read(0)
+        if (rel == 0) {
+            return CPointer<TypeInfoRaw>()
+        }
+        let indAddr = UIntNative(Int64(slotAddr) + rel)
+        let tiAddr = ptrFromAddr<UInt64>(indAddr).read(0)
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
+    }
+    return CPointer<TypeInfoRaw>()
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func lsdaMatchActionChain(
+    h: LsdaHeaderView,
+    actionEntry: UInt64,
+    thrownTypeInfo: CPointer<TypeInfoRaw>
+): UInt64 {
+    if (actionEntry == 0u64 || h.actionTableStart.isNull()) {
+        return 0u64
+    }
+    let startAddr = h.actionTableStart.toUIntNative()
+    let endPtr = h.exceptionTypeStart
+    let hasEnd = !endPtr.isNull()
+    let endAddr = if (hasEnd) { endPtr.toUIntNative() } else { !UIntNative(0) }
+    var actionPtr = h.actionTableStart + Int64(actionEntry - 1u64)
+
+    var guardSteps: UInt32 = 0u32
+    while (guardSteps < 4096u32) {
+        guardSteps += 1u32
+        let curAddr = actionPtr.toUIntNative()
+        if (curAddr < startAddr || curAddr >= endAddr) {
+            return 0u64
+        }
+        let typeIdxDec = readSleb128(actionPtr, endPtr)
+        if (!typeIdxDec.valid) {
+            return 0u64
+        }
+        actionPtr = typeIdxDec.nextPtr
+        if (actionPtr.toUIntNative() >= endAddr) {
+            return 0u64
+        }
+        if (typeIdxDec.value > 0) {
+            let idx = UInt64(typeIdxDec.value)
+            let catchTi = lsdaReadCatchTypeInfo(h, idx)
+            if (catchTi.isNull() || typeInfoIsClassSubTypeFast(thrownTypeInfo, catchTi)) {
+                return idx
+            }
+        }
+        if (actionPtr.read(0) == 0u8) {
+            return 0u64
+        }
+        let offsetBasePtr = actionPtr
+        let nextOffDec = readSleb128(actionPtr, endPtr)
+        if (!nextOffDec.valid || nextOffDec.value == 0) {
+            return 0u64
+        }
+        actionPtr = offsetBasePtr + nextOffDec.value
+    }
+    return 0u64
+}
+
 // Scans a frame's LSDA for `returnPC` (`ip = returnPC - 1`, matching `EHTable::ScanEHTable`,
 // `EhTable.cpp:122-161`). Handles both catch handlers (`isCaught = true, typeIndex > 0`)
 // and cleanup/finally epilogues (`actionEntry == 0, hasLandingPad = true, isCaught = false`).
@@ -288,7 +422,7 @@ public unsafe func scanEhTable(
     if (lsda.isNull() || returnPC <= funcStartPC) {
         return result
     }
-    let header = LsdaHeaderView.decode(lsda)
+    let header = lsdaDecode(lsda)
     if (!header.valid) {
         return result
     }
@@ -337,7 +471,7 @@ public unsafe func scanEhTable(
                 result.isCaught = false
                 return result
             }
-            let matchedIdx = header.matchActionChain(act.value, thrownTypeInfo)
+            let matchedIdx = lsdaMatchActionChain(header, act.value, thrownTypeInfo)
             if (matchedIdx > 0u64) {
                 result.typeIndex = matchedIdx
                 result.landingPad = absLandingPad
