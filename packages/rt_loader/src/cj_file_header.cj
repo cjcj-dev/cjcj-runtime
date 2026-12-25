@@ -1,0 +1,276 @@
+// Layer 1c (`rt_loader`) — `CJFileHeaderV2` metadata header decoder.
+//
+// Byte-exact mirror of the C++ loader ABI:
+//   - `Loader/BinaryFile/CjFile/CjFileMeta.h:13-66`  (`CFileTable`, magic/version, `CJFileHeaderV2`,
+//      `CJ_HEADER_FLAG_*`, `CompactFuncMapEntryV3`)
+//   - `arch/x86_64_linux/Cjstart.S:79-100`            (`cjmeta_header` emission order: sdk_version,
+//      19 tables in `CFileTable` order, then trailing slot0=`cjmeta_funcmap`, slot1=`cjmeta_funcmap3`)
+//   - `Loader/BinaryFile/CjFile/CjFile.cpp:18-30`     (`ReadGCFlags`, `RangeSize`)
+//   - `Loader/ElfUnloadQuiescence.cpp:1157-1212`      (`ReadFunctionMapSlot`, `ValidFunctionMap`)
+//
+// Every function here is a pure read of linker-emitted, already-relocated metadata: no heap,
+// no locks, no syscalls.
+
+package rt_loader
+
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64}
+
+// `CjFileMeta.h:37-38`
+public const CJ_METADATA_MAGIC: UInt32 = 0x12345678u32
+public const CJ_METADATA_VERSION_V2: UInt32 = 0x80000001u32
+
+// `CjFileMeta.h:13-35` (`enum CFileTable`)
+public const CJ_TABLE_FUNC_DESC: Int64 = 0
+public const CJ_TABLE_GLOBAL_INIT_FUNC: Int64 = 1
+public const CJ_TABLE_STRING_POOL_DICT: Int64 = 2
+public const CJ_TABLE_STRING_POOL: Int64 = 3
+public const CJ_TABLE_STACK_MAP: Int64 = 4
+public const CJ_TABLE_GC_TIB: Int64 = 5
+public const CJ_TABLE_GC_ROOT: Int64 = 6
+public const CJ_TABLE_TYPE_TEMPLATE: Int64 = 7
+public const CJ_TABLE_TYPE_INFO: Int64 = 8
+public const CJ_TABLE_TYPE_FIELDS: Int64 = 9
+public const CJ_TABLE_EXTENSION_DATA: Int64 = 10
+public const CJ_TABLE_INNER_TYPE_EXTENSIONS: Int64 = 11
+public const CJ_TABLE_OUTER_TYPE_EXTENSIONS: Int64 = 12
+public const CJ_TABLE_STATIC_GI: Int64 = 13
+public const CJ_TABLE_GC_FLAGS: Int64 = 14
+public const CJ_TABLE_PACKINFO: Int64 = 15
+public const CJ_TABLE_REFLECT_GV: Int64 = 16
+public const CJ_TABLE_REFLECT_GI: Int64 = 17
+public const CJ_TABLE_TYPE_EXT: Int64 = 18
+public const CJ_TABLE_COUNT: Int64 = 19
+
+// `CjFileMeta.h:58-59`
+public const CJ_HEADER_FLAG_MANAGED_CODE_MAP: UInt64 = 1u64
+public const CJ_HEADER_FLAG_COMPACT_FUNC_MAP: UInt64 = 2u64
+
+// `CJFileHeaderV2` field offsets (`CjFileMeta.h:47-70` static_asserts).
+public const CJ_HDR_OFF_MAGIC: UInt64 = 0u64
+public const CJ_HDR_OFF_VERSION: UInt64 = 4u64
+public const CJ_HDR_OFF_FLAGS: UInt64 = 8u64
+public const CJ_HDR_OFF_SDK_VERSION: UInt64 = 16u64
+public const CJ_HDR_OFF_TABLES: UInt64 = 32u64
+public const CJ_TABLE_RANGE_BYTES: UInt64 = 16u64
+// sizeof(CJFileHeaderV2) = 32 + 19 * 16 = 336; trailing function-map slots follow it.
+public const CJ_HDR_SIZE_V2: UInt64 = 336u64
+public const CJ_FUNC_MAP_SLOT_LEGACY: Int64 = 0
+public const CJ_FUNC_MAP_SLOT_COMPACT: Int64 = 1
+
+// Legacy (`ImageAddressMap::Function`) record = { startPC: Uptr, descriptor: Uptr }.
+public const CJ_FUNC_MAP_LEGACY_ENTRY_BYTES: UInt64 = 16u64
+// `CompactFuncMapEntryV3` = { I32 startRel, I32 descRel }, alignas(8).
+public const CJ_FUNC_MAP_COMPACT_ENTRY_BYTES: UInt64 = 8u64
+
+@C
+public struct CjTableRange {
+    public var begin: UInt64 = 0u64
+    public var end: UInt64 = 0u64
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @Frozen
+    public static func make(b: UInt64, e: UInt64): CjTableRange {
+        var r = CjTableRange()
+        r.begin = b
+        r.end = e
+        return r
+    }
+
+    // `CjFile.cpp:25-28` (`RangeSize`): empty when begin == 0 or end <= begin.
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @Frozen
+    public func size(): UInt64 {
+        if (begin != 0u64 && end > begin) {
+            return end - begin
+        }
+        return 0u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @Frozen
+    public func contains(addr: UInt64): Bool {
+        return begin != 0u64 && begin <= addr && addr < end
+    }
+}
+
+// `CJGCFlagsTable` (`CjFileMeta.h:118-123`).
+@C
+public struct CjGcFlags {
+    public var withSafepoint: UInt8 = 0u8
+    public var withBarrier: UInt8 = 0u8
+    public var hasStackPointerMap: UInt8 = 0u8
+    public var stackGrowConfig: UInt8 = 0u8
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderMagic(hdr: UInt64): UInt32 {
+    return rawReadU32(hdr + CJ_HDR_OFF_MAGIC)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderVersion(hdr: UInt64): UInt32 {
+    return rawReadU32(hdr + CJ_HDR_OFF_VERSION)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderFlags(hdr: UInt64): UInt64 {
+    return rawReadU64(hdr + CJ_HDR_OFF_FLAGS)
+}
+
+// `CjFile.cpp:171-175` (`LoadCJFileMeta` probe).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderIsValid(hdr: UInt64): Bool {
+    if (hdr == 0u64 || (hdr & 7u64) != 0u64) {
+        return false
+    }
+    return cjHeaderMagic(hdr) == CJ_METADATA_MAGIC && cjHeaderVersion(hdr) == CJ_METADATA_VERSION_V2
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderSdkVersion(hdr: UInt64): CjTableRange {
+    let p = hdr + CJ_HDR_OFF_SDK_VERSION
+    return CjTableRange.make(rawReadU64(p), rawReadU64(p + 8u64))
+}
+
+// Returns an empty range for an out-of-range table index (never reads past the header).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderTable(hdr: UInt64, idx: Int64): CjTableRange {
+    if (idx < 0 || idx >= CJ_TABLE_COUNT) {
+        return CjTableRange()
+    }
+    let p = hdr + CJ_HDR_OFF_TABLES + UInt64(idx) * CJ_TABLE_RANGE_BYTES
+    return CjTableRange.make(rawReadU64(p), rawReadU64(p + 8u64))
+}
+
+// `ElfUnloadQuiescence.cpp:1157-1165` + `:1180-1187`: slot N is only meaningful when its header
+// flag bit is advertised; otherwise the slot is treated as absent.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderFuncMapSlot(hdr: UInt64, slot: Int64): CjTableRange {
+    let flags = cjHeaderFlags(hdr)
+    if (slot == CJ_FUNC_MAP_SLOT_LEGACY && (flags & CJ_HEADER_FLAG_MANAGED_CODE_MAP) == 0u64) {
+        return CjTableRange()
+    }
+    if (slot == CJ_FUNC_MAP_SLOT_COMPACT && (flags & CJ_HEADER_FLAG_COMPACT_FUNC_MAP) == 0u64) {
+        return CjTableRange()
+    }
+    if (slot != CJ_FUNC_MAP_SLOT_LEGACY && slot != CJ_FUNC_MAP_SLOT_COMPACT) {
+        return CjTableRange()
+    }
+    let p = hdr + CJ_HDR_SIZE_V2 + UInt64(slot) * CJ_TABLE_RANGE_BYTES
+    return CjTableRange.make(rawReadU64(p), rawReadU64(p + 8u64))
+}
+
+// `ElfUnloadQuiescence.cpp:1167-1172` (`ValidFunctionMap<Entry>`), minus the image-containment
+// check, which the registry performs against the image's own metadata ranges.
+// Uses power-of-2 bitmasks (`entryBytes` is 8 or 16, `entryAlign` is 8) to avoid runtime `%`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjFuncMapIsValid(r: CjTableRange, entryBytes: UInt64, entryAlign: UInt64): Bool {
+    if (r.begin == 0u64 || r.end <= r.begin || entryBytes == 0u64 || entryAlign == 0u64) {
+        return false
+    }
+    if ((entryAlign & (entryAlign - 1u64)) == 0u64 && (entryBytes & (entryBytes - 1u64)) == 0u64) {
+        return (r.begin & (entryAlign - 1u64)) == 0u64 && ((r.end - r.begin) & (entryBytes - 1u64)) == 0u64
+    }
+    return false
+}
+
+// `CjFile.cpp:18-24` (`ReadGCFlags`): all-zero when the table is absent or truncated.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjHeaderGcFlags(hdr: UInt64): CjGcFlags {
+    var f = CjGcFlags()
+    let r = cjHeaderTable(hdr, CJ_TABLE_GC_FLAGS)
+    if (r.size() < 4u64) {
+        return f
+    }
+    f.withSafepoint = rawReadU8(r.begin)
+    f.withBarrier = rawReadU8(r.begin + 1u64)
+    f.hasStackPointerMap = rawReadU8(r.begin + 2u64)
+    f.stackGrowConfig = rawReadU8(r.begin + 3u64)
+    return f
+}
+
+// `CjFile.cpp:176-196`: the C++ loader treats any of these as fatal for the image.
+public const CJ_GCFLAGS_OK: Int32 = 0i32
+public const CJ_GCFLAGS_ERR_NO_SAFEPOINT_OR_BARRIER: Int32 = 1i32
+public const CJ_GCFLAGS_ERR_BAD_STACK_PTR_MAP: Int32 = 2i32
+public const CJ_GCFLAGS_ERR_BAD_STACK_GROW: Int32 = 3i32
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjGcFlagsCheck(f: CjGcFlags): Int32 {
+    if (f.withSafepoint != 1u8 || f.withBarrier != 1u8) {
+        return CJ_GCFLAGS_ERR_NO_SAFEPOINT_OR_BARRIER
+    }
+    if (f.hasStackPointerMap > 1u8) {
+        return CJ_GCFLAGS_ERR_BAD_STACK_PTR_MAP
+    }
+    if (f.stackGrowConfig > 1u8) {
+        return CJ_GCFLAGS_ERR_BAD_STACK_GROW
+    }
+    return CJ_GCFLAGS_OK
+}
+
+// Decodes one `CompactFuncMapEntryV3` at `entryAddr` into absolute `(startPC, descriptor)`.
+// Both displacements are signed and relative to the record itself (`CjFileMeta.h:61-65`,
+// `ElfUnloadQuiescence.cpp:1201-1207`). Returns (0, 0) for the all-zero padding record.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjCompactFuncMapDecode(entryAddr: UInt64): CjTableRange {
+    let startRel = Int64(Int32(rawReadU32(entryAddr)))
+    let descRel = Int64(Int32(rawReadU32(entryAddr + 4u64)))
+    if (startRel == 0 && descRel == 0) {
+        return CjTableRange()
+    }
+    return CjTableRange.make(entryAddr + UInt64(startRel), entryAddr + UInt64(descRel))
+}

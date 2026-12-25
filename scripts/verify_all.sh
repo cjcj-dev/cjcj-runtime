@@ -78,15 +78,25 @@ echo "[5/9] Layer 2 (rt_zgc): compiling generational ZGC (wired onto rt_mem)..."
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_zgc.a" -O2
 
-echo "[6/9] Layer 3 (rt_sched): compiling pure-Cangjie Chase-Lev WorkDeque, Handshake & CJThread..."
+echo "[6/9] Layer 3 (rt_sched, rt_loader, rt_sync, rt_eh): compiling pure-Cangjie runtime packages..."
 c_files=$(find "${ROOT_DIR}/packages/rt_asm" "${ROOT_DIR}/packages/rt_sys" "${ROOT_DIR}/packages/rt_mem" \
-    "${ROOT_DIR}/packages/rt_obj" "${ROOT_DIR}/packages/rt_zgc" "${ROOT_DIR}/packages/rt_sched" \
+    "${ROOT_DIR}/packages/rt_obj" "${ROOT_DIR}/packages/rt_loader" "${ROOT_DIR}/packages/rt_zgc" \
+    "${ROOT_DIR}/packages/rt_sched" "${ROOT_DIR}/packages/rt_sync" "${ROOT_DIR}/packages/rt_eh" \
     "${ROOT_DIR}/packages/rt_api" -name '*.c' -o -name '*.cpp' | wc -l)
 if [[ "${c_files}" -ne 0 ]]; then
     echo "ERROR: expected 0 .c/.cpp files across L0..L4 packages, found ${c_files}" >&2
     exit 1
 fi
 echo "  Verified 0 .c/.cpp files across ALL L0..L4 runtime packages!"
+"${CJC}" -p "${ROOT_DIR}/packages/rt_loader/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_loader.a" -O2
+"${CJC}" -p "${ROOT_DIR}/packages/rt_sync/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_sync.a" -O2
+"${CJC}" -p "${ROOT_DIR}/packages/rt_eh/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_eh.a" -O2
 "${CJC}" \
     "${ROOT_DIR}/packages/rt_sched/atomic_prim.cj" \
     "${ROOT_DIR}/packages/rt_sched/work_deque.cj" \
@@ -107,7 +117,7 @@ echo "[8/9] Layer 4 (rt_api): compiling ZRuntimeCallbacks & CJCJ_MCC_*/CJCJ_MRT_
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_api.a" -O2
 
-echo "[8b/9] Zero-Allocation Disassembly Audit across all 7 native runtime archives..."
+echo "[8b/9] Zero-Allocation Disassembly Audit across all 10 native runtime archives..."
 python3 - "${OBJDUMP}" "${BUILD_DIR}" <<'PYEOF'
 import re, subprocess, sys
 
@@ -115,13 +125,16 @@ objdump = sys.argv[1]
 build_dir = sys.argv[2]
 
 checks = [
-    ("librt_asm.a",   "_CN6rt_asm",   True),
-    ("librt_sys.a",   "_CN6rt_sys",   True),
-    ("librt_mem.a",   "_CN6rt_mem",   True),
-    ("librt_obj.a",   "_CN6rt_obj",   True),
-    ("librt_zgc.a",   "_CN6rt_zgc",   True),
-    ("librt_sched.a", "_CN8rt_sched", True),
-    ("librt_api.a",   "_CN6rt_api",   True),
+    ("librt_asm.a",    "_CN6rt_asm",    True),
+    ("librt_sys.a",    "_CN6rt_sys",    True),
+    ("librt_mem.a",    "_CN6rt_mem",    True),
+    ("librt_obj.a",    "_CN6rt_obj",    True),
+    ("librt_loader.a", "_CN9rt_loader", True),
+    ("librt_zgc.a",    "_CN6rt_zgc",    True),
+    ("librt_sched.a",  "_CN8rt_sched",  True),
+    ("librt_sync.a",   "_CN7rt_sync",   True),
+    ("librt_eh.a",     "_CN5rt_eh",     True),
+    ("librt_api.a",    "_CN6rt_api",    True),
 ]
 
 # Exact documented `cjc 0.0.6` pre-PR-1/PR-2 exceptions (see #400 / #402 / #403 / #437):
@@ -239,6 +252,41 @@ echo "  --- (f) L4 rt_api end-to-end L0->L1->L2->L3->L4 integration test ---"
     -latomic -o "${BUILD_DIR}/rt_api_e2e_test" -O2
 run_bin "${BUILD_DIR}/rt_api_e2e_test"
 
+echo "  --- (g) L1c rt_loader test (ELF64/CJFileHeaderV2/MFuncDesc/TypeInfo) ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_loader/tests/rt_loader_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_loader.a" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/rt_loader_test" -O2
+run_bin "${BUILD_DIR}/rt_loader_test"
+
+echo "  --- (h) L3b rt_sync test (futex Mutex/Future/Monitor/MultiConditionMonitor) ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_sync/tests/rt_sync_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_sync.a" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/rt_sync_test" -O2
+run_bin "${BUILD_DIR}/rt_sync_test"
+
+echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoint page/SIGSEGV) ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_eh/tests/rt_eh_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_eh.a" \
+    "${BUILD_DIR}/librt_loader.a" \
+    "${BUILD_DIR}/librt_obj.a" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -latomic -o "${BUILD_DIR}/rt_eh_test" -O2
+run_bin "${BUILD_DIR}/rt_eh_test"
+
 echo "==========================================================================="
-echo "  ALL 8 cjcj-runtime PACKAGES + L0->L4 E2E INTEGRATION VERIFIED GREEN!"
+echo "  ALL 11 cjcj-runtime PACKAGES + L0->L4 E2E INTEGRATION VERIFIED GREEN!"
 echo "==========================================================================="

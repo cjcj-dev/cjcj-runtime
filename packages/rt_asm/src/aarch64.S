@@ -185,6 +185,8 @@ cj_safepoint_stub_entry:
 // 5. Hardware TLS, SP probe, pause & monotonic cycle counter
     .globl  cj_read_sp
 cj_read_sp:          mov x0, sp; ret
+    .globl  cj_read_fp
+cj_read_fp:          mov x0, x29; ret
     .globl  cj_tls_base
 cj_tls_base:         mrs x0, tpidr_el0; ret
     .globl  cj_get_managed_tls

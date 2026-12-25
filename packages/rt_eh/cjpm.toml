@@ -1,0 +1,20 @@
+[package]
+  cjc-version = "0.0.6"
+  name = "rt_eh"
+  description = "Pure-Cangjie frame-chain stack unwinder, LSDA landingpad bridge, ExceptionWrapper state & Safepoint polling-page/signal classifier"
+  version = "0.1.0"
+  target-dir = ""
+  script-dir = ""
+  src-dir = "src"
+  output-type = "static"
+  compile-option = "-O2"
+  override-compile-option = ""
+  link-option = ""
+  package-configuration = {}
+
+[dependencies]
+  rt_asm = { path = "../rt_asm" }
+  rt_sys = { path = "../rt_sys" }
+  rt_mem = { path = "../rt_mem" }
+  rt_obj = { path = "../rt_obj" }
+  rt_loader = { path = "../rt_loader" }

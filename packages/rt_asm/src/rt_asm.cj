@@ -129,6 +129,10 @@ foreign func cj_safepoint_poll_trampoline(): Unit
 @FastNative
 foreign func cj_read_sp(): UInt64
 
+// Caller's frame pointer (x86_64 %rbp / AArch64 x29): leaf routine, no frame of its own.
+@FastNative
+foreign func cj_read_fp(): UInt64
+
 @FastNative
 foreign func cj_tls_base(): UInt64
 
@@ -262,6 +266,17 @@ public func asmTriggerSafepointPoll(): Unit {
 @Frozen
 public func asmReadSp(): UInt64 {
     return unsafe { cj_read_sp() }
+}
+
+// Frame pointer of the calling Cangjie frame; entry point for frame-chain stack walks
+// (C++ counterpart: `UnwindStack/` `GetCallerFrameAddress` / `__builtin_frame_address(0)`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmReadFp(): UInt64 {
+    return unsafe { cj_read_fp() }
 }
 
 @OverflowWrapping

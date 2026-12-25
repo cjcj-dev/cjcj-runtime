@@ -169,6 +169,8 @@ cj_safepoint_stub_entry:
 // 5. Hardware TLS, SP probe, pause & monotonic cycle counter
     .globl  cj_read_sp
 cj_read_sp:      leaq 8(%rsp), %rax; retq
+    .globl  cj_read_fp
+cj_read_fp:      movq %rbp, %rax; retq
     .globl  cj_tls_base
 cj_tls_base:     movq %fs:0, %rax; retq
     .globl  cj_get_managed_tls
