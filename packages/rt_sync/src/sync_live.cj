@@ -515,7 +515,7 @@ public func syncLiveWaitQueueInit(queue: UInt64): Int32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func liveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): Bool {
+public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): Bool {
     if (timeoutNs <= 0) {
         return false
     }
@@ -549,7 +549,7 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
         liveStore64(monitor + LN_WAIT_NATIVE, node)
     }
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
-    let notified = liveMonitorPark(mutex, node, timeoutNs)
+    let notified = syncLiveMonitorPark(mutex, node, timeoutNs)
     // The mutex is held again, so no new waiter can join a node that reads idle.
     if (borrowed && liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 0u64, 0u64) == 0u64) {
         let moved = liveHook(HOOK_WAIT_SET_OWNER, node, 0u64, 0u64)
@@ -592,7 +592,7 @@ public func syncLiveMonitorNotifyAll(monitor: UInt64): UInt64 {
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: Int64): Bool {
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
-    return liveMonitorPark(mutex, rawReadU64(queue + LQ_WAIT_NATIVE), timeoutNs)
+    return syncLiveMonitorPark(mutex, rawReadU64(queue + LQ_WAIT_NATIVE), timeoutNs)
 }
 
 @OverflowWrapping
