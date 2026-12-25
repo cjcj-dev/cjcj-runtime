@@ -196,6 +196,20 @@ cj_cpu_pause:        yield; ret
     .globl  cj_cpu_ticks
 cj_cpu_ticks:        mrs x0, cntvct_el0; ret
 
+// 5b. Lock-free global singleton root slots (8 x 8B in .bss, zero-initialized)
+    .globl  cj_rt_root_slot
+cj_rt_root_slot:
+    and     x0, x0, #7
+    adrp    x1, cj_rt_root_slots_bss
+    add     x1, x1, :lo12:cj_rt_root_slots_bss
+    add     x0, x1, x0, lsl #3
+    ret
+    .bss
+    .p2align 6
+cj_rt_root_slots_bss:
+    .zero   64
+    .text
+
 // 6. Stage-A/B Hardware Lock-Free Atomics (ARMv8.0-A LDXR/STXR + LDAR/STLR)
     .globl  cj_atomic_load_u32
 cj_atomic_load_u32:  ldar w0, [x0]; ret

@@ -17,12 +17,15 @@
 
 package rt_loader
 
+import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_LOADER}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS, SYS_DEFAULT_PAGE_SIZE}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
     futexMutexLock,
     futexMutexUnlock,
+    atomicLoadAcquireU64,
+    atomicCasValU64,
     rawReadU32,
     rawReadU64,
     rawWriteU64,
@@ -61,7 +64,14 @@ public const LOADER_ERR_BAD_HEADER: Int64 = -2
 public const LOADER_ERR_FULL: Int64 = -3
 public const LOADER_ERR_NOMEM: Int64 = -4
 
-var g_loaderRegistry: UInt64 = 0u64
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func loaderRegistryPeek(): UInt64 {
+    return atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_LOADER))
+}
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -102,24 +112,29 @@ public func loaderSlotAddr(reg: UInt64, idx: Int64): UInt64 {
     return reg + LOADER_TABLE_HDR_BYTES + UInt64(idx) * LOADER_SLOT_BYTES
 }
 
-// Returns the registry base, creating it on first use (0 on mmap failure).
+// Returns the registry base, creating it on first use via lock-free CAS on `.bss` slot.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderRegistry(): UInt64 {
-    let cur = g_loaderRegistry
+    let rootSlot = asmRtRootSlot(RT_ROOT_SLOT_LOADER)
+    let cur = atomicLoadAcquireU64(rootSlot)
     if (cur != 0u64) {
         return cur
     }
-    let bytes = LOADER_TABLE_HDR_BYTES + UInt64(LOADER_MAX_IMAGES) * LOADER_SLOT_BYTES
+    let bytes = pageRound(LOADER_TABLE_HDR_BYTES + UInt64(LOADER_MAX_IMAGES) * LOADER_SLOT_BYTES)
     let base = anonMap(bytes)
     if (base == 0u64) {
         return 0u64
     }
     futexMutexInit(registryLock(base))
-    g_loaderRegistry = base
-    return base
+    let prev = atomicCasValU64(rootSlot, 0u64, base)
+    if (prev == 0u64) {
+        return base
+    }
+    let _ = sysMunmap(base, bytes)
+    return prev
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +423,7 @@ public func loaderUnregisterImage(hdr: UInt64): Bool {
     if (hdr == 0u64) {
         return false
     }
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64) {
         return false
     }
@@ -438,7 +453,7 @@ public func loaderUnregisterImage(hdr: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderLiveImageCount(): UInt64 {
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64) {
         return 0u64
     }
@@ -451,7 +466,7 @@ public func loaderLiveImageCount(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderImageSlot(hdr: UInt64): UInt64 {
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64 || hdr == 0u64) {
         return 0u64
     }
@@ -514,7 +529,7 @@ func lookupInSlot(slot: UInt64, pc: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderFindFuncDesc(pc: UInt64): UInt64 {
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64) {
         return 0u64
     }
@@ -539,7 +554,7 @@ public func loaderFindFuncDesc(pc: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderFindFuncStart(pc: UInt64): UInt64 {
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64) {
         return 0u64
     }
@@ -576,7 +591,7 @@ public func loaderFindFuncStart(pc: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderImageForPC(pc: UInt64): UInt64 {
-    let reg = g_loaderRegistry
+    let reg = loaderRegistryPeek()
     if (reg == 0u64) {
         return 0u64
     }

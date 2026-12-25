@@ -180,6 +180,19 @@ cj_cpu_pause:    pause; retq
     .globl  cj_cpu_ticks
 cj_cpu_ticks:    rdtsc; shlq $32, %rdx; orq %rdx, %rax; retq
 
+// 5b. Lock-free global singleton root slots (8 x 8B in .bss, zero-initialized)
+    .globl  cj_rt_root_slot
+cj_rt_root_slot:
+    andq    $7, %rdi
+    leaq    cj_rt_root_slots_bss(%rip), %rax
+    leaq    (%rax,%rdi,8), %rax
+    retq
+    .bss
+    .p2align 6
+cj_rt_root_slots_bss:
+    .zero   64
+    .text
+
 // 6. Stage-A/B Hardware Lock-Free Atomics (inlined by LLVM intrinsics in Stage C)
     .globl  cj_atomic_load_u32
 cj_atomic_load_u32: movl (%rdi), %eax; retq

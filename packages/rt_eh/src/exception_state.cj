@@ -9,13 +9,15 @@
 
 package rt_eh
 
-import rt_asm.{asmReadFp}
-import rt_sys.{sysMmap, sysGetTid, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
+import rt_asm.{asmReadFp, asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
+import rt_sys.{sysMmap, sysMunmap, sysGetTid, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
     futexMutexLock,
     futexMutexUnlock,
+    atomicLoadAcquireU64,
+    atomicCasValU64,
     rawReadU64,
     rawWriteU64,
     rawMemZero
@@ -41,8 +43,6 @@ public const EH_SLOT_BYTES: UInt64 = 640u64
 const EH_TABLE_HDR_BYTES: UInt64 = 64u64
 const EH_TABLE_OFF_LOCK: UInt64 = 0u64
 
-var g_ehTable: UInt64 = 0u64
-
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -52,12 +52,14 @@ func ehTableLock(tbl: UInt64): CPointer<FutexMutex> {
     return unsafe { CPointer<FutexMutex>(CPointer<UInt8>() + Int64(tbl + EH_TABLE_OFF_LOCK)) }
 }
 
+// Lock-free CAS publish on `.bss` slot; losing racer unmaps its candidate mapping.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func ehTableGet(): UInt64 {
-    let cur = g_ehTable
+    let rootSlot = asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE)
+    let cur = atomicLoadAcquireU64(rootSlot)
     if (cur != 0u64) {
         return cur
     }
@@ -69,10 +71,12 @@ func ehTableGet(): UInt64 {
     }
     let base = r.valU64()
     futexMutexInit(ehTableLock(base))
-    if (g_ehTable == 0u64) {
-        g_ehTable = base
+    let prev = atomicCasValU64(rootSlot, 0u64, base)
+    if (prev == 0u64) {
+        return base
     }
-    return g_ehTable
+    let _ = sysMunmap(base, pages)
+    return prev
 }
 
 // Returns the calling thread's `ExceptionWrapper` slot address (allocates one on first access).

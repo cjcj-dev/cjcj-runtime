@@ -145,6 +145,9 @@ foreign func cj_cpu_pause(): Unit
 @FastNative
 foreign func cj_cpu_ticks(): UInt64
 
+@FastNative
+foreign func cj_rt_root_slot(idx: UInt64): CPointer<UInt64>
+
 // Stage-A/B Hardware Lock-Free Atomics (x86_64.S / aarch64.S)
 @FastNative
 foreign func cj_atomic_load_u32(ptr: CPointer<UInt32>, order: Int32): UInt32
@@ -313,6 +316,21 @@ public func asmCpuPause(): Unit {
 @Frozen
 public func asmCpuTicks(): UInt64 {
     return unsafe { cj_cpu_ticks() }
+}
+
+// Address of one of 8 zero-initialized `.bss` root-pointer slots for CAS-based
+// singleton initialization across L1-L4 packages (zero heap, race-free on x86_64/AArch64).
+public const RT_ROOT_SLOT_LOADER: UInt64 = 0u64
+public const RT_ROOT_SLOT_SYNC_POOL: UInt64 = 1u64
+public const RT_ROOT_SLOT_EH_TABLE: UInt64 = 2u64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
+    return unsafe { cj_rt_root_slot(idx) }
 }
 
 // Low-level hardware atomic entrypoints exposed to Layer 1 (`rt_mem`)

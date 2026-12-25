@@ -15,9 +15,11 @@
 
 package rt_sync
 
+import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_SYNC_POOL}
 import rt_sys.{
     KernelTimespec,
     sysMmap,
+    sysMunmap,
     VMEM_PROT_RW,
     VMEM_MAP_PRIVATE,
     VMEM_MAP_ANONYMOUS
@@ -55,9 +57,6 @@ const POOL_OFF_FREELIST: UInt64 = 8u64
 const POOL_OFF_ALLOCATED: UInt64 = 16u64
 const POOL_OFF_INUSE: UInt64 = 24u64
 
-var g_syncPoolState: UInt64 = 0u64
-var g_syncPoolInitLock: UInt64 = 0u64
-
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -94,13 +93,15 @@ func poolLockPtr(pool: UInt64): CPointer<FutexMutex> {
     return unsafe { CPointer<FutexMutex>(CPointer<UInt8>() + Int64(pool + POOL_OFF_LOCK)) }
 }
 
-// Lazily initializes the global off-heap pool header (race-free via spin-CAS on g_syncPoolInitLock).
+// Lazily initializes the global off-heap pool header (lock-free CAS publish on `.bss` slot;
+// losing racer unmaps its candidate mapping, zero split pool, full Acquire/Release visibility).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func syncPoolGet(): UInt64 {
-    let cur = g_syncPoolState
+    let rootSlot = asmRtRootSlot(RT_ROOT_SLOT_SYNC_POOL)
+    let cur = atomicLoadAcquireU64(rootSlot)
     if (cur != 0u64) {
         return cur
     }
@@ -110,13 +111,12 @@ func syncPoolGet(): UInt64 {
     }
     let candidate = mapRes.valU64()
     futexMutexInit(poolLockPtr(candidate))
-    // Publish using CAS on the pool header pointer (single-word atomic init).
-    // Note: on Linux x86_64/aarch64, if two threads race here, loser leaks 1 page (4 KiB) once.
-    if (g_syncPoolState == 0u64) {
-        g_syncPoolState = candidate
+    let prev = atomicCasValU64(rootSlot, 0u64, candidate)
+    if (prev == 0u64) {
+        return candidate
     }
-    let _ = g_syncPoolInitLock
-    return g_syncPoolState
+    let _ = sysMunmap(candidate, 4096u64)
+    return prev
 }
 
 // Refills the pool freelist with a fresh 64 KiB slab. Caller holds poolLockPtr(pool).
@@ -180,7 +180,7 @@ public func syncNodeFree(node: UInt64): Unit {
     if (node == 0u64) {
         return
     }
-    let pool = g_syncPoolState
+    let pool = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_SYNC_POOL))
     if (pool == 0u64) {
         return
     }

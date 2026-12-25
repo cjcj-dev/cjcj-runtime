@@ -25,7 +25,9 @@ import rt_sys.{
 import rt_mem.{
     cpuPause,
     atomicLoadU32,
+    atomicStoreU32,
     atomicStoreReleaseU32,
+    atomicFenceSeqCst,
     atomicCasValU32,
     atomicFetchAddU32,
     atomicFetchSubU32,
@@ -37,7 +39,8 @@ import rt_mem.{
     rawReadU64,
     rawWriteU64,
     MEMORY_ORDER_RELAXED,
-    MEMORY_ORDER_ACQUIRE
+    MEMORY_ORDER_ACQUIRE,
+    MEMORY_ORDER_SEQ_CST
 }
 
 // ---------------------------------------------------------------------------
@@ -316,17 +319,19 @@ public func syncMutexLockSlowCount(mutexAddr: UInt64, count: UInt64, tid: UInt64
             }
             continue
         }
-        // Register as waiter and sleep on the per-mutex futex semaphore
+        // Publish waitNode BEFORE incrementing MUTEX_STATE_WAITER_UNIT so a concurrent
+        // `syncMutexUnlockCount` seeing `rem >= MUTEX_STATE_WAITER_UNIT` can never observe
+        // `waitNative == 0` and drop the wakeup.
+        let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
+        if (waitNode == 0u64) {
+            sysSchedYield()
+            continue
+        }
         if (!queued) {
             if (!atomicCasBoolU64(statePtr, cur, cur + MUTEX_STATE_WAITER_UNIT)) {
                 continue
             }
             queued = true
-        }
-        let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
-        if (waitNode == 0u64) {
-            sysSchedYield()
-            continue
         }
         semAcquire(waitNode)
         spins = 0u32
@@ -431,7 +436,10 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     if (node == 0u64) {
         return
     }
-    atomicStoreReleaseU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32)
+    // Dekker StoreLoad protocol: SeqCst store + fence on WQ_INIT before re-checking COMPLETE
+    // pairs with SeqCst store + fence on COMPLETE before reading WQ_INIT in `syncFutureNotifyAll`.
+    atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32, MEMORY_ORDER_SEQ_CST)
+    atomicFenceSeqCst()
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let deadline = if (timeoutNs > 0) { syncMonotonicNanos() + UInt64(timeoutNs) } else { 0u64 }
@@ -465,7 +473,8 @@ public func syncFutureNotifyAll(futureAddr: UInt64): Unit {
     if (futureAddr == 0u64) {
         return
     }
-    atomicStoreReleaseU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_COMPLETE), 1u32)
+    atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_COMPLETE), 1u32, MEMORY_ORDER_SEQ_CST)
+    atomicFenceSeqCst()
     if (atomicLoadU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), MEMORY_ORDER_ACQUIRE) == 0u32) {
         return
     }

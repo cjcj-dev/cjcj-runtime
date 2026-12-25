@@ -13,5 +13,6 @@
   package-configuration = {}
 
 [dependencies]
+  rt_asm = { path = "../rt_asm" }
   rt_sys = { path = "../rt_sys" }
   rt_mem = { path = "../rt_mem" }
