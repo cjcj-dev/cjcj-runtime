@@ -504,6 +504,124 @@ public func isStructLikeTypeKind(kind: Int8): Bool {
     return kind == TYPE_KIND_STRUCT || kind == TYPE_KIND_TUPLE || kind == TYPE_KIND_ENUM
 }
 
+// Free StateWord decode (`StateWord.h:57-66`): low32 | high16 << 32. Bits 48..63 are ObjectState.
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func stateWordBitsTypeInfoAddr(bits: UInt64): UInt64 {
+    return bits & STATE_WORD_ADDR48_MASK
+}
+
+// Free TypeKind predicates: callable across packages without a TypeInfoRaw value
+// (struct methods carry a hidden `this` TypeInfo argument that --freestanding does not emit).
+
+// `MClass.inline.h:128-134 (v0.0.8 adds EXPORTED_REF / FOREIGN_PROXY)`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsClass(kind: Int8): Bool {
+    return kind == TYPE_KIND_CLASS ||
+        kind == TYPE_KIND_TEMP_ENUM ||
+        kind == TYPE_KIND_WEAKREF_CLASS ||
+        kind == TYPE_KIND_FINALREF_CLASS ||
+        kind == TYPE_KIND_EXPORTED_REF ||
+        kind == TYPE_KIND_FOREIGN_PROXY
+}
+
+// `MClass.inline.h:126`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsInterface(kind: Int8): Bool {
+    return kind == TYPE_KIND_INTERFACE
+}
+
+// `MClass.inline.h:158`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsStruct(kind: Int8): Bool {
+    return kind == TYPE_KIND_STRUCT
+}
+
+// `MClass.inline.h:148`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsTuple(kind: Int8): Bool {
+    return kind == TYPE_KIND_TUPLE
+}
+
+// `MClass.inline.h:150`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsEnum(kind: Int8): Bool {
+    return kind == TYPE_KIND_ENUM
+}
+
+// `MClass.inline.h:152`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsTempEnum(kind: Int8): Bool {
+    return kind == TYPE_KIND_TEMP_ENUM
+}
+
+// `MClass.inline.h:163`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsFunc(kind: Int8): Bool {
+    return kind == TYPE_KIND_FUNC
+}
+
+// `MClass.inline.h:197-200`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsGeneric(kind: Int8): Bool {
+    return kind == TYPE_KIND_GENERIC_TI || kind == TYPE_KIND_GENERIC_CUSTOM
+}
+
+// `MClass.inline.h:214-217`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsPrimitiveType(kind: Int8): Bool {
+    return kind <= TYPE_KIND_CFUNC && kind >= TYPE_KIND_NOTHING
+}
+
+// `MClass.inline.h:202-205`
+@Frozen
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public func typeKindIsReflectUnsupportedType(kind: Int8): Bool {
+    return kind == TYPE_KIND_VARRAY
+}
+
 // =============================================================================
 // 5. GCTib Descriptor & Zero-Allocation GCTibSlotStream (`MClass.h:716-909`)
 // =============================================================================
@@ -708,10 +826,97 @@ public struct TypeInfoRaw {
     @NoWriteBarrierRec
     @OverflowWrapping
     public func isClass(): Bool {
-        return typeKind == TYPE_KIND_CLASS ||
-            typeKind == TYPE_KIND_WEAKREF_CLASS ||
-            typeKind == TYPE_KIND_FINALREF_CLASS ||
-            typeKind == TYPE_KIND_TEMP_ENUM
+        return typeKindIsClass(typeKind)
+    }
+
+    // `MClass.inline.h:126`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isInterface(): Bool {
+        return typeKindIsInterface(typeKind)
+    }
+
+    // `MClass.inline.h:158`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isStruct(): Bool {
+        return typeKindIsStruct(typeKind)
+    }
+
+    // `MClass.inline.h:148`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isTuple(): Bool {
+        return typeKindIsTuple(typeKind)
+    }
+
+    // `MClass.inline.h:150`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isEnum(): Bool {
+        return typeKindIsEnum(typeKind)
+    }
+
+    // `MClass.inline.h:152`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isTempEnum(): Bool {
+        return typeKindIsTempEnum(typeKind)
+    }
+
+    // `MClass.inline.h:163`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isFunc(): Bool {
+        return typeKindIsFunc(typeKind)
+    }
+
+    // `MClass.inline.h:197-200`: generic instantiation descriptors and custom generics.
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isGeneric(): Bool {
+        return typeKindIsGeneric(typeKind)
+    }
+
+    // `MClass.inline.h:214-217`: NOTHING..CFUNC inclusive.
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isPrimitiveType(): Bool {
+        return typeKindIsPrimitiveType(typeKind)
+    }
+
+    // `MClass.inline.h:202-205`
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func isReflectUnsupportedType(): Bool {
+        return typeKindIsReflectUnsupportedType(typeKind)
     }
 
     @Frozen
