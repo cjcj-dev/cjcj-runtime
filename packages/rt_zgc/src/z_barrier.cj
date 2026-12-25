@@ -117,13 +117,17 @@ public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 512
 @NoStackGrow
 @NoWriteBarrierRec
 public func zStoreBarrierBufferCreate(initialColor: UInt64): CPointer<ZStoreBarrierBuffer> {
-    let raw = zRawCallocBytes(1u64, UInt64(sizeOf<ZStoreBarrierBuffer>()))
+    let raw = zRawCallocBytes(1u64, Z_STORE_BARRIER_BUFFER_STRUCT_BYTES)
     if (raw.isNull()) {
         return CPointer<ZStoreBarrierBuffer>()
     }
-    let ptr = CPointer<ZStoreBarrierBuffer>(raw)
-    unsafe { ptr.write(ZStoreBarrierBuffer.create(initialColor)) }
-    return ptr
+    let metaPtr = CPointer<UInt64>(unsafe { raw + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    unsafe {
+        metaPtr.write(0, Z_STORE_BARRIER_BUFFER_BYTES)
+        metaPtr.write(1, initialColor)
+        metaPtr.write(2, initialColor)
+    }
+    return CPointer<ZStoreBarrierBuffer>(raw)
 }
 
 @OverflowWrapping
@@ -145,7 +149,7 @@ public func zStoreBarrierBufferCurrent(bufPtr: CPointer<ZStoreBarrierBuffer>): U
         return Z_STORE_BARRIER_BUFFER_BYTES
     }
     let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
-    return unsafe { curPtr.read() }
+    return unsafe { curPtr.read(0) }
 }
 
 @OverflowWrapping
@@ -173,7 +177,7 @@ public func zStoreBarrierBufferTryPush(
         return false
     }
     let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
-    let cur = unsafe { curPtr.read() }
+    let cur = unsafe { curPtr.read(0) }
     if (cur < Z_STORE_BARRIER_ENTRY_SIZE) {
         return false
     }
@@ -185,7 +189,7 @@ public func zStoreBarrierBufferTryPush(
     e.prev = prev.raw
     unsafe {
         entryBase.write(idx, e)
-        curPtr.write(nextByteOffset)
+        curPtr.write(0, nextByteOffset)
     }
     return true
 }
@@ -200,7 +204,7 @@ public func zStoreBarrierBufferPop(bufPtr: CPointer<ZStoreBarrierBuffer>): ZStor
         return res
     }
     let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
-    let cur = unsafe { curPtr.read() }
+    let cur = unsafe { curPtr.read(0) }
     if (cur >= Z_STORE_BARRIER_BUFFER_BYTES) {
         return res
     }
@@ -208,7 +212,7 @@ public func zStoreBarrierBufferPop(bufPtr: CPointer<ZStoreBarrierBuffer>): ZStor
     let entryBase = CPointer<ZStoreBarrierEntry>(CPointer<UInt8>(bufPtr))
     res.ok = true
     res.entry = unsafe { entryBase.read(idx) }
-    unsafe { curPtr.write(cur + Z_STORE_BARRIER_ENTRY_SIZE) }
+    unsafe { curPtr.write(0, cur + Z_STORE_BARRIER_ENTRY_SIZE) }
     return res
 }
 
@@ -221,7 +225,7 @@ public func zStoreBarrierBufferClear(bufPtr: CPointer<ZStoreBarrierBuffer>): Uni
         return
     }
     let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
-    unsafe { curPtr.write(Z_STORE_BARRIER_BUFFER_BYTES) }
+    unsafe { curPtr.write(0, Z_STORE_BARRIER_BUFFER_BYTES) }
 }
 
 // =============================================================================

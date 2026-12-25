@@ -412,3 +412,35 @@ public struct ZDriver {
         return zLdAcq(h + which)
     }
 }
+
+// Freestanding-safe pure-Cangjie free-function entrypoints mirroring ZDriver so
+// hosted callers can invoke minor/major ZGC cycles directly via libcangjie-runtime.so
+// without requiring a ZDriver TypeInfo symbol.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zDriverCollectMinor(heap: UInt64): Bool {
+    let ok = zCollectYoung(heap, false)
+    zAdd(heap + ZH_STAT_MINOR, 1u64)
+    return ok
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zDriverCollectMajor(heap: UInt64): Bool {
+    let young = zCollectYoung(heap, true)
+    let old = zCollectOld(heap)
+    zAdd(heap + ZH_STAT_MAJOR, 1u64)
+    return young && old
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zDriverStat(heap: UInt64, which: UInt64): UInt64 {
+    return zLdAcq(heap + which)
+}

@@ -149,10 +149,10 @@ var g_edenFwdInstalled: Bool = false
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func ctrlPtr<T>(byteOffset: UInt64): CPointer<T> where T <: CType {
+func ctrlBytePtr(byteOffset: UInt64): CPointer<UInt8> {
     unsafe {
         let base = CPointer<UInt8>() + Int64(g_ctrlSlabAddr)
-        return CPointer<T>(base + Int64(byteOffset))
+        return base + Int64(byteOffset)
     }
 }
 
@@ -163,7 +163,7 @@ func ctrlPtr<T>(byteOffset: UInt64): CPointer<T> where T <: CType {
 @Frozen
 public func rtApiCounterPtr(idx: Int64): CPointer<UInt64> {
     unsafe {
-        let base = ctrlPtr<UInt64>(OFF_COUNTERS)
+        let base = CPointer<UInt64>(ctrlBytePtr(OFF_COUNTERS))
         return base + idx
     }
 }
@@ -174,7 +174,7 @@ public func rtApiCounterPtr(idx: Int64): CPointer<UInt64> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiLockPtr(): CPointer<FutexMutex> {
-    return ctrlPtr<FutexMutex>(OFF_LIFECYCLE_LOCK)
+    return unsafe { CPointer<FutexMutex>(ctrlBytePtr(OFF_LIFECYCLE_LOCK)) }
 }
 
 @OverflowWrapping
@@ -183,7 +183,7 @@ public func rtApiLockPtr(): CPointer<FutexMutex> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiCallbacksPtr(): CPointer<ZRuntimeCallbacks> {
-    return ctrlPtr<ZRuntimeCallbacks>(OFF_CALLBACKS)
+    return unsafe { CPointer<ZRuntimeCallbacks>(ctrlBytePtr(OFF_CALLBACKS)) }
 }
 
 @OverflowWrapping
@@ -192,7 +192,7 @@ public func rtApiCallbacksPtr(): CPointer<ZRuntimeCallbacks> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiThreadMasksPtr(): CPointer<ThreadGCDataMasks> {
-    return ctrlPtr<ThreadGCDataMasks>(OFF_THREAD_MASKS)
+    return unsafe { CPointer<ThreadGCDataMasks>(ctrlBytePtr(OFF_THREAD_MASKS)) }
 }
 
 @OverflowWrapping
@@ -201,7 +201,7 @@ public func rtApiThreadMasksPtr(): CPointer<ThreadGCDataMasks> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiEdenPagePtr(): CPointer<ZPage> {
-    return ctrlPtr<ZPage>(OFF_PAGE_EDEN)
+    return unsafe { CPointer<ZPage>(ctrlBytePtr(OFF_PAGE_EDEN)) }
 }
 
 @OverflowWrapping
@@ -210,7 +210,7 @@ public func rtApiEdenPagePtr(): CPointer<ZPage> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiSurvivorPagePtr(): CPointer<ZPage> {
-    return ctrlPtr<ZPage>(OFF_PAGE_SURVIVOR)
+    return unsafe { CPointer<ZPage>(ctrlBytePtr(OFF_PAGE_SURVIVOR)) }
 }
 
 @OverflowWrapping
@@ -219,7 +219,7 @@ public func rtApiSurvivorPagePtr(): CPointer<ZPage> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiTlabPtr(): CPointer<ZAllocBuffer> {
-    return ctrlPtr<ZAllocBuffer>(OFF_TLAB)
+    return unsafe { CPointer<ZAllocBuffer>(ctrlBytePtr(OFF_TLAB)) }
 }
 
 @OverflowWrapping
@@ -228,7 +228,7 @@ public func rtApiTlabPtr(): CPointer<ZAllocBuffer> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiEdenFwdPtr(): CPointer<ZForwarding> {
-    return ctrlPtr<ZForwarding>(OFF_FWD_EDEN)
+    return unsafe { CPointer<ZForwarding>(ctrlBytePtr(OFF_FWD_EDEN)) }
 }
 
 @OverflowWrapping
@@ -237,8 +237,12 @@ public func rtApiEdenFwdPtr(): CPointer<ZForwarding> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiPollRegPtr(): CPointer<HandshakePollRegistry> {
-    return ctrlPtr<HandshakePollRegistry>(OFF_POLL_REG)
+    return unsafe { CPointer<HandshakePollRegistry>(ctrlBytePtr(OFF_POLL_REG)) }
 }
+
+const RT_API_MUTATOR_STRIDE_BYTES: UInt64 = 64u64
+const RT_API_HSTATE_STRIDE_BYTES: UInt64 = 48u64
+const RT_API_HS_NODE_STRIDE_BYTES: UInt64 = 24u64
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -247,8 +251,7 @@ public func rtApiPollRegPtr(): CPointer<HandshakePollRegistry> {
 @Frozen
 public func rtApiMutatorPtr(idx: UInt64): CPointer<HandshakeTargetMutator> {
     unsafe {
-        let stride = UInt64(sizeOf<HandshakeTargetMutator>())
-        return ctrlPtr<HandshakeTargetMutator>(OFF_MUTATORS + idx * stride)
+        return CPointer<HandshakeTargetMutator>(ctrlBytePtr(OFF_MUTATORS + idx * RT_API_MUTATOR_STRIDE_BYTES))
     }
 }
 
@@ -259,8 +262,7 @@ public func rtApiMutatorPtr(idx: UInt64): CPointer<HandshakeTargetMutator> {
 @Frozen
 public func rtApiHandshakeStatePtr(idx: UInt64): CPointer<HandshakeState> {
     unsafe {
-        let stride = UInt64(sizeOf<HandshakeState>())
-        return ctrlPtr<HandshakeState>(OFF_HSTATES + idx * stride)
+        return CPointer<HandshakeState>(ctrlBytePtr(OFF_HSTATES + idx * RT_API_HSTATE_STRIDE_BYTES))
     }
 }
 
@@ -270,7 +272,7 @@ public func rtApiHandshakeStatePtr(idx: UInt64): CPointer<HandshakeState> {
 @NoWriteBarrierRec
 @Frozen
 public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
-    return ctrlPtr<ProcessorRunQueue>(OFF_RUN_QUEUE)
+    return unsafe { CPointer<ProcessorRunQueue>(ctrlBytePtr(OFF_RUN_QUEUE)) }
 }
 
 // Reserves & commits `RT_API_DEFAULT_HEAP_BYTES` at a power-of-two ZGC `heapBase`
@@ -364,9 +366,9 @@ public func rtApiStateInit(): Bool {
     let _ = g_colorState.addHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
     g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
 
-    let ptBuf = ctrlPtr<UInt64>(OFF_PAGE_TABLE_BUF)
-    let yFwdBuf = ctrlPtr<UInt64>(OFF_YOUNG_FWD_BUF)
-    let oFwdBuf = ctrlPtr<UInt64>(OFF_OLD_FWD_BUF)
+    let ptBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_PAGE_TABLE_BUF)) }
+    let yFwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_YOUNG_FWD_BUF)) }
+    let oFwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_OLD_FWD_BUF)) }
     let slots = RT_API_TABLE_MAX_OFFSET >> 21u64
     g_pageTable = ZPageTable.fromBuffer(ptBuf, slots)
     g_youngFwdTable = ZForwardingTable()
@@ -419,10 +421,10 @@ public func rtApiStateInit(): Bool {
     }
 
     // 5. Initialize L3 `rt_sched` HandshakePollRegistry, mutators, HandshakeStates, and ProcessorRunQueue.
-    let pollWords = ctrlPtr<UInt64>(OFF_POLL_WORDS)
-    let pollPtrs = ctrlPtr<CPointer<UInt64>>(OFF_POLL_PTRS)
-    let statePtrs = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_PTRS)
-    let nodeStride = UInt64(sizeOf<HandshakeQueueNode>())
+    let pollWords = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_POLL_WORDS)) }
+    let pollPtrs = unsafe { CPointer<CPointer<UInt64>>(ctrlBytePtr(OFF_POLL_PTRS)) }
+    let statePtrs = unsafe { CPointer<CPointer<HandshakeState>>(ctrlBytePtr(OFF_HSTATE_PTRS)) }
+    let nodeStride = RT_API_HS_NODE_STRIDE_BYTES
     let poolBytes = HANDSHAKE_DEFAULT_QUEUE_CAPACITY * nodeStride
 
     var mIdx: UInt64 = 0u64
@@ -434,7 +436,7 @@ public func rtApiStateInit(): Bool {
             let mPtr = rtApiMutatorPtr(mIdx)
             let sPtr = rtApiHandshakeStatePtr(mIdx)
             targetMutatorInit(mPtr, mIdx + 1u64, 1u64, pw)
-            let poolPtr = ctrlPtr<HandshakeQueueNode>(OFF_NODE_POOLS + mIdx * poolBytes)
+            let poolPtr = CPointer<HandshakeQueueNode>(ctrlBytePtr(OFF_NODE_POOLS + mIdx * poolBytes))
             let _ = handshakeStateInit(sPtr, mPtr, poolPtr, HANDSHAKE_DEFAULT_QUEUE_CAPACITY)
             (statePtrs + Int64(mIdx)).write(sPtr)
         }
@@ -443,7 +445,7 @@ public func rtApiStateInit(): Bool {
     // Requester/VMThread descriptor for `executeHandshakeAll`
     unsafe {
         targetMutatorInit(
-            ctrlPtr<HandshakeTargetMutator>(OFF_REQUESTER_MUT),
+            CPointer<HandshakeTargetMutator>(ctrlBytePtr(OFF_REQUESTER_MUT)),
             0u64,
             1u64,
             CPointer<UInt64>()
@@ -455,7 +457,7 @@ public func rtApiStateInit(): Bool {
         rtApiPollRegPtr().write(reg)
     }
 
-    let rqBacking = ctrlPtr<UInt64>(OFF_RQ_BACKING)
+    let rqBacking = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_RQ_BACKING)) }
     let _ = processorRunQueueInit(rtApiRunQueuePtr(), rqBacking, RT_API_RUNQUEUE_CAPACITY)
 
     // 6. Wire acyclic L4 `ZRuntimeCallbacks` (non-zero target-ABI tokens for the 4 L3 hooks).
@@ -469,7 +471,7 @@ public func rtApiStateInit(): Bool {
     )
 
     // 7. Record L0 boot telemetry (`pid`, `tid`, monotonic ns, `%fs:0` TLS base, TSC ticks).
-    let bootNs = sysClockMonotonicNanos(ctrlPtr<KernelTimespec>(OFF_BOOT_TS))
+    let bootNs = sysClockMonotonicNanos(unsafe { CPointer<KernelTimespec>(ctrlBytePtr(OFF_BOOT_TS)) })
     atomicStoreU64(rtApiCounterPtr(CNT_BOOT_PID), UInt64(sysGetPid()), MEMORY_ORDER_RELAXED)
     atomicStoreU64(rtApiCounterPtr(CNT_BOOT_TID), UInt64(sysGetTid()), MEMORY_ORDER_RELAXED)
     atomicStoreU64(rtApiCounterPtr(CNT_BOOT_NS), bootNs, MEMORY_ORDER_RELAXED)

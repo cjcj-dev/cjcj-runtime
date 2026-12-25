@@ -155,7 +155,7 @@ public func rtApiBootTlsBase(): UInt64 {
 @NoWriteBarrierRec
 public func rtApiUptimeNanos(): UInt64 {
     if (!rtApiIsInitialized()) { return 0u64 }
-    let now = sysClockMonotonicNanos(ctrlPtr<KernelTimespec>(OFF_SCRATCH_TS))
+    let now = sysClockMonotonicNanos(unsafe { CPointer<KernelTimespec>(ctrlBytePtr(OFF_SCRATCH_TS)) })
     let boot = atomicLoadU64(rtApiCounterPtr(CNT_BOOT_NS), MEMORY_ORDER_RELAXED)
     if (now <= boot) {
         return 0u64
@@ -287,8 +287,9 @@ public func rtApiGetObjClass(objAddr: UInt64): CPointer<TypeInfoRaw> {
     if (objAddr == 0u64) {
         return CPointer<TypeInfoRaw>()
     }
-    let sw = unsafe { loadStateWordAcquire(UIntNative(objAddr)) }
-    let tiAddr = sw.typeInfoAddr()
+    let wordPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(objAddr)) }
+    let rawWord = atomicLoadU64(wordPtr, MEMORY_ORDER_ACQUIRE)
+    let tiAddr = rawWord & 0x0000_FFFF_FFFF_FFFFu64
     if (tiAddr == 0u64) {
         return CPointer<TypeInfoRaw>()
     }
@@ -447,7 +448,7 @@ public func rtApiRelocateEdenObject(srcObjAddr: UInt64, objBytes: UInt64): UInt6
     futexMutexLock(rtApiLockPtr())
 
     if (!g_edenFwdInstalled) {
-        let fwdBuf = ctrlPtr<UInt64>(OFF_FWD_ENTRIES)
+        let fwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_FWD_ENTRIES)) }
         let f = ZForwarding.fromBuffer(
             ZOffset.make(0u64),
             Z_PAGE_SIZE_SMALL,
@@ -548,10 +549,10 @@ public func rtApiRequestMinorCycle(): UInt64 {
     g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
 
     let _ = zRuntimeCallbacksRecordCall(cb)
-    let opSlot = ctrlPtr<HandshakeOperation>(OFF_HANDSHAKE_OP)
-    let states = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_PTRS)
-    let scratch = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_SCRATCH)
-    let requester = ctrlPtr<HandshakeTargetMutator>(OFF_REQUESTER_MUT)
+    let opSlot = unsafe { CPointer<HandshakeOperation>(ctrlBytePtr(OFF_HANDSHAKE_OP)) }
+    let states = unsafe { CPointer<CPointer<HandshakeState>>(ctrlBytePtr(OFF_HSTATE_PTRS)) }
+    let scratch = unsafe { CPointer<CPointer<HandshakeState>>(ctrlBytePtr(OFF_HSTATE_SCRATCH)) }
+    let requester = unsafe { CPointer<HandshakeTargetMutator>(ctrlBytePtr(OFF_REQUESTER_MUT)) }
     let completedPtr = rtApiCounterPtr(CNT_HANDSHAKES_DONE)
     let targets = executeHandshakeAll(
         opSlot,

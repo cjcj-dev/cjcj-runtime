@@ -310,7 +310,7 @@ public struct StateWord {
 @OverflowWrapping
 public unsafe func initObjectHeaderRelease(objAddr: UIntNative, typeInfoAddr: UInt64, invisible: Bool): Unit {
     let header = StateWord.encode(typeInfoAddr, invisible)
-    let wordPtr = ptrFromAddr<UInt64>(objAddr)
+    let wordPtr = CPointer<UInt64>(CPointer<UInt8>() + Int64(objAddr))
     __atomic_store_8(wordPtr, header.rawBits, RT_ATOMIC_RELEASE)
 }
 
@@ -320,7 +320,7 @@ public unsafe func initObjectHeaderRelease(objAddr: UIntNative, typeInfoAddr: UI
 @NoWriteBarrierRec
 @OverflowWrapping
 public unsafe func loadStateWordAcquire(objAddr: UIntNative): StateWord {
-    let wordPtr = ptrFromAddr<UInt64>(objAddr)
+    let wordPtr = CPointer<UInt64>(CPointer<UInt8>() + Int64(objAddr))
     return StateWord(__atomic_load_8(wordPtr, RT_ATOMIC_ACQUIRE))
 }
 

@@ -223,13 +223,16 @@ public func zMarkStackEntriesPtr(stackPtr: CPointer<ZMarkStripeStack>): CPointer
     return CPointer<UInt64>(unsafe { CPointer<UInt8>(stackPtr) + Int64(Z_MARK_STACK_HEADER_BYTES) })
 }
 
+const Z_MARK_STRIPE_STACK_HDR_BYTES: UInt64 = 16u64
+const Z_MARK_STACK_LIST_NODE_BYTES: UInt64 = 16u64
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackCreate(firstStack: Bool): CPointer<ZMarkStripeStack> {
     let cap = if (firstStack) { Z_MARK_STACK_FIRST_CAPACITY } else { Z_MARK_STACK_REGULAR_CAPACITY }
-    let hdrBytes = UInt64(sizeOf<ZMarkStripeStack>())
+    let hdrBytes = Z_MARK_STRIPE_STACK_HDR_BYTES
     let totalBytes = hdrBytes + cap * 8u64
     let raw = zRawCallocBytes(1u64, totalBytes)
     if (raw.isNull()) {
@@ -239,7 +242,7 @@ public func zMarkStackCreate(firstStack: Bool): CPointer<ZMarkStripeStack> {
     var hdr = ZMarkStripeStack()
     hdr.top = 0u64
     hdr.capacity = cap
-    unsafe { stackPtr.write(hdr) }
+    unsafe { stackPtr.write(0, hdr) }
     return stackPtr
 }
 
@@ -259,7 +262,7 @@ public func zMarkStackDestroy(stackPtr: CPointer<ZMarkStripeStack>): Unit {
 @NoWriteBarrierRec
 public func zMarkStackIsEmpty(stackPtr: CPointer<ZMarkStripeStack>): Bool {
     if (stackPtr.isNull()) { return true }
-    let hdr = unsafe { stackPtr.read() }
+    let hdr = unsafe { stackPtr.read(0) }
     return hdr.top == 0u64
 }
 
@@ -269,7 +272,7 @@ public func zMarkStackIsEmpty(stackPtr: CPointer<ZMarkStripeStack>): Bool {
 @NoWriteBarrierRec
 public func zMarkStackIsFull(stackPtr: CPointer<ZMarkStripeStack>): Bool {
     if (stackPtr.isNull()) { return true }
-    let hdr = unsafe { stackPtr.read() }
+    let hdr = unsafe { stackPtr.read(0) }
     return hdr.top >= hdr.capacity
 }
 
@@ -279,7 +282,8 @@ public func zMarkStackIsFull(stackPtr: CPointer<ZMarkStripeStack>): Bool {
 @NoWriteBarrierRec
 public func zMarkStackSize(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
     if (stackPtr.isNull()) { return 0u64 }
-    return unsafe { stackPtr.read() }.top
+    let hdr = unsafe { stackPtr.read(0) }
+    return hdr.top
 }
 
 @OverflowWrapping
@@ -288,7 +292,8 @@ public func zMarkStackSize(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
 @NoWriteBarrierRec
 public func zMarkStackCapacity(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
     if (stackPtr.isNull()) { return 0u64 }
-    return unsafe { stackPtr.read() }.capacity
+    let hdr = unsafe { stackPtr.read(0) }
+    return hdr.capacity
 }
 
 @OverflowWrapping
@@ -304,7 +309,7 @@ public func zMarkStackPush(stackPtr: CPointer<ZMarkStripeStack>, entry: ZMarkSta
     let entries = zMarkStackEntriesPtr(stackPtr)
     unsafe { entries.write(Int64(hdr.top), entry.raw()) }
     hdr.top = hdr.top + 1u64
-    unsafe { stackPtr.write(hdr) }
+    unsafe { stackPtr.write(0, hdr) }
     return true
 }
 
@@ -321,7 +326,7 @@ public func zMarkStackPop(stackPtr: CPointer<ZMarkStripeStack>): (Bool, ZMarkSta
     hdr.top = hdr.top - 1u64
     let entries = zMarkStackEntriesPtr(stackPtr)
     let rawVal = unsafe { entries.read(Int64(hdr.top)) }
-    unsafe { stackPtr.write(hdr) }
+    unsafe { stackPtr.write(0, hdr) }
     return (true, ZMarkStackEntry.fromRaw(rawVal))
 }
 
@@ -370,7 +375,7 @@ public struct ZMarkStripeStackList {
     @NoWriteBarrierRec
     public mut func push(stackPtr: CPointer<ZMarkStripeStack>): Bool {
         if (stackPtr.isNull()) { return false }
-        let rawNode = zRawCallocBytes(1u64, UInt64(sizeOf<ZMarkStackListNode>()))
+        let rawNode = zRawCallocBytes(1u64, Z_MARK_STACK_LIST_NODE_BYTES)
         if (rawNode.isNull()) { return false }
         let nodePtr = CPointer<ZMarkStackListNode>(rawNode)
         var node = ZMarkStackListNode()
@@ -436,7 +441,7 @@ public func zMarkStackListPushAtomic(
     stackPtr: CPointer<ZMarkStripeStack>
 ): Bool {
     if (listPtr.isNull() || stackPtr.isNull()) { return false }
-    let rawNode = zRawCallocBytes(1u64, UInt64(sizeOf<ZMarkStackListNode>()))
+    let rawNode = zRawCallocBytes(1u64, Z_MARK_STACK_LIST_NODE_BYTES)
     if (rawNode.isNull()) { return false }
     let nodeAddr = UInt64(rawNode.toUIntNative())
     let stackAddr = zMarkStackPtrToU64(stackPtr)
@@ -623,7 +628,7 @@ public struct ZMarkStripeSet {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStripeSetCreate(nStripes: UInt64): CPointer<ZMarkStripeSet> {
-    let raw = zRawCallocBytes(1u64, UInt64(sizeOf<ZMarkStripeSet>()))
+    let raw = zRawCallocBytes(1u64, Z_MARK_STRIPE_SET_STRUCT_BYTES)
     if (raw.isNull()) {
         return CPointer<ZMarkStripeSet>()
     }
@@ -799,7 +804,7 @@ public struct ZMarkThreadLocalStacks {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkTlsCreate(nStripes: UInt64): CPointer<ZMarkThreadLocalStacks> {
-    let raw = zRawCallocBytes(1u64, UInt64(sizeOf<ZMarkThreadLocalStacks>()))
+    let raw = zRawCallocBytes(1u64, Z_MARK_TLS_STRUCT_BYTES)
     if (raw.isNull()) {
         return CPointer<ZMarkThreadLocalStacks>()
     }
