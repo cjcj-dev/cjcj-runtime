@@ -1,0 +1,830 @@
+// Layer 4 (`rt_api`) — Pure-Cangjie Runtime Entrypoints & Stage-B C-ABI Exports
+//
+// Provides the full Layer 4 runtime entrypoint surface connecting:
+//   - L0 (`rt_asm` + `rt_sys`)
+//   - L1 (`rt_mem` + `rt_obj`)
+//   - L2 (`rt_zgc`)
+//   - L3 (`rt_sched`)
+//
+// Exports `@C` symbols under the `CJCJ_MRT_*` / `CJCJ_MCC_*` prefix during Stage-B
+// host-linked testing (preventing symbol hijacking of the host `v0.0.6` runtime before
+// `--freestanding` PR-4 lands). In Stage-B standalone `libcangjie-runtime.so` builds,
+// linker `--defsym` aliases map `CJ_MCC_*` / `CJ_MRT_*` 1:1 to these exact symbols.
+//
+// Every single function is `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
+
+package rt_api
+
+import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
+import rt_mem.{
+    futexMutexLock,
+    futexMutexUnlock,
+    atomicLoadU64,
+    atomicStoreU64,
+    atomicFetchAddU64,
+    atomicCasBoolU64,
+    rawReadU64,
+    rawWriteU64,
+    MEMORY_ORDER_ACQUIRE,
+    MEMORY_ORDER_RELEASE,
+    MEMORY_ORDER_RELAXED
+}
+import rt_obj.{
+    OBJECT_HEADER_SIZE,
+    ARRAY_LENGTH_OFFSET,
+    ARRAY_HEADER_SIZE,
+    MAX_MANAGED_ARRAY_BYTES,
+    TypeInfoRaw,
+    initObjectHeaderRelease,
+    loadStateWordAcquire,
+    typeInfoIsClassSubTypeFast,
+    calculateArrayByteSize
+}
+import rt_zgc.{
+    Z_PAGE_SIZE_SMALL,
+    Z_PAGE_AGE_EDEN,
+    Z_PAGE_AGE_SURVIVOR_1,
+    Z_OBJECT_ALIGNMENT_SMALL_SHIFT,
+    ZOffset,
+    ZPointer,
+    ZAddress,
+    ZForwarding,
+    ZAllocBuffer,
+    zPageAllocObjectAtomic,
+    zBarrierLoadOnOopField,
+    zBarrierMakeLoadGoodNoRelocate,
+    zBarrierSelfHealLoadGood,
+    zBarrierSelfHealStoreGood,
+    zBarrierIsStoreGoodFastPath,
+    zBarrierStoreFastOnHeapOopField,
+    Z_STORE_BARRIER_NEEDS_FLUSH,
+    zStoreBarrierBufferPop,
+    zStoreBarrierBufferPending,
+    zStoreBarrierBufferClear
+}
+import rt_sched.{
+    HandshakeOperation,
+    HandshakeTargetMutator,
+    HandshakeState,
+    handshakeEnterSafe,
+    handshakeLeaveSafe,
+    executeHandshakeAll,
+    processorEnqueueLocal,
+    processorPopLocal,
+    prunqDequePtr,
+    stealTop
+}
+
+// =============================================================================
+// 1. Lifecycle & Boot Telemetry
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiIsInitialized(): Bool {
+    if (g_ctrlSlabAddr == 0u64) {
+        return false
+    }
+    return atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiInit(): Bool {
+    return rtApiStateInit()
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiShutdown(): Bool {
+    return rtApiStateShutdown()
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiHeapBase(): UInt64 {
+    return g_heapBaseAddr
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiHeapSize(): UInt64 {
+    return g_heapBytes
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiBootPid(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_BOOT_PID), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiBootTid(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_BOOT_TID), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiBootTlsBase(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_BOOT_TLS), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiUptimeNanos(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    let now = sysClockMonotonicNanos(ctrlPtr<KernelTimespec>(OFF_SCRATCH_TS))
+    let boot = atomicLoadU64(rtApiCounterPtr(CNT_BOOT_NS), MEMORY_ORDER_RELAXED)
+    if (now <= boot) {
+        return 0u64
+    }
+    return now - boot
+}
+
+// =============================================================================
+// 2. Object & Array Allocation (TLAB 8 KiB Progressive Zero -> ZPage Slow Path
+//    + Atomic Release `StateWord` Header Publication)
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiAlignUp8(n: UInt64): UInt64 {
+    let rem = n & 7u64
+    if (rem == 0u64) {
+        return n
+    }
+    let add = 8u64 - rem
+    if (n > 0xFFFF_FFFF_FFFF_FFFFu64 - add) {
+        return 0u64
+    }
+    return n + add
+}
+
+// Allocates `sizeBytes` (8B-aligned, zeroed) from the current TLAB or Eden ZPage.
+// Returns 0 on uninitialized runtime, overflow, or OOM.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiAllocRawZeroed(sizeBytes: UInt64): UInt64 {
+    if (!rtApiIsInitialized() || sizeBytes == 0u64 || sizeBytes > Z_PAGE_SIZE_SMALL) {
+        return 0u64
+    }
+    let aligned = rtApiAlignUp8(sizeBytes)
+    if (aligned == 0u64 || aligned > Z_PAGE_SIZE_SMALL) {
+        return 0u64
+    }
+
+    futexMutexLock(rtApiLockPtr())
+
+    // Fast path: bump-pointer + 8 KiB progressive zeroing inside `ZAllocBuffer`.
+    var tlab = unsafe { rtApiTlabPtr().read() }
+    var addr = tlab.allocate(aligned)
+    if (addr == 0u64 && aligned <= RT_API_TLAB_SLICE_BYTES) {
+        // Refill a fresh 64 KiB progressive-zero TLAB slice from Eden Page 0.
+        let _ = tlab.retire(false)
+        let refillAddr = zPageAllocObjectAtomic(rtApiEdenPagePtr(), RT_API_TLAB_SLICE_BYTES, g_heapBaseAddr)
+        if (refillAddr != 0u64) {
+            let _ = tlab.fillProgressive(refillAddr, RT_API_TLAB_SLICE_BYTES)
+            addr = tlab.allocate(aligned)
+        }
+    }
+    if (addr == 0u64) {
+        // Large or overflowed TLAB request: allocate directly from Eden ZPage.
+        tlab.recordSlowAllocation()
+        addr = zPageAllocObjectAtomic(rtApiEdenPagePtr(), aligned, g_heapBaseAddr)
+    }
+    unsafe { rtApiTlabPtr().write(tlab) }
+
+    futexMutexUnlock(rtApiLockPtr())
+
+    if (addr != 0u64) {
+        let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_ALLOCATED_BYTES), aligned)
+        let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_ALLOC_COUNT), 1u64)
+    }
+    return addr
+}
+
+// Pure-Cangjie `MCC_NewObject` (`CompilerCalls.cpp:125-136`):
+// Allocates zeroed storage and release-publishes the 8-byte `StateWord` header.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiNewObject(klass: CPointer<TypeInfoRaw>, totalBytes: UInt32): UInt64 {
+    if (klass.isNull() || UInt64(totalBytes) < UInt64(OBJECT_HEADER_SIZE)) {
+        return 0u64
+    }
+    let objAddr = rtApiAllocRawZeroed(UInt64(totalBytes))
+    if (objAddr == 0u64) {
+        return 0u64
+    }
+    unsafe {
+        initObjectHeaderRelease(UIntNative(objAddr), UInt64(klass.toUIntNative()), false)
+    }
+    return objAddr
+}
+
+// Pure-Cangjie `MCC_NewArray` (`CompilerCalls.cpp:170-258`):
+// Overflow-checked `calculateArrayByteSize`, 16-byte `MArray` header (`StateWord@0`, `length@8`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiNewArray(arrayTi: CPointer<TypeInfoRaw>, nElems: Int64, elemBytes: UInt32): UInt64 {
+    if (arrayTi.isNull() || nElems < 0) {
+        return 0u64
+    }
+    let totalBytes = calculateArrayByteSize(nElems, elemBytes, MAX_MANAGED_ARRAY_BYTES)
+    if (totalBytes == 0u64 || totalBytes < UInt64(ARRAY_HEADER_SIZE)) {
+        return 0u64
+    }
+    let arrAddr = rtApiAllocRawZeroed(totalBytes)
+    if (arrAddr == 0u64) {
+        return 0u64
+    }
+    // Write `length` at +8 before release-publishing `StateWord` at +0 (`BaseObject.h:89-109`).
+    rawWriteU64(arrAddr + UInt64(ARRAY_LENGTH_OFFSET), UInt64(nElems))
+    unsafe {
+        initObjectHeaderRelease(UIntNative(arrAddr), UInt64(arrayTi.toUIntNative()), false)
+    }
+    return arrAddr
+}
+
+// =============================================================================
+// 3. Object Header & L14 Lock-Free TypeInfo Queries
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetObjClass(objAddr: UInt64): CPointer<TypeInfoRaw> {
+    if (objAddr == 0u64) {
+        return CPointer<TypeInfoRaw>()
+    }
+    let sw = unsafe { loadStateWordAcquire(UIntNative(objAddr)) }
+    let tiAddr = sw.typeInfoAddr()
+    if (tiAddr == 0u64) {
+        return CPointer<TypeInfoRaw>()
+    }
+    unsafe {
+        let raw = CPointer<UInt8>() + Int64(tiAddr)
+        return CPointer<TypeInfoRaw>(raw)
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiIsSubType(sub: CPointer<TypeInfoRaw>, sup: CPointer<TypeInfoRaw>): Bool {
+    return unsafe { typeInfoIsClassSubTypeFast(sub, sup) }
+}
+
+// =============================================================================
+// 4. ZGC Colored-Pointer Load / Store Barriers & Relocation Forwarding
+// =============================================================================
+
+// Reads a heap reference slot through the ZGC load barrier (remaps via `ZForwardingTable`
+// and CAS self-heals the slot in place if the stored pointer had a bad load color).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiReadRefField(slotAddr: UInt64): UInt64 {
+    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+        return 0u64
+    }
+    let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }
+    let good = zBarrierLoadOnOopField(slotPtr, g_youngFwdTable, g_oldFwdTable, g_colorState)
+    return good.raw
+}
+
+// Preloaded slow-path load barrier (`CompilerCalls.cpp:76-79`):
+// Consumes `preloadedRaw` observed by compiled code, remaps if needed, and self-heals `*slotAddr`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiLoadBarrierPreloaded(preloadedRaw: UInt64, slotAddr: UInt64): UInt64 {
+    if (!rtApiIsInitialized()) {
+        return 0u64
+    }
+    let observed = ZPointer.make(preloadedRaw)
+    if (observed.isNullAny()) {
+        return 0u64
+    }
+    let good = zBarrierMakeLoadGoodNoRelocate(observed, g_youngFwdTable, g_oldFwdTable, g_colorState)
+    if (slotAddr != 0u64) {
+        let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }
+        let healPtr = g_colorState.loadGood(good, observed)
+        let _ = zBarrierSelfHealLoadGood(slotPtr, observed, healPtr, false, g_colorState)
+    }
+    return good.raw
+}
+
+// Drains all buffered store-barrier entries (`ZStoreBarrierBuffer`) and updates flush telemetry.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiFlushStoreBarrierBuffer(): UInt64 {
+    if (!rtApiIsInitialized() || g_storeBarrierBuf.isNull()) {
+        return 0u64
+    }
+    var drained: UInt64 = 0u64
+    while (zStoreBarrierBufferPending(g_storeBarrierBuf) > 0u64) {
+        let popped = zStoreBarrierBufferPop(g_storeBarrierBuf)
+        if (!popped.ok) {
+            break
+        }
+        // Upgrade/remap stale entry slot to `storeGood` via `zBarrierSelfHealStoreGood`
+        // (even if the slot was already `loadGood` while remaining `storeBad`).
+        let prevZ = ZPointer.make(popped.entry.prev)
+        if (popped.entry.slotPtr != 0u64 && !prevZ.isNullAny()) {
+            let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(popped.entry.slotPtr)) }
+            let good = zBarrierMakeLoadGoodNoRelocate(
+                prevZ, g_youngFwdTable, g_oldFwdTable, g_colorState)
+            let heal = if (!good.isNull()) {
+                g_colorState.storeGood(good)
+            } else {
+                g_colorState.colorNull()
+            }
+            let _ = zBarrierSelfHealStoreGood(slotPtr, prevZ, heal, g_colorState)
+        }
+        drained = drained + 1u64
+    }
+    zStoreBarrierBufferClear(g_storeBarrierBuf)
+    if (drained > 0u64) {
+        let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_STORE_FLUSHES), 1u64)
+    }
+    return drained
+}
+
+// Returns true iff `*slotAddr` currently carries `storeGood` color bits under active `ZColorState`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiIsSlotStoreGood(slotAddr: UInt64): Bool {
+    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+        return false
+    }
+    return zBarrierIsStoreGoodFastPath(ZPointer.make(rawReadU64(slotAddr)), g_colorState)
+}
+
+// Store barrier (`CompilerCalls.cpp:87-90`): fast check -> `ZStoreBarrierBuffer` -> slow flush.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiStoreBarrierOnHeapField(slotAddr: UInt64): UInt8 {
+    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+        return 0u8
+    }
+    let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }
+    let status = zBarrierStoreFastOnHeapOopField(slotPtr, true, g_storeBarrierBuf, g_colorState)
+    if (status == Z_STORE_BARRIER_NEEDS_FLUSH) {
+        let _ = rtApiFlushStoreBarrierBuffer()
+        let _ = zBarrierStoreFastOnHeapOopField(slotPtr, true, g_storeBarrierBuf, g_colorState)
+    }
+    return status
+}
+
+// Full colored heap reference store (`MCC_WriteRefField`): runs store barrier then writes `storeGood`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiWriteRefField(slotAddr: UInt64, targetObjAddr: UInt64): Unit {
+    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+        return
+    }
+    let _ = rtApiStoreBarrierOnHeapField(slotAddr)
+    let colored = g_colorState.storeGoodOrNull(ZAddress.make(targetObjAddr))
+    rawWriteU64(slotAddr, colored.raw)
+}
+
+// Relocates an Eden object to Survivor Page 1 and publishes its forwarding entry in `ZForwardingTable`
+// so subsequent load barriers transparently remap & self-heal stale pointers!
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiRelocateEdenObject(srcObjAddr: UInt64, objBytes: UInt64): UInt64 {
+    if (!rtApiIsInitialized() || srcObjAddr == 0u64 || objBytes < UInt64(OBJECT_HEADER_SIZE)) {
+        return 0u64
+    }
+    let aligned = rtApiAlignUp8(objBytes)
+    if (aligned == 0u64 || aligned > Z_PAGE_SIZE_SMALL) {
+        return 0u64
+    }
+    futexMutexLock(rtApiLockPtr())
+
+    if (!g_edenFwdInstalled) {
+        let fwdBuf = ctrlPtr<UInt64>(OFF_FWD_ENTRIES)
+        let f = ZForwarding.fromBuffer(
+            ZOffset.make(0u64),
+            Z_PAGE_SIZE_SMALL,
+            Z_OBJECT_ALIGNMENT_SMALL_SHIFT,
+            fwdBuf,
+            256u64,
+            Z_PAGE_AGE_EDEN,
+            Z_PAGE_AGE_SURVIVOR_1
+        )
+        unsafe { rtApiEdenFwdPtr().write(f) }
+        let _ = g_youngFwdTable.insert(rtApiEdenFwdPtr())
+        g_edenFwdInstalled = true
+    }
+
+    let dstObjAddr = zPageAllocObjectAtomic(rtApiSurvivorPagePtr(), aligned, g_heapBaseAddr)
+    if (dstObjAddr == 0u64) {
+        futexMutexUnlock(rtApiLockPtr())
+        return 0u64
+    }
+
+    // Copy object payload words (header + body) into Survivor Page 1.
+    var off: UInt64 = 0u64
+    while (off < aligned) {
+        rawWriteU64(dstObjAddr + off, rawReadU64(srcObjAddr + off))
+        off = off + 8u64
+    }
+
+    // Publish forwarding mapping `(srcOffset -> dstOffset)` in `ZForwarding`
+    // (constant shift `Z_OBJECT_ALIGNMENT_SMALL_SHIFT` avoids runtime shift-check exception!).
+    let srcOffset = g_colorState.addressToOffset(ZAddress.make(srcObjAddr))
+    let dstOffset = g_colorState.addressToOffset(ZAddress.make(dstObjAddr))
+    let f = unsafe { rtApiEdenFwdPtr().read() }
+    let fromIdx = (srcOffset.raw - f.startOffset) >> Z_OBJECT_ALIGNMENT_SMALL_SHIFT
+    let (_, startCursor) = f.findIndex(fromIdx)
+    let _ = f.insertIndex(fromIdx, dstOffset, startCursor)
+
+    futexMutexUnlock(rtApiLockPtr())
+    return dstObjAddr
+}
+
+// =============================================================================
+// 5. GC Minor Cycle & Acyclic `ZRuntimeCallbacks` Handshake Dispatch (`L2 <-> L3`)
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiEnterSafe(mutatorIdx: UInt64): Bool {
+    if (!rtApiIsInitialized() || mutatorIdx >= RT_API_MAX_MUTATORS) {
+        return false
+    }
+    if (!zRuntimeCallbacksIsWired(rtApiCallbacksPtr())) {
+        return false
+    }
+    handshakeEnterSafe(rtApiHandshakeStatePtr(mutatorIdx))
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiLeaveSafe(mutatorIdx: UInt64): Bool {
+    if (!rtApiIsInitialized() || mutatorIdx >= RT_API_MAX_MUTATORS) {
+        return false
+    }
+    if (!zRuntimeCallbacksIsWired(rtApiCallbacksPtr())) {
+        return false
+    }
+    handshakeLeaveSafe(rtApiHandshakeStatePtr(mutatorIdx))
+    return true
+}
+
+// Executes a generational minor GC phase transition through the wired `ZRuntimeCallbacks`:
+//   1. Fail-closed check that `ZRuntimeCallbacks` is wired;
+//   2. Drain `ZStoreBarrierBuffer`;
+//   3. Flip young mark & relocate colors (`ZColorState.flipYoungMarkStart` + `flipYoungRelocateStart`);
+//   4. Publish updated masks to `ThreadGCDataMasks`;
+//   5. Issue unified concurrent handshake across all registered mutators (`rt_sched.executeHandshakeAll`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiRequestMinorCycle(): UInt64 {
+    if (!rtApiIsInitialized()) {
+        return 0u64
+    }
+    let cb = rtApiCallbacksPtr()
+    if (!zRuntimeCallbacksIsWired(cb)) {
+        return 0u64
+    }
+
+    futexMutexLock(rtApiLockPtr())
+    let _ = rtApiFlushStoreBarrierBuffer()
+    g_colorState.flipYoungMarkStart()
+    g_colorState.flipYoungRelocateStart()
+    g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
+
+    let _ = zRuntimeCallbacksRecordCall(cb)
+    let opSlot = ctrlPtr<HandshakeOperation>(OFF_HANDSHAKE_OP)
+    let states = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_PTRS)
+    let scratch = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_SCRATCH)
+    let requester = ctrlPtr<HandshakeTargetMutator>(OFF_REQUESTER_MUT)
+    let completedPtr = rtApiCounterPtr(CNT_HANDSHAKES_DONE)
+    let targets = executeHandshakeAll(
+        opSlot,
+        rtApiPhaseSyncHandshakeClosure,
+        CPointer<Unit>(completedPtr),
+        states,
+        scratch,
+        RT_API_MAX_MUTATORS,
+        requester,
+        requester,
+        rtApiPollRegPtr(),
+        4u32
+    )
+    atomicStoreU64(rtApiCounterPtr(CNT_LAST_HANDSHAKE_TARGETS), targets, MEMORY_ORDER_RELEASE)
+    let gcNum = atomicFetchAddU64(rtApiCounterPtr(CNT_GC_COUNT), 1u64) + 1u64
+    futexMutexUnlock(rtApiLockPtr())
+    return gcNum
+}
+
+// =============================================================================
+// 6. L3 Scheduler Task Queue Integration (`ProcessorRunQueue` + Chase-Lev Deque)
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiSpawnTask(taskToken: UInt64, isResched: Bool): Bool {
+    if (!rtApiIsInitialized() || taskToken == 0u64) {
+        return false
+    }
+    let overflow = processorEnqueueLocal(rtApiRunQueuePtr(), taskToken, isResched)
+    if (overflow != 0u64) {
+        return false
+    }
+    let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 1u64)
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiDecActiveTasks(): Unit {
+    let ptr = rtApiCounterPtr(CNT_ACTIVE_TASKS)
+    while (true) {
+        let cur = atomicLoadU64(ptr, MEMORY_ORDER_RELAXED)
+        if (cur == 0u64) {
+            return
+        }
+        if (atomicCasBoolU64(ptr, cur, cur - 1u64)) {
+            return
+        }
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiPopLocalTask(): UInt64 {
+    if (!rtApiIsInitialized()) {
+        return 0u64
+    }
+    let tok = processorPopLocal(rtApiRunQueuePtr())
+    if (tok != 0u64) {
+        rtApiDecActiveTasks()
+    }
+    return tok
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiStealTask(): UInt64 {
+    if (!rtApiIsInitialized()) {
+        return 0u64
+    }
+    let sr = stealTop(prunqDequePtr(rtApiRunQueuePtr()))
+    if (sr.status == 0) {
+        rtApiDecActiveTasks()
+        return sr.item
+    }
+    return 0u64
+}
+
+// =============================================================================
+// 7. Telemetry Getters
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetAllocatedHeapSize(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_ALLOCATED_BYTES), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetGCCount(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_GC_COUNT), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetHandshakesCompleted(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_HANDSHAKES_DONE), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetStoreBarrierFlushes(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_STORE_FLUSHES), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetActiveTaskCount(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    return atomicLoadU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), MEMORY_ORDER_RELAXED)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiGetTlabZeroedBytes(): UInt64 {
+    if (!rtApiIsInitialized()) { return 0u64 }
+    let tlab = unsafe { rtApiTlabPtr().read() }
+    return tlab.zeroedBytesTotal
+}
+
+// =============================================================================
+// 8. Stage-B Unmangled `@C` Exports (`CJCJ_MRT_*` / `CJCJ_MCC_*`)
+//    Exact ABI signatures matching `CompilerCalls.h` & `Cangjie.h`
+// =============================================================================
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MRT_CjRuntimeInit(): Int32 {
+    return if (rtApiInit()) { 0i32 } else { -1i32 }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MRT_CjRuntimeFini(): Int32 {
+    return if (rtApiShutdown()) { 0i32 } else { -1i32 }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_NewObject(klass: CPointer<TypeInfoRaw>, size: UInt32): UInt64 {
+    return rtApiNewObject(klass, size)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_NewArray(arrayTi: CPointer<TypeInfoRaw>, nElems: Int64, elemBytes: UInt32): UInt64 {
+    return rtApiNewArray(arrayTi, nElems, elemBytes)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_GetObjClass(objAddr: UInt64): CPointer<TypeInfoRaw> {
+    return rtApiGetObjClass(objAddr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_IsSubType(sub: CPointer<TypeInfoRaw>, sup: CPointer<TypeInfoRaw>): Bool {
+    return rtApiIsSubType(sub, sup)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_LoadBarrierOnOopFieldPreloaded(preloadedRaw: UInt64, slotAddr: UInt64): UInt64 {
+    return rtApiLoadBarrierPreloaded(preloadedRaw, slotAddr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_StoreBarrierOnHeapField(slotAddr: UInt64): Unit {
+    let _ = rtApiStoreBarrierOnHeapField(slotAddr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_WriteRefField(slotAddr: UInt64, targetObjAddr: UInt64): Unit {
+    rtApiWriteRefField(slotAddr, targetObjAddr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_ReadRefField(slotAddr: UInt64): UInt64 {
+    return rtApiReadRefField(slotAddr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_InvokeGC(): UInt64 {
+    return rtApiRequestMinorCycle()
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_GetAllocatedHeapSize(): UInt64 {
+    return rtApiGetAllocatedHeapSize()
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_GetGCCount(): UInt64 {
+    return rtApiGetGCCount()
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJCJ_MCC_GetCJThreadNumber(): UInt64 {
+    return rtApiGetActiveTaskCount()
+}

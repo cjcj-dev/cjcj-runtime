@@ -1,0 +1,16 @@
+[package]
+  cjc-version = "0.0.6"
+  name = "rt_zgc"
+  description = "Pure-Cangjie bare-metal generational ZGC engine prototype for cjcj-runtime"
+  version = "0.1.0"
+  target-dir = ""
+  script-dir = ""
+  src-dir = "src"
+  output-type = "static"
+  compile-option = "-O2"
+  override-compile-option = ""
+  link-option = ""
+  package-configuration = {}
+
+[dependencies]
+  rt_mem = { path = "../rt_mem" }

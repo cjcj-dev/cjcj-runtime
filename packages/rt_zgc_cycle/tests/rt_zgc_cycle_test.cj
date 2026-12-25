@@ -1,0 +1,577 @@
+// Executable suite for rt_zgc_cycle. Usage: rt_zgc_cycle_test <test-name>
+// Each test builds its own heap; run_tests.sh runs every test in a separate process.
+
+import rt_sys.{vmemCommitAnon, sysSchedYield}
+import rt_zgc_cycle.*
+
+const KIB: UInt64 = 1024u64
+const MIB: UInt64 = 1024u64 * 1024u64
+
+var failures: Int64 = 0
+var checks: Int64 = 0
+
+func check(ok: Bool, what: String): Unit {
+    checks++
+    if (!ok) {
+        failures++
+        println("  FAIL ${what}")
+    }
+}
+
+func eq(actual: UInt64, expected: UInt64, what: String): Unit {
+    check(actual == expected, "${what}: got ${actual}, want ${expected}")
+}
+
+// Native TypeInfo records, laid out as rt_obj's 64-bit TypeInfo mirror.
+struct Types {
+    let node: UInt64    // class { ref a @8; ref b @16; u64 id @24 }
+    let nodes: UInt64   // Array<node>
+    let bytes: UInt64   // Array<UInt8>
+
+    init() {
+        let block = vmemCommitAnon(4096u64)
+        node = block
+        nodes = block + 256u64
+        bytes = block + 512u64
+        let byteType = block + 768u64
+        make(node, 0x80u64, 1u64, 24u64, 0x8000_0000_0000_0003u64, 0u64)
+        make(nodes, 0x82u64, 1u64, 8u64, 0u64, node)
+        make(byteType, 5u64, 0u64, 1u64, 0u64, 0u64)
+        make(bytes, 0x82u64, 0u64, 1u64, 0u64, byteType)
+    }
+
+    static func make(ti: UInt64, kind: UInt64, flag: UInt64, size: UInt64, gctib: UInt64, component: UInt64): Unit {
+        zSt8(ti + 8u64, kind)
+        zSt8(ti + 9u64, flag)
+        zSt32(ti + 12u64, size)
+        zSt(ti + 16u64, gctib)
+        zSt(ti + 64u64, component)
+    }
+}
+
+func newNode(m: UInt64, t: Types, id: UInt64): UInt64 {
+    let obj = zMutatorAlloc(m, t.node, 0u64)
+    if (obj != 0u64) {
+        zSt(obj + 24u64, id)
+    }
+    return obj
+}
+
+func ageOf(h: UInt64, obj: UInt64): UInt64 {
+    let d = zPageOf(h, obj)
+    return if (d == 0u64) { 255u64 } else { zLd8(d + ZP_AGE) }
+}
+
+// Collections for single-threaded tests: the mutator parks while the driver runs.
+func minor(d: ZDriver, m: UInt64): Unit {
+    zMutatorPark(m)
+    check(d.collectMinor(), "minor collection completes")
+    zMutatorResume(m)
+}
+
+func major(d: ZDriver, m: UInt64): Unit {
+    zMutatorPark(m)
+    check(d.collectMajor(), "major collection completes")
+    zMutatorResume(m)
+}
+
+func finish(h: UInt64, m: UInt64): Unit {
+    eq(zLd(h + ZH_STAT_BAD_REFS), 0u64, "references outside live pages")
+    zMutatorPark(m)
+    zHeapDestroy(h)
+}
+
+func testPages(): Unit {
+    let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
+    check(h != 0u64, "heap created")
+    let a = ZPageAllocator(h)
+    let s1 = a.allocPage(0u8, 0u64, 0u8)
+    let s2 = a.allocPage(0u8, 0u64, 0u8)
+    let med = a.allocPage(1u8, 0u64, 0u8)
+    let big = a.allocPage(2u8, 5u64 * MIB, 0u8)
+    check(s1 != 0u64 && s2 != 0u64 && med != 0u64 && big != 0u64, "all page types allocate")
+    eq(zLd(s1 + ZP_SIZE), 2u64 * MIB, "small page size")
+    eq(zLd(med + ZP_SIZE), 32u64 * MIB, "medium page size")
+    eq(zLd(big + ZP_SIZE), 6u64 * MIB, "large page size rounds up to granules")
+    eq(a.used(), 42u64 * MIB, "used bytes")
+    eq(a.cache.misses(), 4u64, "cold allocations miss")
+    eq(a.cache.hits(), 0u64, "no hits yet")
+    let start = zLd(s1 + ZP_START)
+    zSt(zAddressOf(h, start), 77u64)
+
+    a.freePage(s1)
+    eq(a.cache.extents(), 1u64, "one cached extent")
+    let again = a.allocPage(0u8, 0u64, 0u8)
+    eq(a.cache.hits(), 1u64, "warm allocation hits")
+    eq(zLd(again + ZP_START), start, "hit reuses the cached range")
+    a.freePage(again)
+    a.freePage(s2)
+    a.freePage(med)
+    a.freePage(big)
+    eq(a.cache.extents(), 1u64, "neighbours coalesce into one extent")
+    eq(a.cache.bytes(), 42u64 * MIB, "everything is cached")
+    let split = a.allocPage(0u8, 0u64, 0u8)
+    check(zLd(h + ZH_STAT_SPLITS) >= 1u64, "larger extent is split")
+    eq(a.cache.bytes(), 40u64 * MIB, "split leaves the remainder cached")
+    a.freePage(split)
+
+    eq(a.cache.evict(10u64 * MIB), 10u64 * MIB, "partial uncommit")
+    eq(a.capacity(), 32u64 * MIB, "capacity shrinks")
+    eq(a.cache.evict(1024u64 * MIB), 32u64 * MIB, "uncommit stops at the cache size")
+    eq(a.capacity(), 0u64, "nothing committed")
+    let fresh = a.allocPage(0u8, 0u64, 0u8)
+    eq(zLd(zAddressOf(h, zLd(fresh + ZP_START))), 0u64, "recommitted memory reads zero")
+    a.freePage(fresh)
+    check(a.allocPage(2u8, 130u64 * MIB, 0u8) == 0u64, "capacity limit refuses")
+    let whole = a.allocPage(2u8, 128u64 * MIB, 0u8)
+    check(whole != 0u64, "cached memory is uncommitted to satisfy a full-size page")
+    eq(a.capacity(), 128u64 * MIB, "capacity never exceeds the limit")
+    zHeapDestroy(h)
+}
+
+func testMinor(): Unit {
+    let h = zHeapCreate(64u64 * MIB, 512u64 * MIB, 2u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+    let a = newNode(m, t, 11u64)
+    let b = newNode(m, t, 22u64)
+    zFieldStore(m, a + 8u64, b)
+    zRootSet(m, 0u64, a)
+    var i: UInt64 = 0u64
+    while (i < 100000u64) { // 3.2 MB of garbage over two pages
+        let _ = newNode(m, t, 99u64)
+        i++
+    }
+    let usedBefore = zLd(h + ZH_USED)
+    let colorBefore = zColor(h)
+    minor(d, m)
+    let colorAfter = zColor(h)
+    check(colorBefore.markedYoung != colorAfter.markedYoung, "young mark color flips")
+    check(colorBefore.remapped != colorAfter.remapped, "remap color flips")
+    check(colorBefore.remembered != colorAfter.remembered, "remembered color flips")
+    check(colorBefore.markedOld == colorAfter.markedOld, "old mark color is untouched by a minor")
+    eq(zLd(h + ZH_STAT_PAUSES), 3u64, "three pauses")
+    eq(zLd(h + ZH_STAT_ARRIVALS), 3u64, "one handshake arrival per pause")
+    eq(zLd(h + ZH_STAT_MARKED), 2u64, "only reachable objects are marked")
+    check(zLd(h + ZH_USED) < usedBefore, "garbage pages are reclaimed")
+    eq(zLd(h + ZH_USED), 2u64 * MIB, "one survivor page remains")
+    let a1 = zRootGet(m, 0u64)
+    check(a1 != a, "object moved")
+    eq(ageOf(h, a1), 1u64, "eden object is now a survivor")
+    eq(zLd(a1 + 24u64), 11u64, "payload survives")
+    eq(zTypeInfoOf(a1), t.node, "StateWord survives")
+    let b1 = zFieldLoad(m, a1 + 8u64)
+    eq(ageOf(h, b1), 1u64, "child is on a live survivor page")
+    eq(zLd(b1 + 24u64), 22u64, "child payload")
+    check((zColor(h).loadBadMask & zLd(a1 + 8u64)) == 0u64, "load barrier healed the field")
+    minor(d, m)
+    minor(d, m)
+    let a2 = zRootGet(m, 0u64)
+    eq(ageOf(h, a2), 15u64, "survivor is promoted to old")
+    eq(zLd(zFieldLoad(m, a2 + 8u64) + 24u64), 22u64, "promoted child payload")
+    eq(zLd(h + ZH_STAT_PROMOTED), 2u64, "both objects were promoted")
+    finish(h, m)
+}
+
+func testRemset(): Unit {
+    let h = zHeapCreate(64u64 * MIB, 512u64 * MIB, 2u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    let rs = ZRememberedSet(h)
+    zMutatorResume(m)
+    zRootSet(m, 0u64, newNode(m, t, 1u64))
+    minor(d, m)
+    minor(d, m)
+    minor(d, m)
+    let a = zRootGet(m, 0u64)
+    eq(ageOf(h, a), 15u64, "holder is old")
+    let y = newNode(m, t, 42u64)
+    check(!rs.remember(y, y + 8u64), "young holders are not remembered")
+    zFieldStore(m, a + 8u64, y) // the only reference to y
+    let scannedBefore = zLd(h + ZH_STAT_REMSET_SCANNED)
+    minor(d, m)
+    check(zLd(h + ZH_STAT_REMSET_SCANNED) > scannedBefore, "remembered field is scanned")
+    let y1 = zFieldLoad(m, zRootGet(m, 0u64) + 8u64)
+    check(zPageOf(h, y1) != 0u64, "old-to-young target survives on a live page")
+    check(y1 != y, "old-to-young reference is remapped")
+    eq(ageOf(h, y1), 1u64, "target is a survivor")
+    eq(zLd(y1 + 24u64), 42u64, "target payload")
+    check(rs.isRemembered(a + 8u64), "field stays remembered while its target is young")
+    check(!rs.isRememberedPrevious(a + 8u64), "previous bit is consumed")
+    minor(d, m)
+    minor(d, m)
+    minor(d, m)
+    let y2 = zFieldLoad(m, zRootGet(m, 0u64) + 8u64)
+    eq(ageOf(h, y2), 15u64, "target is promoted")
+    eq(zLd(y2 + 24u64), 42u64, "promoted target payload")
+    check(!rs.isRemembered(a + 8u64), "field is forgotten once its target is old")
+    finish(h, m)
+}
+
+// Root 0 holds a table; entry i heads a two-node chain with ids i and i + 1000000.
+func fillTable(m: UInt64, t: Types, count: UInt64): Bool {
+    let table = zMutatorAlloc(m, t.nodes, count)
+    if (table == 0u64) {
+        return false
+    }
+    zRootSet(m, 0u64, table)
+    var i: UInt64 = 0u64
+    while (i < count) {
+        let head = newNode(m, t, i)
+        let tail = newNode(m, t, i + 1000000u64)
+        if (head == 0u64 || tail == 0u64) {
+            return false
+        }
+        zFieldStore(m, head + 8u64, tail)
+        zFieldStore(m, table + 16u64 + i * 8u64, head)
+        i++
+    }
+    return true
+}
+
+func verifyTable(h: UInt64, m: UInt64, count: UInt64, stride: UInt64, what: String): Unit {
+    let table = zRootGet(m, 0u64)
+    var bad: UInt64 = 0u64
+    var i: UInt64 = 0u64
+    while (i < count) {
+        let head = zFieldLoad(m, table + 16u64 + i * 8u64)
+        if (i % stride != 0u64) {
+            if (head != 0u64) { bad++ }
+        } else if (head == 0u64 || zPageOf(h, head) == 0u64 || zLd(head + 24u64) != i) {
+            bad++
+        } else {
+            let tail = zFieldLoad(m, head + 8u64)
+            if (tail == 0u64 || zPageOf(h, tail) == 0u64 || zLd(tail + 24u64) != i + 1000000u64) { bad++ }
+        }
+        i++
+    }
+    eq(bad, 0u64, "${what}: damaged entries")
+}
+
+func dropAllBut(m: UInt64, count: UInt64, stride: UInt64): Unit {
+    let table = zRootGet(m, 0u64)
+    var i: UInt64 = 0u64
+    while (i < count) {
+        if (i % stride != 0u64) {
+            zFieldStore(m, table + 16u64 + i * 8u64, 0u64)
+        }
+        i++
+    }
+}
+
+func testMajor(): Unit {
+    let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+    let count = 200000u64
+    check(fillTable(m, t, count), "table fits")
+    minor(d, m)
+    minor(d, m)
+    minor(d, m)
+    verifyTable(h, m, count, 1u64, "after promotion")
+    eq(ageOf(h, zFieldLoad(m, zRootGet(m, 0u64) + 16u64)), 15u64, "entries are old")
+    dropAllBut(m, count, 8u64)
+    let used = zLd(h + ZH_USED)
+    minor(d, m)
+    check(zLd(h + ZH_USED) >= used, "a minor collection does not reclaim old garbage")
+    let y = newNode(m, t, 7777u64)
+    zFieldStore(m, zFieldLoad(m, zRootGet(m, 0u64) + 16u64) + 16u64, y)
+    let relocated = zLd(h + ZH_STAT_RELOCATED)
+    let before = zColor(h)
+    let entry = zFieldLoad(m, zRootGet(m, 0u64) + 16u64)
+    major(d, m)
+    check(before.markedOld != zColor(h).markedOld, "old mark color flips")
+    // 7/8 of the 12.8 MB of nodes died; the table alone keeps a 32 MiB medium page in use.
+    check(used - zLd(h + ZH_USED) >= 8u64 * MIB, "old garbage is reclaimed")
+    check(zLd(h + ZH_STAT_RELOCATED) - relocated >= count / 4u64, "old objects are relocated")
+    check(zFieldLoad(m, zRootGet(m, 0u64) + 16u64) != entry, "old entry moved")
+    verifyTable(h, m, count, 8u64, "after major")
+    let held = zFieldLoad(m, zFieldLoad(m, zRootGet(m, 0u64) + 16u64) + 16u64)
+    eq(zLd(held + 24u64), 7777u64, "young object held by a relocated old object")
+    minor(d, m)
+    minor(d, m)
+    major(d, m)
+    verifyTable(h, m, count, 8u64, "after second major")
+    let kept = zFieldLoad(m, zFieldLoad(m, zRootGet(m, 0u64) + 16u64) + 16u64)
+    check(zPageOf(h, kept) != 0u64, "remembered bit moved with the old object")
+    eq(zLd(kept + 24u64), 7777u64, "payload after second major")
+    finish(h, m)
+}
+
+func testInPlace(): Unit {
+    let h = zHeapCreate(8u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+    let count = 30000u64 // about 2.2 MB
+    check(fillTable(m, t, count), "table fits")
+    dropAllBut(m, count, 2u64)
+    while (newNode(m, t, 5u64) != 0u64) {} // exhaust the heap
+    eq(zLd(h + ZH_USED), 8u64 * MIB, "heap is full")
+    minor(d, m)
+    check(zLd(h + ZH_STAT_IN_PLACE) + zLd(h + ZH_STAT_FREED_PAGES) > 0u64, "collection makes progress")
+    verifyTable(h, m, count, 2u64, "after minor at the limit")
+    // Fill again with half-live pages so that no page is empty and none is free.
+    let inPlace = zLd(h + ZH_STAT_IN_PLACE)
+    var last: UInt64 = 0u64
+    var i: UInt64 = 0u64
+    while (true) {
+        let n = newNode(m, t, i)
+        if (n == 0u64) { break }
+        if (i % 2u64 == 0u64) {
+            zFieldStore(m, n + 8u64, last)
+            last = n
+        }
+        i++
+    }
+    zRootSet(m, 1u64, last)
+    minor(d, m)
+    check(zLd(h + ZH_STAT_IN_PLACE) > inPlace, "young pages are compacted in place")
+    verifyChain(h, m, i, "after in-place young compaction")
+    verifyTable(h, m, count, 2u64, "table after in-place young compaction")
+    minor(d, m)
+    minor(d, m)
+    verifyChain(h, m, i, "after promotion at the limit")
+    // Drop three quarters of the old table, refill the heap, and force an old compaction.
+    dropAllBut(m, count, 8u64)
+    zRootSet(m, 2u64, newNode(m, t, 123u64))
+    while (newNode(m, t, 5u64) != 0u64) {}
+    let oldInPlace = zLd(h + ZH_STAT_IN_PLACE)
+    major(d, m)
+    verifyTable(h, m, count, 8u64, "table after major at the limit")
+    verifyChain(h, m, i, "chain after major at the limit")
+    println("  in-place pages: young=${oldInPlace} major=${zLd(h + ZH_STAT_IN_PLACE) - oldInPlace}")
+    check(zLd(h + ZH_STAT_IN_PLACE) > oldInPlace, "major compacts in place")
+    finish(h, m)
+}
+
+// Old pages must compact in place: they are sparse, and live eden pages fill the rest of
+// the heap, so neither generation can obtain a target page.
+func testInPlaceOld(): Unit {
+    let h = zHeapCreate(8u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+    let count = 30000u64
+    check(fillTable(m, t, count), "table fits")
+    minor(d, m)
+    minor(d, m)
+    minor(d, m)
+    let entry = zFieldLoad(m, zRootGet(m, 0u64) + 16u64 + 64u64)
+    eq(ageOf(h, entry), 15u64, "table entries are old")
+    dropAllBut(m, count, 8u64)
+    var length: UInt64 = 0u64
+    while (true) {
+        let n = newNode(m, t, length * 2u64)
+        if (n == 0u64) { break }
+        zFieldStore(m, n + 8u64, zRootGet(m, 1u64))
+        zRootSet(m, 1u64, n)
+        length++
+    }
+    eq(zLd(h + ZH_USED), 8u64 * MIB, "heap is full of live data")
+    zFieldStore(m, entry + 16u64, zRootGet(m, 1u64)) // old-to-young across the compaction
+    major(d, m)
+    check(zLd(h + ZH_STAT_IN_PLACE_OLD) > 0u64, "old pages are compacted in place")
+    verifyTable(h, m, count, 8u64, "table after old in-place compaction")
+    verifyChain(h, m, length * 2u64, "chain after old in-place compaction")
+    let moved = zFieldLoad(m, zRootGet(m, 0u64) + 16u64 + 64u64)
+    check(moved != entry, "old entry slid within its page")
+    check(ZRememberedSet(h).isRemembered(moved + 16u64), "remembered bit slid with the old entry")
+    minor(d, m)
+    minor(d, m)
+    let held = zFieldLoad(m, zFieldLoad(m, zRootGet(m, 0u64) + 16u64 + 64u64) + 16u64)
+    check(held == zRootGet(m, 1u64), "old-to-young reference follows its target")
+    verifyChain(h, m, length * 2u64, "chain after promotion")
+    println("  old in-place pages=${zLd(h + ZH_STAT_IN_PLACE_OLD)}")
+    finish(h, m)
+}
+
+// Root 1 links the even ids below `limit` in descending order.
+func verifyChain(h: UInt64, m: UInt64, limit: UInt64, what: String): Unit {
+    var node = zRootGet(m, 1u64)
+    var expected = (limit - 1u64) / 2u64 * 2u64
+    var length: UInt64 = 0u64
+    while (node != 0u64 && zPageOf(h, node) != 0u64 && zLd(node + 24u64) == expected) {
+        length++
+        expected = if (expected >= 2u64) { expected - 2u64 } else { UInt64.Max }
+        node = zFieldLoad(m, node + 8u64)
+    }
+    eq(length, (limit + 1u64) / 2u64, "${what}: chain length")
+}
+
+func testBigObjects(): Unit {
+    let h = zHeapCreate(256u64 * MIB, 1024u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+    let med = zMutatorAlloc(m, t.bytes, 1u64 * MIB)
+    let big = zMutatorAlloc(m, t.bytes, 9u64 * MIB)
+    let refs = zMutatorAlloc(m, t.nodes, 1000000u64) // large reference array
+    let deadBig = zMutatorAlloc(m, t.bytes, 20u64 * MIB)
+    check(med != 0u64 && big != 0u64 && refs != 0u64 && deadBig != 0u64, "big objects allocate")
+    eq(zLd8(zPageOf(h, med)), 1u64, "1 MiB object is on a medium page")
+    eq(zLd8(zPageOf(h, big)), 2u64, "9 MiB object is on a large page")
+    zSt(med + 16u64 + 4096u64, 0xABCDu64)
+    zSt(big + 16u64 + 8u64 * MIB, 0x1234u64)
+    zFieldStore(m, refs + 16u64 + 999999u64 * 8u64, newNode(m, t, 31u64))
+    zRootSet(m, 0u64, med)
+    zRootSet(m, 1u64, big)
+    zRootSet(m, 2u64, refs)
+    let used = zLd(h + ZH_USED)
+    minor(d, m)
+    check(used - zLd(h + ZH_USED) >= 20u64 * MIB, "dead large page is reclaimed")
+    eq(zRootGet(m, 1u64), big, "large object ages without moving")
+    check(zRootGet(m, 0u64) != med, "medium object moves")
+    minor(d, m)
+    minor(d, m)
+    eq(ageOf(h, big), 15u64, "large page is flip-promoted")
+    let y = newNode(m, t, 32u64)
+    zFieldStore(m, zRootGet(m, 2u64) + 16u64 + 5u64 * 8u64, y)
+    minor(d, m)
+    major(d, m)
+    let r = zRootGet(m, 2u64)
+    eq(zLd(zFieldLoad(m, r + 16u64 + 999999u64 * 8u64) + 24u64), 31u64, "last array element")
+    eq(zLd(zFieldLoad(m, r + 16u64 + 40u64) + 24u64), 32u64, "element stored after promotion")
+    eq(zLd(zRootGet(m, 0u64) + 16u64 + 4096u64), 0xABCDu64, "medium payload")
+    eq(zLd(zRootGet(m, 1u64) + 16u64 + 8u64 * MIB), 0x1234u64, "large payload")
+    finish(h, m)
+}
+
+// Shared words of the stress test: [0] stop flag, [1] finished count, [2] damage, [3] operations.
+const SLOTS: UInt64 = 4096u64
+
+func allocPolling(m: UInt64, t: Types, id: UInt64, shared: UInt64): UInt64 {
+    while (zLdAcq(shared) == 0u64) {
+        let n = newNode(m, t, id)
+        if (n != 0u64) {
+            return n
+        }
+        zMutatorPoll(m)
+        let _ = sysSchedYield()
+    }
+    return 0u64
+}
+
+func damaged(h: UInt64, node: UInt64, id: UInt64): Bool {
+    return node != 0u64 && (zPageOf(h, node) == 0u64 || zLd(node + 24u64) != id)
+}
+
+// Every node reachable through `a` from table entry i has id i; `b` leads to some entry j.
+func stressMutator(h: UInt64, m: UInt64, t: Types, shared: UInt64, seed: UInt64): Unit {
+    zMutatorResume(m)
+    var rng = seed
+    var ops: UInt64 = 0u64
+    var bad: UInt64 = 0u64
+    while (zLdAcq(shared) == 0u64) {
+        zMutatorPoll(m)
+        rng = rng ^ ((rng & 0x7FFFFFFFFFFu64) << 13u64)
+        rng = rng ^ (rng >> 7u64)
+        rng = rng ^ ((rng & 0x7FFFFFFFFFFFu64) << 17u64)
+        let i = (rng >> 8u64) % SLOTS
+        let j = (rng >> 24u64) % SLOTS
+        let fresh = allocPolling(m, t, i, shared)
+        if (fresh == 0u64) {
+            break
+        }
+        let table = zRootGet(m, 0u64)
+        let head = zFieldLoad(m, table + 16u64 + i * 8u64)
+        zFieldStore(m, fresh + 8u64, head)
+        let other = zFieldLoad(m, table + 16u64 + j * 8u64)
+        zFieldStore(m, fresh + 16u64, other)
+        zFieldStore(m, table + 16u64 + i * 8u64, fresh)
+        var node = fresh
+        var depth = 0
+        while (node != 0u64) {
+            if (damaged(h, node, i)) {
+                bad++
+                break
+            }
+            let cross = zFieldLoad(m, node + 16u64)
+            if (cross != 0u64 && (zPageOf(h, cross) == 0u64 || zLd(cross + 24u64) >= SLOTS)) {
+                bad++
+            }
+            depth++
+            if (depth == 6) {
+                zFieldStore(m, node + 8u64, 0u64)
+                zFieldStore(m, node + 16u64, 0u64)
+                break
+            }
+            node = zFieldLoad(m, node + 8u64)
+        }
+        ops++
+    }
+    zAdd(shared + 16u64, bad)
+    zAdd(shared + 24u64, ops)
+    zMutatorPark(m)
+    zAdd(shared + 8u64, 1u64)
+}
+
+func testStress(capacity: UInt64, tight: Bool): Unit {
+    let h = zHeapCreate(capacity, 1024u64 * MIB, 2u64)
+    let t = Types()
+    let shared = vmemCommitAnon(4096u64)
+    let threads = 4u64
+    var i: UInt64 = 0u64
+    while (i < threads) {
+        let m = zMutatorCreate(h, 4u64)
+        zMutatorResume(m)
+        zRootSet(m, 0u64, zMutatorAlloc(m, t.nodes, SLOTS))
+        zMutatorPark(m)
+        let seed = 0x9E3779B97F4Au64 + i * 7919u64
+        spawn { => stressMutator(h, m, t, shared, seed) }
+        i++
+    }
+    let d = ZDriver(h)
+    var cycle = 0
+    var ok = true
+    while (cycle < 60) {
+        ok = (if (cycle % 6 == 5) { d.collectMajor() } else { d.collectMinor() }) && ok
+        cycle++
+    }
+    zStRel(shared, 1u64)
+    while (zLdAcq(shared + 8u64) != threads) {
+        let _ = sysSchedYield()
+    }
+    ok = d.collectMajor() && ok
+    println("  ops=${zLd(shared + 24u64)} marked=${d.stat(ZH_STAT_MARKED)} relocated=${d.stat(ZH_STAT_RELOCATED)} by-mutators=${d.stat(ZH_STAT_MUTATOR_RELOCATED)} promoted=${d.stat(ZH_STAT_PROMOTED)} remset-scanned=${d.stat(ZH_STAT_REMSET_SCANNED)} in-place=${d.stat(ZH_STAT_IN_PLACE)} mark-continues=${d.stat(ZH_STAT_MARK_CONTINUES)}")
+    println("  pauses=${d.stat(ZH_STAT_PAUSES)} arrivals=${d.stat(ZH_STAT_ARRIVALS)} max-pause-us=${d.stat(ZH_STAT_PAUSE_MAX_NS) / 1000u64}")
+    check(ok, "all collections complete")
+    eq(zLd(shared + 16u64), 0u64, "damaged objects seen by mutators")
+    eq(d.stat(ZH_STAT_BAD_REFS), 0u64, "references outside live pages")
+    eq(d.stat(ZH_STAT_ARRIVALS), d.stat(ZH_STAT_PAUSES) * threads, "every pause handshakes every mutator")
+    check(zLd(shared + 24u64) > 10000u64, "mutators made progress")
+    check(d.stat(ZH_STAT_PROMOTED) > 0u64, "objects were promoted")
+    check(d.stat(ZH_STAT_MUTATOR_RELOCATED) > 0u64, "mutators relocated objects through the load barrier")
+    if (tight) {
+        check(d.stat(ZH_STAT_IN_PLACE) > 0u64, "pages were compacted in place under load")
+    }
+    zHeapDestroy(h)
+}
+
+main(args: Array<String>): Int64 {
+    let name = if (args.size > 0) { args[0] } else { "" }
+    match (name) {
+        case "pages" => testPages()
+        case "minor" => testMinor()
+        case "remset" => testRemset()
+        case "major" => testMajor()
+        case "inplace" => testInPlace()
+        case "inplace-old" => testInPlaceOld()
+        case "big" => testBigObjects()
+        case "stress" => testStress(96u64 * MIB, false)
+        case "stress-tight" => testStress(20u64 * MIB, true)
+        case _ =>
+            println("usage: rt_zgc_cycle_test pages|minor|remset|major|inplace|inplace-old|big|stress|stress-tight")
+            return 2
+    }
+    println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
+    return if (failures == 0) { 0 } else { 1 }
+}

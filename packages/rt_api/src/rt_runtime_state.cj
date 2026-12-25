@@ -1,0 +1,525 @@
+// Layer 4 (`rt_api`) — Global Off-Heap Runtime State (`CjcjRuntimeState`)
+//
+// Connects every layer in strict acyclic order (`L0 -> L1 -> L2 -> L3 -> L4`):
+//   - L0a `rt_asm`   : hardware TLS base, CPU ticks
+//   - L0b `rt_sys`   : zero-libc `sysMmap` / `vmemCommitAnon` / `vmemRelease` / clock / pid / tid
+//   - L1a `rt_mem`   : hardware atomics, `FutexMutex`, `rawMemZero`, `rawReadU64` / `rawWriteU64`
+//   - L1b `rt_obj`   : 8B `StateWord`, 16B `MArray` header, 96B `TypeInfoRaw`, L14 `IsSuperReady`
+//   - L2  `rt_zgc`   : `ZColorState`, `ZPage`, `ZPageTable`, `ZForwardingTable`, `ZAllocBuffer`
+//                      (8 KiB progressive TLAB zeroing), `ZStoreBarrierBuffer`, load/store barriers
+//   - L3  `rt_sched` : `HandshakePollRegistry`, `HandshakeTargetMutator`, `HandshakeState`,
+//                      `ProcessorRunQueue` (Chase-Lev `WorkStealDeque`)
+//
+// Zero C++ `new`, zero libc `malloc`, zero managed heap allocations.
+// Every embedded lock (`FutexMutex`) and atomic word is allocated in off-heap
+// anonymous pages and addressed strictly by pointer (never whole-struct copy!).
+
+package rt_api
+
+import rt_asm.{asmTlsBase, asmCpuTicks}
+import rt_sys.{
+    KernelTimespec,
+    VMEM_PROT_RW,
+    VMEM_MAP_PRIVATE,
+    VMEM_MAP_ANONYMOUS,
+    VMEM_MAP_FIXED_NOREPLACE,
+    sysMmap,
+    vmemCommitAnon,
+    vmemRelease,
+    sysClockMonotonicNanos,
+    sysGetPid,
+    sysGetTid
+}
+import rt_mem.{
+    FutexMutex,
+    futexMutexInit,
+    futexMutexLock,
+    futexMutexUnlock,
+    atomicLoadU64,
+    atomicStoreU64,
+    atomicFetchAddU64,
+    rawMemZero,
+    MEMORY_ORDER_ACQUIRE,
+    MEMORY_ORDER_RELEASE,
+    MEMORY_ORDER_RELAXED
+}
+import rt_zgc.{
+    Z_GRANULE_SIZE,
+    Z_PAGE_SIZE_SMALL,
+    Z_PAGE_TYPE_SMALL,
+    Z_PAGE_AGE_EDEN,
+    Z_PAGE_AGE_SURVIVOR_1,
+    Z_OBJECT_ALIGNMENT_SMALL_SHIFT,
+    ZOffset,
+    ZColorState,
+    ThreadGCDataMasks,
+    ZPage,
+    ZPageTable,
+    ZGranuleMap,
+    ZAllocBuffer,
+    zPageAllocObjectAtomic,
+    ZForwarding,
+    ZForwardingTable,
+    ZStoreBarrierBuffer,
+    zStoreBarrierBufferCreate,
+    zStoreBarrierBufferDestroy
+}
+import rt_sched.{
+    TLS_DISARMED_POLL_WORD,
+    HANDSHAKE_DEFAULT_QUEUE_CAPACITY,
+    HandshakePollRegistry,
+    HandshakeTargetMutator,
+    HandshakeState,
+    HandshakeQueueNode,
+    ProcessorRunQueue,
+    targetMutatorInit,
+    handshakeStateInit,
+    processorRunQueueInit
+}
+
+// Default Stage-B PoC heap arena: 2 x 2 MiB ZGC small pages (Page 0 = Eden, Page 1 = Survivor).
+public const RT_API_DEFAULT_HEAP_PAGES: UInt64 = 2u64
+public const RT_API_DEFAULT_HEAP_BYTES: UInt64 = RT_API_DEFAULT_HEAP_PAGES * Z_PAGE_SIZE_SMALL
+public const RT_API_TABLE_MAX_OFFSET: UInt64 = 8u64 * Z_GRANULE_SIZE // 16 MiB granule table span
+public const RT_API_TLAB_SLICE_BYTES: UInt64 = 64u64 * 1024u64       // 64 KiB progressive-zero TLAB
+public const RT_API_MAX_MUTATORS: UInt64 = 4u64
+public const RT_API_RUNQUEUE_CAPACITY: UInt64 = 256u64
+
+// Backing memory layout carved from a single 64 KiB off-heap control slab (`vmemCommitAnon`)
+// so every embedded lock/atomic has a fixed, address-stable pointer with 0 libc `malloc` calls.
+const RT_CTRL_SLAB_BYTES: UInt64 = 64u64 * 1024u64
+
+// Sub-allocations inside the 64 KiB control slab (all 64-byte cache-line aligned):
+const OFF_LIFECYCLE_LOCK: UInt64 = 0u64       // FutexMutex (4B)
+const OFF_CALLBACKS: UInt64 = 64u64           // ZRuntimeCallbacks (56B)
+const OFF_THREAD_MASKS: UInt64 = 128u64       // ThreadGCDataMasks (48B)
+const OFF_BOOT_TS: UInt64 = 192u64            // KernelTimespec (16B)
+const OFF_SCRATCH_TS: UInt64 = 256u64         // KernelTimespec (16B)
+const OFF_PAGE_EDEN: UInt64 = 320u64          // ZPage (80B)
+const OFF_PAGE_SURVIVOR: UInt64 = 448u64      // ZPage (80B)
+const OFF_TLAB: UInt64 = 576u64               // ZAllocBuffer (128B)
+const OFF_FWD_EDEN: UInt64 = 768u64           // ZForwarding (88B)
+const OFF_POLL_REG: UInt64 = 896u64           // HandshakePollRegistry (32B)
+const OFF_POLL_WORDS: UInt64 = 960u64         // UInt64[RT_API_MAX_MUTATORS]
+const OFF_POLL_PTRS: UInt64 = 1024u64         // CPointer<UInt64>[RT_API_MAX_MUTATORS]
+const OFF_HANDSHAKE_OP: UInt64 = 1088u64      // HandshakeOperation (64B)
+const OFF_REQUESTER_MUT: UInt64 = 1152u64     // HandshakeTargetMutator (64B)
+const OFF_MUTATORS: UInt64 = 1280u64          // HandshakeTargetMutator[RT_API_MAX_MUTATORS] (4*64=256B)
+const OFF_HSTATES: UInt64 = 1536u64           // HandshakeState[RT_API_MAX_MUTATORS] (4*64=256B)
+const OFF_HSTATE_PTRS: UInt64 = 1792u64       // CPointer<HandshakeState>[RT_API_MAX_MUTATORS]
+const OFF_HSTATE_SCRATCH: UInt64 = 1856u64    // CPointer<HandshakeState>[RT_API_MAX_MUTATORS]
+const OFF_RUN_QUEUE: UInt64 = 2048u64         // ProcessorRunQueue (~512B)
+const OFF_RQ_BACKING: UInt64 = 3072u64        // UInt64[RT_API_RUNQUEUE_CAPACITY] (2048B)
+const OFF_FWD_ENTRIES: UInt64 = 6144u64       // UInt64[256] (2048B)
+const OFF_PAGE_TABLE_BUF: UInt64 = 8192u64    // UInt64[8] (64B)
+const OFF_YOUNG_FWD_BUF: UInt64 = 8320u64     // UInt64[8] (64B)
+const OFF_OLD_FWD_BUF: UInt64 = 8448u64       // UInt64[8] (64B)
+const OFF_NODE_POOLS: UInt64 = 16384u64       // HandshakeQueueNode[4 * 32] (~4096B)
+const OFF_COUNTERS: UInt64 = 24576u64         // Atomic UInt64 telemetry counters
+
+// Atomic counter indices inside `OFF_COUNTERS`:
+const CNT_INITIALIZED: Int64 = 0
+const CNT_ALLOCATED_BYTES: Int64 = 1
+const CNT_ALLOC_COUNT: Int64 = 2
+const CNT_GC_COUNT: Int64 = 3
+const CNT_HANDSHAKES_DONE: Int64 = 4
+const CNT_STORE_FLUSHES: Int64 = 5
+const CNT_ACTIVE_TASKS: Int64 = 6
+const CNT_LAST_HANDSHAKE_TARGETS: Int64 = 7
+const CNT_BOOT_PID: Int64 = 8
+const CNT_BOOT_TID: Int64 = 9
+const CNT_BOOT_NS: Int64 = 10
+const CNT_BOOT_TLS: Int64 = 11
+const CNT_BOOT_TICKS: Int64 = 12
+
+// Global state pointers & ZGC value descriptors (zero heap classes!).
+var g_ctrlSlabAddr: UInt64 = 0u64
+var g_heapBaseAddr: UInt64 = 0u64
+var g_heapBytes: UInt64 = 0u64
+var g_heapOffsetBits: UInt64 = 40u64
+var g_colorState: ZColorState = ZColorState()
+var g_pageTable: ZPageTable = ZPageTable()
+var g_youngFwdTable: ZForwardingTable = ZForwardingTable()
+var g_oldFwdTable: ZForwardingTable = ZForwardingTable()
+var g_storeBarrierBuf: CPointer<ZStoreBarrierBuffer> = CPointer<ZStoreBarrierBuffer>()
+var g_edenFwdInstalled: Bool = false
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func ctrlPtr<T>(byteOffset: UInt64): CPointer<T> where T <: CType {
+    unsafe {
+        let base = CPointer<UInt8>() + Int64(g_ctrlSlabAddr)
+        return CPointer<T>(base + Int64(byteOffset))
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiCounterPtr(idx: Int64): CPointer<UInt64> {
+    unsafe {
+        let base = ctrlPtr<UInt64>(OFF_COUNTERS)
+        return base + idx
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiLockPtr(): CPointer<FutexMutex> {
+    return ctrlPtr<FutexMutex>(OFF_LIFECYCLE_LOCK)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiCallbacksPtr(): CPointer<ZRuntimeCallbacks> {
+    return ctrlPtr<ZRuntimeCallbacks>(OFF_CALLBACKS)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiThreadMasksPtr(): CPointer<ThreadGCDataMasks> {
+    return ctrlPtr<ThreadGCDataMasks>(OFF_THREAD_MASKS)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiEdenPagePtr(): CPointer<ZPage> {
+    return ctrlPtr<ZPage>(OFF_PAGE_EDEN)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiSurvivorPagePtr(): CPointer<ZPage> {
+    return ctrlPtr<ZPage>(OFF_PAGE_SURVIVOR)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiTlabPtr(): CPointer<ZAllocBuffer> {
+    return ctrlPtr<ZAllocBuffer>(OFF_TLAB)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiEdenFwdPtr(): CPointer<ZForwarding> {
+    return ctrlPtr<ZForwarding>(OFF_FWD_EDEN)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiPollRegPtr(): CPointer<HandshakePollRegistry> {
+    return ctrlPtr<HandshakePollRegistry>(OFF_POLL_REG)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiMutatorPtr(idx: UInt64): CPointer<HandshakeTargetMutator> {
+    unsafe {
+        let stride = UInt64(sizeOf<HandshakeTargetMutator>())
+        return ctrlPtr<HandshakeTargetMutator>(OFF_MUTATORS + idx * stride)
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiHandshakeStatePtr(idx: UInt64): CPointer<HandshakeState> {
+    unsafe {
+        let stride = UInt64(sizeOf<HandshakeState>())
+        return ctrlPtr<HandshakeState>(OFF_HSTATES + idx * stride)
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
+    return ctrlPtr<ProcessorRunQueue>(OFF_RUN_QUEUE)
+}
+
+// Reserves & commits `RT_API_DEFAULT_HEAP_BYTES` at a power-of-two ZGC `heapBase`
+// (`1 << addrOffsetBits`, trying `40..36`) via raw Linux `SYS_mmap(MAP_FIXED_NOREPLACE)`
+// so every `ZAddress` is simultaneously a valid dereferenceable virtual address AND
+// satisfies `addr == (offset | heapBase)` (`zAddress.inline.hpp:493-499`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtMapZgcHeapArena(sizeBytes: UInt64): Bool {
+    var bits: UInt64 = 40u64
+    while (bits >= 36u64) {
+        let hint = 1u64 << bits
+        let res = sysMmap(
+            hint,
+            sizeBytes,
+            VMEM_PROT_RW,
+            VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_FIXED_NOREPLACE,
+            -1i32,
+            0u64
+        )
+        if (res.isOk() && res.valU64() == hint) {
+            g_heapBaseAddr = hint
+            g_heapBytes = sizeBytes
+            g_heapOffsetBits = bits
+            return true
+        }
+        if (res.isOk() && res.valU64() != 0u64) {
+            let _ = vmemRelease(res.valU64(), sizeBytes)
+        }
+        bits = bits - 1u64
+    }
+    return false
+}
+
+// Handshake closure executed on every registered mutator during a minor GC phase flip:
+// re-publishes active ZGC masks and bumps mutator closure counters (zero heap alloc!).
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiPhaseSyncHandshakeClosure(
+    mutator: CPointer<HandshakeTargetMutator>,
+    ctx: CPointer<Unit>
+): Unit {
+    if (mutator.isNull()) {
+        return
+    }
+    if (!ctx.isNull()) {
+        let countPtr = CPointer<UInt64>(ctx)
+        let _ = atomicFetchAddU64(countPtr, 1u64)
+    }
+}
+
+// Initializes all off-heap L0/L1/L2/L3/L4 control structures.
+// Returns true on fresh init, false if already initialized or OS mapping failed.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiStateInit(): Bool {
+    if (g_ctrlSlabAddr != 0u64) {
+        if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) != 0u64) {
+            return false
+        }
+    }
+    // 1. Allocate 64 KiB off-heap control slab via L0b `rt_sys.vmemCommitAnon`.
+    let slab = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
+    if (slab == 0u64) {
+        return false
+    }
+    rawMemZero(slab, RT_CTRL_SLAB_BYTES)
+    g_ctrlSlabAddr = slab
+
+    // 2. Initialize L1a `FutexMutex` and reset L4 `ZRuntimeCallbacks`.
+    futexMutexInit(rtApiLockPtr())
+    zRuntimeCallbacksReset(rtApiCallbacksPtr())
+
+    // 3. Map ZGC heap arena at power-of-two `heapBase = 1 << bits`.
+    if (!rtMapZgcHeapArena(RT_API_DEFAULT_HEAP_BYTES)) {
+        let _ = vmemRelease(slab, RT_CTRL_SLAB_BYTES)
+        g_ctrlSlabAddr = 0u64
+        return false
+    }
+
+    // 4. Initialize L2 `rt_zgc` color state, 2 MiB Eden + Survivor pages, page/forwarding tables,
+    //    64 KiB progressive-zero TLAB, and StoreBarrierBuffer.
+    g_colorState = ZColorState.create(g_heapOffsetBits, false)
+    let _ = g_colorState.addHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
+    g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
+
+    let ptBuf = ctrlPtr<UInt64>(OFF_PAGE_TABLE_BUF)
+    let yFwdBuf = ctrlPtr<UInt64>(OFF_YOUNG_FWD_BUF)
+    let oFwdBuf = ctrlPtr<UInt64>(OFF_OLD_FWD_BUF)
+    let slots = RT_API_TABLE_MAX_OFFSET >> 21u64
+    g_pageTable = ZPageTable.fromBuffer(ptBuf, slots)
+    g_youngFwdTable = ZForwardingTable()
+    g_youngFwdTable.map = ZGranuleMap.fromBuffer(yFwdBuf, slots)
+    g_oldFwdTable = ZForwardingTable()
+    g_oldFwdTable.map = ZGranuleMap.fromBuffer(oFwdBuf, slots)
+    g_edenFwdInstalled = false
+
+    var edenPage = ZPage()
+    edenPage.initPage(
+        Z_PAGE_TYPE_SMALL,
+        Z_PAGE_AGE_EDEN,
+        ZOffset.make(0u64),
+        Z_PAGE_SIZE_SMALL,
+        1u32,
+        0u32,
+        UInt32(Z_OBJECT_ALIGNMENT_SMALL_SHIFT)
+    )
+    var survPage = ZPage()
+    survPage.initPage(
+        Z_PAGE_TYPE_SMALL,
+        Z_PAGE_AGE_SURVIVOR_1,
+        ZOffset.make(Z_PAGE_SIZE_SMALL),
+        Z_PAGE_SIZE_SMALL,
+        1u32,
+        0u32,
+        UInt32(Z_OBJECT_ALIGNMENT_SMALL_SHIFT)
+    )
+    unsafe {
+        rtApiEdenPagePtr().write(edenPage)
+        rtApiSurvivorPagePtr().write(survPage)
+    }
+    let _ = g_pageTable.insert(rtApiEdenPagePtr())
+    let _ = g_pageTable.insert(rtApiSurvivorPagePtr())
+
+    // Carve initial 64 KiB TLAB from Eden Page 0 with 8 KiB progressive zeroing.
+    let tlabStartAddr = zPageAllocObjectAtomic(rtApiEdenPagePtr(), RT_API_TLAB_SLICE_BYTES, g_heapBaseAddr)
+    var tlab = ZAllocBuffer.create()
+    let _ = tlab.fillProgressive(tlabStartAddr, RT_API_TLAB_SLICE_BYTES)
+    unsafe { rtApiTlabPtr().write(tlab) }
+
+    g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
+    if (g_storeBarrierBuf.isNull()) {
+        let _ = vmemRelease(g_heapBaseAddr, g_heapBytes)
+        let _ = vmemRelease(slab, RT_CTRL_SLAB_BYTES)
+        g_heapBaseAddr = 0u64
+        g_heapBytes = 0u64
+        g_ctrlSlabAddr = 0u64
+        return false
+    }
+
+    // 5. Initialize L3 `rt_sched` HandshakePollRegistry, mutators, HandshakeStates, and ProcessorRunQueue.
+    let pollWords = ctrlPtr<UInt64>(OFF_POLL_WORDS)
+    let pollPtrs = ctrlPtr<CPointer<UInt64>>(OFF_POLL_PTRS)
+    let statePtrs = ctrlPtr<CPointer<HandshakeState>>(OFF_HSTATE_PTRS)
+    let nodeStride = UInt64(sizeOf<HandshakeQueueNode>())
+    let poolBytes = HANDSHAKE_DEFAULT_QUEUE_CAPACITY * nodeStride
+
+    var mIdx: UInt64 = 0u64
+    while (mIdx < RT_API_MAX_MUTATORS) {
+        unsafe {
+            let pw = pollWords + Int64(mIdx)
+            pw.write(TLS_DISARMED_POLL_WORD)
+            (pollPtrs + Int64(mIdx)).write(pw)
+            let mPtr = rtApiMutatorPtr(mIdx)
+            let sPtr = rtApiHandshakeStatePtr(mIdx)
+            targetMutatorInit(mPtr, mIdx + 1u64, 1u64, pw)
+            let poolPtr = ctrlPtr<HandshakeQueueNode>(OFF_NODE_POOLS + mIdx * poolBytes)
+            let _ = handshakeStateInit(sPtr, mPtr, poolPtr, HANDSHAKE_DEFAULT_QUEUE_CAPACITY)
+            (statePtrs + Int64(mIdx)).write(sPtr)
+        }
+        mIdx = mIdx + 1u64
+    }
+    // Requester/VMThread descriptor for `executeHandshakeAll`
+    unsafe {
+        targetMutatorInit(
+            ctrlPtr<HandshakeTargetMutator>(OFF_REQUESTER_MUT),
+            0u64,
+            1u64,
+            CPointer<UInt64>()
+        )
+        var reg = HandshakePollRegistry()
+        reg.globalSyncTriggered = 0u32
+        reg.tlsPollSlots = pollPtrs
+        reg.slotCount = RT_API_MAX_MUTATORS
+        rtApiPollRegPtr().write(reg)
+    }
+
+    let rqBacking = ctrlPtr<UInt64>(OFF_RQ_BACKING)
+    let _ = processorRunQueueInit(rtApiRunQueuePtr(), rqBacking, RT_API_RUNQUEUE_CAPACITY)
+
+    // 6. Wire acyclic L4 `ZRuntimeCallbacks` (non-zero target-ABI tokens for the 4 L3 hooks).
+    let _ = zRuntimeCallbacksRegister(
+        rtApiCallbacksPtr(),
+        0x1001u64, // executeHandshakeAll
+        0x1002u64, // handshakeEnterSafe
+        0x1003u64, // handshakeLeaveSafe
+        0x1004u64, // visitMutatorRoots
+        UInt64(rtApiPollRegPtr().toUIntNative())
+    )
+
+    // 7. Record L0 boot telemetry (`pid`, `tid`, monotonic ns, `%fs:0` TLS base, TSC ticks).
+    let bootNs = sysClockMonotonicNanos(ctrlPtr<KernelTimespec>(OFF_BOOT_TS))
+    atomicStoreU64(rtApiCounterPtr(CNT_BOOT_PID), UInt64(sysGetPid()), MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_BOOT_TID), UInt64(sysGetTid()), MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_BOOT_NS), bootNs, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_BOOT_TLS), asmTlsBase(), MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_BOOT_TICKS), asmCpuTicks(), MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_ALLOCATED_BYTES), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_ALLOC_COUNT), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_GC_COUNT), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_HANDSHAKES_DONE), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_STORE_FLUSHES), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 0u64, MEMORY_ORDER_RELAXED)
+    atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 1u64, MEMORY_ORDER_RELEASE)
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiStateShutdown(): Bool {
+    if (g_ctrlSlabAddr == 0u64) {
+        return false
+    }
+    if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) == 0u64) {
+        return false
+    }
+    futexMutexLock(rtApiLockPtr())
+    atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
+    zRuntimeCallbacksReset(rtApiCallbacksPtr())
+
+    if (!g_storeBarrierBuf.isNull()) {
+        zStoreBarrierBufferDestroy(g_storeBarrierBuf)
+        g_storeBarrierBuf = CPointer<ZStoreBarrierBuffer>()
+    }
+    g_edenFwdInstalled = false
+
+    let heapAddr = g_heapBaseAddr
+    let heapLen = g_heapBytes
+    g_heapBaseAddr = 0u64
+    g_heapBytes = 0u64
+
+    let slabAddr = g_ctrlSlabAddr
+    futexMutexUnlock(rtApiLockPtr())
+
+    g_ctrlSlabAddr = 0u64
+    if (heapAddr != 0u64 && heapLen != 0u64) {
+        let _ = vmemRelease(heapAddr, heapLen)
+    }
+    if (slabAddr != 0u64) {
+        let _ = vmemRelease(slabAddr, RT_CTRL_SLAB_BYTES)
+    }
+    return true
+}

@@ -1,0 +1,455 @@
+// Layer 0a (`rt_asm`) — Pure-Cangjie Bare-Metal Assembly ABI Surface
+//
+// Invariants (DESIGN.md I1, I2, I3):
+//   - Every function carries @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec.
+//   - Leaf assembly primitives (syscall6, TLS/SP probes, cpu_pause, cpu_ticks, hardware
+//     atomics) carry @FastNative ("gc-leaf-function" -> direct register call, zero C2NStub).
+//   - Callback-invoking control-flow primitives (cj_ctx_swap, cj_stack_pivot_call,
+//     cj_safepoint_poll_trampoline) preserve C2N/N2C saferegion balance under Stage-A/B
+//     cjc 0.0.6 and become direct @RuntimeFn calls in Stage C.
+
+package rt_asm
+
+// =============================================================================
+// 1. ABI-Exact Context & Safepoint Frame Layouts
+// =============================================================================
+
+// Matches runtime/src/CJThread/src/runtime/schedule/include/inner/gas/x86/x86_64/context_offset.h:13-22
+@C
+public struct CjContextX64 {
+    public var rsp: UInt64 = 0u64       // +0x00
+    public var rbp: UInt64 = 0u64       // +0x08
+    public var rbx: UInt64 = 0u64       // +0x10
+    public var rip: UInt64 = 0u64       // +0x18
+    public var r12: UInt64 = 0u64       // +0x20 (entryFn in cj_ctx_init)
+    public var r13: UInt64 = 0u64       // +0x28 (arg in cj_ctx_init)
+    public var r14: UInt64 = 0u64       // +0x30
+    public var r15: UInt64 = 0u64       // +0x38 (ThreadLocalData*)
+    public var mxcsr: UInt32 = 0u32     // +0x40
+    public var fpucw: UInt16 = 0u16     // +0x44
+    public var _pad: UInt16 = 0u16      // +0x46
+    public var reserved: UInt64 = 0u64  // +0x48 (total = 80 bytes, 16B aligned)
+}
+
+// Matches runtime/src/CJThread/src/runtime/schedule/include/inner/gas/arm/arm64/context_offset.h:13-39
+@C
+public struct CjContextA64 {
+    public var x18: UInt64 = 0u64       // +0x00 (never clobbered on Apple ARM64)
+    public var x19: UInt64 = 0u64       // +0x08 (entryFn in cj_ctx_init)
+    public var x20: UInt64 = 0u64       // +0x10 (arg in cj_ctx_init)
+    public var x21: UInt64 = 0u64       // +0x18
+    public var x22: UInt64 = 0u64       // +0x20
+    public var x23: UInt64 = 0u64       // +0x28
+    public var x24: UInt64 = 0u64       // +0x30
+    public var x25: UInt64 = 0u64       // +0x38
+    public var x26: UInt64 = 0u64       // +0x40
+    public var x27: UInt64 = 0u64       // +0x48
+    public var x28: UInt64 = 0u64       // +0x50 (ThreadLocalData*)
+    public var x29Fp: UInt64 = 0u64     // +0x58
+    public var x30Lr: UInt64 = 0u64     // +0x60
+    public var pc: UInt64 = 0u64        // +0x68
+    public var sp: UInt64 = 0u64        // +0x70
+    public var d8: UInt64 = 0u64        // +0x78
+    public var d9: UInt64 = 0u64        // +0x80
+    public var d10: UInt64 = 0u64       // +0x88
+    public var d11: UInt64 = 0u64       // +0x90
+    public var d12: UInt64 = 0u64       // +0x98
+    public var d13: UInt64 = 0u64       // +0xa0
+    public var d14: UInt64 = 0u64       // +0xa8
+    public var d15: UInt64 = 0u64       // +0xb0
+    public var fpcr: UInt64 = 0u64      // +0xb8 (total = 192 bytes, 16B aligned)
+}
+
+// Saved register frame created by cj_safepoint_poll_trampoline on x86_64 (384 bytes)
+// Allows pure-Cangjie safepoint & ZGC barrier handlers to inspect/heal live GPR roots in place.
+@C
+public struct CjSafepointFrameX64 {
+    public var rax: UInt64 = 0u64       // +0
+    public var rbx: UInt64 = 0u64       // +8
+    public var rcx: UInt64 = 0u64       // +16
+    public var rdx: UInt64 = 0u64       // +24
+    public var rdi: UInt64 = 0u64       // +32
+    public var rsi: UInt64 = 0u64       // +40
+    public var rbp: UInt64 = 0u64       // +48
+    public var r8: UInt64 = 0u64        // +56
+    public var r9: UInt64 = 0u64        // +64
+    public var r10: UInt64 = 0u64       // +72
+    public var r11: UInt64 = 0u64       // +80
+    public var r12: UInt64 = 0u64       // +88
+    public var r13: UInt64 = 0u64       // +96
+    public var r14: UInt64 = 0u64       // +104
+    public var r15: UInt64 = 0u64       // +112
+    public var rflags: UInt64 = 0u64    // +120
+    public var xmmWords: VArray<UInt64, $32> = VArray<UInt64, $32>(repeat: 0u64) // +128..+383
+}
+
+// =============================================================================
+// 2. Foreign Assembly Declarations (.S Surface)
+// =============================================================================
+
+@FastNative
+foreign func cj_sys_syscall6(
+    nr: Int64,
+    a0: Int64,
+    a1: Int64,
+    a2: Int64,
+    a3: Int64,
+    a4: Int64,
+    a5: Int64
+): Int64
+
+@FastNative
+foreign func cj_ctx_init(
+    ctx: CPointer<CjContextX64>,
+    stackTop: UInt64,
+    entryFn: CFunc<(UInt64) -> Unit>,
+    arg: UInt64
+): Unit
+
+// Non-@FastNative in Stage A/B so C2N/N2C saferegion state balances across @C fiber entries.
+foreign func cj_ctx_swap(
+    fromCtx: CPointer<CjContextX64>,
+    toCtx: CPointer<CjContextX64>
+): Unit
+
+foreign func cj_stack_pivot_call(
+    newStackTop: UInt64,
+    fnPtr: CFunc<(UInt64, UInt64) -> UInt64>,
+    arg0: UInt64,
+    arg1: UInt64
+): UInt64
+
+@FastNative
+foreign func cj_set_safepoint_handler(
+    handler: CFunc<(CPointer<CjSafepointFrameX64>, UInt64) -> Unit>
+): Unit
+
+foreign func cj_safepoint_poll_trampoline(): Unit
+
+@FastNative
+foreign func cj_read_sp(): UInt64
+
+@FastNative
+foreign func cj_tls_base(): UInt64
+
+@FastNative
+foreign func cj_get_managed_tls(): UInt64
+
+@FastNative
+foreign func cj_cpu_pause(): Unit
+
+@FastNative
+foreign func cj_cpu_ticks(): UInt64
+
+// Stage-A/B Hardware Lock-Free Atomics (x86_64.S / aarch64.S)
+@FastNative
+foreign func cj_atomic_load_u32(ptr: CPointer<UInt32>, order: Int32): UInt32
+@FastNative
+foreign func cj_atomic_store_u32(ptr: CPointer<UInt32>, val: UInt32, order: Int32): Unit
+@FastNative
+foreign func cj_atomic_cas_u32(ptr: CPointer<UInt32>, expected: UInt32, desired: UInt32): UInt32
+@FastNative
+foreign func cj_atomic_xchg_u32(ptr: CPointer<UInt32>, val: UInt32): UInt32
+@FastNative
+foreign func cj_atomic_fetch_add_u32(ptr: CPointer<UInt32>, val: UInt32): UInt32
+@FastNative
+foreign func cj_atomic_fetch_or_u32(ptr: CPointer<UInt32>, val: UInt32): UInt32
+@FastNative
+foreign func cj_atomic_fetch_and_u32(ptr: CPointer<UInt32>, val: UInt32): UInt32
+
+@FastNative
+foreign func cj_atomic_load_u64(ptr: CPointer<UInt64>, order: Int32): UInt64
+@FastNative
+foreign func cj_atomic_store_u64(ptr: CPointer<UInt64>, val: UInt64, order: Int32): Unit
+@FastNative
+foreign func cj_atomic_cas_u64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64
+@FastNative
+foreign func cj_atomic_xchg_u64(ptr: CPointer<UInt64>, val: UInt64): UInt64
+@FastNative
+foreign func cj_atomic_fetch_add_u64(ptr: CPointer<UInt64>, val: UInt64): UInt64
+@FastNative
+foreign func cj_atomic_fetch_or_u64(ptr: CPointer<UInt64>, val: UInt64): UInt64
+@FastNative
+foreign func cj_atomic_fetch_and_u64(ptr: CPointer<UInt64>, val: UInt64): UInt64
+
+@FastNative
+foreign func cj_atomic_fence_acq(): Unit
+@FastNative
+foreign func cj_atomic_fence_rel(): Unit
+@FastNative
+foreign func cj_atomic_fence_seqcst(): Unit
+
+// =============================================================================
+// 3. Exported Zero-Allocation Pure-Cangjie L0a Wrappers
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmSyscall6(
+    nr: Int64,
+    a0: Int64,
+    a1: Int64,
+    a2: Int64,
+    a3: Int64,
+    a4: Int64,
+    a5: Int64
+): Int64 {
+    return unsafe { cj_sys_syscall6(nr, a0, a1, a2, a3, a4, a5) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmCtxInit(
+    ctx: CPointer<CjContextX64>,
+    stackTop: UInt64,
+    entryFn: CFunc<(UInt64) -> Unit>,
+    arg: UInt64
+): Unit {
+    unsafe { cj_ctx_init(ctx, stackTop, entryFn, arg) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmCtxSwap(
+    fromCtx: CPointer<CjContextX64>,
+    toCtx: CPointer<CjContextX64>
+): Unit {
+    unsafe { cj_ctx_swap(fromCtx, toCtx) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmStackPivotCall(
+    newStackTop: UInt64,
+    fnPtr: CFunc<(UInt64, UInt64) -> UInt64>,
+    arg0: UInt64,
+    arg1: UInt64
+): UInt64 {
+    return unsafe { cj_stack_pivot_call(newStackTop, fnPtr, arg0, arg1) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmSetSafepointHandler(
+    handler: CFunc<(CPointer<CjSafepointFrameX64>, UInt64) -> Unit>
+): Unit {
+    unsafe { cj_set_safepoint_handler(handler) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmTriggerSafepointPoll(): Unit {
+    unsafe { cj_safepoint_poll_trampoline() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmReadSp(): UInt64 {
+    return unsafe { cj_read_sp() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmTlsBase(): UInt64 {
+    return unsafe { cj_tls_base() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmManagedTls(): UInt64 {
+    return unsafe { cj_get_managed_tls() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmCpuPause(): Unit {
+    unsafe { cj_cpu_pause() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmCpuTicks(): UInt64 {
+    return unsafe { cj_cpu_ticks() }
+}
+
+// Low-level hardware atomic entrypoints exposed to Layer 1 (`rt_mem`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicLoadU32(ptr: CPointer<UInt32>, order: Int32): UInt32 {
+    return unsafe { cj_atomic_load_u32(ptr, order) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, order: Int32): Unit {
+    unsafe { cj_atomic_store_u32(ptr, val, order) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicCasU32(ptr: CPointer<UInt32>, expected: UInt32, desired: UInt32): UInt32 {
+    return unsafe { cj_atomic_cas_u32(ptr, expected, desired) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicXchgU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
+    return unsafe { cj_atomic_xchg_u32(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
+    return unsafe { cj_atomic_fetch_add_u32(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchOrU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
+    return unsafe { cj_atomic_fetch_or_u32(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
+    return unsafe { cj_atomic_fetch_and_u32(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicLoadU64(ptr: CPointer<UInt64>, order: Int32): UInt64 {
+    return unsafe { cj_atomic_load_u64(ptr, order) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, order: Int32): Unit {
+    unsafe { cj_atomic_store_u64(ptr, val, order) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
+    return unsafe { cj_atomic_cas_u64(ptr, expected, desired) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicXchgU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
+    return unsafe { cj_atomic_xchg_u64(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
+    return unsafe { cj_atomic_fetch_add_u64(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchOrU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
+    return unsafe { cj_atomic_fetch_or_u64(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAndU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
+    return unsafe { cj_atomic_fetch_and_u64(ptr, val) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFenceAcquire(): Unit {
+    unsafe { cj_atomic_fence_acq() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFenceRelease(): Unit {
+    unsafe { cj_atomic_fence_rel() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFenceSeqCst(): Unit {
+    unsafe { cj_atomic_fence_seqcst() }
+}

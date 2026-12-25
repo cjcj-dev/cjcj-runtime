@@ -1,0 +1,13 @@
+[package]
+  cjc-version = "0.0.6"
+  name = "rt_mem"
+  description = "Layer 1a zero-allocation raw pointers, hardware lock-free atomics, intrusive lists, off-heap arenas & futex locks for cjcj-runtime"
+  version = "0.1.0"
+  target-dir = ""
+  script-dir = ""
+  src-dir = "src"
+  output-type = "static"
+  compile-option = "-O2"
+  override-compile-option = ""
+  link-option = ""
+  package-configuration = {}

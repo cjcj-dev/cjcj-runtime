@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Builds librt_zgc_cycle.a against the six lower packages in a temporary directory, runs
+# the suite, audits the disassembly, and proves that two intentional breaks are caught.
+set -euo pipefail
+
+SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(dirname "${PKG_DIR}")"
+B="$(mktemp -d "${TMPDIR:-/tmp}/rt_zgc_cycle.XXXXXX")"
+trap 'rm -rf "${B}"' EXIT
+
+export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${SDK_DIR}/tools/lib:${LD_LIBRARY_PATH:-}"
+CJC="${SDK_DIR}/bin/cjc"
+OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
+[ -x "${OBJDUMP}" ] || OBJDUMP=objdump
+
+lib() { # name, then sources
+    local name="$1"; shift
+    (cd "${B}" && "${CJC}" "$@" --import-path "${B}" --output-type=staticlib -o "${B}/lib${name}.a" -O2 -Woff all)
+}
+
+# build_engine <source dir> <output dir>: engine library plus test executable.
+build_engine() {
+    mkdir -p "$2"
+    (cd "$2"
+     "${CJC}" -p "$1" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
+     "${CJC}" "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" --import-path "$2" --import-path "${B}" \
+         "$2/librt_zgc_cycle.a" "${B}/librt_sched.a" "${B}/librt_zgc.a" "${B}/librt_obj.a" \
+         "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" \
+         -latomic -o "$2/rt_zgc_cycle_test" -O2 -Woff all)
+}
+
+echo "== dependencies"
+"${SDK_DIR}/third_party/llvm/bin/clang" --target=x86_64-unknown-linux-gnu -c "${ROOT}/rt_asm/src/x86_64.S" -o "${B}/rt_asm_x86_64.o"
+lib rt_asm -p "${ROOT}/rt_asm/src"
+lib rt_sys -p "${ROOT}/rt_sys/src"
+lib rt_mem -p "${ROOT}/rt_mem/src"
+lib rt_obj "${ROOT}"/rt_obj/{object_header,stackmap,eh_lsda}.cj
+lib rt_zgc "${ROOT}"/rt_zgc/src/z_*.cj
+lib rt_sched "${ROOT}"/rt_sched/{atomic_prim,work_deque,handshake,cjthread}.cj
+
+echo "== engine and suite"
+build_engine "${PKG_DIR}/src" "${B}/green"
+for t in pages minor remset major inplace inplace-old big stress stress-tight; do
+    timeout 120 "${B}/green/rt_zgc_cycle_test" "${t}"
+done
+
+echo "== audit"
+[ -z "$(find "${PKG_DIR}" -name '*.c' -o -name '*.cpp')" ] || { echo "C sources found"; exit 1; }
+python3 "${PKG_DIR}/tests/audit.py" source "${PKG_DIR}/src"
+"${OBJDUMP}" -dr "${B}/green/librt_zgc_cycle.a" > "${B}/green.dis"
+python3 "${PKG_DIR}/tests/audit.py" relocs "${B}/green.dis"
+# Positive control: the same audit must reject code that allocates and checks overflow.
+mkdir "${B}/probe"
+cat > "${B}/probe/probe.cj" <<'PROBE'
+package rt_zgc_cycle_probe
+public class Box { public var v: Int64 = 0 }
+public func leak(n: Int64): Box { let b = Box(); b.v = n + 1; return b }
+PROBE
+(cd "${B}/probe" && "${CJC}" -p "${B}/probe" --output-type=staticlib -o "${B}/probe/libprobe.a" -O2 -Woff all)
+"${OBJDUMP}" -dr "${B}/probe/libprobe.a" > "${B}/probe.dis"
+if python3 "${PKG_DIR}/tests/audit.py" relocs "${B}/probe.dis" > "${B}/probe.log"; then
+    echo "audit accepted an allocating probe"; exit 1
+fi
+echo "  positive control rejected: $(grep -c FORBIDDEN "${B}/probe.log") forbidden targets in the probe"
+
+# expect_red <name> <file> <line to delete> <test that must fail> <failure text> <test that must pass>
+expect_red() {
+    local dir="${B}/red-$1"
+    mkdir -p "${dir}/src"
+    cp "${PKG_DIR}"/src/*.cj "${dir}/src/"
+    [ "$(grep -cxF -- "$3" "${dir}/src/$2")" = 1 ] || { echo "break '$1' does not apply"; exit 1; }
+    grep -vxF -- "$3" "${PKG_DIR}/src/$2" > "${dir}/src/$2"
+    build_engine "${dir}/src" "${dir}/out"
+    timeout 60 "${dir}/out/rt_zgc_cycle_test" "$6"
+    local rc=0
+    timeout 60 "${dir}/out/rt_zgc_cycle_test" "$4" > "${dir}/log" || rc=$?
+    cat "${dir}/log"
+    [ "${rc}" = 1 ] && grep -qF -- "FAIL $5" "${dir}/log" || { echo "break '$1' was not caught as expected (rc=${rc})"; exit 1; }
+    echo "  RED as expected: $1"
+}
+echo "== intentional breaks (on temporary copies)"
+expect_red no-remset-scan z_driver.cj "    zRemsetScan(h)" \
+    remset "old-to-young target survives on a live page" minor
+expect_red no-forwarding-install z_relocate.cj \
+    "        let _ = table.insert(zU64ToForwardingPtr(pos)) // forwarding-table install" \
+    minor "object moved" pages
+
+echo "ALL rt_zgc_cycle TESTS PASSED"

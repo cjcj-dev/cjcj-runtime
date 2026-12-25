@@ -1,0 +1,332 @@
+// rt_zgc_cycle - mutator side: safepoint polls, allocation, roots and barriers.
+//
+// Contract: raw object addresses are valid only until the owning thread's next
+// zMutatorPoll/zMutatorPark. References that must survive a poll live in root slots.
+
+package rt_zgc_cycle
+
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
+import rt_mem.{atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause}
+import rt_obj.{
+    initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
+    TI64_INSTANCE_SIZE_OFFSET
+}
+import rt_zgc.{
+    ZAddress, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
+    zStoreBarrierBufferPending, zBarrierStoreFastOnHeapOopField, zU64ToU64Ptr, zU64ToBytePtr,
+    zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM,
+    ZMarkThreadLocalStacks, zMarkTlsCreate, zMarkTlsDestroy
+}
+import rt_sched.{
+    HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
+    handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
+    handshakeLeaveSafe
+}
+
+const ZM_HEAP: UInt64 = 0u64
+const ZM_EDEN: UInt64 = 8u64          // private small eden page
+const ZM_ROOT_COUNT: UInt64 = 16u64
+const ZM_POLL_WORD: UInt64 = 24u64
+const ZM_TLS: UInt64 = 32u64          // {young, old} mark stacks for SATB entries
+const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
+const ZM_STATE: UInt64 = 512u64       // HandshakeState
+const ZM_BUFFER: UInt64 = 1024u64     // ZStoreBarrierBuffer
+const ZM_NODES: UInt64 = 2048u64
+const ZM_NODE_CAPACITY: UInt64 = 16u64
+const ZM_ROOTS: UInt64 = 4096u64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMutatorBytes(roots: UInt64): UInt64 {
+    return zAlign(ZM_ROOTS + roots * 8u64, 4096u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMutatorState(m: UInt64): CPointer<HandshakeState> {
+    return CPointer<HandshakeState>(zU64ToBytePtr(m + ZM_STATE))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMutatorBuffer(m: UInt64): CPointer<ZStoreBarrierBuffer> {
+    return CPointer<ZStoreBarrierBuffer>(zU64ToBytePtr(m + ZM_BUFFER))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zHandshakeInit(h: UInt64): Unit {
+    zSt(h + ZH_HS_REGISTRY + 8u64, h + ZH_HS_POLL_SLOTS)
+    zSt(h + ZH_HS_REGISTRY + 16u64, Z_MAX_MUTATORS)
+    targetMutatorInit(CPointer<HandshakeTargetMutator>(zU64ToBytePtr(h + ZH_HS_DRIVER)),
+        Z_MAX_MUTATORS - 1u64, 1u64, zU64ToU64Ptr(h + ZH_HS_DRIVER_POLL))
+    zSt(h + ZH_HS_POLL_SLOTS + (Z_MAX_MUTATORS - 1u64) * 8u64, h + ZH_HS_DRIVER_POLL)
+}
+
+// Registers a mutator with `roots` root slots; it starts parked. Must not run concurrently
+// with a collection or another registration. Returns its handle, or 0.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorCreate(h: UInt64, roots: UInt64): UInt64 {
+    let id = zLd(h + ZH_MUTATOR_COUNT)
+    if (id >= Z_MAX_MUTATORS - 1u64) {
+        return 0u64
+    }
+    let m = vmemCommitAnon(zMutatorBytes(roots))
+    if (m == 0u64) {
+        return 0u64
+    }
+    zSt(m + ZM_HEAP, h)
+    zSt(m + ZM_ROOT_COUNT, roots)
+    zSt(m + ZM_TLS, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zSt(m + ZM_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zStoreBarrierBufferClear(zMutatorBuffer(m))
+    let target = CPointer<HandshakeTargetMutator>(zU64ToBytePtr(m + ZM_TARGET))
+    targetMutatorInit(target, id, 1u64, zU64ToU64Ptr(m + ZM_POLL_WORD))
+    let ready = handshakeStateInit(zMutatorState(m), target,
+        CPointer<HandshakeQueueNode>(zU64ToBytePtr(m + ZM_NODES)), ZM_NODE_CAPACITY)
+    if (!ready || zLd(m + ZM_TLS) == 0u64 || zLd(m + ZM_TLS + 8u64) == 0u64) {
+        zMutatorDestroy(m)
+        return 0u64
+    }
+    zSt(h + ZH_HS_POLL_SLOTS + id * 8u64, m + ZM_POLL_WORD)
+    zSt(h + ZH_HS_STATES + id * 8u64, m + ZM_STATE)
+    zSt(h + ZH_MUTATORS + id * 8u64, m)
+    zStRel(h + ZH_MUTATOR_COUNT, id + 1u64)
+    return m
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMutatorDestroy(m: UInt64): Unit {
+    var i: UInt64 = 0u64
+    while (i < 2u64) {
+        let tls = zLd(m + ZM_TLS + i * 8u64)
+        if (tls != 0u64) {
+            zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(tls)))
+        }
+        i = i + 1u64
+    }
+    let _ = vmemRelease(m, zMutatorBytes(zLd(m + ZM_ROOT_COUNT)))
+}
+
+// --- safepoints -----------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zWaitDisarmed(h: UInt64): Unit {
+    while (zLdAcq(h + ZH_PAUSE_ARMED) != 0u64) {
+        cpuPause()
+        let _ = sysSchedYield()
+    }
+}
+
+// Starts running managed code. The recheck after leaving the safe state pairs with the
+// driver arming before it observes safe states: one side always sees the other.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorResume(m: UInt64): Unit {
+    let h = zLd(m + ZM_HEAP)
+    while (true) {
+        zWaitDisarmed(h)
+        let _ = handshakeLeaveSafe(zMutatorState(m))
+        atomicFenceSeqCst()
+        if (zLdAcq(h + ZH_PAUSE_ARMED) == 0u64) {
+            return
+        }
+        let _ = handshakeEnterSafe(zMutatorState(m))
+    }
+}
+
+// Stops running managed code; pauses proceed without this thread.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorPark(m: UInt64): Unit {
+    let _ = handshakeEnterSafe(zMutatorState(m))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorPoll(m: UInt64): Unit {
+    let s = zMutatorState(m)
+    if (handshakeHasOperation(s)) {
+        let _ = handshakeProcessBySelf(s)
+    }
+    if (zLdAcq(zLd(m + ZM_HEAP) + ZH_PAUSE_ARMED) != 0u64) {
+        zMutatorPark(m)
+        zMutatorResume(m)
+    }
+}
+
+// --- roots ------------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRootSlot(m: UInt64, index: UInt64): UInt64 {
+    return m + ZM_ROOTS + index * 8u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRootSet(m: UInt64, index: UInt64, addr: UInt64): Unit {
+    let cfg = zColor(zLd(m + ZM_HEAP))
+    zStRel(zRootSlot(m, index), if (addr == 0u64) { 0u64 } else { cfg.storeGood(ZAddress.make(addr)).raw })
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRootGet(m: UInt64, index: UInt64): UInt64 {
+    return zLoadBarrier(zLd(m + ZM_HEAP), zRootSlot(m, index))
+}
+
+// --- field access -------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zFieldLoad(m: UInt64, slot: UInt64): UInt64 {
+    return zLoadBarrier(zLd(m + ZM_HEAP), slot)
+}
+
+// Store barrier: the first store to a field per phase buffers {slot, previous value}. The
+// strict (heal = true) check is required: a raw-null field of a promoted object is not yet
+// remembered, and the null-tolerant check would let the store through unrecorded.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zFieldStore(m: UInt64, slot: UInt64, value: UInt64): Unit {
+    let cfg = zColor(zLd(m + ZM_HEAP))
+    let buffer = zMutatorBuffer(m)
+    if (zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buffer, cfg) == 2u8) {
+        zMutatorFlush(m)
+        let _ = zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buffer, cfg)
+    }
+    let colored = if (value == 0u64) { cfg.colorNull() } else { cfg.storeGood(ZAddress.make(value)) }
+    atomicStoreReleaseU64(zU64ToU64Ptr(slot), colored.raw)
+}
+
+// Processes buffered stores: snapshot-marks previous values and remembers old fields.
+// Called by the owner, or by the driver while the owner is stopped.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMutatorFlush(m: UInt64): Unit {
+    let h = zLd(m + ZM_HEAP)
+    let cfg = zColor(h)
+    let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
+    while (zStoreBarrierBufferPending(zMutatorBuffer(m)) != 0u64) {
+        let popped = zStoreBarrierBufferPop(zMutatorBuffer(m))
+        if (!popped.ok) {
+            break
+        }
+        if (marking) {
+            let previous = zMakeLoadGood(h, popped.entry.prev, cfg)
+            if (previous != 0u64) {
+                zMarkObject(h, previous, m + ZM_TLS)
+            }
+        }
+        zRemember(h, popped.entry.slotPtr)
+    }
+    if (marking) {
+        zFlushMarkStacks(h, m + ZM_TLS)
+    }
+}
+
+// --- allocation -----------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zAllocRaw(m: UInt64, bytes: UInt64): UInt64 {
+    let h = zLd(m + ZM_HEAP)
+    let base = zLd(h + ZH_HEAP_BASE)
+    let kind = zPageTypeFor(bytes)
+    if (kind == Z_PAGE_TYPE_SMALL) {
+        return zAllocFromSlot(h, m + ZM_EDEN, kind, bytes)
+    }
+    if (kind == Z_PAGE_TYPE_MEDIUM) {
+        zLock(h, ZH_MEDIUM_LOCK)
+        let addr = zAllocFromSlot(h, h + ZH_EDEN_MEDIUM, kind, bytes)
+        zUnlock(h, ZH_MEDIUM_LOCK)
+        return addr
+    }
+    let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    return if (d == 0u64) { 0u64 } else { zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64): UInt64 {
+    let base = zLd(h + ZH_HEAP_BASE)
+    let current = zLd(slot)
+    if (current != 0u64) {
+        let addr = zPageAllocObjectAtomic(zU64ToPagePtr(current), bytes, base)
+        if (addr != 0u64) {
+            return addr
+        }
+    }
+    let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    if (d == 0u64) {
+        return 0u64
+    }
+    zSt(slot, d)
+    return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
+}
+
+// Allocates a zeroed eden object. `count` is the element count for array types and is
+// ignored otherwise. Returns 0 when the heap is full: poll and retry after a collection.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
+    let isArray = zTypeKind(typeInfo) == TYPE_KIND_RAWARRAY
+    let unit = zLd32(typeInfo + UInt64(TI64_INSTANCE_SIZE_OFFSET))
+    let bytes = if (isArray) {
+        zAlign(UInt64(ARRAY_HEADER_SIZE) + count * unit, 8u64)
+    } else {
+        zAlign(UInt64(OBJECT_HEADER_SIZE) + unit, 8u64)
+    }
+    let addr = zAllocRaw(m, bytes)
+    if (addr == 0u64) {
+        return 0u64
+    }
+    zZero(addr, bytes)
+    if (isArray) {
+        zSt(addr + 8u64, count)
+    }
+    unsafe { initObjectHeaderRelease(UIntNative(addr), typeInfo, false) }
+    return addr
+}

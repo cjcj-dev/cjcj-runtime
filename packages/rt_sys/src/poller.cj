@@ -1,0 +1,139 @@
+// Layer 0b (`rt_sys`) — Zero-Alloc I/O Multiplexing PAL (`epoll` / `kqueue` / IOCP)
+//
+// Replaces `CJThread/src/runtime/netpoll/src/{linux,macos,windows}/netpoll.cpp`
+// (which currently uses `malloc`/`free`, `pthread_mutex_t`, and C function-pointer
+// indirections) with direct zero-allocation syscalls.
+//
+// CRITICAL KERNEL ABI NOTE (verified empirically on x86_64 Linux):
+//   - On x86_64 Linux, `struct epoll_event` is `__EPOLL_PACKED` = **12 bytes**
+//     (`events: u32 @ +0`, `data: u64 @ +4`, align 4). Using a 16-byte struct corrupts
+//     every event at index >= 1 returned by `epoll_pwait`!
+//   - Because cjc 0.0.6 loses `@C[packed]` alignment across imported CJO boundaries,
+//     `EpollEventX64` represents the 64-bit `data` payload as `(dataLo: UInt32, dataHi: UInt32)`,
+//     guaranteeing `sizeOf<EpollEventX64>() == 12` and `alignOf == 4` across all packages!
+//   - On AArch64 Linux, `struct epoll_event` is NOT packed = **16 bytes** (`EpollEventA64`).
+
+package rt_sys
+
+// Linux `epoll` & `eventfd2` constants
+public const EPOLL_CLOEXEC: Int32 = 0x80000i32
+public const EPOLL_CTL_ADD: Int32 = 1i32
+public const EPOLL_CTL_DEL: Int32 = 2i32
+public const EPOLL_CTL_MOD: Int32 = 3i32
+
+public const EPOLLIN: UInt32 = 0x001u32
+public const EPOLLPRI: UInt32 = 0x002u32
+public const EPOLLOUT: UInt32 = 0x004u32
+public const EPOLLERR: UInt32 = 0x008u32
+public const EPOLLHUP: UInt32 = 0x010u32
+public const EPOLLRDHUP: UInt32 = 0x2000u32
+public const EPOLLONESHOT: UInt32 = 0x40000000u32
+public const EPOLLET: UInt32 = 0x80000000u32
+
+public const EFD_SEMAPHORE: Int32 = 0x1i32
+public const EFD_NONBLOCK: Int32 = 0x800i32
+public const EFD_CLOEXEC: Int32 = 0x80000i32
+
+// Darwin `kqueue` constants (for cross-OS `OsPoller` parity)
+public const DARWIN_EVFILT_READ: Int16 = -1i16
+public const DARWIN_EVFILT_WRITE: Int16 = -2i16
+public const DARWIN_EV_ADD: UInt16 = 0x0001u16
+public const DARWIN_EV_DELETE: UInt16 = 0x0002u16
+public const DARWIN_EV_ENABLE: UInt16 = 0x0004u16
+public const DARWIN_EV_CLEAR: UInt16 = 0x0020u16
+
+// Exact 12-byte Linux x86_64 `struct epoll_event` ABI
+@C
+public struct EpollEventX64 {
+    public var events: UInt32 = 0u32    // +0
+    public var dataLo: UInt32 = 0u32    // +4
+    public var dataHi: UInt32 = 0u32    // +8 (total = 12 bytes, align 4)
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @Frozen
+    public static func make(evMask: UInt32, userData: UInt64): EpollEventX64 {
+        var ev = EpollEventX64()
+        ev.events = evMask
+        ev.dataLo = UInt32(userData & 0xFFFF_FFFFu64)
+        ev.dataHi = UInt32(userData >> 32u64)
+        return ev
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @Frozen
+    public func dataU64(): UInt64 {
+        return UInt64(dataLo) | (UInt64(dataHi) << 32u64)
+    }
+}
+
+// Exact 16-byte Linux AArch64 `struct epoll_event` ABI
+@C
+public struct EpollEventA64 {
+    public var events: UInt32 = 0u32    // +0
+    public var _pad: UInt32 = 0u32      // +4
+    public var data: UInt64 = 0u64      // +8 (total = 16 bytes, align 8)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEpollCreate1(flags: Int32): SysResult {
+    return sysSyscall1(SYS_NR_EPOLL_CREATE1, Int64(flags))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEpollCtlX64(
+    epfd: Int32,
+    op: Int32,
+    fd: Int32,
+    evPtr: CPointer<EpollEventX64>
+): SysResult {
+    return sysSyscall4(
+        SYS_NR_EPOLL_CTL,
+        Int64(epfd),
+        Int64(op),
+        Int64(fd),
+        Int64(evPtr.toUIntNative())
+    )
+}
+
+// `epoll_pwait(epfd, events, maxevents, timeoutMs, NULL, 8)` — works identically on x86_64 & aarch64
+// (`SYS_epoll_wait` is absent on aarch64 Linux; `epoll_pwait` with null sigmask is universal).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEpollPwaitX64(
+    epfd: Int32,
+    eventsPtr: CPointer<EpollEventX64>,
+    maxEvents: Int32,
+    timeoutMs: Int32
+): SysResult {
+    return sysSyscall6(
+        SYS_NR_EPOLL_PWAIT,
+        Int64(epfd),
+        Int64(eventsPtr.toUIntNative()),
+        Int64(maxEvents),
+        Int64(timeoutMs),
+        0,
+        8
+    )
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEventfd2(initVal: UInt32, flags: Int32): SysResult {
+    return sysSyscall2(SYS_NR_EVENTFD2, Int64(initVal), Int64(flags))
+}

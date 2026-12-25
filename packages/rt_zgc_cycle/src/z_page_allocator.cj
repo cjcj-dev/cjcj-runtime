@@ -1,0 +1,421 @@
+// rt_zgc_cycle - ZPageAllocator: page allocation, coalescing LRU cache, uncommit.
+//
+// HotSpot anchors (jdk/src/hotspot/share/gc/z):
+//   ZPageAllocator::alloc_page        zPageAllocator.cpp:1401
+//   ZPageAllocator::free_page         zPageAllocator.cpp:2253
+//   ZPartition::uncommit_physical     zPageAllocator.cpp:826
+//   ZMappedCache::insert (coalesce)   zMappedCache.cpp:560
+//   ZMappedCache::remove_contiguous   zMappedCache.cpp:621
+//   ZUncommitter::uncommit            zUncommitter.cpp:358
+//
+// Free memory lives in two extent sets: the committed cache (LRU order, most recent first)
+// and uncommitted virtual ranges. Both coalesce with their address neighbours through a
+// granule map holding the owning descriptor at each extent's first and last granule.
+
+package rt_zgc_cycle
+
+import rt_sys.{vmemCommitReserved, vmemDiscardPages, vmemGuardPages}
+import rt_mem.{intrusiveListFirst, intrusiveListLast, intrusiveListNext}
+import rt_zgc.{
+    ZPage, ZOffset, zU64ToPagePtr, zPageInitListNode, zPageListInsertFirst, zPageListRemove,
+    zPageListSize, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_LARGE, Z_PAGE_SIZE_SMALL,
+    Z_OBJECT_SIZE_LIMIT_SMALL, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT,
+    Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT
+}
+
+public const Z_CYCLE_PAGE_SIZE_MEDIUM: UInt64 = 32u64 * 1024u64 * 1024u64
+public const Z_CYCLE_OBJECT_LIMIT_MEDIUM: UInt64 = Z_CYCLE_PAGE_SIZE_MEDIUM >> 3u64 // 4 MiB
+
+// --- descriptor pool (caller holds ZH_ALLOC_LOCK) ----------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zDescAlloc(h: UInt64): UInt64 {
+    let head = zLd(h + ZH_DESC_FREE)
+    if (head != 0u64) {
+        zSt(h + ZH_DESC_FREE, zLd(head + ZP_FREE_NEXT))
+        zZero(head, Z_DESC_BYTES)
+        return head
+    }
+    let top = zLd(h + ZH_DESC_TOP)
+    if (top >= zLd(h + ZH_DESC_MAX)) {
+        return 0u64
+    }
+    zSt(h + ZH_DESC_TOP, top + 1u64)
+    return zLd(h + ZH_DESC_POOL) + top * Z_DESC_BYTES
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zDescFree(h: UInt64, d: UInt64): Unit {
+    zSt(d + ZP_FREE_NEXT, zLd(h + ZH_DESC_FREE))
+    zSt(h + ZH_DESC_FREE, d)
+}
+
+// --- extent sets (caller holds ZH_ALLOC_LOCK) ---------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentMapSet(h: UInt64, map: UInt64, d: UInt64, value: UInt64): Unit {
+    let first = zLd(d + ZP_START) >> Z_GRANULE_SIZE_SHIFT
+    let last = first + (zLd(d + ZP_SIZE) >> Z_GRANULE_SIZE_SHIFT) - 1u64
+    let table = zLd(h + map)
+    zSt(table + (first << 3u64), value)
+    zSt(table + (last << 3u64), value)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentUnlink(h: UInt64, list: UInt64, map: UInt64, d: UInt64): Unit {
+    zExtentMapSet(h, map, d, 0u64)
+    let _ = zPageListRemove(zListAt(h, list), zU64ToPagePtr(d))
+    zDescFree(h, d)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentInsert(h: UInt64, list: UInt64, map: UInt64, start: UInt64, size: UInt64): Unit {
+    let table = zLd(h + map)
+    var s = start
+    var sz = size
+    let index = start >> Z_GRANULE_SIZE_SHIFT
+    if (index > 0u64) {
+        let left = zLd(table + ((index - 1u64) << 3u64))
+        if (left != 0u64) {
+            s = zLd(left + ZP_START)
+            sz = sz + zLd(left + ZP_SIZE)
+            zExtentUnlink(h, list, map, left)
+            zAdd(h + ZH_STAT_COALESCES, 1u64)
+        }
+    }
+    let after = (start + size) >> Z_GRANULE_SIZE_SHIFT
+    if (after < zLd(h + ZH_SLOTS)) {
+        let right = zLd(table + (after << 3u64))
+        if (right != 0u64) {
+            sz = sz + zLd(right + ZP_SIZE)
+            zExtentUnlink(h, list, map, right)
+            zAdd(h + ZH_STAT_COALESCES, 1u64)
+        }
+    }
+    let d = zDescAlloc(h)
+    if (d == 0u64) {
+        return // pool holds 4 descriptors per granule, more than pages + extents can need
+    }
+    zSt(d + ZP_START, s)
+    zSt(d + ZP_SIZE, sz)
+    zPageInitListNode(zU64ToPagePtr(d))
+    zExtentMapSet(h, map, d, d)
+    let _ = zPageListInsertFirst(zListAt(h, list), zU64ToPagePtr(d))
+}
+
+// Best fit: an exact match, otherwise the smallest larger extent, which is split.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentRemove(h: UInt64, list: UInt64, map: UInt64, size: UInt64): UInt64 {
+    let l = zListAt(h, list)
+    var best: UInt64 = 0u64
+    var bestSize: UInt64 = Z_NO_OFFSET
+    var d = intrusiveListFirst(l)
+    while (d != 0u64 && bestSize != size) {
+        let sz = zLd(d + ZP_SIZE)
+        if (sz >= size && sz < bestSize) {
+            best = d
+            bestSize = sz
+        }
+        d = intrusiveListNext(l, d)
+    }
+    if (best == 0u64) {
+        return Z_NO_OFFSET
+    }
+    let start = zLd(best + ZP_START)
+    zExtentUnlink(h, list, map, best)
+    if (bestSize > size) {
+        zExtentInsert(h, list, map, start + size, bestSize - size)
+        zAdd(h + ZH_STAT_SPLITS, 1u64)
+    }
+    return start
+}
+
+// Returns least-recently-used cached memory to the OS and makes it inaccessible.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
+    var done: UInt64 = 0u64
+    while (done < bytes) {
+        let d = intrusiveListLast(zListAt(h, ZH_CACHE_LIST))
+        if (d == 0u64) {
+            break
+        }
+        let start = zLd(d + ZP_START)
+        let size = zLd(d + ZP_SIZE)
+        let want = zAlign(bytes - done, Z_GRANULE_SIZE)
+        let take = if (want < size) { want } else { size }
+        let from = start + (size - take)
+        let addr = zAddressOf(h, from)
+        if (!vmemDiscardPages(addr, take) || !vmemGuardPages(addr, take)) {
+            break
+        }
+        zExtentUnlink(h, ZH_CACHE_LIST, ZH_CACHE_MAP, d)
+        if (take < size) {
+            zExtentInsert(h, ZH_CACHE_LIST, ZH_CACHE_MAP, start, size - take)
+        }
+        zExtentInsert(h, ZH_VMEM_LIST, ZH_VMEM_MAP, from, take)
+        zSub(h + ZH_CACHED, take)
+        zSub(h + ZH_CAPACITY, take)
+        zAdd(h + ZH_STAT_UNCOMMITTED, take)
+        done = done + take
+    }
+    return done
+}
+
+// Commits never-cached memory, uncommitting cached extents that were too small or too
+// scattered when the capacity limit is in the way (zPageAllocator.cpp:1467).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zCommitNewLocked(h: UInt64, size: UInt64): UInt64 {
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    let wanted = zLd(h + ZH_CAPACITY) + size
+    if (wanted > max) {
+        if (wanted - max > zLd(h + ZH_CACHED)) {
+            return Z_NO_OFFSET
+        }
+        let _ = zUncommitLocked(h, wanted - max)
+        if (zLd(h + ZH_CAPACITY) + size > max) {
+            return Z_NO_OFFSET
+        }
+    }
+    var start = zExtentRemove(h, ZH_VMEM_LIST, ZH_VMEM_MAP, size)
+    if (start == Z_NO_OFFSET) {
+        let top = zLd(h + ZH_VIRTUAL_TOP)
+        if (size > zLd(h + ZH_VIRTUAL_SIZE) - top) {
+            return Z_NO_OFFSET
+        }
+        start = top
+        zStRel(h + ZH_VIRTUAL_TOP, top + size)
+    }
+    if (!vmemCommitReserved(zAddressOf(h, start), size)) {
+        zExtentInsert(h, ZH_VMEM_LIST, ZH_VMEM_MAP, start, size)
+        return Z_NO_OFFSET
+    }
+    zAdd(h + ZH_CAPACITY, size)
+    return start
+}
+
+// --- pages ------------------------------------------------------------------
+
+// Allocates and publishes a page; returns its descriptor or 0 at the capacity limit.
+// Page memory is not zeroed: object allocation zeroes what it hands out.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UInt64 {
+    zLock(h, ZH_ALLOC_LOCK)
+    var start = zExtentRemove(h, ZH_CACHE_LIST, ZH_CACHE_MAP, size)
+    if (start != Z_NO_OFFSET) {
+        zAdd(h + ZH_STAT_CACHE_HITS, 1u64)
+        zSub(h + ZH_CACHED, size)
+    } else {
+        zAdd(h + ZH_STAT_CACHE_MISSES, 1u64)
+        start = zCommitNewLocked(h, size)
+    }
+    if (start == Z_NO_OFFSET) {
+        zAdd(h + ZH_STAT_ALLOC_FAILED, 1u64)
+        zUnlock(h, ZH_ALLOC_LOCK)
+        return 0u64
+    }
+    let d = zDescAlloc(h)
+    if (d == 0u64) {
+        zExtentInsert(h, ZH_CACHE_LIST, ZH_CACHE_MAP, start, size)
+        zAdd(h + ZH_CACHED, size)
+        zUnlock(h, ZH_ALLOC_LOCK)
+        return 0u64
+    }
+    zAdd(h + ZH_USED, size)
+    zUnlock(h, ZH_ALLOC_LOCK)
+
+    let seq = if (age == 15u8) { zLd(h + ZH_OLD_SEQ) } else { zLd(h + ZH_YOUNG_SEQ) }
+    var page = ZPage()
+    page.initPage(pageType, age, ZOffset.make(start), size, UInt32(seq & 0xFFFF_FFFFu64), 0u32,
+        UInt32(Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT))
+    unsafe { zU64ToPagePtr(d).write(page) }
+    zPageInitListNode(zU64ToPagePtr(d))
+    let _ = zPageTableOf(h).insert(zU64ToPagePtr(d))
+    return d
+}
+
+// Unpublishes a page and caches its memory. Restores the invariant that livemap and both
+// remembered-set bitmaps are zero for memory outside pages. Driver only.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zFreePage(h: UInt64, d: UInt64): Unit {
+    let start = zLd(d + ZP_START)
+    let size = zLd(d + ZP_SIZE)
+    let _ = zPageTableOf(h).remove(zU64ToPagePtr(d))
+    zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), size >> 6u64)
+    zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), size >> 6u64)
+    zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), size >> 6u64)
+    zLock(h, ZH_ALLOC_LOCK)
+    zSub(h + ZH_USED, size)
+    zAdd(h + ZH_CACHED, size)
+    zDescFree(h, d)
+    zExtentInsert(h, ZH_CACHE_LIST, ZH_CACHE_MAP, start, size)
+    zUnlock(h, ZH_ALLOC_LOCK)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zUncommit(h: UInt64, bytes: UInt64): UInt64 {
+    zLock(h, ZH_ALLOC_LOCK)
+    let done = zUncommitLocked(h, bytes)
+    zUnlock(h, ZH_ALLOC_LOCK)
+    return done
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageTypeFor(bytes: UInt64): UInt8 {
+    if (bytes <= Z_OBJECT_SIZE_LIMIT_SMALL) {
+        return Z_PAGE_TYPE_SMALL
+    }
+    if (bytes <= Z_CYCLE_OBJECT_LIMIT_MEDIUM) {
+        return Z_PAGE_TYPE_MEDIUM
+    }
+    return Z_PAGE_TYPE_LARGE
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageSizeFor(pageType: UInt8, bytes: UInt64): UInt64 {
+    if (pageType == Z_PAGE_TYPE_SMALL) {
+        return Z_PAGE_SIZE_SMALL
+    }
+    if (pageType == Z_PAGE_TYPE_MEDIUM) {
+        return Z_CYCLE_PAGE_SIZE_MEDIUM
+    }
+    return zAlign(bytes, Z_GRANULE_SIZE)
+}
+
+// Committed free extents in LRU order. A value handle: copying it copies no state.
+public struct ZPageCache {
+    public let h: UInt64
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public init(heap: UInt64) {
+        h = heap
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func bytes(): UInt64 {
+        return zLd(h + ZH_CACHED)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func extents(): UInt64 {
+        return zPageListSize(zListAt(h, ZH_CACHE_LIST))
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func hits(): UInt64 {
+        return zLd(h + ZH_STAT_CACHE_HITS)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func misses(): UInt64 {
+        return zLd(h + ZH_STAT_CACHE_MISSES)
+    }
+
+    // Uncommits up to `size` bytes, least recently used extents first.
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func evict(size: UInt64): UInt64 {
+        return zUncommit(h, size)
+    }
+}
+
+public struct ZPageAllocator {
+    public let h: UInt64
+    public let cache: ZPageCache
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public init(heap: UInt64) {
+        h = heap
+        cache = ZPageCache(heap)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func allocPage(pageType: UInt8, objectBytes: UInt64, age: UInt8): UInt64 {
+        return zAllocPage(h, pageType, zPageSizeFor(pageType, objectBytes), age)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func freePage(page: UInt64): Unit {
+        zFreePage(h, page)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func capacity(): UInt64 {
+        return zLd(h + ZH_CAPACITY)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func used(): UInt64 {
+        return zLd(h + ZH_USED)
+    }
+}

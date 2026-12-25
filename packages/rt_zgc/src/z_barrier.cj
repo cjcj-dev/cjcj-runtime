@@ -1,0 +1,511 @@
+// Pure-Cangjie ZGC Load & Store Barrier Fast Paths, Self-Healing & Store Barrier Buffer
+//
+// HotSpot ZGC anchors:
+//   - reference/jdk/src/hotspot/share/gc/z/zBarrier.inline.hpp:72-135 (self_heal, remap_generation)
+//   - reference/jdk/src/hotspot/share/gc/z/zBarrier.inline.hpp:319-468 (barrier, fast paths, load_barrier)
+//   - reference/jdk/src/hotspot/share/gc/z/zBarrier.inline.hpp:695-727 (store_barrier_on_heap_oop_field)
+//   - reference/jdk/src/hotspot/share/gc/z/zStoreBarrierBuffer.hpp:35-80
+//
+// Cangjie C++ ZGC runtime anchors:
+//   - wt_007_rt_int/runtime/src/Heap/z/zBarrier.inline.hpp:59-124, 201-432
+//   - wt_007_rt_int/runtime/src/Heap/z/zStoreBarrierBuffer.hpp:21-108
+//
+// ZERO-RECURSION / ZERO-ALLOCATION INVARIANT:
+//   Every function in this file carries `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`
+//   and `@OverflowWrapping`, statically verified by `cjc`'s ArenaNoHeapAllocChecker and
+//   ArenaNoWriteBarrierRecChecker to guarantee NO GC allocation, NO stack growth, NO
+//   recursive write barrier, and NO safepoint poll inside any barrier path.
+
+package rt_zgc
+
+import rt_mem.*
+
+// =============================================================================
+// Store Barrier Buffer (Stage-C Clean Layout: current @ offset 512)
+// Matches #371 & zStoreBarrierBuffer.hpp:22-77: moves `current` to target-independent
+// offset 512 (ahead of lastProcessedColor/lastInstalledColor/basePointers) and drops
+// the platform-dependent C++ std::mutex from the compiler-visible prefix.
+// =============================================================================
+
+public const Z_STORE_BARRIER_BUFFER_LENGTH: UInt64 = 32u64
+public const Z_STORE_BARRIER_ENTRY_SIZE: UInt64 = 16u64
+public const Z_STORE_BARRIER_BUFFER_BYTES: UInt64 = Z_STORE_BARRIER_BUFFER_LENGTH * Z_STORE_BARRIER_ENTRY_SIZE // 512
+
+@C
+public struct ZStoreBarrierEntry {
+    public var slotPtr: UInt64 = 0u64 // offset 0: volatile zpointer* p
+    public var prev: UInt64 = 0u64    // offset 8: observed previous zpointer
+}
+
+public struct ZStoreBarrierPopResult {
+    public var ok: Bool = false
+    public var entry: ZStoreBarrierEntry = ZStoreBarrierEntry()
+}
+
+@C
+public struct ZStoreBarrierBuffer {
+    // offset 0..511: 32 x 16B entries
+    public var entries: VArray<ZStoreBarrierEntry, $32> = [
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
+        ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry()
+    ]
+    // offset 512: byte cursor growing downwards from 512 to 0 (zStoreBarrierBuffer.hpp:67-68)
+    public var current: UInt64 = Z_STORE_BARRIER_BUFFER_BYTES
+    public var lastProcessedColor: UInt64 = 0u64
+    public var lastInstalledColor: UInt64 = 0u64
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public static func create(initialColor: UInt64): ZStoreBarrierBuffer {
+        var b = ZStoreBarrierBuffer()
+        b.current = Z_STORE_BARRIER_BUFFER_BYTES
+        b.lastProcessedColor = initialColor
+        b.lastInstalledColor = initialColor
+        return b
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isEmpty(): Bool {
+        return current >= Z_STORE_BARRIER_BUFFER_BYTES
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isFull(): Bool {
+        return current == 0u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func pendingCount(): UInt64 {
+        return (Z_STORE_BARRIER_BUFFER_BYTES - current) >> 4u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func clear(): Unit {
+        current = Z_STORE_BARRIER_BUFFER_BYTES
+    }
+}
+
+// Off-heap CPointer<ZStoreBarrierBuffer> operations: directly index @C layout
+// (entries @ offset 0, current @ offset 512) without copying the 536B struct or
+// triggering VArray bounds-check exception allocation inside @NoHeapAlloc.
+
+public const Z_STORE_BARRIER_BUFFER_STRUCT_BYTES: UInt64 = 536u64
+public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 512
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferCreate(initialColor: UInt64): CPointer<ZStoreBarrierBuffer> {
+    let raw = zRawCallocBytes(1u64, UInt64(sizeOf<ZStoreBarrierBuffer>()))
+    if (raw.isNull()) {
+        return CPointer<ZStoreBarrierBuffer>()
+    }
+    let ptr = CPointer<ZStoreBarrierBuffer>(raw)
+    unsafe { ptr.write(ZStoreBarrierBuffer.create(initialColor)) }
+    return ptr
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferDestroy(bufPtr: CPointer<ZStoreBarrierBuffer>): Unit {
+    if (!bufPtr.isNull()) {
+        zRawFreeBytes(CPointer<UInt8>(bufPtr))
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferCurrent(bufPtr: CPointer<ZStoreBarrierBuffer>): UInt64 {
+    if (bufPtr.isNull()) {
+        return Z_STORE_BARRIER_BUFFER_BYTES
+    }
+    let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    return unsafe { curPtr.read() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferPending(bufPtr: CPointer<ZStoreBarrierBuffer>): UInt64 {
+    let cur = zStoreBarrierBufferCurrent(bufPtr)
+    if (cur >= Z_STORE_BARRIER_BUFFER_BYTES) {
+        return 0u64
+    }
+    return (Z_STORE_BARRIER_BUFFER_BYTES - cur) >> 4u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferTryPush(
+    bufPtr: CPointer<ZStoreBarrierBuffer>,
+    slotPtr: UInt64,
+    prev: ZPointer
+): Bool {
+    if (bufPtr.isNull()) {
+        return false
+    }
+    let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    let cur = unsafe { curPtr.read() }
+    if (cur < Z_STORE_BARRIER_ENTRY_SIZE) {
+        return false
+    }
+    let nextByteOffset = cur - Z_STORE_BARRIER_ENTRY_SIZE
+    let idx = Int64(nextByteOffset >> 4u64)
+    let entryBase = CPointer<ZStoreBarrierEntry>(CPointer<UInt8>(bufPtr))
+    var e = ZStoreBarrierEntry()
+    e.slotPtr = slotPtr
+    e.prev = prev.raw
+    unsafe {
+        entryBase.write(idx, e)
+        curPtr.write(nextByteOffset)
+    }
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferPop(bufPtr: CPointer<ZStoreBarrierBuffer>): ZStoreBarrierPopResult {
+    var res = ZStoreBarrierPopResult()
+    if (bufPtr.isNull()) {
+        return res
+    }
+    let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    let cur = unsafe { curPtr.read() }
+    if (cur >= Z_STORE_BARRIER_BUFFER_BYTES) {
+        return res
+    }
+    let idx = Int64(cur >> 4u64)
+    let entryBase = CPointer<ZStoreBarrierEntry>(CPointer<UInt8>(bufPtr))
+    res.ok = true
+    res.entry = unsafe { entryBase.read(idx) }
+    unsafe { curPtr.write(cur + Z_STORE_BARRIER_ENTRY_SIZE) }
+    return res
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferClear(bufPtr: CPointer<ZStoreBarrierBuffer>): Unit {
+    if (bufPtr.isNull()) {
+        return
+    }
+    let curPtr = CPointer<UInt64>(unsafe { CPointer<UInt8>(bufPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    unsafe { curPtr.write(Z_STORE_BARRIER_BUFFER_BYTES) }
+}
+
+// =============================================================================
+// ZBarrier Fast-Path Predicates (zBarrier.inline.hpp:59-104, 201-235)
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsLoadGoodOrNullFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isLoadGoodOrNull(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsMarkGoodFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isMarkGood(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsMarkYoungGoodFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isLoadGood(ptr) && cfg.isMarkedYoung(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsFinalizableGoodFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isLoadGood(ptr) && cfg.isMarkedAnyOld(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsStoreGoodFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isStoreGood(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsStoreGoodOrNullFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return cfg.isStoreGoodOrNull(ptr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierIsStoreGoodOrNullAnyFastPath(ptr: ZPointer, cfg: ZColorState): Bool {
+    return ptr.isNullAny() || !cfg.isStoreBad(ptr)
+}
+
+// =============================================================================
+// ZBarrier::remap_generation (zBarrier.inline.hpp:255-274; HotSpot :110-130)
+// Determines whether a load-bad pointer belongs to young or old relocation.
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierRemapGeneration(
+    ptr: ZPointer,
+    youngForwardingTable: ZForwardingTable,
+    cfg: ZColorState
+): UInt8 {
+    if (cfg.isOldLoadGood(ptr)) {
+        return Z_GEN_YOUNG
+    }
+    if (cfg.isYoungLoadGood(ptr)) {
+        return Z_GEN_OLD
+    }
+    if ((ptr.raw & Z_POINTER_REMEMBERED_MASK) == Z_POINTER_REMEMBERED_MASK) {
+        return Z_GEN_OLD
+    }
+    let unsafeAddr = cfg.uncolorUnsafe(ptr)
+    if (!youngForwardingTable.get(unsafeAddr, cfg).isNull()) {
+        return Z_GEN_YOUNG
+    }
+    return Z_GEN_OLD
+}
+
+// =============================================================================
+// ZBarrier::self_heal (zBarrier.inline.hpp:348-371; HotSpot :72-105)
+// Lock-free CAS healing loop that never overwrites a slot already healed to good.
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierSelfHealLoadGood(
+    slot: CPointer<UInt64>,
+    observed: ZPointer,
+    healPtr: ZPointer,
+    allowNull: Bool,
+    cfg: ZColorState
+): Bool {
+    if (slot.isNull()) {
+        return false
+    }
+    if (!allowNull && healPtr.isNullAny() && !observed.isNullAny()) {
+        return false
+    }
+    var cur = observed
+    while (true) {
+        let prevRaw = atomicCasValU64(slot, cur.raw, healPtr.raw)
+        if (prevRaw == cur.raw) {
+            return true
+        }
+        let prev = ZPointer.make(prevRaw)
+        if (zBarrierIsLoadGoodOrNullFastPath(prev, cfg)) {
+            return false
+        }
+        cur = prev
+    }
+    return false
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierSelfHealStoreGood(
+    slot: CPointer<UInt64>,
+    observed: ZPointer,
+    healPtr: ZPointer,
+    cfg: ZColorState
+): Bool {
+    if (slot.isNull()) {
+        return false
+    }
+    var cur = observed
+    while (true) {
+        let prevRaw = atomicCasValU64(slot, cur.raw, healPtr.raw)
+        if (prevRaw == cur.raw) {
+            return true
+        }
+        let prev = ZPointer.make(prevRaw)
+        if (zBarrierIsStoreGoodFastPath(prev, cfg)) {
+            return false
+        }
+        cur = prev
+    }
+    return false
+}
+
+// =============================================================================
+// Load Barrier Fast Path + Remap / Self-Heal Slow Path
+// (zBarrier.inline.hpp:319-431; HotSpot :319-468)
+// =============================================================================
+
+// Resolves a load-bad pointer via young/old forwarding tables (remap without copy).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierMakeLoadGoodNoRelocate(
+    ptr: ZPointer,
+    youngFwd: ZForwardingTable,
+    oldFwd: ZForwardingTable,
+    cfg: ZColorState
+): ZAddress {
+    if (ptr.isNullAny()) {
+        return ZAddress.nullAddr()
+    }
+    if (cfg.isLoadGoodOrNull(ptr)) {
+        return cfg.uncolor(ptr)
+    }
+    let gen = zBarrierRemapGeneration(ptr, youngFwd, cfg)
+    let unsafeAddr = cfg.uncolorUnsafe(ptr)
+    let fwdPtr = if (gen == Z_GEN_YOUNG) {
+        youngFwd.get(unsafeAddr, cfg)
+    } else {
+        oldFwd.get(unsafeAddr, cfg)
+    }
+    if (!fwdPtr.isNull()) {
+        let fwd = unsafe { fwdPtr.read() }
+        let (toAddr, _) = fwd.findAddress(unsafeAddr, cfg)
+        if (!toAddr.isNull()) {
+            return toAddr
+        }
+    }
+    return ZAddress.make(unsafeAddr.raw)
+}
+
+// Full load barrier entry: atomic load -> fast-path mask check -> remap + self-heal.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLoadOnOopField(
+    slot: CPointer<UInt64>,
+    youngFwd: ZForwardingTable,
+    oldFwd: ZForwardingTable,
+    cfg: ZColorState
+): ZAddress {
+    if (slot.isNull()) {
+        return ZAddress.nullAddr()
+    }
+    let o = ZPointer.make(atomicLoadU64(slot, MEMORY_ORDER_RELAXED))
+    if (zBarrierIsLoadGoodOrNullFastPath(o, cfg)) {
+        return cfg.uncolor(o)
+    }
+    let goodAddr = zBarrierMakeLoadGoodNoRelocate(o, youngFwd, oldFwd, cfg)
+    let healPtr = cfg.loadGood(goodAddr, o)
+    let _ = zBarrierSelfHealLoadGood(slot, o, healPtr, false, cfg)
+    return goodAddr
+}
+
+// =============================================================================
+// Store Barrier Fast Path + Buffered Slow-Path Enqueue
+// (zBarrier.inline.hpp:287-317; HotSpot :695-727)
+// Returns:
+//   0 = fast path hit (already store-good / store-good-or-null)
+//   1 = buffered into ZStoreBarrierBuffer (mutator continues without slow-path flush)
+//   2 = buffer full (caller must flush ZStoreBarrierBuffer on slow path)
+// =============================================================================
+
+public const Z_STORE_BARRIER_FAST_HIT: UInt8 = 0u8
+public const Z_STORE_BARRIER_BUFFERED: UInt8 = 1u8
+public const Z_STORE_BARRIER_NEEDS_FLUSH: UInt8 = 2u8
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierStoreFastOnHeapOopField(
+    slot: CPointer<UInt64>,
+    heal: Bool,
+    bufPtr: CPointer<ZStoreBarrierBuffer>,
+    cfg: ZColorState
+): UInt8 {
+    if (slot.isNull()) {
+        return Z_STORE_BARRIER_FAST_HIT
+    }
+    let prev = ZPointer.make(atomicLoadU64(slot, MEMORY_ORDER_RELAXED))
+    let isGood = if (heal) {
+        zBarrierIsStoreGoodFastPath(prev, cfg)
+    } else {
+        zBarrierIsStoreGoodOrNullFastPath(prev, cfg)
+    }
+    if (isGood) {
+        return Z_STORE_BARRIER_FAST_HIT
+    }
+    if (bufPtr.isNull()) {
+        return Z_STORE_BARRIER_NEEDS_FLUSH
+    }
+    if (zStoreBarrierBufferTryPush(bufPtr, zU64PtrToU64(slot), prev)) {
+        return Z_STORE_BARRIER_BUFFERED
+    }
+    return Z_STORE_BARRIER_NEEDS_FLUSH
+}
+
+// Color helper for remembered-set scan barrier (zBarrier.inline.hpp:117-123)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierColorRemsetGood(
+    addr: ZAddress,
+    prev: ZPointer,
+    pageTable: ZPageTable,
+    cfg: ZColorState
+): ZPointer {
+    if (addr.isNull()) {
+        return cfg.markGood(addr, prev)
+    }
+    let pagePtr = pageTable.get(addr, cfg)
+    if (!pagePtr.isNull()) {
+        let page = unsafe { pagePtr.read() }
+        if (page.isYoung()) {
+            return cfg.markGood(addr, prev)
+        }
+    }
+    return cfg.markYoungGood(addr, prev)
+}

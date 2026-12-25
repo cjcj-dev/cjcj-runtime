@@ -1,0 +1,8 @@
+*.o
+*.a
+*.so
+*.cjo
+*.bc
+target/
+build/
+__pycache__/

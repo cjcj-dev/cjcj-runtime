@@ -1,0 +1,849 @@
+// Pure-Cangjie ZGC Page Descriptor, Page States & TLAB Progressive-Zeroing Allocator
+//
+// HotSpot ZGC anchors:
+//   - reference/jdk/src/hotspot/share/gc/z/zPageType.hpp:29-33
+//   - reference/jdk/src/hotspot/share/gc/z/zPageAge.hpp:30-55
+//   - reference/jdk/src/hotspot/share/gc/z/zPage.hpp:40-180
+//   - reference/jdk/src/hotspot/share/gc/z/zPage.inline.hpp:57-295, 428-479
+//   - reference/jdk/src/hotspot/share/gc/shared/threadLocalAllocBuffer.hpp:40-145
+//   - reference/jdk/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp:62-205
+//   - reference/jdk/src/hotspot/share/gc/shared/memAllocator.cpp:257-313
+//
+// Cangjie C++ ZGC runtime anchors:
+//   - wt_007_rt_int/runtime/src/Heap/z/zPageType.hpp:15-19
+//   - wt_007_rt_int/runtime/src/Heap/z/zPageAge.hpp:15-36
+//   - wt_007_rt_int/runtime/src/Heap/z/zPage.hpp:57-348
+//   - wt_007_rt_int/runtime/src/Heap/z/zPage.inline.hpp:36-258
+//   - wt_007_rt_int/runtime/src/Heap/z/zThreadLocalAllocBuffer.hpp:130-207
+//   - wt_007_rt_int/runtime/src/Heap/z/zThreadLocalAllocBuffer.cpp:123-310
+
+package rt_zgc
+
+import rt_mem.*
+
+// =============================================================================
+// Page Types, Ages & Generations (raw UInt8 tags: zero enum boxing/ABI drift)
+// =============================================================================
+
+public const Z_PAGE_TYPE_SMALL: UInt8 = 0u8
+public const Z_PAGE_TYPE_MEDIUM: UInt8 = 1u8
+public const Z_PAGE_TYPE_LARGE: UInt8 = 2u8
+
+public const Z_PAGE_AGE_EDEN: UInt8 = 0u8
+public const Z_PAGE_AGE_SURVIVOR_1: UInt8 = 1u8
+public const Z_PAGE_AGE_SURVIVOR_14: UInt8 = 14u8
+public const Z_PAGE_AGE_OLD: UInt8 = 15u8
+public const Z_PAGE_AGE_COUNT: UInt8 = 16u8
+
+public const Z_GEN_YOUNG: UInt8 = 0u8
+public const Z_GEN_OLD: UInt8 = 1u8
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageAgeIsYoung(age: UInt8): Bool {
+    return age < Z_PAGE_AGE_OLD
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageAgeGeneration(age: UInt8): UInt8 {
+    if (age < Z_PAGE_AGE_OLD) {
+        return Z_GEN_YOUNG
+    }
+    return Z_GEN_OLD
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageAgeNext(age: UInt8, tenuringThreshold: UInt8): UInt8 {
+    if (age >= Z_PAGE_AGE_OLD || age >= tenuringThreshold) {
+        return Z_PAGE_AGE_OLD
+    }
+    return age + 1u8
+}
+
+// =============================================================================
+// ZPage: Bare-Metal @C Page Descriptor (zPage.hpp:57-143, zPage.inline.hpp:36-258)
+// =============================================================================
+
+@C
+public struct ZPage {
+    public var pageType: UInt8 = Z_PAGE_TYPE_SMALL
+    public var generationId: UInt8 = Z_GEN_YOUNG
+    public var age: UInt8 = Z_PAGE_AGE_EDEN
+    public var zeroedTail: UInt8 = 0u8
+    public var relocatePromoted: UInt8 = 0u8
+    public var _pad0: UInt8 = 0u8
+    public var _pad1: UInt8 = 0u8
+    public var _pad2: UInt8 = 0u8
+
+    public var seqnum: UInt32 = 0u32
+    public var seqnumOther: UInt32 = 0u32
+    public var partitionId: UInt32 = 0u32
+    public var objectAlignShift: UInt32 = UInt32(Z_OBJECT_ALIGNMENT_SMALL_SHIFT)
+
+    public var vmemStart: UInt64 = 0u64 // zoffset
+    public var vmemSize: UInt64 = 0u64  // multiple of 2 MiB granule
+    public var top: UInt64 = 0u64       // zoffset_end (bump pointer)
+
+    public var liveObjects: UInt32 = 0u32
+    public var _pad3: UInt32 = 0u32
+    public var liveBytes: UInt64 = 0u64
+    // Offset 64: ZGC intrusive page-cache / relocation list node (`rt_mem.IntrusiveNode`, 16B)
+    public var listNode: IntrusiveNode = IntrusiveNode()
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func initPage(
+        pType: UInt8,
+        pAge: UInt8,
+        startOffset: ZOffset,
+        sizeBytes: UInt64,
+        birthSeqnum: UInt32,
+        partId: UInt32,
+        mediumAlignShift: UInt32
+    ): Unit {
+        pageType = pType
+        age = pAge
+        generationId = zPageAgeGeneration(pAge)
+        zeroedTail = 0u8
+        relocatePromoted = 0u8
+        seqnum = birthSeqnum
+        seqnumOther = 0u32
+        partitionId = partId
+        if (pType == Z_PAGE_TYPE_LARGE) {
+            objectAlignShift = UInt32(Z_OBJECT_ALIGNMENT_LARGE_SHIFT)
+        } else if (pType == Z_PAGE_TYPE_MEDIUM) {
+            objectAlignShift = mediumAlignShift
+        } else {
+            objectAlignShift = UInt32(Z_OBJECT_ALIGNMENT_SMALL_SHIFT)
+        }
+        vmemStart = startOffset.raw
+        vmemSize = sizeBytes
+        top = startOffset.raw
+        liveObjects = 0u32
+        liveBytes = 0u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func start(): ZOffset {
+        return ZOffset.make(vmemStart)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func end(): ZOffsetEnd {
+        return ZOffsetEnd.make(vmemStart + vmemSize)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func size(): UInt64 {
+        return vmemSize
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func topOffset(): ZOffsetEnd {
+        return ZOffsetEnd.make(top)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func used(): UInt64 {
+        return top - vmemStart
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func remaining(): UInt64 {
+        let e = vmemStart + vmemSize
+        if (e > top) {
+            return e - top
+        }
+        return 0u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isSmall(): Bool { return pageType == Z_PAGE_TYPE_SMALL }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isMedium(): Bool { return pageType == Z_PAGE_TYPE_MEDIUM }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isLarge(): Bool { return pageType == Z_PAGE_TYPE_LARGE }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isYoung(): Bool { return generationId == Z_GEN_YOUNG }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isOld(): Bool { return generationId == Z_GEN_OLD }
+
+    // Page state vs generation cycle seqnum (HotSpot zPage.inline.hpp:132-141)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isAllocating(genSeqnum: UInt32): Bool {
+        return seqnum == genSeqnum
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isRelocatable(genSeqnum: UInt32): Bool {
+        return seqnum < genSeqnum
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func objectAlignmentShift(): UInt64 {
+        return UInt64(objectAlignShift)
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func objectAlignment(): UInt64 {
+        return 1u64 << (UInt64(objectAlignShift) & 63u64)
+    }
+
+    // zPage.inline.hpp:93-101
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func objectMaxCount(): UInt32 {
+        if (pageType == Z_PAGE_TYPE_LARGE) {
+            return 1u32
+        }
+        let n = UInt32(vmemSize >> (UInt64(objectAlignShift) & 63u64))
+        if (n == 0u32) {
+            return 1u32
+        }
+        return n
+    }
+
+    // zPage.inline.hpp:115-127: [start, top)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isInOffset(off: ZOffset): Bool {
+        return vmemSize != 0u64 && off.raw >= vmemStart && off.raw < top
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isInAddress(addr: ZAddress, cfg: ZColorState): Bool {
+        if (vmemSize == 0u64 || addr.isNull()) {
+            return false
+        }
+        let startAddr = cfg.heapBase | vmemStart
+        let topAddr = cfg.heapBase + top
+        return addr.raw >= startAddr && addr.raw < topAddr
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func localOffset(off: ZOffset): UInt64 {
+        return off.raw - vmemStart
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func globalOffset(localOff: UInt64): ZOffset {
+        return ZOffset.make(vmemStart + localOff)
+    }
+
+    // 2-bit-per-object livemap indexing (zPage.inline.hpp:137-147)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func bitIndex(off: ZOffset): UInt64 {
+        return (localOffset(off) >> (UInt64(objectAlignShift) & 63u64)) * 2u64
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func offsetFromBitIndex(bitIdx: UInt64): ZOffset {
+        let localOff = (bitIdx >> 1u64) << (UInt64(objectAlignShift) & 63u64)
+        return globalOffset(localOff)
+    }
+
+    // ZPage::alloc_object (zPage.inline.hpp:37-46; HotSpot zPage.inline.hpp:428-450)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func allocObject(sizeBytes: UInt64, heapBase: UInt64): UInt64 {
+        let limit = vmemStart + vmemSize
+        let addrOff = top
+        if (addrOff > limit || sizeBytes > limit - addrOff) {
+            return 0u64
+        }
+        let align = objectAlignment()
+        let aligned = zAlignUp(sizeBytes, align)
+        if (aligned < sizeBytes || aligned > limit - addrOff) {
+            return 0u64
+        }
+        top = addrOff + aligned
+        return addrOff | heapBase
+    }
+
+    // ZPage::undo_alloc_object (zPage.hpp:138)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func undoAllocObject(allocAddr: UInt64, sizeBytes: UInt64, heapBase: UInt64): Bool {
+        let aligned = zAlignUp(sizeBytes, objectAlignment())
+        let off = allocAddr & (!heapBase)
+        if (off + aligned == top) {
+            // Revoke zeroedTail before rewinding top (zPage.hpp:69-71)
+            zeroedTail = 0u8
+            top = off
+            return true
+        }
+        return false
+    }
+
+    // ZPage::reset_top_for_allocation (zPage.hpp:106-110)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func resetTopForAllocation(): Unit {
+        zeroedTail = 0u8
+        top = vmemStart
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func resetForAge(newAge: UInt8, newSeqnum: UInt32): Unit {
+        age = newAge
+        generationId = zPageAgeGeneration(newAge)
+        seqnum = newSeqnum
+        relocatePromoted = 0u8
+        liveObjects = 0u32
+        liveBytes = 0u64
+        resetTopForAllocation()
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func incLive(objects: UInt32, bytes: UInt64): Unit {
+        liveObjects = liveObjects + objects
+        liveBytes = liveBytes + bytes
+    }
+}
+
+// Fixed byte offsets inside `@C struct ZPage` (verified by unit tests):
+//   top      @ 40 (8 x UInt8 + 4 x UInt32 + vmemStart + vmemSize)
+//   listNode @ 64 (after top + liveObjects + _pad3 + liveBytes)
+public const Z_PAGE_TOP_OFFSET: Int64 = 40
+public const Z_PAGE_LIST_NODE_OFFSET: UInt64 = 64u64
+
+// Atomic bump-pointer allocation on a heap/off-heap `CPointer<ZPage>` (zPage.inline.hpp:49-69)
+// Backed by hardware `rt_mem.atomicLoadAcquireU64` + `rt_mem.atomicCasValU64`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageAllocObjectAtomic(pagePtr: CPointer<ZPage>, sizeBytes: UInt64, heapBase: UInt64): UInt64 {
+    if (pagePtr.isNull()) {
+        return 0u64
+    }
+    let base = CPointer<UInt8>(pagePtr)
+    // Read immutable page geometry without whole-struct overwrite
+    let alignShift = unsafe { CPointer<UInt32>(base + 20).read() }
+    let vmemStart = unsafe { CPointer<UInt64>(base + 24).read() }
+    let vmemSize = unsafe { CPointer<UInt64>(base + 32).read() }
+    let align = 1u64 << (UInt64(alignShift) & 63u64)
+    let aligned = zAlignUp(sizeBytes, align)
+    if (aligned < sizeBytes) {
+        return 0u64
+    }
+    let limit = vmemStart + vmemSize
+    let topFieldPtr = CPointer<UInt64>(unsafe { base + Z_PAGE_TOP_OFFSET })
+    var curTop = atomicLoadAcquireU64(topFieldPtr)
+    while (true) {
+        if (curTop > limit || aligned > limit - curTop) {
+            return 0u64
+        }
+        let newTop = curTop + aligned
+        let prev = atomicCasValU64(topFieldPtr, curTop, newTop)
+        if (prev == curTop) {
+            return curTop | heapBase
+        }
+        curTop = prev
+    }
+    return 0u64
+}
+
+// =============================================================================
+// ZPageList: ZGC-Aligned Intrusive Page List (`ZList<ZPage>` over `rt_mem.IntrusiveList`)
+// Used by ZPageCache & relocation sets with zero heap allocation (zList.hpp:35-125).
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageInitListNode(pagePtr: CPointer<ZPage>): Unit {
+    if (pagePtr.isNull()) {
+        return
+    }
+    let nodePtr = CPointer<IntrusiveNode>(unsafe { CPointer<UInt8>(pagePtr) + Int64(Z_PAGE_LIST_NODE_OFFSET) })
+    intrusiveNodeInit(nodePtr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListInit(listPtr: CPointer<IntrusiveList>): Unit {
+    if (!listPtr.isNull()) {
+        intrusiveListInit(listPtr, Z_PAGE_LIST_NODE_OFFSET)
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListSize(listPtr: CPointer<IntrusiveList>): UInt64 {
+    if (listPtr.isNull()) { return 0u64 }
+    return intrusiveListSize(listPtr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListIsEmpty(listPtr: CPointer<IntrusiveList>): Bool {
+    if (listPtr.isNull()) { return true }
+    return intrusiveListIsEmpty(listPtr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListInsertFirst(listPtr: CPointer<IntrusiveList>, pagePtr: CPointer<ZPage>): Bool {
+    if (listPtr.isNull() || pagePtr.isNull()) { return false }
+    return intrusiveListInsertFirst(listPtr, zPagePtrToU64(pagePtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListInsertLast(listPtr: CPointer<IntrusiveList>, pagePtr: CPointer<ZPage>): Bool {
+    if (listPtr.isNull() || pagePtr.isNull()) { return false }
+    return intrusiveListInsertLast(listPtr, zPagePtrToU64(pagePtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListRemove(listPtr: CPointer<IntrusiveList>, pagePtr: CPointer<ZPage>): Bool {
+    if (listPtr.isNull() || pagePtr.isNull()) { return false }
+    return intrusiveListRemove(listPtr, zPagePtrToU64(pagePtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListPopFirst(listPtr: CPointer<IntrusiveList>): CPointer<ZPage> {
+    if (listPtr.isNull()) { return CPointer<ZPage>() }
+    return zU64ToPagePtr(intrusiveListPopFirst(listPtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListPopLast(listPtr: CPointer<IntrusiveList>): CPointer<ZPage> {
+    if (listPtr.isNull()) { return CPointer<ZPage>() }
+    return zU64ToPagePtr(intrusiveListPopLast(listPtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListFirst(listPtr: CPointer<IntrusiveList>): CPointer<ZPage> {
+    if (listPtr.isNull()) { return CPointer<ZPage>() }
+    return zU64ToPagePtr(intrusiveListFirst(listPtr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListNext(listPtr: CPointer<IntrusiveList>, pagePtr: CPointer<ZPage>): CPointer<ZPage> {
+    if (listPtr.isNull() || pagePtr.isNull()) { return CPointer<ZPage>() }
+    return zU64ToPagePtr(intrusiveListNext(listPtr, zPagePtrToU64(pagePtr)))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageListVerify(listPtr: CPointer<IntrusiveList>): Bool {
+    if (listPtr.isNull()) { return false }
+    return intrusiveListVerify(listPtr)
+}
+
+// =============================================================================
+// TLAB Bump-Pointer Allocator + 8 KiB Progressive Zeroing
+// (zThreadLocalAllocBuffer.hpp:130-207, zThreadLocalAllocBuffer.cpp:123-310)
+// =============================================================================
+
+public const Z_TLAB_ZEROING_STEP: UInt64 = 8u64 * 1024u64 // 8 KiB (zThreadLocalAllocBuffer.hpp:174)
+public const Z_TLAB_MIN_SIZE: UInt64 = 2u64 * 1024u64     // 2 KiB (zThreadLocalAllocBuffer.hpp:196)
+public const Z_TLAB_REFILL_WASTE_INCREMENT: UInt64 = 4u64 * 8u64 // 32 B (zThreadLocalAllocBuffer.cpp:295)
+
+// Compiler-visible inline TLAB ABI (zThreadLocalAllocBuffer.hpp:185-190, .cpp:123-125)
+//   offset  0: top
+//   offset  8: end      (cleared frontier; fast path checks top + size <= end)
+//   offset 16: start
+//   offset 24: hardEnd  (real allocation end; [end, hardEnd) is uncleared when precleared=true)
+@C
+public struct ZTLABBounds {
+    public var top: UInt64 = 0u64
+    public var end: UInt64 = 0u64
+    public var start: UInt64 = 0u64
+    public var hardEnd: UInt64 = 0u64
+}
+
+@C
+public struct ZTLABStatistics {
+    public var allocatedSize: UInt64 = 0u64
+    public var refillWaste: UInt64 = 0u64
+    public var gcWaste: UInt64 = 0u64
+    public var refills: UInt64 = 0u64
+    public var slowAllocations: UInt64 = 0u64
+    public var allocatingThreads: UInt64 = 0u64
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func used(): UInt64 {
+        return allocatedSize - refillWaste - gcWaste
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func accumulate(other: ZTLABStatistics): Unit {
+        allocatedSize = allocatedSize + other.allocatedSize
+        refillWaste = refillWaste + other.refillWaste
+        gcWaste = gcWaste + other.gcWaste
+        refills = refills + other.refills
+        slowAllocations = slowAllocations + other.slowAllocations
+        allocatingThreads = allocatingThreads + other.allocatingThreads
+    }
+}
+
+@C
+public struct ZAllocBuffer {
+    // MUST stay at offset 0 for compiler inline TLAB fast path (zThreadLocalAllocBuffer.cpp:123)
+    public var bounds: ZTLABBounds = ZTLABBounds()
+    public var precleared: UInt8 = 0u8
+    public var initialized: UInt8 = 0u8
+    public var initialSliceBytes: UInt16 = 0u16
+    public var _pad: UInt32 = 0u32
+    public var desiredTLABSize: UInt64 = Z_TLAB_MIN_SIZE
+    public var refillWasteLimit: UInt64 = 0u64
+    public var zeroedBytesTotal: UInt64 = 0u64
+    public var stats: ZTLABStatistics = ZTLABStatistics()
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public static func create(): ZAllocBuffer {
+        var b = ZAllocBuffer()
+        b.initialized = 1u8
+        b.desiredTLABSize = Z_TLAB_MIN_SIZE
+        b.refillWasteLimit = b.initialRefillWasteLimit()
+        return b
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func tlabSize(): UInt64 {
+        return bounds.hardEnd - bounds.start
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func tlabFree(): UInt64 {
+        return bounds.hardEnd - bounds.top
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func tlabReadySize(): UInt64 {
+        return bounds.end - bounds.start
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func tlabUsed(): UInt64 {
+        return bounds.top - bounds.start
+    }
+
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func isPrecleared(): Bool {
+        return precleared != 0u8
+    }
+
+    // HotSpot threadLocalAllocBuffer.cpp:62-68, Cangjie zThreadLocalAllocBuffer.cpp:285-290
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public func initialRefillWasteLimit(): UInt64 {
+        let cap = if (desiredTLABSize > Z_TLAB_MIN_SIZE) { desiredTLABSize } else { Z_TLAB_MIN_SIZE }
+        return zAlignDown(cap / 12u64, 8u64)
+    }
+
+    // zThreadLocalAllocBuffer.cpp:157-170
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func fill(startAddr: UInt64, totalSize: UInt64, readySize: UInt64, isPreclearedSlice: Bool): Bool {
+        if (readySize > totalSize || startAddr + totalSize < startAddr) {
+            return false
+        }
+        if (!isPreclearedSlice && readySize != totalSize) {
+            return false
+        }
+        initialSliceBytes = 0u16
+        precleared = if (isPreclearedSlice) { 1u8 } else { 0u8 }
+        bounds.start = startAddr
+        bounds.top = startAddr
+        bounds.end = startAddr + readySize
+        bounds.hardEnd = startAddr + totalSize
+        stats.allocatedSize = stats.allocatedSize + totalSize
+        stats.refills = stats.refills + 1u64
+        refillWasteLimit = initialRefillWasteLimit()
+        return true
+    }
+
+    // Install a precleared TLAB with initial 8 KiB step zeroed immediately.
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func fillProgressive(startAddr: UInt64, totalSize: UInt64): Bool {
+        let initialReady = if (totalSize <= Z_TLAB_ZEROING_STEP + (Z_TLAB_ZEROING_STEP >> 1u64)) {
+            totalSize
+        } else {
+            Z_TLAB_ZEROING_STEP
+        }
+        rawMemZero(startAddr, initialReady)
+        zeroedBytesTotal = zeroedBytesTotal + initialReady
+        return fill(startAddr, totalSize, initialReady, true)
+    }
+
+    // Pure bump-pointer fast path (zThreadLocalAllocBuffer.cpp:200-206)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func allocateFast(sizeBytes: UInt64): UInt64 {
+        let avail = bounds.end - bounds.top
+        if (sizeBytes > avail) {
+            return 0u64
+        }
+        let aligned = zAlignUp(sizeBytes, 8u64)
+        if (aligned < sizeBytes || aligned > avail) {
+            return 0u64
+        }
+        let res = bounds.top
+        bounds.top = res + aligned
+        return res
+    }
+
+    // 8 KiB progressive zeroing extension (zThreadLocalAllocBuffer.cpp:175-185)
+    // Clears [end, newEnd) in 8 KiB chunks (folding any trailing tail < 12 KiB
+    // so we never leave a short final step).
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func extendProgressiveZero(sizeBytes: UInt64): Bool {
+        if (precleared == 0u8 || sizeBytes > tlabFree()) {
+            return false
+        }
+        let spare = tlabFree() - sizeBytes
+        let ahead = if (spare < Z_TLAB_ZEROING_STEP + (Z_TLAB_ZEROING_STEP >> 1u64)) {
+            spare
+        } else {
+            Z_TLAB_ZEROING_STEP
+        }
+        let newEnd = bounds.top + sizeBytes + ahead
+        if (newEnd <= bounds.end) {
+            return true
+        }
+        let delta = newEnd - bounds.end
+        rawMemZero(bounds.end, delta)
+        zeroedBytesTotal = zeroedBytesTotal + delta
+        bounds.end = newEnd
+        return true
+    }
+
+    // Combined TLAB allocation: fast bump -> 8 KiB progressive zero -> 0 (needs page refill)
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func allocate(sizeBytes: UInt64): UInt64 {
+        let freeBytes = tlabFree()
+        if (sizeBytes > freeBytes) {
+            return 0u64
+        }
+        let aligned = zAlignUp(sizeBytes, 8u64)
+        if (aligned < sizeBytes || aligned > freeBytes) {
+            return 0u64
+        }
+        let fast = allocateFast(aligned)
+        if (fast != 0u64) {
+            return fast
+        }
+        if (precleared != 0u8) {
+            if (extendProgressiveZero(aligned)) {
+                return allocateFast(aligned)
+            }
+        }
+        return 0u64
+    }
+
+    // zThreadLocalAllocBuffer.cpp:187-193: hand remaining tail to next carrier buffer
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func passTail(next: CPointer<ZAllocBuffer>): Bool {
+        if (next.isNull() || bounds.start == 0u64) {
+            return false
+        }
+        let remTotal = tlabFree()
+        let remReady = bounds.end - bounds.top
+        let isPre = precleared != 0u8
+        var dst = unsafe { next.read() }
+        let ok = dst.fill(bounds.top, remTotal, remReady, isPre)
+        unsafe { next.write(dst) }
+        if (!ok) {
+            return false
+        }
+        bounds.top = bounds.hardEnd
+        bounds.end = bounds.hardEnd
+        return true
+    }
+
+    // zThreadLocalAllocBuffer.cpp:220-237: retire slice and return unused waste bytes
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func retire(isGcWaste: Bool): UInt64 {
+        if (bounds.start == 0u64) {
+            return 0u64
+        }
+        var waste: UInt64 = 0u64
+        if (bounds.top < bounds.hardEnd) {
+            waste = bounds.hardEnd - bounds.top
+            if (isGcWaste) {
+                stats.gcWaste = stats.gcWaste + waste
+            } else {
+                stats.refillWaste = stats.refillWaste + waste
+            }
+        }
+        bounds = ZTLABBounds()
+        return waste
+    }
+
+    // zThreadLocalAllocBuffer.cpp:299-304
+    @OverflowWrapping
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    public mut func recordSlowAllocation(): Unit {
+        refillWasteLimit = refillWasteLimit + Z_TLAB_REFILL_WASTE_INCREMENT
+        stats.slowAllocations = stats.slowAllocations + 1u64
+    }
+}

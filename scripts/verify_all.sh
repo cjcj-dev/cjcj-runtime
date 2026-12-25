@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Unified build, zero-allocation disassembly audit, and test verification harness
+# for ALL 7 `cjcj-runtime` packages (`rt_asm`, `rt_sys`, `rt_mem`, `rt_obj`,
+# `rt_zgc`, `rt_sched`, `rt_wasm`) + Layer 4 `rt_api` end-to-end integration test.
+#
+# Usage:
+#   bash /root/cj_build/cjcj-runtime/scripts/verify_all.sh
+#
+# Uses the read-only local `cjc 0.0.6` SDK (`/tmp/v006_reg_sdk/sdk/cangjie` by default)
+# and builds strictly inside a temporary `/tmp/build_cjcj_runtime_all.*` directory
+# that is automatically cleaned up on exit.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+CJC="${SDK_DIR}/bin/cjc"
+CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
+OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
+RT_LIB_DIR="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative"
+
+if [[ ! -x "${OBJDUMP}" ]]; then
+    OBJDUMP="objdump"
+fi
+
+BUILD_DIR="$(mktemp -d /tmp/build_cjcj_runtime_all.XXXXXX)"
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+run_bin() {
+    LD_LIBRARY_PATH="${RT_LIB_DIR}:${LD_LIBRARY_PATH:-}" "$@"
+}
+
+echo "==========================================================================="
+echo "  cjcj-runtime Unified Stage-B Build & Verification (L0 -> L4 + Stage A)"
+echo "==========================================================================="
+
+echo "[1/9] Layer 0a (rt_asm): checking <300 LOC/arch budget & assembling .S..."
+x64_lines=$(wc -l < "${ROOT_DIR}/packages/rt_asm/src/x86_64.S")
+a64_lines=$(wc -l < "${ROOT_DIR}/packages/rt_asm/src/aarch64.S")
+echo "  x86_64.S=${x64_lines} LOC, aarch64.S=${a64_lines} LOC"
+if [[ "${x64_lines}" -ge 300 || "${a64_lines}" -ge 300 ]]; then
+    echo "ERROR: .S file exceeded 300 LOC budget (${x64_lines}, ${a64_lines})" >&2
+    exit 1
+fi
+"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "${BUILD_DIR}/rt_asm_x86_64.o"
+"${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "${BUILD_DIR}/rt_asm_aarch64.o"
+"${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_asm.a" -O2
+
+echo "[2/9] Layer 0b (rt_sys): compiling zero-libc OS PAL..."
+"${CJC}" -p "${ROOT_DIR}/packages/rt_sys/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_sys.a" -O2
+
+echo "[3/9] Layer 1a (rt_mem): compiling raw memory, atomics, intrusive list & locks..."
+"${CJC}" -p "${ROOT_DIR}/packages/rt_mem/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_mem.a" -O2
+
+echo "[4/9] Layer 1b (rt_obj): compiling ObjectHeader, TypeInfo, StackMap & EH LSDA..."
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_obj/object_header.cj" \
+    "${ROOT_DIR}/packages/rt_obj/stackmap.cj" \
+    "${ROOT_DIR}/packages/rt_obj/eh_lsda.cj" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_obj.a" -O2
+
+echo "[5/9] Layer 2 (rt_zgc): compiling generational ZGC (wired onto rt_mem)..."
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_address.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_granule_map.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_page.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_page_table.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_forwarding.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_barrier.cj" \
+    "${ROOT_DIR}/packages/rt_zgc/src/z_mark_stack.cj" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_zgc.a" -O2
+
+echo "[6/9] Layer 3 (rt_sched): compiling pure-Cangjie Chase-Lev WorkDeque, Handshake & CJThread..."
+c_files=$(find "${ROOT_DIR}/packages/rt_asm" "${ROOT_DIR}/packages/rt_sys" "${ROOT_DIR}/packages/rt_mem" \
+    "${ROOT_DIR}/packages/rt_obj" "${ROOT_DIR}/packages/rt_zgc" "${ROOT_DIR}/packages/rt_sched" \
+    "${ROOT_DIR}/packages/rt_api" -name '*.c' -o -name '*.cpp' | wc -l)
+if [[ "${c_files}" -ne 0 ]]; then
+    echo "ERROR: expected 0 .c/.cpp files across L0..L4 packages, found ${c_files}" >&2
+    exit 1
+fi
+echo "  Verified 0 .c/.cpp files across ALL L0..L4 runtime packages!"
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_sched/atomic_prim.cj" \
+    "${ROOT_DIR}/packages/rt_sched/work_deque.cj" \
+    "${ROOT_DIR}/packages/rt_sched/handshake.cj" \
+    "${ROOT_DIR}/packages/rt_sched/cjthread.cj" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_sched.a" -O2
+
+echo "[7/9] Stage A (rt_wasm): compiling Wasm32 self-hosted allocator & Mark-Sweep GC..."
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_heap.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_roots.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_gc.cj" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_wasm.a" -O2
+
+echo "[8/9] Layer 4 (rt_api): compiling ZRuntimeCallbacks & CJCJ_MCC_*/CJCJ_MRT_* API..."
+"${CJC}" -p "${ROOT_DIR}/packages/rt_api/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_api.a" -O2
+
+echo "[8b/9] Zero-Allocation Disassembly Audit across all 7 native runtime archives..."
+python3 - "${OBJDUMP}" "${BUILD_DIR}" <<'PYEOF'
+import re, subprocess, sys
+
+objdump = sys.argv[1]
+build_dir = sys.argv[2]
+
+checks = [
+    ("librt_asm.a",   "_CN6rt_asm",   True),
+    ("librt_sys.a",   "_CN6rt_sys",   True),
+    ("librt_mem.a",   "_CN6rt_mem",   True),
+    ("librt_obj.a",   "_CN6rt_obj",   True),
+    ("librt_zgc.a",   "_CN6rt_zgc",   True),
+    ("librt_sched.a", "_CN8rt_sched", True),
+    ("librt_api.a",   "_CN6rt_api",   True),
+]
+
+# Exact documented `cjc 0.0.6` pre-PR-1/PR-2 exceptions (see #400 / #402 / #403 / #437):
+# - `rt_asm` stack-pivot / context-swap / safepoint trampoline intentionally enter
+#   `CJ_MCC_C2NStubNoFP` under host `v0.0.6` runtime so stack switching is GC-safe.
+# - `rt_mem` unspecialized generic `RawPtr<T>.read`/`readAt` polymorphic fallback
+#   bodies (`IG_E`) are never called (`@Frozen` monomorphizes all call sites; PR-2).
+# - `rt_sched` `handshakeOpExecuteOn` invokes an indirect `CFunc` closure pointer
+#   (`ApplyImpl.cj:196-200` emits `CJ_MCC_C2NStub` until PR-1 `@FastNative CFunc`).
+allowed_relocs = {
+    ("librt_asm.a", "_CN6rt_asm10asmCtxSwapHPRNY_12CjContextX64EY2_", "CJ_MCC_C2NStub"),
+    ("librt_asm.a", "_CN6rt_asm17asmStackPivotCallHmFCmmmEmm", "CJ_MCC_C2NStub"),
+    ("librt_asm.a", "_CN6rt_asm23asmTriggerSafepointPollHv", "CJ_MCC_C2NStub"),
+    ("librt_mem.a", "_CN6rt_mem6RawPtrIG_E4readHv", "CJ_MCC_New"),
+    ("librt_mem.a", "_CN6rt_mem6RawPtrIG_E6readAtHl", "CJ_MCC_New"),
+    ("librt_sched.a", "_CN8rt_sched20handshakeOpExecuteOnHPRNY_18HandshakeOperationEPRNY_22HandshakeTargetMutatorEY5_m", "CJ_MCC_C2NStub"),
+}
+
+bad_base = ("CJ_MCC_New", "CreateOverflowException", "CJ_MCC_ThrowException", "CJ_MCC_C2NStub", "malloc")
+failed = False
+
+for lib, prefix, strict_arith in checks:
+    bad = bad_base + (("CreateArithmeticException",) if strict_arith else ())
+    out = subprocess.check_output([objdump, "-dr", f"{build_dir}/{lib}"], text=True, errors="replace")
+    cur = ""
+    hits = []
+    waived = 0
+    for line in out.splitlines():
+        m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if "R_X86_64_" in line and cur.startswith(prefix):
+            for pat in bad:
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(pat)}", line):
+                    if (lib, cur, pat) in allowed_relocs:
+                        waived += 1
+                    else:
+                        hits.append(f"{cur} -> {line.strip()}")
+                    break
+    extra = f" (documented_v006_waived={waived})" if waived else ""
+    print(f"  {lib:15s} ({prefix}*): forbidden_relocs={len(hits)}{extra}")
+    if hits:
+        failed = True
+        for h in hits[:15]:
+            print(f"    ERROR: {h}", file=sys.stderr)
+
+if failed:
+    sys.exit(1)
+PYEOF
+
+echo "[9/9] Linking & running ALL 7 package test suites + L0->L4 E2E test..."
+
+echo "  --- (a) L0/L1 substrate test (rt_asm + rt_sys + rt_mem) ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_mem/tests/l0_l1_substrate_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/l0_l1_substrate_test" -O2
+run_bin "${BUILD_DIR}/l0_l1_substrate_test"
+
+echo "  --- (b) L1b rt_obj test ---"
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_obj/object_header.cj" \
+    "${ROOT_DIR}/packages/rt_obj/stackmap.cj" \
+    "${ROOT_DIR}/packages/rt_obj/eh_lsda.cj" \
+    "${ROOT_DIR}/packages/rt_obj/rt_obj_test.cj" \
+    -latomic -o "${BUILD_DIR}/rt_obj_test" -O2
+run_bin "${BUILD_DIR}/rt_obj_test"
+
+echo "  --- (c) L2 rt_zgc test ---"
+"${CJC}" --test -Woff unused \
+    --import-path "${BUILD_DIR}" \
+    -p "${ROOT_DIR}/packages/rt_zgc/src" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/rt_zgc_test" -O2
+run_bin "${BUILD_DIR}/rt_zgc_test"
+
+echo "  --- (d) L3 rt_sched test ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_sched/tests/rt_sched_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_sched.a" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/rt_sched_test" -O2
+run_bin "${BUILD_DIR}/rt_sched_test"
+
+echo "  --- (e) Stage A rt_wasm test ---"
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_heap.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_roots.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_gc.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_alloc_test.cj" \
+    -o "${BUILD_DIR}/rt_wasm_test" -O2
+run_bin "${BUILD_DIR}/rt_wasm_test"
+
+echo "  --- (f) L4 rt_api end-to-end L0->L1->L2->L3->L4 integration test ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_api/tests/rt_api_e2e_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_api.a" \
+    "${BUILD_DIR}/librt_sched.a" \
+    "${BUILD_DIR}/librt_zgc.a" \
+    "${BUILD_DIR}/librt_obj.a" \
+    "${BUILD_DIR}/librt_mem.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -latomic -o "${BUILD_DIR}/rt_api_e2e_test" -O2
+run_bin "${BUILD_DIR}/rt_api_e2e_test"
+
+echo "==========================================================================="
+echo "  ALL 8 cjcj-runtime PACKAGES + L0->L4 E2E INTEGRATION VERIFIED GREEN!"
+echo "==========================================================================="

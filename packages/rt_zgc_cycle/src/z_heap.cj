@@ -1,0 +1,524 @@
+// rt_zgc_cycle - shared heap context (`h`), raw word access and page lookup.
+//
+// The context is one zeroed `rt_sys` anonymous mapping addressed by a raw UInt64 so that
+// mutators, the driver and `@C` handshake closures share it without touching a managed heap.
+// Scalars are 8-byte words; the lists, locks, color state and handshake records are
+// embedded `@C` structs at fixed offsets.
+
+package rt_zgc_cycle
+
+import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
+import rt_mem.{
+    IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease, atomicLoadAcquireU64,
+    atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64
+}
+import rt_zgc.{
+    ZColorState, ZPageTable, ZForwardingTable, ZGranuleMap, zPageListInit, zU64ToU64Ptr,
+    zU64ToBytePtr, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT, zMarkStripeSetCreate,
+    zMarkStripeSetDestroy, zMarkTlsCreate, zMarkTlsDestroy, ZMarkStripeSet,
+    ZMarkThreadLocalStacks
+}
+
+// --- scalar words -----------------------------------------------------------
+public const ZH_HEAP_BASE: UInt64 = 0u64
+public const ZH_VIRTUAL_SIZE: UInt64 = 8u64
+public const ZH_MAX_CAPACITY: UInt64 = 16u64
+public const ZH_CAPACITY: UInt64 = 24u64      // committed bytes
+public const ZH_USED: UInt64 = 32u64          // bytes in live ZPages
+public const ZH_CACHED: UInt64 = 40u64        // bytes in the page cache
+public const ZH_VIRTUAL_TOP: UInt64 = 48u64   // never-used virtual space starts here
+public const ZH_SLOTS: UInt64 = 56u64         // granule count
+public const ZH_PAGE_TABLE: UInt64 = 64u64
+public const ZH_CACHE_MAP: UInt64 = 72u64
+public const ZH_VMEM_MAP: UInt64 = 80u64
+public const ZH_YOUNG_FWD: UInt64 = 88u64
+public const ZH_OLD_FWD: UInt64 = 96u64
+public const ZH_LIVE_MAP: UInt64 = 104u64     // 1 bit per 8 heap bytes
+public const ZH_REMSET_0: UInt64 = 112u64     // 1 bit per 8-byte field
+public const ZH_REMSET_1: UInt64 = 120u64
+public const ZH_REMSET_CURRENT: UInt64 = 128u64 // 0 or 1
+public const ZH_DESC_POOL: UInt64 = 136u64
+public const ZH_DESC_TOP: UInt64 = 144u64
+public const ZH_DESC_MAX: UInt64 = 152u64
+public const ZH_DESC_FREE: UInt64 = 160u64
+public const ZH_YOUNG_SEQ: UInt64 = 168u64
+public const ZH_OLD_SEQ: UInt64 = 176u64
+public const ZH_YOUNG_PHASE: UInt64 = 184u64
+public const ZH_OLD_PHASE: UInt64 = 192u64
+public const ZH_TENURING: UInt64 = 200u64
+public const ZH_EDEN_MEDIUM: UInt64 = 208u64
+public const ZH_MUTATOR_COUNT: UInt64 = 216u64
+public const ZH_PAUSE_ARMED: UInt64 = 224u64
+public const ZH_YOUNG_FWD_BLOCK: UInt64 = 232u64
+public const ZH_YOUNG_FWD_BYTES: UInt64 = 240u64
+public const ZH_OLD_FWD_BLOCK: UInt64 = 248u64
+public const ZH_OLD_FWD_BYTES: UInt64 = 256u64
+public const ZH_YOUNG_MARK_SET: UInt64 = 264u64
+public const ZH_OLD_MARK_SET: UInt64 = 272u64
+public const ZH_DRIVER_TLS: UInt64 = 280u64   // {young, old} ZMarkThreadLocalStacks*
+
+// --- statistics -------------------------------------------------------------
+public const ZH_STAT_CACHE_HITS: UInt64 = 304u64
+public const ZH_STAT_CACHE_MISSES: UInt64 = 312u64
+public const ZH_STAT_SPLITS: UInt64 = 320u64
+public const ZH_STAT_COALESCES: UInt64 = 328u64
+public const ZH_STAT_UNCOMMITTED: UInt64 = 336u64
+public const ZH_STAT_ALLOC_FAILED: UInt64 = 344u64
+public const ZH_STAT_MINOR: UInt64 = 352u64
+public const ZH_STAT_MAJOR: UInt64 = 360u64
+public const ZH_STAT_PAUSES: UInt64 = 368u64
+public const ZH_STAT_ARRIVALS: UInt64 = 376u64 // handshake closures executed
+public const ZH_STAT_PAUSE_NS: UInt64 = 384u64
+public const ZH_STAT_PAUSE_MAX_NS: UInt64 = 392u64
+public const ZH_STAT_MARKED: UInt64 = 400u64
+public const ZH_STAT_FREED_PAGES: UInt64 = 408u64   // emptied by marking alone
+public const ZH_STAT_RELOCATED: UInt64 = 416u64
+public const ZH_STAT_PROMOTED: UInt64 = 424u64
+public const ZH_STAT_IN_PLACE: UInt64 = 432u64      // pages compacted in place
+public const ZH_STAT_FLIP_AGED: UInt64 = 440u64
+public const ZH_STAT_REMEMBERED: UInt64 = 448u64
+public const ZH_STAT_REMSET_SCANNED: UInt64 = 456u64
+public const ZH_STAT_BAD_REFS: UInt64 = 464u64      // marks that hit no page: must stay 0
+public const ZH_STAT_MARK_CONTINUES: UInt64 = 472u64
+public const ZH_STAT_MUTATOR_RELOCATED: UInt64 = 480u64
+public const ZH_STAT_IN_PLACE_OLD: UInt64 = 488u64  // the old-generation part of ZH_STAT_IN_PLACE
+
+// --- embedded structs -------------------------------------------------------
+public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
+public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
+public const ZH_COLOR: UInt64 = 1024u64         // 7 words of ZColorState, written only inside pauses
+public const ZH_CACHE_LIST: UInt64 = 2048u64
+public const ZH_VMEM_LIST: UInt64 = 2112u64
+public const ZH_ALLOC_LOCK: UInt64 = 2176u64
+public const ZH_RELOC_LOCK: UInt64 = 2240u64
+public const ZH_MEDIUM_LOCK: UInt64 = 2304u64
+public const ZH_HS_OP: UInt64 = 2560u64
+public const ZH_HS_REGISTRY: UInt64 = 2688u64
+public const ZH_HS_DRIVER: UInt64 = 2752u64
+public const ZH_HS_DRIVER_POLL: UInt64 = 2880u64
+public const ZH_HS_POLL_SLOTS: UInt64 = 3072u64
+public const ZH_HS_STATES: UInt64 = 3584u64
+public const ZH_HS_SCRATCH: UInt64 = 4096u64
+public const ZH_MUTATORS: UInt64 = 4608u64
+public const ZH_BLOCK_BYTES: UInt64 = 8192u64
+public const Z_MAX_MUTATORS: UInt64 = 64u64
+
+// Generation phases (zGeneration.hpp `Phase`)
+public const Z_PHASE_IDLE: UInt64 = 0u64
+public const Z_PHASE_MARK: UInt64 = 1u64
+public const Z_PHASE_MARK_COMPLETE: UInt64 = 2u64
+public const Z_PHASE_RELOCATE: UInt64 = 3u64
+
+// ZPage field offsets (rt_zgc/src/z_page.cj `ZPage`) and the descriptor words after it.
+public const ZP_TYPE: UInt64 = 0u64
+public const ZP_GEN: UInt64 = 1u64
+public const ZP_AGE: UInt64 = 2u64
+public const ZP_SEQ: UInt64 = 8u64
+public const ZP_ALIGN_SHIFT: UInt64 = 20u64
+public const ZP_START: UInt64 = 24u64
+public const ZP_SIZE: UInt64 = 32u64
+public const ZP_TOP: UInt64 = 40u64
+public const ZP_LIVE_OBJECTS: UInt64 = 48u64
+public const ZP_LIVE_BYTES: UInt64 = 56u64
+public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (no copy)
+public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan
+public const ZP_FREE_NEXT: UInt64 = 120u64
+public const Z_DESC_BYTES: UInt64 = 128u64
+public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLd(addr: UInt64): UInt64 {
+    return unsafe { zU64ToU64Ptr(addr).read() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zSt(addr: UInt64, value: UInt64): Unit {
+    unsafe { zU64ToU64Ptr(addr).write(value) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLd32(addr: UInt64): UInt64 {
+    return UInt64(unsafe { CPointer<UInt32>(zU64ToBytePtr(addr)).read() })
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zSt32(addr: UInt64, value: UInt64): Unit {
+    unsafe { CPointer<UInt32>(zU64ToBytePtr(addr)).write(UInt32(value & 0xFFFF_FFFFu64)) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLd8(addr: UInt64): UInt64 {
+    return UInt64(unsafe { zU64ToBytePtr(addr).read() })
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zSt8(addr: UInt64, value: UInt64): Unit {
+    unsafe { zU64ToBytePtr(addr).write(UInt8(value & 0xFFu64)) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLdAcq(addr: UInt64): UInt64 {
+    return atomicLoadAcquireU64(zU64ToU64Ptr(addr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStRel(addr: UInt64, value: UInt64): Unit {
+    atomicStoreReleaseU64(zU64ToU64Ptr(addr), value)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zAdd(addr: UInt64, delta: UInt64): Unit {
+    let _ = atomicFetchAddU64(zU64ToU64Ptr(addr), delta)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zSub(addr: UInt64, delta: UInt64): Unit {
+    let _ = atomicFetchSubU64(zU64ToU64Ptr(addr), delta)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zZero(addr: UInt64, bytes: UInt64): Unit {
+    var p = addr
+    let end = addr + bytes
+    while (p < end) {
+        zSt(p, 0u64)
+        p = p + 8u64
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zLock(h: UInt64, which: UInt64): Unit {
+    spinLockAcquire(CPointer<SpinLock>(zU64ToBytePtr(h + which)))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUnlock(h: UInt64, which: UInt64): Unit {
+    spinLockRelease(CPointer<SpinLock>(zU64ToBytePtr(h + which)))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zListAt(h: UInt64, which: UInt64): CPointer<IntrusiveList> {
+    return CPointer<IntrusiveList>(zU64ToBytePtr(h + which))
+}
+
+// ZColorState is not a C type, so its independent words are stored and the masks rebuilt.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zColor(h: UInt64): ZColorState {
+    let c = h + ZH_COLOR
+    var cfg = ZColorState.create(zLd(c), false)
+    cfg.remappedYoungMask = zLd(c + 8u64)
+    cfg.remappedOldMask = zLd(c + 16u64)
+    cfg.markedYoung = zLd(c + 24u64)
+    cfg.markedOld = zLd(c + 32u64)
+    cfg.finalizable = zLd(c + 40u64)
+    cfg.remembered = zLd(c + 48u64)
+    cfg.setGoodMasks()
+    return cfg
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zSetColor(h: UInt64, cfg: ZColorState): Unit {
+    let c = h + ZH_COLOR
+    zSt(c, cfg.offsetBits)
+    zSt(c + 8u64, cfg.remappedYoungMask)
+    zSt(c + 16u64, cfg.remappedOldMask)
+    zSt(c + 24u64, cfg.markedYoung)
+    zSt(c + 32u64, cfg.markedOld)
+    zSt(c + 40u64, cfg.finalizable)
+    zSt(c + 48u64, cfg.remembered)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zPageTableOf(h: UInt64): ZPageTable {
+    return ZPageTable.fromBuffer(zU64ToU64Ptr(zLd(h + ZH_PAGE_TABLE)), zLd(h + ZH_SLOTS))
+}
+
+// `which` is ZH_YOUNG_FWD or ZH_OLD_FWD.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdTableOf(h: UInt64, which: UInt64): ZForwardingTable {
+    var table = ZForwardingTable()
+    table.map = ZGranuleMap.fromBuffer(zU64ToU64Ptr(zLd(h + which)), zLd(h + ZH_SLOTS))
+    return table
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zOffsetOf(h: UInt64, addr: UInt64): UInt64 {
+    return addr - zLd(h + ZH_HEAP_BASE)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zAddressOf(h: UInt64, off: UInt64): UInt64 {
+    return off + zLd(h + ZH_HEAP_BASE)
+}
+
+// Descriptor of the page covering `addr`, or 0.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageOf(h: UInt64, addr: UInt64): UInt64 {
+    let off = zOffsetOf(h, addr)
+    if (off >= zLd(h + ZH_VIRTUAL_SIZE)) {
+        return 0u64
+    }
+    return zLdAcq(zLd(h + ZH_PAGE_TABLE) + ((off >> Z_GRANULE_SIZE_SHIFT) << 3u64))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zIsOldPage(d: UInt64): Bool {
+    return d != 0u64 && zLd8(d + ZP_GEN) == 1u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zIsYoungPage(d: UInt64): Bool {
+    return d != 0u64 && zLd8(d + ZP_GEN) == 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zGenSeq(h: UInt64, d: UInt64): UInt64 {
+    return if (zLd8(d + ZP_GEN) == 1u64) { zLd(h + ZH_OLD_SEQ) } else { zLd(h + ZH_YOUNG_SEQ) }
+}
+
+// Pages allocated since the generation's last mark start: every object is implicitly live
+// (zPage.inline.hpp:132-141).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zIsAllocatingPage(h: UInt64, d: UInt64): Bool {
+    return zLd32(d + ZP_SEQ) == (zGenSeq(h, d) & 0xFFFF_FFFFu64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zPageAlign(d: UInt64): UInt64 {
+    return 1u64 << (zLd32(d + ZP_ALIGN_SHIFT) & 63u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zAlign(value: UInt64, align: UInt64): UInt64 {
+    return (value + align - 1u64) & (!(align - 1u64))
+}
+
+// Page starting exactly at granule `index`, or 0: lets table walks visit each page once.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zPageStartingAt(h: UInt64, index: UInt64): UInt64 {
+    let d = zLdAcq(zLd(h + ZH_PAGE_TABLE) + (index << 3u64))
+    if (d == 0u64 || zLd(d + ZP_START) != (index << Z_GRANULE_SIZE_SHIFT)) {
+        return 0u64
+    }
+    return d
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zGranulesInUse(h: UInt64): UInt64 {
+    return zLdAcq(h + ZH_VIRTUAL_TOP) >> Z_GRANULE_SIZE_SHIFT
+}
+
+// Creates a heap of at most `maxCapacity` committed bytes inside `virtualSize` reserved
+// bytes. Returns the context address, or 0. Sizes are rounded up to 2 MiB granules.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThreshold: UInt64): UInt64 {
+    let vsize = zAlign(virtualSize, Z_GRANULE_SIZE)
+    let h = vmemCommitAnon(ZH_BLOCK_BYTES)
+    if (h == 0u64) {
+        return 0u64
+    }
+    // The heap base must be a single address bit above every offset; probe 2^42..2^45
+    // because the host process may already have mapped the lowest candidate.
+    var bits: UInt64 = 42u64
+    var base: UInt64 = 0u64
+    while (bits <= 45u64 && base == 0u64) {
+        let hint = 1u64 << (bits & 63u64)
+        let got = vmemReserve(hint, vsize)
+        if (got == hint) {
+            base = got
+        } else {
+            if (got != 0u64) {
+                let _ = vmemRelease(got, vsize)
+            }
+            bits = bits + 1u64
+        }
+    }
+    if (base == 0u64) {
+        let _ = vmemRelease(h, ZH_BLOCK_BYTES)
+        return 0u64
+    }
+    let slots = vsize >> Z_GRANULE_SIZE_SHIFT
+    zSt(h + ZH_HEAP_BASE, base)
+    zSt(h + ZH_VIRTUAL_SIZE, vsize)
+    zSt(h + ZH_MAX_CAPACITY, zAlign(maxCapacity, Z_GRANULE_SIZE))
+    zSt(h + ZH_SLOTS, slots)
+    zSt(h + ZH_TENURING, tenuringThreshold)
+    zSt(h + ZH_YOUNG_SEQ, 1u64)
+    zSt(h + ZH_OLD_SEQ, 1u64)
+    zSt(h + ZH_DESC_MAX, slots * 4u64 + 64u64)
+    zSt(h + ZH_PAGE_TABLE, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_CACHE_MAP, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_VMEM_MAP, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_YOUNG_FWD, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_OLD_FWD, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_LIVE_MAP, vmemCommitAnon(vsize >> 6u64))
+    zSt(h + ZH_REMSET_0, vmemCommitAnon(vsize >> 6u64))
+    zSt(h + ZH_REMSET_1, vmemCommitAnon(vsize >> 6u64))
+    zSt(h + ZH_DESC_POOL, vmemCommitAnon(zLd(h + ZH_DESC_MAX) * Z_DESC_BYTES))
+    zSt(h + ZH_YOUNG_MARK_SET, UInt64(zMarkStripeSetCreate(1u64).toUIntNative()))
+    zSt(h + ZH_OLD_MARK_SET, UInt64(zMarkStripeSetCreate(1u64).toUIntNative()))
+    zSt(h + ZH_DRIVER_TLS, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zSt(h + ZH_DRIVER_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zPageListInit(zListAt(h, ZH_CACHE_LIST))
+    zPageListInit(zListAt(h, ZH_VMEM_LIST))
+    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
+    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
+    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
+    zSetColor(h, ZColorState.create(bits, false))
+    zHandshakeInit(h)
+    if (!zHeapIsComplete(h)) {
+        zHeapDestroy(h)
+        return 0u64
+    }
+    return h
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMapBytes(slots: UInt64): UInt64 {
+    return zAlign(slots * 8u64, 4096u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zHeapIsComplete(h: UInt64): Bool {
+    var p = h + ZH_PAGE_TABLE
+    while (p <= h + ZH_REMSET_1) {
+        if (zLd(p) == 0u64) {
+            return false
+        }
+        p = p + 8u64
+    }
+    return zLd(h + ZH_DESC_POOL) != 0u64 && zLd(h + ZH_YOUNG_MARK_SET) != 0u64 &&
+        zLd(h + ZH_OLD_MARK_SET) != 0u64 && zLd(h + ZH_DRIVER_TLS) != 0u64 &&
+        zLd(h + ZH_DRIVER_TLS + 8u64) != 0u64
+}
+
+// Unmaps everything owned by the heap, including registered mutator blocks.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zHeapDestroy(h: UInt64): Unit {
+    if (h == 0u64) {
+        return
+    }
+    let count = zLd(h + ZH_MUTATOR_COUNT)
+    var i: UInt64 = 0u64
+    while (i < count) {
+        zMutatorDestroy(zLd(h + ZH_MUTATORS + i * 8u64))
+        i = i + 1u64
+    }
+    zResetRelocationSet(h, true)
+    zResetRelocationSet(h, false)
+    zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS))))
+    zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS + 8u64))))
+    zMarkStripeSetDestroy(CPointer<ZMarkStripeSet>(zU64ToBytePtr(zLd(h + ZH_YOUNG_MARK_SET))))
+    zMarkStripeSetDestroy(CPointer<ZMarkStripeSet>(zU64ToBytePtr(zLd(h + ZH_OLD_MARK_SET))))
+    let vsize = zLd(h + ZH_VIRTUAL_SIZE)
+    var p = h + ZH_PAGE_TABLE
+    while (p <= h + ZH_OLD_FWD) {
+        let _ = vmemRelease(zLd(p), zMapBytes(zLd(h + ZH_SLOTS)))
+        p = p + 8u64
+    }
+    let _ = vmemRelease(zLd(h + ZH_LIVE_MAP), vsize >> 6u64)
+    let _ = vmemRelease(zLd(h + ZH_REMSET_0), vsize >> 6u64)
+    let _ = vmemRelease(zLd(h + ZH_REMSET_1), vsize >> 6u64)
+    let _ = vmemRelease(zLd(h + ZH_DESC_POOL), zAlign(zLd(h + ZH_DESC_MAX) * Z_DESC_BYTES, 4096u64))
+    let _ = vmemRelease(zLd(h + ZH_HEAP_BASE), vsize)
+    let _ = vmemRelease(h, ZH_BLOCK_BYTES)
+}
