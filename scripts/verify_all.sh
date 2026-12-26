@@ -6,17 +6,21 @@
 # Usage:
 #   bash /root/cj_build/cjcj-runtime/scripts/verify_all.sh
 #
-# Uses the read-only local `cjc 0.0.6` SDK (`/tmp/v006_reg_sdk/sdk/cangjie` by default)
+# Uses the v0.0.8-compatible local SDK plus the freestanding inline-asm compiler
+# overlay by default. Both paths remain overridable for CI.
 # and builds strictly inside a temporary `/tmp/build_cjcj_runtime_all.*` directory
 # that is automatically cleaned up on exit.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${CANGJIE_HOME:-${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}}"
-CJC="${SDK_DIR}/bin/cjc"
-CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
-OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
+CJC="${CJC:-${SDK_DIR}/bin/cjc}"
+CLANG="${CLANG:-${SDK_DIR}/third_party/llvm/bin/clang}"
+OBJDUMP="${OBJDUMP:-${SDK_DIR}/third_party/llvm/bin/llvm-objdump}"
 RT_LIB_DIR="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative"
+
+export CANGJIE_HOME="${CANGJIE_HOME:-${SDK_DIR}}"
+export LD_LIBRARY_PATH="${RT_LIB_DIR}:${SDK_DIR}/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
 
 if [[ ! -x "${OBJDUMP}" ]]; then
     OBJDUMP="objdump"
@@ -137,7 +141,9 @@ checks = [
     ("librt_api.a",    "_CN6rt_api",    True),
 ]
 
-# Exact documented `cjc 0.0.6` pre-PR-1/PR-2 exceptions (see #400 / #402 / #403 / #437):
+# Exact documented retained-stub and generic-code exceptions. The rt_asm
+# entries are the four deliberate `.S` boundaries; migrated leaf primitives
+# must not appear here.
 # - `rt_asm` stack-pivot / context-swap / safepoint trampoline intentionally enter
 #   `CJ_MCC_C2NStubNoFP` under host `v0.0.6` runtime so stack switching is GC-safe.
 # - `rt_mem` unspecialized generic `RawPtr<T>.read`/`readAt` polymorphic fallback
@@ -145,15 +151,19 @@ checks = [
 # - `rt_sched` `handshakeOpExecuteOn` invokes an indirect `CFunc` closure pointer
 #   (`ApplyImpl.cj:196-200` emits `CJ_MCC_C2NStub` until PR-1 `@FastNative CFunc`).
 allowed_relocs = {
+    ("librt_asm.a", "_CN6rt_asm10asmCtxInitHPRNY_12CjContextX64EmFCumEm", "CJ_MCC_C2NStubNoFP"),
+    ("librt_asm.a", "_CN6rt_asm10asmCtxSwapHPRNY_12CjContextX64EY2_", "CJ_MCC_C2NStubNoFP"),
     ("librt_asm.a", "_CN6rt_asm10asmCtxSwapHPRNY_12CjContextX64EY2_", "CJ_MCC_C2NStub"),
+    ("librt_asm.a", "_CN6rt_asm17asmStackPivotCallHmFCmmmEmm", "CJ_MCC_C2NStubNoFP"),
     ("librt_asm.a", "_CN6rt_asm17asmStackPivotCallHmFCmmmEmm", "CJ_MCC_C2NStub"),
+    ("librt_asm.a", "_CN6rt_asm23asmTriggerSafepointPollHv", "CJ_MCC_C2NStubNoFP"),
     ("librt_asm.a", "_CN6rt_asm23asmTriggerSafepointPollHv", "CJ_MCC_C2NStub"),
     ("librt_mem.a", "_CN6rt_mem6RawPtrIG_E4readHv", "CJ_MCC_New"),
     ("librt_mem.a", "_CN6rt_mem6RawPtrIG_E6readAtHl", "CJ_MCC_New"),
     ("librt_sched.a", "_CN8rt_sched20handshakeOpExecuteOnHPRNY_18HandshakeOperationEPRNY_22HandshakeTargetMutatorEY5_m", "CJ_MCC_C2NStub"),
 }
 
-bad_base = ("CJ_MCC_New", "CreateOverflowException", "CJ_MCC_ThrowException", "CJ_MCC_C2NStub", "malloc")
+bad_base = ("CJ_MCC_New", "CreateOverflowException", "CJ_MCC_ThrowException", "CJ_MCC_C2NStubNoFP", "CJ_MCC_C2NStub", "malloc")
 failed = False
 
 for lib, prefix, strict_arith in checks:
@@ -175,7 +185,7 @@ for lib, prefix, strict_arith in checks:
                     else:
                         hits.append(f"{cur} -> {line.strip()}")
                     break
-    extra = f" (documented_v006_waived={waived})" if waived else ""
+    extra = f" (documented_stub_or_generic_waived={waived})" if waived else ""
     print(f"  {lib:15s} ({prefix}*): forbidden_relocs={len(hits)}{extra}")
     if hits:
         failed = True

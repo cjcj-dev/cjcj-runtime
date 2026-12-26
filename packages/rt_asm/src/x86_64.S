@@ -1,35 +1,20 @@
-// Layer 0a Irreducible x86_64 Bare-Metal Assembly Substrate (<300 LOC)
-// Target ABI: System V AMD64 LP64 (Linux / macOS / BSD; %r15 = ThreadLocalData*)
-// Replaces ~2,596 LOC across runtime/src/arch/x86_64_linux/*.S & CJThread/*.S.
+// Layer 0a x86_64 stack/CFI stubs. Leaf CPU, syscall, TLS and atomic
+// primitives are implemented with Cangjie inline assembly in rt_asm.cj.
 
     .bss
     .p2align 3
+    .globl  g_cj_safepoint_handler
 g_cj_safepoint_handler:
     .quad   0
+    .p2align 6
+    .globl  cj_rt_root_slots_bss
+cj_rt_root_slots_bss:
+    .zero   64
+    .comm   g_cj_sync_hooks, 8, 8
 
     .text
     .p2align 4
 
-// 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
-// SysV: rdi=nr, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, 8(%rsp)=a5
-    .globl  cj_sys_syscall6
-    .type   cj_sys_syscall6, @function
-cj_sys_syscall6:
-    .cfi_startproc
-    movq    %rdi, %rax
-    movq    %rsi, %rdi
-    movq    %rdx, %rsi
-    movq    %rcx, %rdx
-    movq    %r8,  %r10
-    movq    %r9,  %r8
-    movq    8(%rsp), %r9
-    syscall
-    retq
-    .cfi_endproc
-    .size   cj_sys_syscall6, .-cj_sys_syscall6
-
-// 2. Cooperative M:N CJThread context init & symmetric context switch (80B CjContextX64)
-// Offsets (context_offset.h:13-22): rsp@0, rbp@8, rbx@16, rip@24, r12@32, r13@40, r14@48, r15@56, mxcsr@64, fpucw@68
 .Lcj_ctx_trampoline:
     xorl    %ebp, %ebp
     movq    %r13, %rdi
@@ -89,7 +74,6 @@ cj_ctx_swap:
     .cfi_endproc
     .size   cj_ctx_swap, .-cj_ctx_swap
 
-// 3. Stack-pivot trampoline (cjthread0 mcall, StackGrow & @SystemStack)
     .globl  cj_stack_pivot_call
     .globl  cj_call_on_system_stack
     .set    cj_call_on_system_stack, cj_stack_pivot_call
@@ -113,14 +97,6 @@ cj_stack_pivot_call:
     retq
     .cfi_endproc
     .size   cj_stack_pivot_call, .-cj_stack_pivot_call
-
-// 4. Safepoint & ZGC barrier slow-path full-register preservation stub (384B CjSafepointFrameX64)
-    .globl  cj_set_safepoint_handler
-    .type   cj_set_safepoint_handler, @function
-cj_set_safepoint_handler:
-    movq    %rdi, g_cj_safepoint_handler(%rip)
-    retq
-    .size   cj_set_safepoint_handler, .-cj_set_safepoint_handler
 
     .globl  cj_safepoint_poll_trampoline
     .globl  cj_safepoint_stub_entry
@@ -165,126 +141,5 @@ cj_safepoint_stub_entry:
     retq
     .cfi_endproc
     .size   cj_safepoint_poll_trampoline, .-cj_safepoint_poll_trampoline
-
-// 5. Hardware TLS, SP probe, pause & monotonic cycle counter
-    .globl  cj_read_sp
-cj_read_sp:      leaq 8(%rsp), %rax; retq
-    .globl  cj_read_fp
-cj_read_fp:      movq %rbp, %rax; retq
-    .globl  cj_tls_base
-cj_tls_base:     movq %fs:0, %rax; retq
-    .globl  cj_get_managed_tls
-cj_get_managed_tls: movq %r15, %rax; retq
-    .globl  cj_cpu_pause
-cj_cpu_pause:    pause; retq
-    .globl  cj_cpu_ticks
-cj_cpu_ticks:    rdtsc; shlq $32, %rdx; orq %rdx, %rax; retq
-
-// 5b. Lock-free global singleton root slots (8 x 8B in .bss, zero-initialized)
-    .globl  cj_rt_root_slot
-cj_rt_root_slot:
-    andq    $7, %rdi
-    leaq    cj_rt_root_slots_bss(%rip), %rax
-    leaq    (%rax,%rdi,8), %rax
-    retq
-    .bss
-    .p2align 6
-cj_rt_root_slots_bss:
-    .zero   64
-    .text
-
-// 6. Stage-A/B Hardware Lock-Free Atomics (inlined by LLVM intrinsics in Stage C)
-    .globl  cj_atomic_load_u32
-cj_atomic_load_u32: movl (%rdi), %eax; retq
-
-    .globl  cj_atomic_store_u32
-cj_atomic_store_u32:
-    cmpl    $5, %edx; je 1f; movl %esi, (%rdi); retq
-1:  xchgl   %esi, (%rdi); retq
-
-    .globl  cj_atomic_cas_u32
-cj_atomic_cas_u32:
-    movl    %esi, %eax; lock cmpxchgl %edx, (%rdi); retq
-
-    .globl  cj_atomic_xchg_u32
-cj_atomic_xchg_u32:
-    movl    %esi, %eax; xchgl %eax, (%rdi); retq
-
-    .globl  cj_atomic_fetch_add_u32
-cj_atomic_fetch_add_u32:
-    movl    %esi, %eax; lock xaddl %eax, (%rdi); retq
-
-    .globl  cj_atomic_fetch_or_u32
-cj_atomic_fetch_or_u32:
-    movl    (%rdi), %eax
-1:  movl    %eax, %ecx; orl %esi, %ecx; lock cmpxchgl %ecx, (%rdi); jnz 1b; retq
-
-    .globl  cj_atomic_fetch_and_u32
-cj_atomic_fetch_and_u32:
-    movl    (%rdi), %eax
-1:  movl    %eax, %ecx; andl %esi, %ecx; lock cmpxchgl %ecx, (%rdi); jnz 1b; retq
-
-    .globl  cj_atomic_load_u64
-cj_atomic_load_u64: movq (%rdi), %rax; retq
-
-    .globl  cj_atomic_store_u64
-cj_atomic_store_u64:
-    cmpl    $5, %edx; je 1f; movq %rsi, (%rdi); retq
-1:  xchgq   %rsi, (%rdi); retq
-
-    .globl  cj_atomic_cas_u64
-cj_atomic_cas_u64:
-    movq    %rsi, %rax; lock cmpxchgq %rdx, (%rdi); retq
-
-    .globl  cj_atomic_xchg_u64
-cj_atomic_xchg_u64:
-    movq    %rsi, %rax; xchgq %rax, (%rdi); retq
-
-    .globl  cj_atomic_fetch_add_u64
-cj_atomic_fetch_add_u64:
-    movq    %rsi, %rax; lock xaddq %rax, (%rdi); retq
-
-    .globl  cj_atomic_fetch_or_u64
-cj_atomic_fetch_or_u64:
-    movq    (%rdi), %rax
-1:  movq    %rax, %rcx; orq %rsi, %rcx; lock cmpxchgq %rcx, (%rdi); jnz 1b; retq
-
-    .globl  cj_atomic_fetch_and_u64
-cj_atomic_fetch_and_u64:
-    movq    (%rdi), %rax
-1:  movq    %rax, %rcx; andq %rsi, %rcx; lock cmpxchgq %rcx, (%rdi); jnz 1b; retq
-
-    .globl  cj_atomic_fence_acq
-    .globl  cj_atomic_fence_rel
-cj_atomic_fence_acq:
-cj_atomic_fence_rel: retq
-
-    .globl  cj_atomic_fence_seqcst
-cj_atomic_fence_seqcst: mfence; retq
-
-// cj_sync_hook_call(op, a0, a1, a2): table[op](a0, a1, a2), or 0 with no table.
-// Keeps an %rbp frame so the stack of a cjthread parked in a hook stays walkable.
-    .globl  cj_sync_set_hooks
-cj_sync_set_hooks: movq %rdi, g_cj_sync_hooks(%rip); retq
-
-    .globl  cj_sync_hook_call
-cj_sync_hook_call:
-    .cfi_startproc
-    pushq   %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq    %rsp, %rbp
-    .cfi_def_cfa_register %rbp
-    andq    $-16, %rsp
-    movq    g_cj_sync_hooks(%rip), %rax
-    testq   %rax, %rax; je 1f
-    movq    (%rax,%rdi,8), %rax
-    movq    %rsi, %rdi; movq %rdx, %rsi; movq %rcx, %rdx
-    callq   *%rax
-1:  movq    %rbp, %rsp; popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
-    .lcomm  g_cj_sync_hooks, 8
 
     .section .note.GNU-stack,"",@progbits

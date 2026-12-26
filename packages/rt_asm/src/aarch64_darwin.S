@@ -14,11 +14,6 @@ _cj_rt_root_slots_bss:
     .section __TEXT,__text,regular,pure_instructions
     .p2align 2
 
-    .globl _cj_sys_syscall6
-_cj_sys_syscall6:
-    mov x0, #-38
-    ret
-
 _Lcj_ctx_trampoline:
     mov x29, xzr
     mov x30, xzr
@@ -42,7 +37,6 @@ _cj_ctx_init:
     mrs x4, fpcr
     str x4, [x0, #0xb8]
     ret
-
     .globl _cj_ctx_swap
 _cj_ctx_swap:
     stp x18, x19, [x0, #0x00]
@@ -97,13 +91,6 @@ _cj_stack_pivot_call:
 _cj_call_on_system_stack:
     b _cj_stack_pivot_call
 
-    .globl _cj_set_safepoint_handler
-_cj_set_safepoint_handler:
-    adrp x1, _g_cj_safepoint_handler@PAGE
-    add x1, x1, _g_cj_safepoint_handler@PAGEOFF
-    str x0, [x1]
-    ret
-
     .globl _cj_safepoint_poll_trampoline
     .globl _cj_safepoint_stub_entry
 _cj_safepoint_poll_trampoline:
@@ -144,61 +131,3 @@ _cj_safepoint_stub_entry:
     ldp x29, x30, [sp, #0x00]
     add sp, sp, #0x310
     ret
-
-    .globl _cj_read_sp
-_cj_read_sp: mov x0, sp; ret
-    .globl _cj_read_fp
-_cj_read_fp: mov x0, x29; ret
-    .globl _cj_tls_base
-_cj_tls_base: mrs x0, TPIDRRO_EL0; ret
-    .globl _cj_get_managed_tls
-_cj_get_managed_tls: mov x0, x28; ret
-    .globl _cj_cpu_pause
-_cj_cpu_pause: yield; ret
-    .globl _cj_cpu_ticks
-_cj_cpu_ticks: mrs x0, CNTVCT_EL0; ret
-
-    .globl _cj_rt_root_slot
-_cj_rt_root_slot:
-    and x0, x0, #7
-    adrp x1, _cj_rt_root_slots_bss@PAGE
-    add x1, x1, _cj_rt_root_slots_bss@PAGEOFF
-    add x0, x1, x0, lsl #3
-    ret
-
-    .globl _cj_atomic_load_u32
-_cj_atomic_load_u32: ldr w0, [x0]; ret
-    .globl _cj_atomic_store_u32
-_cj_atomic_store_u32: cmp w2, #5; b.eq 1f; str w1, [x0]; ret
-1: swp w1, w1, [x0]; ret
-    .globl _cj_atomic_cas_u32
-_cj_atomic_cas_u32: mov w3, w1; casal w3, w2, [x0]; mov w0, w3; ret
-    .globl _cj_atomic_xchg_u32
-_cj_atomic_xchg_u32: swp w1, w0, [x0]; ret
-    .globl _cj_atomic_fetch_add_u32
-_cj_atomic_fetch_add_u32: ldaddal w1, w0, [x0]; ret
-    .globl _cj_atomic_fetch_or_u32
-_cj_atomic_fetch_or_u32: ldsetal w1, w0, [x0]; ret
-    .globl _cj_atomic_fetch_and_u32
-_cj_atomic_fetch_and_u32: mvn w1, w1; ldclral w1, w0, [x0]; ret
-    .globl _cj_atomic_load_u64
-_cj_atomic_load_u64: ldr x0, [x0]; ret
-    .globl _cj_atomic_store_u64
-_cj_atomic_store_u64: cmp w2, #5; b.eq 2f; str x1, [x0]; ret
-2: swp x1, x1, [x0]; ret
-    .globl _cj_atomic_cas_u64
-_cj_atomic_cas_u64: mov x3, x1; casal x3, x2, [x0]; mov x0, x3; ret
-    .globl _cj_atomic_xchg_u64
-_cj_atomic_xchg_u64: swp x1, x0, [x0]; ret
-    .globl _cj_atomic_fetch_add_u64
-_cj_atomic_fetch_add_u64: ldaddal x1, x0, [x0]; ret
-    .globl _cj_atomic_fetch_or_u64
-_cj_atomic_fetch_or_u64: ldsetal x1, x0, [x0]; ret
-    .globl _cj_atomic_fetch_and_u64
-_cj_atomic_fetch_and_u64: mvn x1, x1; ldclral x1, x0, [x0]; ret
-    .globl _cj_atomic_fence_acq
-_cj_atomic_fence_acq: dmb ishld; ret
-    .globl _cj_atomic_fence_rel
-_cj_atomic_fence_rel: dmb ish; ret
-    .globl _cj_atomic_fence_seqcst
-_cj_atomic_fence_seqcst: dmb ish; ret

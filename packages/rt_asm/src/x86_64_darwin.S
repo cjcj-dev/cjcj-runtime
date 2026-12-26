@@ -15,11 +15,6 @@ _cj_rt_root_slots_bss:
     .section __TEXT,__text,regular,pure_instructions
     .p2align 4
 
-    .globl _cj_sys_syscall6
-_cj_sys_syscall6:
-    movq $-38, %rax
-    retq
-
 _Lcj_ctx_trampoline:
     xorl %ebp, %ebp
     movq %r13, %rdi
@@ -44,7 +39,6 @@ _cj_ctx_init:
     fnstcw 0x44(%rdi)
     movq $0, 0x48(%rdi)
     retq
-
     .globl _cj_ctx_swap
 _cj_ctx_swap:
     leaq 8(%rsp), %rax
@@ -88,11 +82,6 @@ _cj_stack_pivot_call:
 _cj_call_on_system_stack:
     jmp _cj_stack_pivot_call
 
-    .globl _cj_set_safepoint_handler
-_cj_set_safepoint_handler:
-    movq %rdi, _g_cj_safepoint_handler(%rip)
-    retq
-
     .globl _cj_safepoint_poll_trampoline
     .globl _cj_safepoint_stub_entry
 _cj_safepoint_poll_trampoline:
@@ -128,64 +117,3 @@ _cj_safepoint_stub_entry:
     movq %rbp, %rsp
     popq %rbp
     retq
-
-    .globl _cj_read_sp
-_cj_read_sp: leaq 8(%rsp), %rax; retq
-    .globl _cj_read_fp
-_cj_read_fp: movq %rbp, %rax; retq
-    .globl _cj_tls_base
-_cj_tls_base: movq %gs:0, %rax; retq
-    .globl _cj_get_managed_tls
-_cj_get_managed_tls: movq %r15, %rax; retq
-    .globl _cj_cpu_pause
-_cj_cpu_pause: pause; retq
-    .globl _cj_cpu_ticks
-_cj_cpu_ticks: rdtsc; shlq $32, %rdx; orq %rdx, %rax; retq
-
-    .globl _cj_rt_root_slot
-_cj_rt_root_slot:
-    andq $7, %rdi
-    leaq _cj_rt_root_slots_bss(%rip), %rax
-    leaq (%rax,%rdi,8), %rax
-    retq
-
-    .globl _cj_atomic_load_u32
-_cj_atomic_load_u32: movl (%rdi), %eax; retq
-    .globl _cj_atomic_store_u32
-_cj_atomic_store_u32: cmpl $5, %edx; je 1f; movl %esi, (%rdi); retq
-1: xchgl %esi, (%rdi); retq
-    .globl _cj_atomic_cas_u32
-_cj_atomic_cas_u32: movl %esi, %eax; lock cmpxchgl %edx, (%rdi); retq
-    .globl _cj_atomic_xchg_u32
-_cj_atomic_xchg_u32: movl %esi, %eax; xchgl %eax, (%rdi); retq
-    .globl _cj_atomic_fetch_add_u32
-_cj_atomic_fetch_add_u32: movl %esi, %eax; lock xaddl %eax, (%rdi); retq
-    .globl _cj_atomic_fetch_or_u32
-_cj_atomic_fetch_or_u32: movl (%rdi), %eax
-2: movl %eax, %ecx; orl %esi, %ecx; lock cmpxchgl %ecx, (%rdi); jnz 2b; retq
-    .globl _cj_atomic_fetch_and_u32
-_cj_atomic_fetch_and_u32: movl (%rdi), %eax
-3: movl %eax, %ecx; andl %esi, %ecx; lock cmpxchgl %ecx, (%rdi); jnz 3b; retq
-    .globl _cj_atomic_load_u64
-_cj_atomic_load_u64: movq (%rdi), %rax; retq
-    .globl _cj_atomic_store_u64
-_cj_atomic_store_u64: cmpl $5, %edx; je 4f; movq %rsi, (%rdi); retq
-4: xchgq %rsi, (%rdi); retq
-    .globl _cj_atomic_cas_u64
-_cj_atomic_cas_u64: movq %rsi, %rax; lock cmpxchgq %rdx, (%rdi); retq
-    .globl _cj_atomic_xchg_u64
-_cj_atomic_xchg_u64: movq %rsi, %rax; xchgq %rax, (%rdi); retq
-    .globl _cj_atomic_fetch_add_u64
-_cj_atomic_fetch_add_u64: movq %rsi, %rax; lock xaddq %rax, (%rdi); retq
-    .globl _cj_atomic_fetch_or_u64
-_cj_atomic_fetch_or_u64: movq (%rdi), %rax
-5: movq %rax, %rcx; orq %rsi, %rcx; lock cmpxchgq %rcx, (%rdi); jnz 5b; retq
-    .globl _cj_atomic_fetch_and_u64
-_cj_atomic_fetch_and_u64: movq (%rdi), %rax
-6: movq %rax, %rcx; andq %rsi, %rcx; lock cmpxchgq %rcx, (%rdi); jnz 6b; retq
-    .globl _cj_atomic_fence_acq
-_cj_atomic_fence_acq: retq
-    .globl _cj_atomic_fence_rel
-_cj_atomic_fence_rel: retq
-    .globl _cj_atomic_fence_seqcst
-_cj_atomic_fence_seqcst: mfence; retq

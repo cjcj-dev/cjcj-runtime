@@ -17,6 +17,7 @@
 // a C `void` function return `UInt64` 0 instead.
 package rt_sync
 
+import rt_asm.{ asmSyncHookCall }
 import rt_mem.{
     atomicLoadAcquireU32,
     atomicLoadAcquireU64,
@@ -35,9 +36,6 @@ import rt_mem.{
     rawWriteU64,
     MEMORY_ORDER_SEQ_CST
 }
-
-@FastNative
-foreign func cj_sync_hook_call(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64
 
 // Hook indexes. `Sync.cpp` builds `g_syncHooks` in the same order.
 const HOOK_THREAD_ID: UInt64 = 0u64
@@ -100,7 +98,7 @@ const LIVE_FUTURE_TRIES: Int64 = 33
 @NoStackGrow
 @NoWriteBarrierRec
 func liveHook(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
-    return unsafe { cj_sync_hook_call(op, arg0, arg1, arg2) }
+    return asmSyncHookCall(op, arg0, arg1, arg2)
 }
 
 @OverflowWrapping
