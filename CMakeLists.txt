@@ -629,7 +629,7 @@ if (CJCJ_BUILD_NATIVE)
         OUTPUT "${_out}/librt_sync.a" "${_out}/rt_sync.cjo" "${_mod_out}/rt_sync.cjo"
         COMMAND ${_cjc} -p "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sync/src" --import-path "${_out}" --output-type=staticlib -o "${_out}/librt_sync.a"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_out}/rt_sync.cjo" "${_mod_out}/rt_sync.cjo"
-        WORKING_DIRECTORY "${_out}" DEPENDS ${_rt_sync_srcs} "${_out}/rt_mem.cjo" "${_out}/rt_sys.cjo" "${_out}/rt_asm.cjo"
+        WORKING_DIRECTORY "${_out}" DEPENDS ${_rt_sync_srcs} "${_out}/rt_sched.cjo" "${_out}/rt_mem.cjo" "${_out}/rt_sys.cjo" "${_out}/rt_asm.cjo"
         COMMENT "cjc --freestanding --target=${_cjcj_target_triple} -O2: rt_sync" VERBATIM)
 
     add_custom_command(
