@@ -329,7 +329,6 @@ public func asmCpuTicks(): UInt64 {
 public const RT_ROOT_SLOT_LOADER: UInt64 = 0u64
 public const RT_ROOT_SLOT_SYNC_POOL: UInt64 = 1u64
 public const RT_ROOT_SLOT_EH_TABLE: UInt64 = 2u64
-<<<<<<< HEAD
 public const RT_ROOT_SLOT_SCHED_MGR: UInt64 = 3u64
 public const RT_ROOT_SLOT_SIGNAL: UInt64 = 4u64
 public const RT_ROOT_SLOT_CORE_API: UInt64 = 5u64
@@ -351,9 +350,7 @@ public func asmSchedHookCall(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3:
 public func asmCallFn3(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
     return unsafe { cj_call_fn3(fnAddr, a0, a1, a2) }
 }
-=======
 public const RT_ROOT_SLOT_EH_FRAMES: UInt64 = 7u64
->>>>>>> 6aea338 (feat(rt_eh): classify frames, unwind and enter handlers in Cangjie)
 
 @OverflowWrapping
 @NoHeapAlloc
