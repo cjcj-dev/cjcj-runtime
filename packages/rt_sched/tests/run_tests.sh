@@ -23,6 +23,10 @@ echo "[1/5] Assembling L0a rt_asm x86_64.S + aarch64.S..."
     "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "${BUILD_DIR}/rt_asm_x86_64.o"
 "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
     "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "${BUILD_DIR}/rt_asm_aarch64.o"
+"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "${BUILD_DIR}/cpu_gate_x86_64.o"
+"${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S" -o "${BUILD_DIR}/cpu_gate_aarch64.o"
 
 echo "[2/5] Compiling L0a rt_asm & L0b rt_sys..."
 "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" \
@@ -53,6 +57,7 @@ echo "[5/5] Linking & running rt_sched_test (9 suites)..."
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_sched_test" -O2
 
 LD_LIBRARY_PATH="${RT_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${BUILD_DIR}/rt_sched_test"

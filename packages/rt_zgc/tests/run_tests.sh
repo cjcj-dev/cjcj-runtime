@@ -15,6 +15,8 @@ trap 'rm -rf "${BUILD_DIR}"' EXIT
 echo "[1/6] Assembling L0 rt_asm/src/x86_64.S..."
 "${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
     "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "${BUILD_DIR}/rt_asm_x86_64.o"
+"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "${BUILD_DIR}/cpu_gate_x86_64.o"
 
 echo "[2/6] Compiling Layer 0a: rt_asm..."
 "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" \
@@ -47,6 +49,7 @@ echo "[6/6] Compiling & running 17-test rt_zgc suite (incl. IntrusiveList + 4-th
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_zgc_test"
 
 LD_LIBRARY_PATH="${RT_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${BUILD_DIR}/rt_zgc_test" --no-color

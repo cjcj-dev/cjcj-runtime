@@ -18,6 +18,6 @@ CANGJIE {
           RegisterStackInfoCallbacks;
           g_cjStoreBarrierBufferCurrentOffset;g_cjStoreBarrierBufferBufferOffset;g_cjStoreBarrierEntrySize;g_cjStoreBarrierEntryPOffset;g_cjStoreBarrierEntryPrevOffset;
           g_cjHeapRangeStart;g_cjHeapRangeEnd;g_cjHeapRangeCount;g_cjLoadShift;g_cjFixedLoadShift16;
-          _CN*; _CGP*;
+          _CN*; _CGP*; _CGP_cjcj_cpu_gate;
   local: *; # Hide everything else.
 };

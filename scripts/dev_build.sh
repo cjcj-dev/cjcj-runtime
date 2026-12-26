@@ -13,6 +13,8 @@ for p in "$@"; do
     asm)
       "${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "$B/rt_asm_x86_64.o"
       "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "$B/rt_asm_aarch64.o"
+      "${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "$B/cpu_gate_x86_64.o"
+      "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S" -o "$B/cpu_gate_aarch64.o"
       "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" --output-type=staticlib -o "$B/librt_asm.a" -O2 ;;
     sys) "${CJC}" -p "${ROOT_DIR}/packages/rt_sys/src" --import-path "$B" --output-type=staticlib -o "$B/librt_sys.a" -O2 ;;
     mem) "${CJC}" -p "${ROOT_DIR}/packages/rt_mem/src" --import-path "$B" --output-type=staticlib -o "$B/librt_mem.a" -O2 ;;

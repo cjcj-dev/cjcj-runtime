@@ -26,12 +26,13 @@ build_engine() {
      "${CJC}" -p "$1" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
      "${CJC}" "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" --import-path "$2" --import-path "${B}" \
          "$2/librt_zgc_cycle.a" "${B}/librt_sched.a" "${B}/librt_zgc.a" "${B}/librt_obj.a" \
-         "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" \
+         "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" "${B}/cpu_gate_x86_64.o" \
          -latomic -o "$2/rt_zgc_cycle_test" -O2 -Woff all)
 }
 
 echo "== dependencies"
 "${SDK_DIR}/third_party/llvm/bin/clang" --target=x86_64-unknown-linux-gnu -c "${ROOT}/rt_asm/src/x86_64.S" -o "${B}/rt_asm_x86_64.o"
+"${SDK_DIR}/third_party/llvm/bin/clang" --target=x86_64-unknown-linux-gnu -c "${ROOT}/rt_asm/src/cpu_gate_x86_64.S" -o "${B}/cpu_gate_x86_64.o"
 lib rt_asm -p "${ROOT}/rt_asm/src"
 lib rt_sys -p "${ROOT}/rt_sys/src"
 lib rt_mem -p "${ROOT}/rt_mem/src"

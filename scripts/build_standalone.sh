@@ -151,6 +151,7 @@ if [[ "${DO_VERIFY}" == "1" ]]; then
         cn_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^_CN/ {c++} END {print c+0}')
         cgp_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^_CGP/ {c++} END {print c+0}')
         cjmcc_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^CJ_MCC_/ {c++} END {print c+0}')
+        gate_count=$(printf '%s\n' "${DYNSYM}" | awk '{sym=$NF; sub(/@@.*/, "", sym); if (sym == "_CGP_cjcj_cpu_gate") c++} END {print c+0}')
 
         if [[ "${cxx_count}" -ne 0 ]]; then
             echo "ERROR: standalone libcangjie-runtime.so exported ${cxx_count} C++ (_Z*) symbols" >&2
@@ -160,11 +161,11 @@ if [[ "${DO_VERIFY}" == "1" ]]; then
             echo "ERROR: standalone libcangjie-runtime.so leaked ${raw_mcc_count} unprefixed MCC_* symbols" >&2
             exit 1
         fi
-        if [[ "${cn_count}" -lt 150 || "${cgp_count}" -ne 33 || "${cjmcc_count}" -lt 50 ]]; then
-            echo "ERROR: unexpected export counts in ${SO}: _CN*=${cn_count} _CGP*=${cgp_count} CJ_MCC_*=${cjmcc_count}" >&2
+        if [[ "${cn_count}" -lt 150 || "${cgp_count}" -ne 34 || "${gate_count}" -ne 1 || "${cjmcc_count}" -lt 50 ]]; then
+            echo "ERROR: unexpected export counts in ${SO}: _CN*=${cn_count} _CGP*=${cgp_count} gate=${gate_count} CJ_MCC_*=${cjmcc_count}" >&2
             exit 1
         fi
-        echo "  [PASS] Standalone libcangjie-runtime.so hygiene: _Z*=${cxx_count}, MCC_*=${raw_mcc_count}, _CN*=${cn_count}, _CGP*=${cgp_count}, CJ_MCC_*=${cjmcc_count}"
+        echo "  [PASS] Standalone libcangjie-runtime.so hygiene: _Z*=${cxx_count}, MCC_*=${raw_mcc_count}, _CN*=${cn_count}, _CGP*=${cgp_count}, gate=${gate_count}, CJ_MCC_*=${cjmcc_count}"
     fi
 
     if [[ "${BUILD_WASM}" == "ON" ]]; then

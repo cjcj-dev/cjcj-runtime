@@ -10,53 +10,6 @@ g_cj_api_hooks:         .quad 0
 cj_rt_root_slots_bss:   .zero 64
     .text
     .p2align 2
-
-// Baseline-ISA startup CPU gate. x0 carries the cjcj feature mask; bit 32 is
-// ARMv8.1 LSE atomics. The failure path uses raw Linux syscalls.
-    .section .rodata
-.Lgate_head: .ascii "cjcj: CPU feature check failed; missing:"
-.Lgate_head_end:
-.Lgate_sep: .ascii " "
-.Lgate_sep_end:
-.Lgate_nl: .ascii "\n"
-.Lgate_nl_end:
-.Lgate_lse: .ascii "LSE"
-.Lgate_lse_end:
-    .text
-    .p2align 2
-    .globl  __cjcj_cpu_gate
-    .type   __cjcj_cpu_gate, %function
-__cjcj_cpu_gate:
-    cbz x0, .Lgate_return
-    stp x19, x20, [sp, #-16]!
-    stp x29, x30, [sp, #-16]!
-    mov x19, x0
-    mov x0, #16
-    bl getauxval
-    mov x10, x0
-    tbz x19, #32, .Lgate_return_ok
-    tst x10, #(1 << 8)
-    b.ne .Lgate_return_ok
-    // Bit 63 is reserved for the surgical negative test; production codegen
-    // never emits it. It forces the LSE diagnostic on any host.
-    b .Lgate_report
-.Lgate_report:
-    mov x0, #2; adrp x1, .Lgate_head; add x1, x1, :lo12:.Lgate_head
-    mov x2, #(.Lgate_head_end-.Lgate_head); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_sep; add x1, x1, :lo12:.Lgate_sep
-    mov x2, #(.Lgate_sep_end-.Lgate_sep); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_lse; add x1, x1, :lo12:.Lgate_lse
-    mov x2, #(.Lgate_lse_end-.Lgate_lse); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_nl; add x1, x1, :lo12:.Lgate_nl
-    mov x2, #(.Lgate_nl_end-.Lgate_nl); mov x8, #64; svc #0
-    mov x0, #1; mov x8, #94; svc #0
-.Lgate_return_ok:
-    ldp x29, x30, [sp], #16
-    ldp x19, x20, [sp], #16
-.Lgate_return:
-    ret
-    .size   __cjcj_cpu_gate, .-__cjcj_cpu_gate
-
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
     .globl  cj_sys_syscall6
     .type   cj_sys_syscall6, %function

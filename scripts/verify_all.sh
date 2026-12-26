@@ -49,6 +49,10 @@ fi
     "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "${BUILD_DIR}/rt_asm_x86_64.o"
 "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
     "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "${BUILD_DIR}/rt_asm_aarch64.o"
+"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "${BUILD_DIR}/cpu_gate_x86_64.o"
+"${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
+    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S" -o "${BUILD_DIR}/cpu_gate_aarch64.o"
 "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_asm.a" -O2
 
@@ -270,6 +274,7 @@ echo "  --- (a) L0/L1 substrate test (rt_asm + rt_sys + rt_mem) ---"
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/l0_l1_substrate_test" -O2
 run_bin "${BUILD_DIR}/l0_l1_substrate_test"
 
@@ -290,6 +295,7 @@ echo "  --- (c) L2 rt_zgc test ---"
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_zgc_test" -O2
 run_bin "${BUILD_DIR}/rt_zgc_test"
 
@@ -304,6 +310,7 @@ echo "  --- (d) L3 rt_sched test ---"
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_sched_test" -O2
 run_bin "${BUILD_DIR}/rt_sched_test"
 
@@ -329,6 +336,7 @@ echo "  --- (f) L4 rt_api end-to-end L0->L1->L2->L3->L4 integration test ---"
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -latomic -o "${BUILD_DIR}/rt_api_e2e_test" -O2
 run_bin "${BUILD_DIR}/rt_api_e2e_test"
 
@@ -343,6 +351,7 @@ echo "  --- (g) L1c rt_loader test (ELF64/CJFileHeaderV2/MFuncDesc/TypeInfo) ---
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_loader_test" -O0
 run_bin "${BUILD_DIR}/rt_loader_test"
 
@@ -355,6 +364,7 @@ echo "  --- (h) L3b rt_sync test (futex Mutex/Future/Monitor/MultiConditionMonit
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_sync_test" -O2
 run_bin "${BUILD_DIR}/rt_sync_test"
 
@@ -370,6 +380,7 @@ echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoin
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -latomic -o "${BUILD_DIR}/rt_eh_test" -O0
 run_bin "${BUILD_DIR}/rt_eh_test"
 
@@ -381,6 +392,7 @@ echo "  --- (j) L5 rt_diag test (pure-Cangjie diagnostic state machine) ---"
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
+    "${BUILD_DIR}/cpu_gate_x86_64.o" \
     -o "${BUILD_DIR}/rt_diag_test" -O2
 run_bin "${BUILD_DIR}/rt_diag_test"
 

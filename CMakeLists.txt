@@ -88,10 +88,12 @@ if (CJCJ_BUILD_NATIVE)
         set(_cjcj_target_triple "x86_64-unknown-linux-gnu")
         set(_cjcj_tuple "linux_x86_64_cjnative")
         set(_cjcj_rt_asm_s "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/x86_64.S")
+        set(_cjcj_cpu_gate_s "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S")
     elseif ("${_cjcj_target_arch}" STREQUAL "aarch64")
         set(_cjcj_target_triple "aarch64-unknown-linux-gnu")
         set(_cjcj_tuple "linux_aarch64_cjnative")
         set(_cjcj_rt_asm_s "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/aarch64.S")
+        set(_cjcj_cpu_gate_s "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S")
     else()
         message(FATAL_ERROR "Unsupported native target architecture '${_raw_target_arch}' (expected x86_64 or aarch64)")
     endif()
@@ -258,6 +260,7 @@ if (CJCJ_BUILD_NATIVE)
         "CJCJ_SyncSetRefResolveHook:_CN7rt_sync21syncSetRefResolveHookHFCmmmEm")
 
     set(CJCJ_DIRECT_EXPORTS
+        "_CGP_cjcj_cpu_gate"
         # rt_obj leaf helpers + stackmap/EH table decoders
         "_CN6rt_obj25stateWordBitsTypeInfoAddrHm"
         "_CN6rt_obj19typeKindIsInterfaceHa"
@@ -520,6 +523,7 @@ if (CJCJ_BUILD_NATIVE)
     set(_bridge_src "${CMAKE_CURRENT_SOURCE_DIR}/src/cjcj_abi_bridge.S")
     set(_export_map "${CMAKE_CURRENT_SOURCE_DIR}/src/local_export.map")
     set(_rt_asm_o "${_out}/rt_asm_${_cjcj_target_arch}.o")
+    set(_cpu_gate_o "${_out}/cpu_gate_${_cjcj_target_arch}.o")
     set(_bridge_o "${_out}/cjcj_abi_bridge.o")
 
     add_custom_command(
@@ -536,6 +540,14 @@ if (CJCJ_BUILD_NATIVE)
         WORKING_DIRECTORY "${_out}"
         DEPENDS "${_cjcj_rt_asm_s}"
         COMMENT "Assembling cjcj-runtime rt_asm (${_cjcj_target_arch})"
+        VERBATIM)
+
+    add_custom_command(
+        OUTPUT "${_cpu_gate_o}"
+        COMMAND "${_cjcj_cc}" ${_cjcj_asm_flags} -fPIC -c "${_cjcj_cpu_gate_s}" -o "${_cpu_gate_o}"
+        WORKING_DIRECTORY "${_out}"
+        DEPENDS "${_cjcj_cpu_gate_s}"
+        COMMENT "Assembling cjcj-runtime CPU gate (${_cjcj_target_arch})"
         VERBATIM)
 
     file(GLOB _rt_asm_srcs "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/*.cj")
@@ -669,7 +681,7 @@ if (CJCJ_BUILD_NATIVE)
             "${_out}/librt_loader.a" "${_out}/librt_obj.a" "${_out}/librt_mem.a"
             "${_out}/librt_sys.a" "${_out}/librt_asm.a" "${_out}/librt_diag.a"
             --end-group
-            "${_rt_asm_o}" "${_bridge_o}"
+            "${_rt_asm_o}" "${_cpu_gate_o}" "${_bridge_o}"
             -o "${_merged_o}"
         COMMAND "${_cjcj_objcopy}" --strip-unneeded "--keep-global-symbols=${_keep_file}" "${_merged_o}"
         WORKING_DIRECTORY "${_out}"
@@ -677,7 +689,7 @@ if (CJCJ_BUILD_NATIVE)
                 "${_out}/librt_zgc_cycle.a" "${_out}/librt_sched.a" "${_out}/librt_zgc.a"
                 "${_out}/librt_loader.a" "${_out}/librt_obj.a" "${_out}/librt_mem.a"
                 "${_out}/librt_sys.a" "${_out}/librt_asm.a" "${_out}/librt_diag.a"
-                "${_rt_asm_o}" "${_bridge_o}" "${_keep_file}" ${_all_native_cjos}
+                "${_rt_asm_o}" "${_cpu_gate_o}" "${_bridge_o}" "${_keep_file}" ${_all_native_cjos}
         COMMENT "Linking 12-package pure-Cangjie runtime object (${_cjcj_target_arch}: cjcj_selfhost_merged.o)"
         VERBATIM)
 
