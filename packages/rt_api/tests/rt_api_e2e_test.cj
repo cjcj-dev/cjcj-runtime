@@ -499,12 +499,138 @@ func testCoreBaseOsAndLiveApi(): Unit {
     check(rtApiUnmapPages(page, 8192u64), "T8.os: rtApiUnmapPages unmaps cleanly")
 }
 
+func testSignalAndMutatorState() {
+    let page = rtApiMapPages(8192u64)
+    check(page != 0u64, "W17: scratch page mapped")
+
+    // Signal routing covers every Linux signal number
+    var n: Int32 = 1i32
+    var routes = true
+    while (n <= 64i32) {
+        let want = if (n == 13i32 || n == 25i32) {
+            RT_SIG_ROUTE_CHAIN
+        } else if (n == 4i32 || n == 5i32 || n == 6i32 || n == 7i32 || n == 8i32 || n == 11i32) {
+            RT_SIG_ROUTE_PLATFORM
+        } else {
+            RT_SIG_ROUTE_NOTIFY
+        }
+        routes = routes && rtSigRoute(n) == want
+        n = n + 1i32
+    }
+    check(routes, "W17.sig: route of signals 1..64")
+
+    // Pending counters: lowest number first, one count per take, the exit slot (65) included
+    check(rtSigPendingTake(page, 65i32) == -1i32, "W17.sig: empty table takes nothing")
+    let _ = rtSigPendingAdd(page, 65i32)
+    let _ = rtSigPendingAdd(page, 12i32)
+    let _ = rtSigPendingAdd(page, 12i32)
+    let _ = rtSigPendingAdd(page, 10i32)
+    check(rtSigPendingTake(page, 65i32) == 10i32 && rtSigPendingTake(page, 65i32) == 12i32 &&
+        rtSigPendingTake(page, 65i32) == 12i32 && rtSigPendingTake(page, 65i32) == 65i32 &&
+        rtSigPendingTake(page, 65i32) == -1i32, "W17.sig: takes 10, 12, 12, 65, none")
+
+    // Mask filtering: marked signals leave the set, others stay (stride 24, marks 11, 64)
+    let marks = page + 1024u64
+    let set = page + 512u64
+    rawWriteU8(marks + 11u64 * 24u64, 1u8)
+    rawWriteU8(marks + 64u64 * 24u64, 1u8)
+    rawWriteU64(set, 0xFFFF_FFFF_FFFF_FFFFu64)
+    rawWriteU64(set + 8u64, 0x55u64)
+    let _ = rtSigMaskDropMarked(set, marks, 24u64, 65i32)
+    check(rawReadU64(set) == 0x7FFF_FFFF_FFFF_FBFFu64 && rawReadU64(set + 8u64) == 0x55u64,
+        "W17.sig: mask drops exactly signals 11 and 64")
+
+    // Chained handler plan
+    rawWriteU64(set, 0u64)
+    check(rtSigChainPlan(0u64, 0u32, 10i32, set) == RT_SIG_CHAIN_NONE &&
+        rtSigChainPlan(1u64, 0u32, 10i32, set) == RT_SIG_CHAIN_IGNORED && rawReadU64(set) == 0u64,
+        "W17.sig: SIG_DFL and SIG_IGN are not called and leave the mask alone")
+    check(rtSigChainPlan(0x1000u64, 0x4000_0004u32, 10i32, set) == (RT_SIG_CHAIN_CALL | RT_SIG_CHAIN_SIGINFO) &&
+        rawReadU64(set) == 0u64, "W17.sig: SA_NODEFER keeps the mask")
+    check(rtSigChainPlan(0x1000u64, 0x8000_0000u32, 10i32, set) == (RT_SIG_CHAIN_CALL | RT_SIG_CHAIN_RESET) &&
+        rawReadU64(set) == 0x200u64, "W17.sig: signal joins the mask, SA_RESETHAND reported")
+
+    // Handler lookup by function pointer (16-byte entries)
+    let tab = page + 4096u64
+    rawWriteU64(tab, 0xA0u64)
+    rawWriteU64(tab + 16u64, 0xB0u64)
+    rawWriteU64(tab + 32u64, 0xB0u64)
+    check(rtSigHandlerFind(tab, 3u64, 16u64, 0xB0u64) == 1i64 && rtSigHandlerFind(tab, 3u64, 16u64, 0xC0u64) == -1i64 &&
+        rtSigHandlerFind(tab, 0u64, 16u64, 0xA0u64) == -1i64, "W17.sig: first match, miss and empty table")
+
+    // si_code name ids
+    check(rtSigCodeNameId(11i32, 0i32) == 0i32 && rtSigCodeNameId(11i32, 128i32) == 1i32 &&
+        rtSigCodeNameId(6i32, -6i32) == 7i32 && rtSigCodeNameId(6i32, -7i32) == 37i32, "W17.sig: generic si_code ids")
+    check(rtSigCodeNameId(11i32, 1i32) == 8i32 && rtSigCodeNameId(11i32, 9i32) == 12i32 &&
+        rtSigCodeNameId(7i32, 5i32) == 17i32 && rtSigCodeNameId(7i32, 6i32) == 18i32 &&
+        rtSigCodeNameId(4i32, 8i32) == 26i32 && rtSigCodeNameId(4i32, 9i32) == 27i32 &&
+        rtSigCodeNameId(8i32, 1i32) == 28i32 && rtSigCodeNameId(8i32, 14i32) == 36i32 &&
+        rtSigCodeNameId(13i32, 1i32) == 38i32, "W17.sig: per-signal si_code ids")
+
+    // Saferegion state and leave publication
+    let sr = page + 256u64
+    let hs = page + 264u64
+    let _ = rtMutSetSaferegion(sr, RT_MUT_SAFE_TRUE)
+    rawWriteU64(hs, 1u64)
+    check(rtMutInSaferegion(sr) && rawReadU64(sr) == 0x17161514u64, "W17.mut: enter publishes the safe state")
+    let _ = rtMutPublishLeave(hs, sr)
+    check(!rtMutInSaferegion(sr) && rawReadU64(sr) == 0x03020100u64 && rawReadU64(hs) == 0u64,
+        "W17.mut: leave clears both state words")
+
+    // Suspension requests
+    let fl = page + 272u64
+    let _ = rtMutSuspendSet(fl, 2u32)
+    let _ = rtMutSuspendSet(fl, 4u32)
+    check(rtMutSuspendLoad(fl) == 6u32 && rtMutSuspendAction(6u32, true) == RT_MUT_ACT_SYNC, "W17.mut: sync wins")
+    let _ = rtMutSuspendClear(fl, 2u32)
+    check(rtMutSuspendLoad(fl) == 4u32 && rtMutSuspendAction(4u32, true) == RT_MUT_ACT_PREEMPT &&
+        rtMutSuspendAction(4u32, false) == RT_MUT_ACT_EXIT && rtMutSuspendAction(0u32, false) == RT_MUT_ACT_NONE,
+        "W17.mut: then preempt, exit, none")
+    check(rtMutParkNext(true, true) == 1i32 && rtMutParkNext(false, true) == 2i32 && rtMutParkNext(false, false) == 3i32,
+        "W17.mut: park preparation")
+    check(rtMutWatermarkNeedsPoll(false, 0u64, 0u64, 1u64) && !rtMutWatermarkNeedsPoll(true, 0u64, 64u64, 1u64) &&
+        rtMutWatermarkNeedsPoll(true, 32u64, 64u64, 1u64) && !rtMutWatermarkNeedsPoll(true, 64u64, 64u64, 1u64) &&
+        !rtMutWatermarkNeedsPoll(true, 32u64, 65u64, 1u64), "W17.mut: watermark poll")
+    let _ = rtMutEnumYoungSet(page + 280u64, true)
+    let youngOn = rtMutEnumYoungGet(page + 280u64)
+    let _ = rtMutEnumYoungSet(page + 280u64, false)
+    check(youngOn && !rtMutEnumYoungGet(page + 280u64), "W17.mut: enum-young flag")
+
+    // Concurrent set/clear on one flag word loses no update
+    let word = page + 288u64
+    let futures = Array<Future<Unit>>(4, {t => spawn {
+        let bit = 1u32 << UInt32(t)
+        for (_ in 0..20000) {
+            let _ = rtMutSuspendSet(word, bit)
+            let _ = rtMutSuspendClear(word, bit)
+        }
+        let _ = rtMutSuspendSet(word, bit)
+    }})
+    for (f in futures) { f.get() }
+    check(rtMutSuspendLoad(word) == 15u32, "W17.mut: concurrent flag updates")
+
+    // Management readers: overflow count, any slot, none (64-byte slots)
+    let slots = page + 4096u64 + 1024u64
+    let ov = page + 296u64
+    check(!rtMgrReadersActive(ov, slots, 16u64, 64u64), "W17.mgr: no reader")
+    rawWriteU64(slots + 15u64 * 64u64, 0x1234u64)
+    check(rtMgrReadersActive(ov, slots, 16u64, 64u64) && !rtMgrReadersActive(ov, slots, 15u64, 64u64),
+        "W17.mgr: last slot is seen, scan stays in bounds")
+    rawWriteU64(slots + 15u64 * 64u64, 0u64)
+    rawWriteU64(ov, 1u64)
+    check(rtMgrReadersActive(ov, slots, 16u64, 64u64), "W17.mgr: overflow reader")
+    let tls = 0x7F12_3456_7840u64
+    check(rtMgrReaderSlot(tls, 127u64) == (((tls >> 6) ^ (tls >> 12) ^ (tls >> 22)) % 128u64), "W17.mgr: slot index")
+    check(rtApiUnmapPages(page, 8192u64), "W17: scratch page unmapped")
+}
+
 main(): Int64 {
     testBootAndCallbacks()
     testAllocationHeadersAndTypeInfo()
     testSchedulerAndSafeRegions()
     testShutdownAndReinit()
     testCoreBaseOsAndLiveApi()
+    testSignalAndMutatorState()
 
     println("[rt_api_e2e_test] passed=${g_pass} failed=${g_fail}")
     if (g_fail != 0) {
