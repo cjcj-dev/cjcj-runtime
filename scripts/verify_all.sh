@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unified build, zero-allocation disassembly audit, and test verification harness
-# for ALL 7 `cjcj-runtime` packages (`rt_asm`, `rt_sys`, `rt_mem`, `rt_obj`,
+# for ALL 12 `cjcj-runtime` packages (`rt_asm`, `rt_sys`, `rt_mem`, `rt_obj`,
 # `rt_zgc`, `rt_sched`, `rt_wasm`) + Layer 4 `rt_api` end-to-end integration test.
 #
 # Usage:
@@ -86,7 +86,7 @@ echo "[6/9] Layer 3 (rt_sched, rt_loader, rt_sync, rt_eh): compiling pure-Cangji
 c_files=$(find "${ROOT_DIR}/packages/rt_asm" "${ROOT_DIR}/packages/rt_sys" "${ROOT_DIR}/packages/rt_mem" \
     "${ROOT_DIR}/packages/rt_obj" "${ROOT_DIR}/packages/rt_loader" "${ROOT_DIR}/packages/rt_zgc" \
     "${ROOT_DIR}/packages/rt_sched" "${ROOT_DIR}/packages/rt_sync" "${ROOT_DIR}/packages/rt_eh" \
-    "${ROOT_DIR}/packages/rt_api" -name '*.c' -o -name '*.cpp' | wc -l)
+    "${ROOT_DIR}/packages/rt_api" "${ROOT_DIR}/packages/rt_diag" -name '*.c' -o -name '*.cpp' | wc -l)
 if [[ "${c_files}" -ne 0 ]]; then
     echo "ERROR: expected 0 .c/.cpp files across L0..L4 packages, found ${c_files}" >&2
     exit 1
@@ -123,7 +123,12 @@ echo "[8/9] Layer 4 (rt_api): compiling ZRuntimeCallbacks & CJCJ_MCC_*/CJCJ_MRT_
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_api.a" -O2
 
-echo "[8b/9] Zero-Allocation Disassembly Audit across all 10 native runtime archives..."
+echo "[8a/9] Layer 5 (rt_diag): compiling pure-Cangjie heap dump and CPU profile state..."
+"${CJC}" -p "${ROOT_DIR}/packages/rt_diag/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_diag.a" -O2
+
+echo "[8b/9] Zero-Allocation Disassembly Audit across all 11 native runtime archives..."
 python3 - "${OBJDUMP}" "${BUILD_DIR}" <<'PYEOF'
 import re, subprocess, sys
 
@@ -141,6 +146,7 @@ checks = [
     ("librt_sync.a",   "_CN7rt_sync",   True),
     ("librt_eh.a",     "_CN5rt_eh",     True),
     ("librt_api.a",    "_CN6rt_api",    True),
+    ("librt_diag.a",   "_CN7rt_diag",   True),
 ]
 
 # Exact documented retained-stub and generic-code exceptions. The rt_asm
@@ -246,7 +252,7 @@ if missing_rt_obj:
 print(f"  Pure-Cangjie ABI guard: non_bootstrap_@C_wrappers=0, canonical_rt_obj_exports={len(expected_rt_obj)}/{len(expected_rt_obj)}")
 PYEOF
 
-echo "[9/9] Linking & running ALL 7 package test suites + L0->L4 E2E test..."
+echo "[9/9] Linking & running ALL 12 package test suites + L0->L5 E2E test..."
 
 echo "  --- (a) L0/L1 substrate test (rt_asm + rt_sys + rt_mem) ---"
 "${CJC}" "${ROOT_DIR}/packages/rt_mem/tests/l0_l1_substrate_test.cj" \
@@ -349,6 +355,16 @@ echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoin
     -latomic -o "${BUILD_DIR}/rt_eh_test" -O2
 run_bin "${BUILD_DIR}/rt_eh_test"
 
+echo "  --- (j) L5 rt_diag test (pure-Cangjie diagnostic state machine) ---"
+"${CJC}" "${ROOT_DIR}/packages/rt_diag/tests/rt_diag_test.cj" \
+    --import-path "${BUILD_DIR}" \
+    "${BUILD_DIR}/librt_diag.a" \
+    "${BUILD_DIR}/librt_sys.a" \
+    "${BUILD_DIR}/librt_asm.a" \
+    "${BUILD_DIR}/rt_asm_x86_64.o" \
+    -o "${BUILD_DIR}/rt_diag_test" -O2
+run_bin "${BUILD_DIR}/rt_diag_test"
+
 echo "==========================================================================="
-echo "  ALL 11 cjcj-runtime PACKAGES + L0->L4 E2E INTEGRATION VERIFIED GREEN!"
+echo "  ALL 12 cjcj-runtime PACKAGES + L0->L5 E2E INTEGRATION VERIFIED GREEN!"
 echo "==========================================================================="

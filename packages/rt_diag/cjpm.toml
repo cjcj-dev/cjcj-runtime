@@ -1,0 +1,13 @@
+[package]
+  cjc-version = "0.0.6"
+  name = "rt_diag"
+  description = "Layer 5 freestanding Cangjie diagnostics: heap dump and CPU profile state"
+  version = "0.1.0"
+  target-dir = ""
+  script-dir = ""
+  src-dir = "src"
+  output-type = "static"
+  compile-option = "-O2"
+  override-compile-option = ""
+  link-option = ""
+  package-configuration = {}
