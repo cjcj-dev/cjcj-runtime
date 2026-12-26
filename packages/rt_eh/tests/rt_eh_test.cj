@@ -311,12 +311,62 @@ func testFrameClassifyAndUnwind(): Unit {
     let _ = sysMunmap(page, 4096u64)
 }
 
+func testRecordedStreamAndRebase(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap frame table page", r.isOk())
+    let page = r.valU64()
+    let stream = page
+    let frames = page + 1024u64
+    let vector = page + 2048u64
+    let info = stream + 48u64
+    // Two recorded frames, no register map
+    rawWriteU64(vector, frames)
+    rawWriteU64(vector + 8u64, frames + 144u64)
+    rawWriteU64(stream + 456u64, vector)
+    rawWriteU64(frames + 24u64, 0x1000u64)
+    rawWriteU64(frames + 32u64, 0x2000u64)
+    rawWriteU32(frames + 56u64, 1u32)
+    rawWriteU64(frames + 72u64 + 16u64, 0x3300u64)
+    rawWriteU64(frames + 72u64 + 24u64, 0x3000u64)
+    rawWriteU32(frames + 72u64 + 56u64, 4u32)
+    let _ = ehStreamStart(stream)
+    check("recorded stream starts on the first frame", rawReadU8(stream + 136u64) == 0u8 &&
+        rawReadU64(info + 24u64) == 0x1000u64 && rawReadU64(info + 32u64) == 0x2000u64 &&
+        rawReadU32(info + 56u64) == 1u32)
+    let _ = ehStreamNext(stream)
+    check("recorded stream moves to the second frame", rawReadU8(stream + 136u64) == 0u8 &&
+        rawReadU64(info + 24u64) == 0x3000u64 && rawReadU32(info + 56u64) == 4u32)
+
+    rawWriteU64(stream + 8u64, 0x5000u64)
+    rawWriteU64(stream + 144u64 + 8u64, 0x6000u64)
+    rawWriteU64(stream + 144u64 + 16u64, 0x7000u64)
+    rawWriteU8(stream + 144u64 + 272u64, 1u8)
+    let _ = ehStreamRebase(stream, 0x10u64)
+    check("rebase moves the anchor, frame and stack pointer", rawReadU64(stream + 8u64) == 0x5010u64 &&
+        rawReadU64(info + 24u64) == 0x3010u64 && rawReadU64(info + 16u64) == 0x3310u64)
+    check("rebase moves only recorded register slots", rawReadU64(stream + 152u64) == 0x6010u64 &&
+        rawReadU64(stream + 160u64) == 0x7000u64)
+
+    let _ = ehStreamNext(stream)
+    check("recorded stream ends after the last frame", rawReadU8(stream + 136u64) == 1u8)
+    let _ = ehStreamRebase(stream, 0x10u64)
+    check("rebase of a finished stream moves only the anchor", rawReadU64(stream + 8u64) == 0x5020u64 &&
+        rawReadU64(info + 24u64) == 0x3010u64)
+
+    rawWriteU64(vector + 8u64, frames)
+    rawWriteU64(stream + 472u64, 0u64)
+    let _ = ehStreamStart(stream)
+    check("empty recorded stream is done at once", rawReadU8(stream + 136u64) == 1u8)
+    let _ = sysMunmap(page, 4096u64)
+}
+
 main(): Int64 {
     testLiveStackUnwindAndDecode()
     testExceptionWrapperAndThreadIsolation()
     testSafepointPageAndSegvClassifier()
     testEhScanLsdaAndPersonalityStubs()
     testFrameClassifyAndUnwind()
+    testRecordedStreamAndRebase()
     println("[rt_eh_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

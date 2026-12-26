@@ -5,7 +5,8 @@
 //   - `Exception/ExceptionCApi.cpp` (whole file: `MRT_ThrowPendingException`)
 //   - `Exception/Exception.cpp` (`ExceptionHandling`: frame processing and return redirection)
 //   - `UnwindStack/EhStackInfo.cpp`, `UnwindStack/PrintStackInfo.cpp` (whole files)
-//   - `UnwindStack/StackInfo.cpp` (`CheckTopUnwindContextAndInit`, `ExtractLiteFrameInfoFromStack`)
+//   - `UnwindStack/StackInfo.cpp` (`CheckTopUnwindContextAndInit`, `ExtractLiteFrameInfoFromStack`;
+//     the rest of the file is in `stack_stream.cj`)
 //
 // The conventions are those of `frame_unwind.cj`: `self` is the C++ `this`, C++ `void`
 // maps to a `UInt64` result, and the offsets are checked in `EhFrameTable.cpp`.
@@ -128,17 +129,18 @@ public func ehStreamTop(self: UInt64, context: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func ehStepToCaller(tbl: UInt64, context: UInt64): Unit {
+func ehStepToCaller(tbl: UInt64, context: UInt64): UInt64 {
     let info = context + UC_INFO
     let callerSp = ehHook(tbl, FT_FN_CALLER_SP, info)
     rawWriteU32(context + UC_STATUS, 0u32)
-    let _ = ehContextUnwind(context, context)
+    let advanced = ehContextUnwind(context, context)
     rawWriteU64(info + FI_FRAME + MF_SP, callerSp)
     rawWriteU64(info + FI_START_PROC, 0u64)
     rawWriteU64(info + FI_LSDA, 0u64)
     rawWriteU32(info + FI_TYPE, FRAME_UNKNOWN)
     rawWriteU64(info + FI_FUNC_DESC, 0u64)
     rawWriteU64(context + UC_ANCHOR, 0u64)
+    return advanced
 }
 
 // Collects frames into `StackInfo::stack`. A throw keeps every frame and stops at the
@@ -168,7 +170,7 @@ func ehWalk(self: UInt64, isThrow: Bool, fp: UInt64): Unit {
             let _ = ehHook2(tbl, FT_FN_PUSH_FRAME, self + SI_STACK, info)
         }
         rawWriteU32(stream + SS_LAST_TYPE, frameType)
-        ehStepToCaller(tbl, context)
+        let _ = ehStepToCaller(tbl, context)
     }
 }
 
