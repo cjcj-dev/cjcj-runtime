@@ -1,0 +1,511 @@
+// Live Pure-Cangjie POSIX Signal Stack, Async-Signal-Safe Pending Queue,
+// Managed Signal Dispatcher & `sigaction`/`signal`/`sigprocmask` Interposition
+// (`rt_sched/signal_live.cj`).
+//
+// Replaces C++ `runtime/src/Signal/SignalStack.cpp` (454 LOC).
+// - Pending signal counters + futex semaphore are 100% async-signal-safe (atomic
+//   fetch_add + Linux `SYS_futex(FUTEX_WAKE_PRIVATE)` — zero libc `sem_post`!).
+// - Synchronous faults (`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGABRT`/`SIGTRAP`)
+//   route immediately to the platform handler hook (`SignalManager::HandlePlatformSignal`).
+// - Asynchronous signals enqueue to the pure-Cangjie managed CJThread dispatcher.
+
+package rt_sched
+
+import rt_asm.{asmCallFn3}
+import rt_sys.{
+    sysFutexWaitRelNanos,
+    sysFutexWakeAddr,
+    sysGetPid,
+    sysGetTid,
+    sysTgkill
+}
+import rt_mem.{
+    rawReadU32,
+    rawWriteU32,
+    rawReadU64,
+    rawWriteU64,
+    rawMemCopy,
+    atomicLoadU32 as memLdU32,
+    atomicStoreU32 as memStU32,
+    atomicCasValU32 as memCasU32,
+    atomicFetchAddU32 as memAddU32
+}
+
+// =============================================================================
+// 1. Linux Signal Constants & ABI Sizes (x86_64 & aarch64 glibc)
+// =============================================================================
+
+const SIG_NSIG: Int32 = 65i32
+const SIG_MAX_HANDLERS: UInt32 = 16u32
+
+const SIG_ILL: Int32 = 4i32
+const SIG_TRAP: Int32 = 5i32
+const SIG_ABRT: Int32 = 6i32
+const SIG_BUS: Int32 = 7i32
+const SIG_FPE: Int32 = 8i32
+const SIG_SEGV: Int32 = 11i32
+const SIG_PIPE: Int32 = 13i32
+const SIG_XFSZ: Int32 = 25i32
+
+const SIG_DFL_VAL: UInt64 = 0u64
+const SIG_IGN_VAL: UInt64 = 1u64
+const SIG_ERR_VAL: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+const SIG_BLOCK: Int32 = 0i32
+const SIG_SETMASK: Int32 = 2i32
+
+const SA_SIGINFO: UInt32 = 4u32
+const SA_ONSTACK: UInt32 = 0x08000000u32
+const SA_RESTART: UInt32 = 0x10000000u32
+const SA_NODEFER: UInt32 = 0x40000000u32
+const SA_RESETHAND: UInt32 = 0x80000000u32
+
+// glibc `struct sigaction` on Linux x86_64 & aarch64 = 152 bytes:
+//   sa_handler / sa_sigaction @ +0 (8B)
+//   sa_mask (sigset_t = 128B) @ +8 (128B)
+//   sa_flags @ +136 (4B)
+//   sa_restorer @ +144 (8B)
+const SIGACT_SIZE: UInt64 = 152u64
+const SIGACT_OFF_HANDLER: UInt64 = 0u64
+const SIGACT_OFF_MASK: UInt64 = 8u64
+const SIGACT_OFF_FLAGS: UInt64 = 136u64
+
+// `struct SignalAction` in Cangjie.h = 144 bytes:
+//   saSignalAction @ +0 (8B)
+//   scMask (sigset_t = 128B) @ +8
+//   scFlags @ +136 (4B)
+const CJ_SIGACT_SIZE: UInt64 = 144u64
+const CJ_SIGACT_OFF_FN: UInt64 = 0u64
+const CJ_SIGACT_OFF_MASK: UInt64 = 8u64
+
+// Per-signal `SignalSlot` (16 + 152 + 16*144 = 2472B -> 2480B aligned):
+const SLOT_OFF_MARKED: UInt64 = 0u64         // UInt32 (0 or 1)
+const SLOT_OFF_COUNT: UInt64 = 4u64          // UInt32 (handler stack depth <= 16)
+const SLOT_OFF_ORIG_ACT: UInt64 = 8u64       // 152B struct sigaction
+const SLOT_OFF_HANDLERS: UInt64 = 160u64     // 16 * 144B SignalAction array
+const SLOT_STRIDE: UInt64 = 160u64 + 16u64 * CJ_SIGACT_SIZE
+
+// =============================================================================
+// 2. Global Signal State (Zero-Initialized `.bss`, Lock-Free Pending Array)
+// =============================================================================
+
+@C
+public struct SignalPendingBuf {
+    public var counts: VArray<UInt32, $66> = VArray<UInt32, $66>(repeat: 0u32)
+}
+
+public var g_sigPending: SignalPendingBuf = SignalPendingBuf()
+public var g_sigSemWord: UInt32 = 0u32
+public var g_sigHandlerLock: UInt32 = 0u32
+public var g_sigSlotsPtr: UInt64 = 0u64
+public var g_sigDispatcherHandle: UInt64 = 0u64
+public var g_sigDispatcherExited: UInt32 = 0u32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ensureSigSlots(): UInt64 {
+    var ptr = g_sigSlotsPtr
+    if (ptr != 0u64) { return ptr }
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    ptr = g_sigSlotsPtr
+    if (ptr == 0u64) {
+        ptr = schedCalloc(UInt64(SIG_NSIG) * SLOT_STRIDE)
+        g_sigSlotsPtr = ptr
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    return ptr
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func sigSlotAddr(slots: UInt64, sig: Int32): UInt64 {
+    return slots + UInt64(sig) * SLOT_STRIDE
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetAddBit(setAddr: UInt64, sig: Int32): Unit {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return }
+    let bit = UInt64(sig - 1i32)
+    let wordIdx = bit >> 6u64
+    let mask = 1u64 << (bit & 63u64)
+    let wAddr = setAddr + wordIdx * 8u64
+    rawWriteU64(wAddr, rawReadU64(wAddr) | mask)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetDelBit(setAddr: UInt64, sig: Int32): Unit {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return }
+    let bit = UInt64(sig - 1i32)
+    let wordIdx = bit >> 6u64
+    let mask = 1u64 << (bit & 63u64)
+    let wAddr = setAddr + wordIdx * 8u64
+    rawWriteU64(wAddr, rawReadU64(wAddr) & (!mask))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetIsMember(setAddr: UInt64, sig: Int32): Bool {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return false }
+    let bit = UInt64(sig - 1i32)
+    let wordIdx = bit >> 6u64
+    let mask = 1u64 << (bit & 63u64)
+    return (rawReadU64(setAddr + wordIdx * 8u64) & mask) != 0u64
+}
+
+// =============================================================================
+// 3. Async-Signal-Safe Pending Queue & Chained Native Handler Execution
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func notifyPendingSignal(sig: Int32): Unit {
+    if (sig < 0i32 || sig > SIG_NSIG) { return }
+    let base = UInt64(unsafe { CPointer<UInt8>(inout g_sigPending).toUIntNative() })
+    let _ = memAddU32(u64ToU32Ptr(base + UInt64(sig) * 4u64), 1u32)
+    let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
+    let _ = memAddU32(u64ToU32Ptr(semAddr), 1u32)
+    let _ = sysFutexWakeAddr(semAddr, 1i32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func takePendingSignal(): Int32 {
+    let base = UInt64(unsafe { CPointer<UInt8>(inout g_sigPending).toUIntNative() })
+    var s: Int32 = 0i32
+    while (s <= SIG_NSIG) {
+        let p = u64ToU32Ptr(base + UInt64(s) * 4u64)
+        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        if (cur > 0u32 && memCasU32(p, cur, cur - 1u32) == cur) {
+            return s
+        }
+        s = s + 1i32
+    }
+    return -1i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func callChainedHandler(sig: Int32, siginfo: UInt64, uctx: UInt64): Bool {
+    let slots = g_sigSlotsPtr
+    if (slots == 0u64 || sig <= 0i32 || sig >= SIG_NSIG) { return false }
+    let actAddr = sigSlotAddr(slots, sig) + SLOT_OFF_ORIG_ACT
+    let handler = rawReadU64(actAddr + SIGACT_OFF_HANDLER)
+    if (handler == SIG_DFL_VAL) { return false }
+    if (handler == SIG_IGN_VAL) { return true }
+    let flags = rawReadU32(actAddr + SIGACT_OFF_FLAGS)
+    var mask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+    var prevMask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+    let maskAddr = UInt64(unsafe { CPointer<UInt8>(inout mask).toUIntNative() })
+    let prevAddr = UInt64(unsafe { CPointer<UInt8>(inout prevMask).toUIntNative() })
+    rawMemCopy(maskAddr, actAddr + SIGACT_OFF_MASK, 128u64)
+    if ((flags & SA_NODEFER) == 0u32) {
+        sigSetAddBit(maskAddr, sig)
+    }
+    if ((flags & SA_RESETHAND) != 0u32) {
+        rawWriteU64(actAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
+    }
+    let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), maskAddr, prevAddr, 0u64)
+    if ((flags & SA_SIGINFO) != 0u32) {
+        let _ = asmCallFn3(handler, UInt64(sig), siginfo, uctx)
+    } else {
+        let _ = asmCallFn3(handler, UInt64(sig), 0u64, 0u64)
+    }
+    let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), prevAddr, 0u64, 0u64)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func raiseDefaultAsSafe(sig: Int32): Unit {
+    var dfl: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+    let dflAddr = UInt64(unsafe { CPointer<UInt8>(inout dfl).toUIntNative() })
+    rawWriteU64(dflAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
+    let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), dflAddr, 0u64, 0u64)
+    let _ = sysTgkill(sysGetPid(), sysGetTid(), sig)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampSignalHandler(sig: Int32, siginfo: UInt64, uctx: UInt64): Unit {
+    let savedErrno = rtHook(SCHED_HOOK_READ_ERRNO, 0u64, 0u64, 0u64, 0u64)
+    var handled = false
+    if (sig == SIG_PIPE || sig == SIG_XFSZ) {
+        let _ = callChainedHandler(sig, siginfo, uctx)
+        handled = true
+    }
+    if (!handled) {
+        if (sig == SIG_SEGV || sig == SIG_BUS || sig == SIG_FPE ||
+            sig == SIG_ILL || sig == SIG_ABRT || sig == SIG_TRAP) {
+            handled = rtHook(SCHED_HOOK_SIG_HANDLE_PLATFORM, UInt64(sig), siginfo, uctx, 0u64) != 0u64
+        } else {
+            notifyPendingSignal(sig)
+            handled = true
+        }
+    }
+    if (!handled) {
+        handled = callChainedHandler(sig, siginfo, uctx)
+    }
+    if (!handled) {
+        let _ = rtHook(SCHED_HOOK_SIG_PRINT_STACK, UInt64(sig), siginfo, uctx, 0u64)
+        raiseDefaultAsSafe(sig)
+    }
+    let _ = rtHook(SCHED_HOOK_WRITE_ERRNO, savedErrno, 0u64, 0u64, 0u64)
+}
+
+// =============================================================================
+// 4. Managed Signal Dispatcher CJThread
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func blockForSignal(): Unit {
+    let entered = rtHook(SCHED_HOOK_SIG_ENTER_SAFE, 0u64, 0u64, 0u64, 0u64)
+    let _ = schedLiveWakeIdleBeforeBlock()
+    let _ = schedLiveSyscallEnter()
+    let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
+    let p = u64ToU32Ptr(semAddr)
+    while (true) {
+        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        if (cur > 0u32) {
+            if (memCasU32(p, cur, cur - 1u32) == cur) { break }
+            continue
+        }
+        let _ = sysFutexWaitRelNanos(semAddr, 0u32, 0u64)
+    }
+    let _ = schedLiveSyscallExit()
+    let _ = rtHook(SCHED_HOOK_SIG_LEAVE_SAFE, entered, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dispatchOneSignal(sig: Int32): Unit {
+    let slots = g_sigSlotsPtr
+    if (slots == 0u64 || sig <= 0i32 || sig >= SIG_NSIG) { return }
+    let slot = sigSlotAddr(slots, sig)
+    // Snapshot handler stack under lock (up to 16 entries)
+    var localSnap: VArray<UInt64, $288> = VArray<UInt64, $288>(repeat: 0u64) // 16 * 144 = 2304B
+    let snapAddr = UInt64(unsafe { CPointer<UInt8>(inout localSnap).toUIntNative() })
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
+    if (cnt > 0u32) {
+        rawMemCopy(snapAddr, slot + SLOT_OFF_HANDLERS, UInt64(cnt) * CJ_SIGACT_SIZE)
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+
+    var prevMask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+    let prevAddr = UInt64(unsafe { CPointer<UInt8>(inout prevMask).toUIntNative() })
+    var i: Int32 = Int32(cnt) - 1i32
+    while (i >= 0i32) {
+        let entry = snapAddr + UInt64(i) * CJ_SIGACT_SIZE
+        let fnPtr = rawReadU64(entry + CJ_SIGACT_OFF_FN)
+        if (fnPtr == 0u64) { break }
+        let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), entry + CJ_SIGACT_OFF_MASK, prevAddr, 0u64)
+        let handled = (asmCallFn3(fnPtr, UInt64(sig), 0u64, 0u64) & 0xFFu64) != 0u64
+        let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), prevAddr, 0u64, 0u64)
+        if (handled) { return }
+        i = i - 1i32
+    }
+    raiseDefaultAsSafe(sig)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampSignalDispatcher(arg: UInt64): UInt64 {
+    let _ = arg
+    while (true) {
+        var sig = takePendingSignal()
+        while (sig < 0i32) {
+            blockForSignal()
+            sig = takePendingSignal()
+        }
+        if (sig == SIG_NSIG) {
+            memStU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, 1u32, MEMORY_ORDER_RELEASE)
+            return 0u64
+        }
+        dispatchOneSignal(sig)
+    }
+    return 0u64
+}
+
+// =============================================================================
+// 5. Public SignalStack & POSIX Interposition Entrypoints
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalStartDispatcher(): UInt64 {
+    let _ = ensureSigSlots()
+    memStU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, 0u32, MEMORY_ORDER_RELAXED)
+    let dispFn: CFunc<(UInt64) -> UInt64> = schedTrampSignalDispatcher
+    let h = rtHook(SCHED_HOOK_RUN_CJ_TASK, UInt64(CPointer<Unit>(dispFn).toUIntNative()), 0u64, 0u64, 0u64)
+    g_sigDispatcherHandle = h
+    return h
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalStopDispatcher(): UInt64 {
+    let h = g_sigDispatcherHandle
+    if (h == 0u64) { return 0u64 }
+    notifyPendingSignal(SIG_NSIG)
+    if (schedLiveCJThreadHasLiveMutator()) {
+        while (memLdU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, MEMORY_ORDER_ACQUIRE) == 0u32) {
+            let _ = schedLiveResched()
+        }
+    }
+    var res: UInt64 = 0u64
+    let _ = rtHook(SCHED_HOOK_GET_TASK_RET, h, UInt64(unsafe { CPointer<UInt8>(inout res).toUIntNative() }), 0u64, 0u64)
+    g_sigDispatcherHandle = 0u64
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalMarkSig(sig: Int32): UInt64 {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return 0u64 }
+    let slots = ensureSigSlots()
+    if (slots == 0u64) { return 0u64 }
+    let slot = sigSlotAddr(slots, sig)
+    var needReg = false
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    if (rawReadU32(slot + SLOT_OFF_MARKED) == 0u32) {
+        rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
+        needReg = true
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    if (needReg) {
+        var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+        let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
+        var k: UInt64 = 0u64
+        while (k < 16u64) {
+            rawWriteU64(newAddr + SIGACT_OFF_MASK + k * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+            k = k + 1u64
+        }
+        let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
+        rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
+        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_SIGINFO | SA_ONSTACK)
+        let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalAddHandler(sig: Int32, saPtr: UInt64): UInt64 {
+    if (sig <= 0i32 || sig >= SIG_NSIG || saPtr == 0u64) { return 0u64 }
+    let slots = ensureSigSlots()
+    if (slots == 0u64) { return 0u64 }
+    let slot = sigSlotAddr(slots, sig)
+    var needReg = false
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
+    if (cnt < SIG_MAX_HANDLERS) {
+        rawMemCopy(slot + SLOT_OFF_HANDLERS + UInt64(cnt) * CJ_SIGACT_SIZE, saPtr, CJ_SIGACT_SIZE)
+        rawWriteU32(slot + SLOT_OFF_COUNT, cnt + 1u32)
+    }
+    if (rawReadU32(slot + SLOT_OFF_MARKED) == 0u32) {
+        rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
+        needReg = true
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    if (needReg) {
+        var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+        let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
+        // sigfillset: set all 128 bytes to 0xFF
+        var k: UInt64 = 0u64
+        while (k < 16u64) {
+            rawWriteU64(newAddr + SIGACT_OFF_MASK + k * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+            k = k + 1u64
+        }
+        let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
+        rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
+        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_SIGINFO | SA_ONSTACK)
+        let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalRemoveHandler(sig: Int32, fnPtr: UInt64): UInt64 {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return 0u64 }
+    let slots = g_sigSlotsPtr
+    if (slots == 0u64) { return 0u64 }
+    let slot = sigSlotAddr(slots, sig)
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
+    var i: UInt32 = 0u32
+    while (i < cnt) {
+        let entry = slot + SLOT_OFF_HANDLERS + UInt64(i) * CJ_SIGACT_SIZE
+        if (rawReadU64(entry + CJ_SIGACT_OFF_FN) == fnPtr) {
+            var j = i
+            while (j + 1u32 < cnt) {
+                let dst = slot + SLOT_OFF_HANDLERS + UInt64(j) * CJ_SIGACT_SIZE
+                let src = slot + SLOT_OFF_HANDLERS + UInt64(j + 1u32) * CJ_SIGACT_SIZE
+                rawMemCopy(dst, src, CJ_SIGACT_SIZE)
+                j = j + 1u32
+            }
+            rawWriteU32(slot + SLOT_OFF_COUNT, cnt - 1u32)
+            break
+        }
+        i = i + 1u32
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSigaction(sig: Int32, newAct: UInt64, oldAct: UInt64): Int32 {
+    if (sig <= 0i32 || sig >= SIG_NSIG) {
+        let _ = rtHook(SCHED_HOOK_WRITE_ERRNO, 22u64, 0u64, 0u64, 0u64) // EINVAL
+        return -1i32
+    }
+    let slots = g_sigSlotsPtr
+    if (slots != 0u64) {
+        let slot = sigSlotAddr(slots, sig)
+        if (rawReadU32(slot + SLOT_OFF_MARKED) != 0u32) {
+            var tmp: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+            let tmpAddr = UInt64(unsafe { CPointer<UInt8>(inout tmp).toUIntNative() })
+            rawMemCopy(tmpAddr, slot + SLOT_OFF_ORIG_ACT, SIGACT_SIZE)
+            if (newAct != 0u64) {
+                rawMemCopy(slot + SLOT_OFF_ORIG_ACT, newAct, SIGACT_SIZE)
+            }
+            if (oldAct != 0u64) {
+                rawMemCopy(oldAct, tmpAddr, SIGACT_SIZE)
+            }
+            return 0i32
+        }
+    }
+    return Int32(rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAct, oldAct, 0u64))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignal(sig: Int32, handler: UInt64): UInt64 {
+    if (sig <= 0i32 || sig >= SIG_NSIG) {
+        let _ = rtHook(SCHED_HOOK_WRITE_ERRNO, 22u64, 0u64, 0u64, 0u64)
+        return SIG_ERR_VAL
+    }
+    var sa: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+    let saAddr = UInt64(unsafe { CPointer<UInt8>(inout sa).toUIntNative() })
+    rawWriteU64(saAddr + SIGACT_OFF_HANDLER, handler)
+    rawWriteU32(saAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_ONSTACK)
+    let slots = g_sigSlotsPtr
+    if (slots != 0u64) {
+        let slot = sigSlotAddr(slots, sig)
+        if (rawReadU32(slot + SLOT_OFF_MARKED) != 0u32) {
+            let oldH = rawReadU64(slot + SLOT_OFF_ORIG_ACT + SIGACT_OFF_HANDLER)
+            rawMemCopy(slot + SLOT_OFF_ORIG_ACT, saAddr, SIGACT_SIZE)
+            return oldH
+        }
+    }
+    let rc = Int32(rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), saAddr, saAddr, 0u64))
+    if (rc == -1i32) { return SIG_ERR_VAL }
+    return rawReadU64(saAddr + SIGACT_OFF_HANDLER)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSigprocmask(how: Int32, newSet: UInt64, oldSet: UInt64): Int32 {
+    if (newSet == 0u64) {
+        return Int32(rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(how), 0u64, oldSet, 0u64))
+    }
+    var tmp: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+    let tmpAddr = UInt64(unsafe { CPointer<UInt8>(inout tmp).toUIntNative() })
+    rawMemCopy(tmpAddr, newSet, 128u64)
+    let slots = g_sigSlotsPtr
+    if (slots != 0u64 && (how == SIG_BLOCK || how == SIG_SETMASK)) {
+        var s: Int32 = 1i32
+        while (s < SIG_NSIG) {
+            if (rawReadU32(sigSlotAddr(slots, s) + SLOT_OFF_MARKED) != 0u32 && sigSetIsMember(tmpAddr, s)) {
+                sigSetDelBit(tmpAddr, s)
+            }
+            s = s + 1i32
+        }
+    }
+    return Int32(rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(how), tmpAddr, oldSet, 0u64))
+}

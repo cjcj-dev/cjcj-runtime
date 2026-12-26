@@ -1,59 +1,62 @@
 // Layer 0a Irreducible AArch64 Bare-Metal Assembly Substrate (<300 LOC)
-// Target ABI: AAPCS64 LP64 (Linux / macOS; x28 = ThreadLocalData*, x18 preserved on Apple)
-// Replaces ~3,363 LOC across runtime/src/arch/aarch64_linux/*.S, CJThread/*.S & Copy_aarch64.S.
-
+// Target ABI: AAPCS64 LP64 (x28 = ThreadLocalData*, x18 preserved on Apple)
     .bss
     .p2align 3
-g_cj_safepoint_handler:
-    .quad   0
+g_cj_safepoint_handler: .quad 0
+g_cj_sync_hooks:        .quad 0
+g_cj_sched_hooks:       .quad 0
+g_cj_api_hooks:         .quad 0
+    .p2align 6
+cj_rt_root_slots_bss:   .zero 64
 
     .text
     .p2align 2
-
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
-// AAPCS64: x0=nr, x1=a0, x2=a1, x3=a2, x4=a3, x5=a4, x6=a5 -> kernel x8=nr, x0..x5=a0..a5
     .globl  cj_sys_syscall6
     .type   cj_sys_syscall6, %function
 cj_sys_syscall6:
     .cfi_startproc
-    mov     x8, x0
-    mov     x0, x1
-    mov     x1, x2
-    mov     x2, x3
-    mov     x3, x4
-    mov     x4, x5
-    mov     x5, x6
-    svc     #0
-    ret
+    mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; mov x5, x6
+    svc #0; ret
     .cfi_endproc
     .size   cj_sys_syscall6, .-cj_sys_syscall6
 
-// 2. Cooperative M:N CJThread context init & symmetric context switch (192B CjContextA64)
-// Offsets (arm64/context_offset.h:13-39): x18..x28@0..80, fp@88, lr@96, pc@104, sp@112, d8..15@120..176, fpcr@184
+// 2. Cooperative context init & symmetric swap (192B CjContextA64 / CJThreadContext)
+.macro CjCtxSave c
+    stp x18, x19, [\c, #0x00]; stp x20, x21, [\c, #0x10]; stp x22, x23, [\c, #0x20]
+    stp x24, x25, [\c, #0x30]; stp x26, x27, [\c, #0x40]; stp x28, x29, [\c, #0x50]
+    stp x30, x30, [\c, #0x60]; mov x17, sp; str x17, [\c, #0x70]
+    stp d8,  d9,  [\c, #0x78]; stp d10, d11, [\c, #0x88]; stp d12, d13, [\c, #0x98]
+    stp d14, d15, [\c, #0xa8]; mrs x17, fpcr; str x17, [\c, #0xb8]
+.endm
+.macro CjCtxResume c
+#if defined(__APPLE__)
+    ldr x19, [\c, #0x08]
+#else
+    ldp x18, x19, [\c, #0x00]
+#endif
+    ldp x20, x21, [\c, #0x10]; ldp x22, x23, [\c, #0x20]; ldp x24, x25, [\c, #0x30]
+    ldp x26, x27, [\c, #0x40]; ldp x28, x29, [\c, #0x50]; ldp x30, x3,  [\c, #0x60]
+    ldr x17, [\c, #0x70]; mov sp, x17; ldr x17, [\c, #0xb8]; msr fpcr, x17
+    ldp d8,  d9,  [\c, #0x78]; ldp d10, d11, [\c, #0x88]; ldp d12, d13, [\c, #0x98]
+    ldp d14, d15, [\c, #0xa8]; br x3
+.endm
+.macro CjRebind cur, dst, thr, gslot
+    str xzr, [\cur, #0x10]; str \thr, [\dst, #0x10]; str \dst, [\thr, #0x10]; str \dst, [\gslot]
+.endm
+
 .Lcj_ctx_trampoline:
-    mov     x29, xzr
-    mov     x30, xzr
-    mov     x0,  x20
-    blr     x19
-    brk     #1
+    mov x29, xzr; mov x30, xzr; mov x0, x20; blr x19; brk #1
 
     .globl  cj_ctx_init
     .type   cj_ctx_init, %function
 cj_ctx_init:
     .cfi_startproc
-    and     x1, x1, #-16
-    stp     xzr, x2,  [x0, #0x00]
-    stp     x3,  xzr, [x0, #0x10]
-    stp     xzr, xzr, [x0, #0x20]
-    stp     xzr, xzr, [x0, #0x30]
-    stp     xzr, xzr, [x0, #0x40]
-    stp     x28, xzr, [x0, #0x50]
-    adr     x4, .Lcj_ctx_trampoline
-    stp     xzr, x4,  [x0, #0x60]
-    str     x1,       [x0, #0x70]
-    mrs     x4, fpcr
-    str     x4,       [x0, #0xb8]
-    ret
+    and x1, x1, #-16
+    stp xzr, x2,  [x0, #0x00]; stp x3,  xzr, [x0, #0x10]; stp xzr, xzr, [x0, #0x20]
+    stp xzr, xzr, [x0, #0x30]; stp xzr, xzr, [x0, #0x40]; stp x28, xzr, [x0, #0x50]
+    adr x4, .Lcj_ctx_trampoline; stp xzr, x4, [x0, #0x60]; str x1, [x0, #0x70]
+    mrs x4, fpcr; str x4, [x0, #0xb8]; ret
     .cfi_endproc
     .size   cj_ctx_init, .-cj_ctx_init
 
@@ -61,43 +64,72 @@ cj_ctx_init:
     .type   cj_ctx_swap, %function
 cj_ctx_swap:
     .cfi_startproc
-    stp     x18, x19, [x0, #0x00]
-    stp     x20, x21, [x0, #0x10]
-    stp     x22, x23, [x0, #0x20]
-    stp     x24, x25, [x0, #0x30]
-    stp     x26, x27, [x0, #0x40]
-    stp     x28, x29, [x0, #0x50]
-    stp     x30, x30, [x0, #0x60]
-    mov     x4, sp
-    str     x4,       [x0, #0x70]
-    stp     d8,  d9,  [x0, #0x78]
-    stp     d10, d11, [x0, #0x88]
-    stp     d12, d13, [x0, #0x98]
-    stp     d14, d15, [x0, #0xa8]
-    mrs     x4, fpcr
-    str     x4,       [x0, #0xb8]
-#if defined(__APPLE__)
-    ldr     x19,      [x1, #0x08]
-#else
-    ldp     x18, x19, [x1, #0x00]
-#endif
-    ldp     x20, x21, [x1, #0x10]
-    ldp     x22, x23, [x1, #0x20]
-    ldp     x24, x25, [x1, #0x30]
-    ldp     x26, x27, [x1, #0x40]
-    ldp     x28, x29, [x1, #0x50]
-    ldp     x30, x3,  [x1, #0x60]
-    ldr     x4,       [x1, #0x70]
-    mov     sp, x4
-    ldr     x4,       [x1, #0xb8]
-    msr     fpcr, x4
-    ldp     d8,  d9,  [x1, #0x78]
-    ldp     d10, d11, [x1, #0x88]
-    ldp     d12, d13, [x1, #0x98]
-    ldp     d14, d15, [x1, #0xa8]
-    br      x3
+    CjCtxSave x0
+    CjCtxResume x1
     .cfi_endproc
     .size   cj_ctx_swap, .-cj_ctx_swap
+
+// 2b. M:N CJThread scheduler context-switch stubs (thread@0x10, context@0x18, Thread.cjthread@0x10, cjthread0@0x18)
+    .globl  CJThreadMcall
+    .type   CJThreadMcall, %function
+CJThreadMcall:
+    .cfi_startproc
+    mov x3, x0; ldr x0, [x1]; add x2, x0, #0x18
+    CjCtxSave x2
+    ldr x4, [x0, #0x10]; ldr x5, [x4, #0x18]
+    CjRebind x0, x5, x4, x1
+    add x2, x5, #0x18; ldr x17, [x2, #0x70]; mov sp, x17; mov x30, xzr
+    ldr x17, [x2, #0xb8]; msr fpcr, x17; br x3
+    .cfi_endproc
+    .size   CJThreadMcall, .-CJThreadMcall
+
+    .globl  CJThreadMcallNosave
+    .type   CJThreadMcallNosave, %function
+CJThreadMcallNosave:
+    .cfi_startproc
+    mov x3, x0; ldr x0, [x1]; ldr x4, [x0, #0x10]; ldr x5, [x4, #0x18]
+    CjRebind x0, x5, x4, x1
+    add x2, x5, #0x18; ldr x17, [x2, #0x70]; mov sp, x17; mov x30, xzr
+    ldr x17, [x2, #0xb8]; msr fpcr, x17; br x3
+    .cfi_endproc
+    .size   CJThreadMcallNosave, .-CJThreadMcallNosave
+
+    .globl  CJThreadExecute
+    .type   CJThreadExecute, %function
+CJThreadExecute:
+    .cfi_startproc
+    ldr x5, [x1]; ldr x4, [x5, #0x10]
+    CjRebind x5, x0, x4, x1
+    add x2, x0, #0x18
+    CjCtxResume x2
+    .cfi_endproc
+    .size   CJThreadExecute, .-CJThreadExecute
+
+    .globl  CJThreadContextInit
+    .type   CJThreadContextInit, %function
+CJThreadContextInit:
+    .cfi_startproc
+    str xzr, [x0, #0x58]; stp xzr, x1, [x0, #0x60]; str x2, [x0, #0x70]
+    mrs x17, fpcr; str x17, [x0, #0xb8]; ret
+    .cfi_endproc
+    .size   CJThreadContextInit, .-CJThreadContextInit
+
+    .globl  CJThreadContextGet
+    .type   CJThreadContextGet, %function
+CJThreadContextGet:
+    .cfi_startproc
+    CjCtxSave x0
+    ret
+    .cfi_endproc
+    .size   CJThreadContextGet, .-CJThreadContextGet
+
+    .globl  CJThreadContextSet
+    .type   CJThreadContextSet, %function
+CJThreadContextSet:
+    .cfi_startproc
+    CjCtxResume x0
+    .cfi_endproc
+    .size   CJThreadContextSet, .-CJThreadContextSet
 
 // 3. Stack-pivot trampoline (cjthread0 mcall, StackGrow & @SystemStack)
     .globl  cj_stack_pivot_call
@@ -106,24 +138,10 @@ cj_ctx_swap:
     .type   cj_stack_pivot_call, %function
 cj_stack_pivot_call:
     .cfi_startproc
-    stp     x29, x30, [sp, #-32]!
-    .cfi_def_cfa_offset 32
-    .cfi_offset x29, -32
-    .cfi_offset x30, -24
-    str     x19, [sp, #16]
-    mov     x29, sp
-    mov     x19, sp
-    and     x0, x0, #-16
-    mov     sp, x0
-    mov     x4, x1
-    mov     x0, x2
-    mov     x1, x3
-    blr     x4
-    mov     sp, x19
-    ldr     x19, [sp, #16]
-    ldp     x29, x30, [sp], #32
-    .cfi_def_cfa_offset 0
-    ret
+    stp x29, x30, [sp, #-32]!; .cfi_def_cfa_offset 32; .cfi_offset x29, -32; .cfi_offset x30, -24
+    str x19, [sp, #16]; mov x29, sp; mov x19, sp
+    and x0, x0, #-16; mov sp, x0; mov x4, x1; mov x0, x2; mov x1, x3; blr x4
+    mov sp, x19; ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; .cfi_def_cfa_offset 0; ret
     .cfi_endproc
     .size   cj_stack_pivot_call, .-cj_stack_pivot_call
 
@@ -131,9 +149,7 @@ cj_stack_pivot_call:
     .globl  cj_set_safepoint_handler
     .type   cj_set_safepoint_handler, %function
 cj_set_safepoint_handler:
-    adrp    x1, g_cj_safepoint_handler
-    str     x0, [x1, :lo12:g_cj_safepoint_handler]
-    ret
+    adrp x1, g_cj_safepoint_handler; str x0, [x1, :lo12:g_cj_safepoint_handler]; ret
     .size   cj_set_safepoint_handler, .-cj_set_safepoint_handler
 
     .globl  cj_safepoint_poll_trampoline
@@ -142,47 +158,39 @@ cj_set_safepoint_handler:
 cj_safepoint_poll_trampoline:
 cj_safepoint_stub_entry:
     .cfi_startproc
-    sub     sp, sp, #0x310
-    .cfi_def_cfa_offset 0x310
-    stp     x29, x30, [sp, #0x00]
-    mov     x29, sp
-    stp     x0,  x1,  [sp, #0x10]; stp x2,  x3,  [sp, #0x20]; stp x4,  x5,  [sp, #0x30]
-    stp     x6,  x7,  [sp, #0x40]; stp x8,  x9,  [sp, #0x50]; stp x10, x11, [sp, #0x60]
-    stp     x12, x13, [sp, #0x70]; stp x14, x15, [sp, #0x80]; stp x16, x17, [sp, #0x90]
-    stp     x18, x19, [sp, #0xa0]; stp x20, x21, [sp, #0xb0]; stp x22, x23, [sp, #0xc0]
-    stp     x24, x25, [sp, #0xd0]; stp x26, x27, [sp, #0xe0]; stp x28, x29, [sp, #0xf0]
-    mrs     x30, nzcv; str x30, [sp, #0x100]
-    stp     q0,  q1,  [sp, #0x110]; stp q2,  q3,  [sp, #0x130]; stp q4,  q5,  [sp, #0x150]
-    stp     q6,  q7,  [sp, #0x170]; stp q8,  q9,  [sp, #0x190]; stp q10, q11, [sp, #0x1b0]
-    stp     q12, q13, [sp, #0x1d0]; stp q14, q15, [sp, #0x1f0]; stp q16, q17, [sp, #0x210]
-    stp     q18, q19, [sp, #0x230]; stp q20, q21, [sp, #0x250]; stp q22, q23, [sp, #0x270]
-    stp     q24, q25, [sp, #0x290]; stp q26, q27, [sp, #0x2b0]; stp q28, q29, [sp, #0x2d0]
-    stp     q30, q31, [sp, #0x2f0]
-    adrp    x9, g_cj_safepoint_handler
-    ldr     x9, [x9, :lo12:g_cj_safepoint_handler]
-    cbz     x9, .Lsp_restore
-    mov     x0, sp; mov x1, x28; blr x9
+    sub sp, sp, #0x310; .cfi_def_cfa_offset 0x310; stp x29, x30, [sp, #0x00]; mov x29, sp
+    stp x0,  x1,  [sp, #0x10]; stp x2,  x3,  [sp, #0x20]; stp x4,  x5,  [sp, #0x30]
+    stp x6,  x7,  [sp, #0x40]; stp x8,  x9,  [sp, #0x50]; stp x10, x11, [sp, #0x60]
+    stp x12, x13, [sp, #0x70]; stp x14, x15, [sp, #0x80]; stp x16, x17, [sp, #0x90]
+    stp x18, x19, [sp, #0xa0]; stp x20, x21, [sp, #0xb0]; stp x22, x23, [sp, #0xc0]
+    stp x24, x25, [sp, #0xd0]; stp x26, x27, [sp, #0xe0]; stp x28, x29, [sp, #0xf0]
+    mrs x30, nzcv; str x30, [sp, #0x100]
+    stp q0,  q1,  [sp, #0x110]; stp q2,  q3,  [sp, #0x130]; stp q4,  q5,  [sp, #0x150]
+    stp q6,  q7,  [sp, #0x170]; stp q8,  q9,  [sp, #0x190]; stp q10, q11, [sp, #0x1b0]
+    stp q12, q13, [sp, #0x1d0]; stp q14, q15, [sp, #0x1f0]; stp q16, q17, [sp, #0x210]
+    stp q18, q19, [sp, #0x230]; stp q20, q21, [sp, #0x250]; stp q22, q23, [sp, #0x270]
+    stp q24, q25, [sp, #0x290]; stp q26, q27, [sp, #0x2b0]; stp q28, q29, [sp, #0x2d0]
+    stp q30, q31, [sp, #0x2f0]
+    adrp x9, g_cj_safepoint_handler; ldr x9, [x9, :lo12:g_cj_safepoint_handler]
+    cbz x9, .Lsp_restore; mov x0, sp; mov x1, x28; blr x9
 .Lsp_restore:
-    ldp     q0,  q1,  [sp, #0x110]; ldp q2,  q3,  [sp, #0x130]; ldp q4,  q5,  [sp, #0x150]
-    ldp     q6,  q7,  [sp, #0x170]; ldp q8,  q9,  [sp, #0x190]; ldp q10, q11, [sp, #0x1b0]
-    ldp     q12, q13, [sp, #0x1d0]; ldp q14, q15, [sp, #0x1f0]; ldp q16, q17, [sp, #0x210]
-    ldp     q18, q19, [sp, #0x230]; ldp q20, q21, [sp, #0x250]; ldp q22, q23, [sp, #0x270]
-    ldp     q24, q25, [sp, #0x290]; ldp q26, q27, [sp, #0x2b0]; ldp q28, q29, [sp, #0x2d0]
-    ldp     q30, q31, [sp, #0x2f0]
-    ldr     x30, [sp, #0x100]; msr nzcv, x30
-    ldp     x0,  x1,  [sp, #0x10]; ldp x2,  x3,  [sp, #0x20]; ldp x4,  x5,  [sp, #0x30]
-    ldp     x6,  x7,  [sp, #0x40]; ldp x8,  x9,  [sp, #0x50]; ldp x10, x11, [sp, #0x60]
-    ldp     x12, x13, [sp, #0x70]; ldp x14, x15, [sp, #0x80]; ldp x16, x17, [sp, #0x90]
-    ldr     x19,      [sp, #0xa8]; ldp x20, x21, [sp, #0xb0]; ldp x22, x23, [sp, #0xc0]
-    ldp     x24, x25, [sp, #0xd0]; ldp x26, x27, [sp, #0xe0]; ldr x28,      [sp, #0xf0]
-    ldp     x29, x30, [sp, #0x00]
-    add     sp, sp, #0x310
-    .cfi_def_cfa_offset 0
-    ret
+    ldp q0,  q1,  [sp, #0x110]; ldp q2,  q3,  [sp, #0x130]; ldp q4,  q5,  [sp, #0x150]
+    ldp q6,  q7,  [sp, #0x170]; ldp q8,  q9,  [sp, #0x190]; ldp q10, q11, [sp, #0x1b0]
+    ldp q12, q13, [sp, #0x1d0]; ldp q14, q15, [sp, #0x1f0]; ldp q16, q17, [sp, #0x210]
+    ldp q18, q19, [sp, #0x230]; ldp q20, q21, [sp, #0x250]; ldp q22, q23, [sp, #0x270]
+    ldp q24, q25, [sp, #0x290]; ldp q26, q27, [sp, #0x2b0]; ldp q28, q29, [sp, #0x2d0]
+    ldp q30, q31, [sp, #0x2f0]
+    ldr x30, [sp, #0x100]; msr nzcv, x30
+    ldp x0,  x1,  [sp, #0x10]; ldp x2,  x3,  [sp, #0x20]; ldp x4,  x5,  [sp, #0x30]
+    ldp x6,  x7,  [sp, #0x40]; ldp x8,  x9,  [sp, #0x50]; ldp x10, x11, [sp, #0x60]
+    ldp x12, x13, [sp, #0x70]; ldp x14, x15, [sp, #0x80]; ldp x16, x17, [sp, #0x90]
+    ldr x19,      [sp, #0xa8]; ldp x20, x21, [sp, #0xb0]; ldp x22, x23, [sp, #0xc0]
+    ldp x24, x25, [sp, #0xd0]; ldp x26, x27, [sp, #0xe0]; ldr x28,      [sp, #0xf0]
+    ldp x29, x30, [sp, #0x00]; add sp, sp, #0x310; .cfi_def_cfa_offset 0; ret
     .cfi_endproc
     .size   cj_safepoint_poll_trampoline, .-cj_safepoint_poll_trampoline
 
-// 5. Hardware TLS, SP probe, pause & monotonic cycle counter
+// 5. Hardware TLS, SP/FP probes, pause, cycle counter & BSS root slots
     .globl  cj_read_sp
 cj_read_sp:          mov x0, sp; ret
     .globl  cj_read_fp
@@ -195,26 +203,16 @@ cj_get_managed_tls:  mov x0, x28; ret
 cj_cpu_pause:        yield; ret
     .globl  cj_cpu_ticks
 cj_cpu_ticks:        mrs x0, cntvct_el0; ret
-
-// 5b. Lock-free global singleton root slots (8 x 8B in .bss, zero-initialized)
     .globl  cj_rt_root_slot
 cj_rt_root_slot:
-    and     x0, x0, #7
-    adrp    x1, cj_rt_root_slots_bss
-    add     x1, x1, :lo12:cj_rt_root_slots_bss
-    add     x0, x1, x0, lsl #3
-    ret
-    .bss
-    .p2align 6
-cj_rt_root_slots_bss:
-    .zero   64
-    .text
+    and x0, x0, #7; adrp x1, cj_rt_root_slots_bss; add x1, x1, :lo12:cj_rt_root_slots_bss
+    add x0, x1, x0, lsl #3; ret
 
-// 6. Stage-A/B Hardware Lock-Free Atomics (ARMv8.0-A LDXR/STXR + LDAR/STLR)
+// 6. Hardware Lock-Free Atomics (ARMv8.0-A LDXR/STXR + LDAR/STLR)
     .globl  cj_atomic_load_u32
-cj_atomic_load_u32: ldar w0, [x0]; ret
+cj_atomic_load_u32:      ldar w0, [x0]; ret
     .globl  cj_atomic_store_u32
-cj_atomic_store_u32: stlr w1, [x0]; ret
+cj_atomic_store_u32:     stlr w1, [x0]; ret
     .globl  cj_atomic_cas_u32
 cj_atomic_cas_u32:
 1:  ldaxr w3, [x0]; cmp w3, w1; b.ne 2f; stlxr w4, w2, [x0]; cbnz w4, 1b; mov w0, w3; ret
@@ -232,9 +230,9 @@ cj_atomic_fetch_or_u32:
 cj_atomic_fetch_and_u32:
 1:  ldaxr w3, [x0]; and w5, w3, w1; stlxr w4, w5, [x0]; cbnz w4, 1b; mov w0, w3; ret
     .globl  cj_atomic_load_u64
-cj_atomic_load_u64: ldar x0, [x0]; ret
+cj_atomic_load_u64:      ldar x0, [x0]; ret
     .globl  cj_atomic_store_u64
-cj_atomic_store_u64: stlr x1, [x0]; ret
+cj_atomic_store_u64:     stlr x1, [x0]; ret
     .globl  cj_atomic_cas_u64
 cj_atomic_cas_u64:
 1:  ldaxr x3, [x0]; cmp x3, x1; b.ne 2f; stlxr w4, x2, [x0]; cbnz w4, 1b; mov x0, x3; ret
@@ -252,15 +250,18 @@ cj_atomic_fetch_or_u64:
 cj_atomic_fetch_and_u64:
 1:  ldaxr x3, [x0]; and x5, x3, x1; stlxr w4, x5, [x0]; cbnz w4, 1b; mov x0, x3; ret
     .globl  cj_atomic_fence_acq
-cj_atomic_fence_acq: dmb ishld; ret
+cj_atomic_fence_acq:     dmb ishld; ret
     .globl  cj_atomic_fence_rel
     .globl  cj_atomic_fence_seqcst
 cj_atomic_fence_rel:
-cj_atomic_fence_seqcst: dmb ish; ret
+cj_atomic_fence_seqcst:  dmb ish; ret
 
-// 7. Indirect C++ subsystem hook tables (`rt_sync`, `rt_api`)
+// 7. Frame-preserving hook tables (sync & sched) and zero-C2N indirect C callback trampoline
     .globl  cj_sync_set_hooks
-cj_sync_set_hooks: adrp x9, g_cj_sync_hooks; str x0, [x9, :lo12:g_cj_sync_hooks]; ret
+cj_sync_set_hooks:       adrp x9, g_cj_sync_hooks; str x0, [x9, :lo12:g_cj_sync_hooks]; ret
+    .globl  cj_sched_set_hooks
+cj_sched_set_hooks:      adrp x9, g_cj_sched_hooks; str x0, [x9, :lo12:g_cj_sched_hooks]; ret
+
     .globl  cj_sync_hook_call
 cj_sync_hook_call:
     .cfi_startproc
@@ -268,8 +269,28 @@ cj_sync_hook_call:
     adrp x9, g_cj_sync_hooks; ldr x9, [x9, :lo12:g_cj_sync_hooks]; cbz x9, 1f
     ldr x9, [x9, x0, lsl #3]; mov x0, x1; mov x1, x2; mov x2, x3; blr x9; b 2f
 1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16; ret
+2:  ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
     .cfi_endproc
+
+    .globl  cj_sched_hook_call
+cj_sched_hook_call:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
+    adrp x9, g_cj_sched_hooks; ldr x9, [x9, :lo12:g_cj_sched_hooks]; cbz x9, 1f
+    ldr x9, [x9, x0, lsl #3]; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; blr x9; b 2f
+1:  mov x0, #0
+2:  ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
+    .cfi_endproc
+
+    .globl  cj_call_fn3
+cj_call_fn3:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
+    cbz x0, 1f; mov x9, x0; mov x0, x1; mov x1, x2; mov x2, x3; blr x9; b 2f
+1:  mov x0, #0
+2:  ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
+    .cfi_endproc
+
     .globl  cj_api_set_hooks
 cj_api_set_hooks: adrp x9, g_cj_api_hooks; str x0, [x9, :lo12:g_cj_api_hooks]; ret
     .globl  cj_api_hook_call
@@ -280,11 +301,7 @@ cj_api_hook_call:
     ldr x9, [x9, x0, lsl #3]; cbz x9, 1f
     mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; blr x9; b 2f
 1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16; ret
+2:  ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
     .cfi_endproc
-    .local  g_cj_sync_hooks
-    .comm   g_cj_sync_hooks, 8, 8
-    .local  g_cj_api_hooks
-    .comm   g_cj_api_hooks, 8, 8
 
     .section .note.GNU-stack,"",@progbits

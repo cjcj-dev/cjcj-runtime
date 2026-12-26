@@ -95,19 +95,23 @@ echo "  Verified 0 .c/.cpp files across ALL L0..L4 runtime packages!"
 "${CJC}" -p "${ROOT_DIR}/packages/rt_loader/src" \
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_loader.a" -O2
+"${CJC}" \
+    "${ROOT_DIR}/packages/rt_sched/atomic_prim.cj" \
+    "${ROOT_DIR}/packages/rt_sched/work_deque.cj" \
+    "${ROOT_DIR}/packages/rt_sched/handshake.cj" \
+    "${ROOT_DIR}/packages/rt_sched/cjthread.cj" \
+    "${ROOT_DIR}/packages/rt_sched/sched_live.cj" \
+    "${ROOT_DIR}/packages/rt_sched/netpoll_live.cj" \
+    "${ROOT_DIR}/packages/rt_sched/timer_live.cj" \
+    "${ROOT_DIR}/packages/rt_sched/signal_live.cj" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_sched.a" -O2
 "${CJC}" -p "${ROOT_DIR}/packages/rt_sync/src" \
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_sync.a" -O2
 "${CJC}" -p "${ROOT_DIR}/packages/rt_eh/src" \
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_eh.a" -O2
-"${CJC}" \
-    "${ROOT_DIR}/packages/rt_sched/atomic_prim.cj" \
-    "${ROOT_DIR}/packages/rt_sched/work_deque.cj" \
-    "${ROOT_DIR}/packages/rt_sched/handshake.cj" \
-    "${ROOT_DIR}/packages/rt_sched/cjthread.cj" \
-    --import-path "${BUILD_DIR}" \
-    --output-type=staticlib -o "${BUILD_DIR}/librt_sched.a" -O2
 
 echo "[7/9] Stage A (rt_wasm): compiling Wasm32 self-hosted allocator & Mark-Sweep GC..."
 "${CJC}" \
@@ -335,6 +339,7 @@ echo "  --- (h) L3b rt_sync test (futex Mutex/Future/Monitor/MultiConditionMonit
 "${CJC}" "${ROOT_DIR}/packages/rt_sync/tests/rt_sync_test.cj" \
     --import-path "${BUILD_DIR}" \
     "${BUILD_DIR}/librt_sync.a" \
+    "${BUILD_DIR}/librt_sched.a" \
     "${BUILD_DIR}/librt_mem.a" \
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \

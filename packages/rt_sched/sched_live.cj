@@ -1,0 +1,4190 @@
+// Live Pure-Cangjie M:N CJThread Scheduler Engine (`rt_sched/sched_live.cj`).
+//
+// Replaces C++ `CJThread/src/runtime/schedule/src/{schedule,processor,cjthread,
+// thread,schmon,cjthread_key}.cpp`, `waitqueue.cpp`, `sema.cpp`, `syscall_impl.cpp`,
+// `syscall_common.cpp`, `syscall_linux.cpp`, `log.cpp`, and `CjTimer.cpp`.
+//
+// Design invariants:
+// - Every runtime-internal function carries `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
+// - Zero heap objects, zero GC write barriers, zero C2NStubs (`@FastNative` asm/syscalls only).
+// - Exact LLVM & assembly binary offsets:
+//   * `CJThread.thread`  @ +0x10 (16)
+//   * `CJThread.context` @ +0x18 (24; 72B x86_64, 192B aarch64)
+//   * `CJThread.id`      @ +0x150 (336 x86_64) / +0x1c8 (456 aarch64)
+//   * `Thread.cjthread`  @ +0x10 (16), `Thread.cjthread0` @ +0x18 (24)
+//   * `CJ_GScheduleManager`: 704B global with `defaultSchedule` @ +8, `schdfdManager` @ +416.
+
+package rt_sched
+
+import rt_asm.{
+    asmSchedHookCall,
+    asmCallFn3,
+    asmCpuPause,
+    asmCpuTicks,
+    asmReadSp
+}
+import rt_sys.{
+    VMEM_PROT_NONE,
+    VMEM_PROT_RW,
+    VMEM_MAP_PRIVATE,
+    VMEM_MAP_ANONYMOUS,
+    VMEM_MADV_DONTNEED,
+    VMEM_MADV_NOHUGEPAGE,
+    sysMmap,
+    sysMunmap,
+    sysMprotect,
+    sysMadvise,
+    sysGetTid,
+    sysSchedYield,
+    sysFutexWaitRelNanos,
+    sysFutexWakeAddr
+}
+import rt_mem.{
+    rawReadU8,
+    rawWriteU8,
+    rawReadU32,
+    rawWriteU32,
+    rawReadU64,
+    rawWriteU64,
+    rawMemZero,
+    rawMemCopy,
+    atomicLoadU32 as memLdU32,
+    atomicStoreU32 as memStU32,
+    atomicCasValU32 as memCasU32,
+    atomicFetchAddU32 as memAddU32,
+    atomicFetchSubU32 as memSubU32,
+    atomicLoadU64 as memLdU64,
+    atomicStoreU64 as memStU64,
+    atomicCasValU64 as memCasU64,
+    atomicExchangeU64 as memXchgU64,
+    atomicFetchAddU64 as memAddU64,
+    atomicFetchSubU64 as memSubU64
+}
+
+// =============================================================================
+// 1. Standard C Allocator Bindings (allowed in cjcj_selfhost_merged.o)
+// =============================================================================
+
+@FastNative
+foreign func calloc(nmemb: UIntNative, size: UIntNative): CPointer<UInt8>
+
+@FastNative
+foreign func free(ptr: CPointer<UInt8>): Unit
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedCalloc(bytes: UInt64): UInt64 {
+    let p = unsafe { calloc(UIntNative(1u64), UIntNative(bytes)) }
+    return UInt64(p.toUIntNative())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedFree(addr: UInt64): Unit {
+    if (addr != 0u64) {
+        let zero = CPointer<UInt8>()
+        unsafe { free(zero + Int64(addr)) }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func u64ToU32Ptr(addr: UInt64): CPointer<UInt32> {
+    let zero = CPointer<UInt8>()
+    return CPointer<UInt32>(unsafe { zero + Int64(addr) })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func u64ToU64Ptr(addr: UInt64): CPointer<UInt64> {
+    let zero = CPointer<UInt8>()
+    return CPointer<UInt64>(unsafe { zero + Int64(addr) })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func u64ToU8Ptr(addr: UInt64): CPointer<UInt8> {
+    let zero = CPointer<UInt8>()
+    return unsafe { zero + Int64(addr) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func u64ToUnitPtr(addr: UInt64): CPointer<Unit> {
+    let zero = CPointer<UInt8>()
+    return CPointer<Unit>(unsafe { zero + Int64(addr) })
+}
+
+// =============================================================================
+// 2. Runtime Hook Indices (`g_schedHooks` installed by C++ bridge at startup)
+// =============================================================================
+
+public const SCHED_HOOK_GET_TLS: UInt64 = 0u64
+public const SCHED_HOOK_SET_CJ_PROC_FLAG: UInt64 = 1u64
+public const SCHED_HOOK_REGISTER_MARK_FLUSH: UInt64 = 2u64
+public const SCHED_HOOK_CONSTRUCT_MUTATOR: UInt64 = 3u64
+public const SCHED_HOOK_SET_MUTATOR_DISPATCH: UInt64 = 4u64
+public const SCHED_HOOK_SET_MUTATOR: UInt64 = 5u64
+public const SCHED_HOOK_PREPARED_TO_PARK: UInt64 = 6u64
+public const SCHED_HOOK_PREPARED_TO_RUN: UInt64 = 7u64
+public const SCHED_HOOK_BIND_UNCOLORED_COLOR: UInt64 = 8u64
+public const SCHED_HOOK_NOTIFY_READY: UInt64 = 9u64
+public const SCHED_HOOK_CREATE_SUB_SCHED: UInt64 = 10u64
+public const SCHED_HOOK_INSTALL_ALT_STACK: UInt64 = 11u64
+public const SCHED_HOOK_PTHREAD_CREATE: UInt64 = 12u64
+public const SCHED_HOOK_PTHREAD_JOIN: UInt64 = 13u64
+public const SCHED_HOOK_PTHREAD_SELF: UInt64 = 14u64
+public const SCHED_HOOK_GET_NPROCS: UInt64 = 15u64
+public const SCHED_HOOK_SIG_HANDLE_PLATFORM: UInt64 = 16u64
+public const SCHED_HOOK_SIG_PRINT_STACK: UInt64 = 17u64
+public const SCHED_HOOK_SIG_LIBC_ACTION: UInt64 = 18u64
+public const SCHED_HOOK_SIG_LIBC_PROCMASK: UInt64 = 19u64
+public const SCHED_HOOK_SIG_ENTER_SAFE: UInt64 = 20u64
+public const SCHED_HOOK_SIG_LEAVE_SAFE: UInt64 = 21u64
+public const SCHED_HOOK_RUN_CJ_TASK: UInt64 = 22u64
+public const SCHED_HOOK_GET_TASK_RET: UInt64 = 23u64
+public const SCHED_HOOK_READ_ERRNO: UInt64 = 24u64
+public const SCHED_HOOK_WRITE_ERRNO: UInt64 = 25u64
+public const SCHED_HOOK_ABORT: UInt64 = 26u64
+public const SCHED_HOOK_PTHREAD_MUTEX_INIT: UInt64 = 27u64
+public const SCHED_HOOK_PTHREAD_MUTEX_DESTROY: UInt64 = 28u64
+public const SCHED_HOOK_SYSCALL_LIBC: UInt64 = 29u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func rtHook(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): UInt64 {
+    return asmSchedHookCall(op, a0, a1, a2, a3)
+}
+
+// =============================================================================
+// 3. ABI-Exact Exported Global Storage (`.bss` / `.data`, zero init hooks)
+// =============================================================================
+
+@C
+public struct SchedManagerAbiBuf {
+    public var words: VArray<UInt64, $88> = VArray<UInt64, $88>(repeat: 0u64) // 704 bytes == sizeof(ScheduleManager)
+}
+
+@C
+public struct CJThreadKeysAbiBuf {
+    public var words: VArray<UInt64, $10> = VArray<UInt64, $10>(repeat: 0u64) // 80 bytes
+}
+
+// Exported via --defsym as CJ_GScheduleManager, CJ_GGetTlsFunc, CJ_GPageSize, etc.
+public var g_schedManagerAbi: SchedManagerAbiBuf = SchedManagerAbiBuf()
+public var g_getTlsFunc: UInt64 = 0u64
+public var g_pageSize: UInt64 = 4096u64
+public var g_cjthreadStackReservedSize: UInt64 = 4096u64
+public var g_cjthreadStackReservedState: UInt64 = 4096u64 << 1u64
+public var g_cjthreadKeysAbi: CJThreadKeysAbiBuf = CJThreadKeysAbiBuf()
+public var g_logFunc: UInt64 = 0u64
+public var g_logEnable: UInt64 = 0u64
+public var g_logLevel: UInt64 = 3u64
+public var g_tryExitFlag: UInt64 = 0u64
+public var g_randSeed: UInt64 = 0x9E3779B97F4A7C15u64
+
+// Heap-less control state pointers (lazily initialized on first ScheduleNew / init)
+public var g_schedLiveActive: UInt64 = 0u64
+public var g_schedMgrPtr: UInt64 = 0u64
+public var g_schedStackSlabLock: UInt32 = 0u32
+public var g_schedAllocSlabPtr: UInt64 = 0u64
+public var g_schedExitEpoch: UInt32 = 0u32
+public var g_schmonSleepWord: UInt32 = 0u32
+public var g_schmonThreadId: UInt64 = 0u64
+
+// =============================================================================
+// 4. Constants & Error Codes (matching schedule.h, waitqueue.h, sema.h)
+// =============================================================================
+
+public const SCHD_TYPE_DEFAULT: Int32 = 0i32
+public const SCHD_TYPE_FOREIGN: Int32 = 1i32
+public const SCHD_TYPE_UI: Int32 = 2i32
+public const SCHD_TYPE_EXCLUSIVE: Int32 = 3i32
+
+public const SCHD_STATE_INIT: UInt32 = 0u32
+public const SCHD_STATE_RUNNING: UInt32 = 1u32
+public const SCHD_STATE_EXITING: UInt32 = 2u32
+public const SCHD_STATE_SUSPENDING: UInt32 = 3u32
+public const SCHD_STATE_WAITING: UInt32 = 4u32
+public const SCHD_STATE_EXITED: UInt32 = 5u32
+
+public const PROC_STATE_IDLE: UInt32 = 0u32
+public const PROC_STATE_RUNNING: UInt32 = 1u32
+public const PROC_STATE_EXITING: UInt32 = 2u32
+public const PROC_STATE_SYSCALL: UInt32 = 3u32
+
+public const THR_STATE_INIT: UInt32 = 0u32
+public const THR_STATE_RUNNING: UInt32 = 1u32
+public const THR_STATE_PRE_SLEEP: UInt32 = 2u32
+public const THR_STATE_SLEEP: UInt32 = 3u32
+
+public const SCHD_HOOK_STOP: UInt32 = 0u32
+public const SCHD_HOOK_CREATE_MUTATOR: UInt32 = 1u32
+public const SCHD_HOOK_DESTROY_MUTATOR: UInt32 = 2u32
+public const SCHD_HOOK_PREEMPT_REQ: UInt32 = 3u32
+public const SCHD_HOOK_COUNT: UInt32 = 4u32
+
+public const PREEMPT_DO_FLAG: UInt64 = 0xFFFFFFFFFFFFFFFFu64
+public const CJTHREAD_KEYS_MAX: UInt32 = 9u32
+public const CJTHREAD_NAME_SIZE: UInt64 = 32u64
+public const COARGS_SIZE_MAX: UInt64 = 40u64
+
+public const ERRNO_SCHD_ATTR_INVALID: Int32 = 0x10040000i32
+public const ERRNO_SCHD_INIT_FAILED: Int32 = 0x10040001i32
+public const ERRNO_SCHD_MALLOC_FAILED: Int32 = 0x10040002i32
+public const ERRNO_SCHD_UNINITED: Int32 = 0x10040005i32
+public const ERRNO_SCHD_HOOK_REGISTED: Int32 = 0x10040006i32
+public const ERRNO_SCHD_IS_RUNNING: Int32 = 0x10040007i32
+public const ERRNO_SCHD_HOOK_INVALID: Int32 = 0x10040008i32
+public const ERRNO_SCHD_INVALID: Int32 = 0x10040009i32
+public const ERRNO_SCHD_CJTHREAD_NULL: Int32 = 0x10040205i32
+public const ERRNO_SCHD_CJTHREAD_KEY_FULL: Int32 = 0x10040201i32
+public const ERRNO_SCHD_CJTHREAD_KEY_INVALID: Int32 = 0x10040202i32
+public const ERRNO_SCHD_CJTHREAD_ARG_INVALID: Int32 = 0x10040203i32
+public const ERRNO_SCHD_PREEMPT_CNT_INVALID: Int32 = 0x10040209i32
+
+public const ERRNO_WQ_DOESNT_EXIST: Int32 = 0x100d0001i32
+public const ERRNO_WQ_IS_EMPTY: Int32 = 0x100d0003i32
+public const ERRNO_WQ_CALLBACK_TRUE: Int32 = 0x100d0004i32
+public const ERRNO_WQ_MALLOC_FAILED: Int32 = 0x100d0005i32
+public const ERRNO_WQ_DURATION_INVALID: Int32 = 0x100d0007i32
+public const ERRNO_WQ_MAX_NUM: Int32 = 0x100d0008i32
+public const WAIT_QUEUE_TIMEOUT_ERR: Int32 = 0x100d1000i32
+
+public const ERRNO_SEMA_DOESNT_EXIST: Int32 = 0x100e0001i32
+public const ERRNO_SEMA_OVERFLOW: Int32 = 0x100e0002i32
+public const ERRNO_SEMA_ARG_INVALID: Int32 = 0x100e0003i32
+
+const LLONG_MAX_I64: Int64 = 0x7FFF_FFFF_FFFF_FFFFi64
+
+// =============================================================================
+// 5. Internal Raw Spinlock & Counting Futex Semaphore (Zero libc)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func spinLockAddr(lockAddr: UInt64): Unit {
+    let p = u64ToU32Ptr(lockAddr)
+    if (memLdU32(p, MEMORY_ORDER_RELAXED) == 0u32 && memCasU32(p, 0u32, 1u32) == 0u32) {
+        return
+    }
+    var spins: UInt32 = 0u32
+    while (true) {
+        if (memLdU32(p, MEMORY_ORDER_RELAXED) == 0u32 && memCasU32(p, 0u32, 1u32) == 0u32) {
+            return
+        }
+        if (spins < 1024u32) {
+            asmCpuPause()
+            spins = spins + 1u32
+        } else {
+            sysSchedYield()
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func spinTryLockAddr(lockAddr: UInt64): Bool {
+    let p = u64ToU32Ptr(lockAddr)
+    if (memLdU32(p, MEMORY_ORDER_RELAXED) != 0u32) {
+        return false
+    }
+    return memCasU32(p, 0u32, 1u32) == 0u32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func spinUnlockAddr(lockAddr: UInt64): Unit {
+    memStU32(u64ToU32Ptr(lockAddr), 0u32, MEMORY_ORDER_RELEASE)
+}
+
+// Counting semaphore backed by Linux FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func futexSemPost(semAddr: UInt64): Unit {
+    let _ = memAddU32(u64ToU32Ptr(semAddr), 1u32)
+    let _ = sysFutexWakeAddr(semAddr, 1i32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func futexSemWait(semAddr: UInt64): Unit {
+    let p = u64ToU32Ptr(semAddr)
+    while (true) {
+        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        if (cur > 0u32) {
+            if (memCasU32(p, cur, cur - 1u32) == cur) {
+                return
+            }
+            continue
+        }
+        let _ = sysFutexWaitRelNanos(semAddr, 0u32, 0u64)
+    }
+}
+
+// =============================================================================
+// 6. Exact Layout Offsets for CJThread, Thread, Processor, Schedule, Manager
+// =============================================================================
+
+@When[arch == "x86_64"]
+const CJT_CTX_SIZE: UInt64 = 72u64
+@When[arch == "aarch64"]
+const CJT_CTX_SIZE: UInt64 = 192u64
+
+@When[arch == "x86_64"]
+const CJT_CTX_PC_OFF: UInt64 = 24u64 + 0x18u64    // context.rip
+@When[arch == "x86_64"]
+const CJT_CTX_FP_OFF: UInt64 = 24u64 + 0x08u64    // context.rbp
+
+@When[arch == "aarch64"]
+const CJT_CTX_PC_OFF: UInt64 = 24u64 + 0x68u64    // context.pc
+@When[arch == "aarch64"]
+const CJT_CTX_FP_OFF: UInt64 = 24u64 + 0x58u64    // context.x29Fp
+
+// CJThread control block offsets (total allocated = CJT_STRUCT_SIZE + COARGS_SIZE_MAX):
+const CJT_OFF_SCHD_PREV: UInt64 = 0u64
+const CJT_OFF_SCHD_NEXT: UInt64 = 8u64
+const CJT_OFF_THREAD: UInt64 = 16u64              // ABI: 0x10 (assembly CJThreadRebind)
+const CJT_OFF_CONTEXT: UInt64 = 24u64             // ABI: 0x18 (assembly ContextSave/Resume)
+const CJT_BASE: UInt64 = 24u64 + CJT_CTX_SIZE     // 96 on x86_64, 216 on aarch64
+const CJT_OFF_STATE: UInt64 = CJT_BASE + 0u64     // UInt32 atomic
+const CJT_OFF_ARG_SIZE: UInt64 = CJT_BASE + 4u64  // UInt32
+const CJT_OFF_MUTATOR: UInt64 = CJT_BASE + 8u64
+const CJT_OFF_SCHEDULE: UInt64 = CJT_BASE + 16u64
+const CJT_OFF_ALL_PREV: UInt64 = CJT_BASE + 24u64
+const CJT_OFF_ALL_NEXT: UInt64 = CJT_BASE + 32u64
+// Stack fields (embedded CJThreadStack, 96 bytes):
+const CJT_OFF_STACK: UInt64 = CJT_BASE + 40u64
+const CJT_OFF_STK_PROTECT: UInt64 = CJT_OFF_STACK + 0u64
+const CJT_OFF_STK_TOTAL: UInt64 = CJT_OFF_STACK + 8u64
+const CJT_OFF_STK_TOP: UInt64 = CJT_OFF_STACK + 16u64
+const CJT_OFF_STK_GUARD: UInt64 = CJT_OFF_STACK + 24u64
+const CJT_OFF_STK_BASE: UInt64 = CJT_OFF_STACK + 32u64
+const CJT_OFF_STK_SIZE: UInt64 = CJT_OFF_STACK + 40u64
+const CJT_OFF_STK_CJBASE: UInt64 = CJT_OFF_STACK + 48u64
+const CJT_OFF_STK_RESV: UInt64 = CJT_OFF_STACK + 56u64
+const CJT_OFF_STK_RESV_SZ: UInt64 = CJT_OFF_STACK + 64u64
+const CJT_OFF_STK_INIT_SZ: UInt64 = CJT_OFF_STACK + 72u64
+const CJT_OFF_STK_SLAB: UInt64 = CJT_OFF_STACK + 80u64
+const CJT_OFF_STK_GROW_CNT: UInt64 = CJT_OFF_STACK + 88u64
+const CJT_OFF_STK_EXPANDED: UInt64 = CJT_OFF_STACK + 92u64
+// Fields after stack (CJT_BASE + 136..239 -> 104 bytes before id @ CJT_BASE + 240):
+const CJT_OFF_FUNC: UInt64 = CJT_BASE + 136u64
+const CJT_OFF_ARG_START: UInt64 = CJT_BASE + 144u64
+const CJT_OFF_BOUND_THR: UInt64 = CJT_BASE + 152u64
+const CJT_OFF_PARKED_MUT: UInt64 = CJT_BASE + 160u64
+const CJT_OFF_POLL_OWNER: UInt64 = CJT_BASE + 168u64
+const CJT_OFF_ROOT_COLOR: UInt64 = CJT_BASE + 176u64 // atomic UInt64
+const CJT_OFF_ROOT_LOCK: UInt64 = CJT_BASE + 184u64  // UInt32 spinlock
+const CJT_OFF_PREEMPT_OFF: UInt64 = CJT_BASE + 188u64
+const CJT_OFF_RESULT: UInt64 = CJT_BASE + 192u64     // Int32
+const CJT_OFF_FLAGS: UInt64 = CJT_BASE + 196u64      // bit0=isThread0, bit1=awaitingFirstDispatch, bit2=isLua
+const CJT_OFF_LOCAL_PTR: UInt64 = CJT_BASE + 200u64  // inline/aux pointer or reserved
+const CJT_OFF_CREATOR_PC: UInt64 = CJT_BASE + 208u64
+const CJT_OFF_CREATOR_FD: UInt64 = CJT_BASE + 216u64
+const CJT_OFF_CREATOR_LN: UInt64 = CJT_BASE + 224u64
+const CJT_OFF_CREATOR_FLG: UInt64 = CJT_BASE + 232u64
+// ABI-FIXED `id`: CJT_BASE + 240 == 336 (0x150) on x86_64, 456 (0x1c8) on aarch64!
+const CJT_OFF_ID: UInt64 = CJT_BASE + 240u64
+// Tail fields after `id` (CJT_BASE + 248..):
+const CJT_OFF_NAME: UInt64 = CJT_BASE + 248u64       // 32 bytes
+const CJT_OFF_LOCAL_DATA: UInt64 = CJT_BASE + 280u64 // 9 * 8 = 72 bytes
+const CJT_OFF_SINGLE_PREV: UInt64 = CJT_BASE + 352u64
+const CJT_OFF_SINGLE_NEXT: UInt64 = CJT_BASE + 360u64
+const CJT_OFF_ARG_BUF: UInt64 = CJT_BASE + 368u64    // COARGS_SIZE_MAX = 40 bytes
+const CJT_TOTAL_ALLOC: UInt64 = CJT_OFF_ARG_BUF + COARGS_SIZE_MAX
+
+const CJT_FLAG_THREAD0: UInt32 = 1u32
+const CJT_FLAG_AWAITING_FIRST: UInt32 = 2u32
+const CJT_FLAG_IS_LUA: UInt32 = 4u32
+
+// OS Carrier `Thread` offsets (matching `THREAD_CJTHREAD_OFFSET = 0x10`, `THREAD_CJTHREAD0_OFFSET = 0x18`):
+const THR_OFF_LINK_PREV: UInt64 = 0u64
+const THR_OFF_LINK_NEXT: UInt64 = 8u64
+const THR_OFF_CJTHREAD: UInt64 = 16u64            // ABI: 0x10
+const THR_OFF_CJTHREAD0: UInt64 = 24u64           // ABI: 0x18
+const THR_OFF_PROCESSOR: UInt64 = 32u64
+const THR_OFF_OLD_PROC: UInt64 = 40u64
+const THR_OFF_NEXT_PROC: UInt64 = 48u64
+const THR_OFF_BOUND_CJT: UInt64 = 56u64
+const THR_OFF_ALL_PREV: UInt64 = 64u64
+const THR_OFF_ALL_NEXT: UInt64 = 72u64
+const THR_OFF_OS_THREAD: UInt64 = 80u64           // pthread_t
+const THR_OFF_TID: UInt64 = 88u64                 // Linux tid
+const THR_OFF_PREEMPT_FLAG: UInt64 = 96u64        // UInt64* (&tlData->preemptFlag)
+const THR_OFF_PREEMPT_REQ: UInt64 = 104u64        // UInt64* (&tlData->protectAddr or polling)
+const THR_OFF_STATE: UInt64 = 112u64              // UInt32 atomic
+const THR_OFF_SEM: UInt64 = 116u64                // UInt32 futex semaphore
+const THR_OFF_SEARCHING: UInt64 = 120u64          // UInt32
+const THR_OFF_EXIT_BLOCKED: UInt64 = 124u64       // UInt32
+const THR_OFF_CONTEXT: UInt64 = 128u64            // CJT_CTX_SIZE (72 or 192 bytes)
+const THR_TOTAL_ALLOC: UInt64 = 128u64 + 208u64   // 336 bytes
+
+// `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`):
+const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
+const PROC_OFF_STATE: UInt64 = 4u64               // UInt32 atomic
+const PROC_OFF_HANDOFFS: UInt64 = 8u64            // UInt64 atomic
+const PROC_OFF_CJT_NEXT: UInt64 = 16u64           // UInt64 atomic (CJThread*)
+const PROC_OFF_SCHEDULE: UInt64 = 24u64
+const PROC_OFF_THREAD: UInt64 = 32u64
+const PROC_OFF_SCHED_CNT: UInt64 = 40u64
+const PROC_OFF_LAST_SCHED_CNT: UInt64 = 48u64
+const PROC_OFF_LAST_TIME: UInt64 = 56u64
+const PROC_OFF_NEXT_TID: UInt64 = 64u64
+const PROC_OFF_END_TID: UInt64 = 72u64
+const PROC_OFF_PARRAY0: UInt64 = 80u64            // KEY_TIMER = 0
+const PROC_OFF_PARRAY1: UInt64 = 88u64
+const PROC_OFF_PARRAY2: UInt64 = 96u64
+const PROC_OFF_PARRAY3: UInt64 = 104u64
+const PROC_OFF_FLOCK: UInt64 = 112u64             // UInt32 spinlock
+const PROC_OFF_FNUM: UInt64 = 116u64              // UInt32
+const PROC_OFF_FHEAD_PREV: UInt64 = 120u64
+const PROC_OFF_FHEAD_NEXT: UInt64 = 128u64
+const PROC_OFF_STEAL_CUR: UInt64 = 136u64         // UInt32
+const PROC_OFF_CARRIER_CACHE: UInt64 = 144u64     // 32B: ProcessorCarrierCache (recent + spare[3])
+const PROC_OFF_DEQUE: UInt64 = 256u64             // 384B: WorkStealDeque (128B aligned blocks)
+const PROC_OFF_DEQUE_BUF: UInt64 = 640u64         // 128 * 8 = 1024B inline backing buffer
+const PROC_TOTAL_SIZE: UInt64 = 1664u64
+
+// `Schedule` offsets:
+const SCH_OFF_STATE: UInt64 = 0u64                // UInt32 atomic
+const SCH_OFF_TYPE: UInt64 = 4u64                 // Int32
+const SCH_OFF_ALL_PREV: UInt64 = 8u64
+const SCH_OFF_ALL_NEXT: UInt64 = 16u64
+const SCH_OFF_THREAD0: UInt64 = 24u64
+const SCH_OFF_LAST_CJT: UInt64 = 32u64            // UInt64 atomic
+// ScheduleCJThread:
+const SCH_OFF_CJT_NUM: UInt64 = 40u64             // UInt64 atomic
+const SCH_OFF_PREEMPT_CNT: UInt64 = 48u64
+const SCH_OFF_PREEMPT_SYS_CNT: UInt64 = 56u64
+const SCH_OFF_STK_SIZE: UInt64 = 64u64
+const SCH_OFF_STK_PROTECT: UInt64 = 72u64         // UInt32
+const SCH_OFF_STK_GROW: UInt64 = 76u64            // UInt32
+const SCH_OFF_RUNQ_LOCK: UInt64 = 80u64           // UInt32 spinlock
+const SCH_OFF_RUNQ_NUM: UInt64 = 88u64            // UInt64 atomic
+const SCH_OFF_RUNQ_PREV: UInt64 = 96u64
+const SCH_OFF_RUNQ_NEXT: UInt64 = 104u64
+const SCH_OFF_GFREE_LOCK: UInt64 = 112u64         // UInt32 spinlock
+const SCH_OFF_GFREE_NUM: UInt64 = 116u64          // UInt32 atomic
+const SCH_OFF_GFREE_PREV: UInt64 = 120u64
+const SCH_OFF_GFREE_NEXT: UInt64 = 128u64
+// ScheduleThread:
+const SCH_OFF_THR_LOCK: UInt64 = 136u64           // UInt32 spinlock
+const SCH_OFF_THR_FREE_NUM: UInt64 = 140u64       // UInt32 atomic
+const SCH_OFF_THR_STK_SIZE: UInt64 = 144u64
+const SCH_OFF_THR_HEAD_PREV: UInt64 = 152u64
+const SCH_OFF_THR_HEAD_NEXT: UInt64 = 160u64
+const SCH_OFF_THR_SEARCH_NUM: UInt64 = 168u64     // UInt32 atomic
+const SCH_OFF_ALLTHR_LOCK: UInt64 = 172u64        // UInt32 spinlock
+const SCH_OFF_ALLTHR_PREV: UInt64 = 176u64
+const SCH_OFF_ALLTHR_NEXT: UInt64 = 184u64
+// ScheduleProcessor:
+const SCH_OFF_PROC_NUM: UInt64 = 192u64           // UInt32
+const SCH_OFF_PROC_FREE_NUM: UInt64 = 196u64      // UInt32 atomic
+const SCH_OFF_PROC_GROUP: UInt64 = 200u64         // Processor* array
+// Netpoll:
+const SCH_OFF_NP_LOCK: UInt64 = 208u64            // UInt32 spinlock
+const SCH_OFF_NP_CLOSING_LOCK: UInt64 = 212u64    // UInt32 spinlock
+const SCH_OFF_NP_FD: UInt64 = 216u64              // NetpollMetaData*
+const SCH_OFF_NP_CLOSING_PD: UInt64 = 224u64      // SchdpollDesc*
+// NoWaitAttr:
+const SCH_OFF_NOWAIT_FLAG: UInt64 = 232u64        // UInt32
+const SCH_OFF_NOWAIT_NPINIT: UInt64 = 236u64      // UInt32
+const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 240u64
+const SCH_OFF_NOWAIT_START: UInt64 = 248u64
+const SCH_TOTAL_ALLOC: UInt64 = 264u64
+
+// Internal `SchedManagerState` (referenced via `g_schedMgrPtr`):
+const MGR_OFF_INIT: UInt64 = 0u64                 // UInt32
+const MGR_OFF_SCH_LOCK: UInt64 = 4u64             // UInt32
+const MGR_OFF_CJT_LOCK: UInt64 = 8u64             // UInt32
+const MGR_OFF_SINGLE_LOCK: UInt64 = 12u64         // UInt32
+const MGR_OFF_DEFAULT_SCH: UInt64 = 16u64
+const MGR_OFF_CJT_ID_GEN: UInt64 = 24u64          // UInt64 atomic
+const MGR_OFF_PROC_ID_GEN: UInt64 = 32u64         // UInt32 atomic
+const MGR_OFF_ALL_SCH_PREV: UInt64 = 40u64
+const MGR_OFF_ALL_SCH_NEXT: UInt64 = 48u64
+const MGR_OFF_ALL_CJT_PREV: UInt64 = 56u64
+const MGR_OFF_ALL_CJT_NEXT: UInt64 = 64u64
+const MGR_OFF_SINGLE_PREV: UInt64 = 72u64
+const MGR_OFF_SINGLE_NEXT: UInt64 = 80u64
+const MGR_OFF_SCHDFD_MGR: UInt64 = 88u64
+const MGR_OFF_HOOK_BASE: UInt64 = 96u64           // 4 * 8 = 32B (SCHD_HOOK_*)
+const MGR_OFF_DESTRUCTOR_FN: UInt64 = 128u64
+const MGR_OFF_MUT_STATUS_FN: UInt64 = 136u64
+const MGR_OFF_POST_TASK_FN: UInt64 = 144u64
+const MGR_OFF_HIGHER_PRIO_FN: UInt64 = 152u64
+const MGR_OFF_UPDATE_STK_FN: UInt64 = 160u64
+const MGR_OFF_ARK_VM: UInt64 = 168u64
+const MGR_TOTAL_ALLOC: UInt64 = 256u64
+
+// =============================================================================
+// 7. Intrusive Doubly-Linked List Helpers (`Dulink` at `headPrev/+0, headNext/+8`)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func dlInit(head: UInt64): Unit {
+    rawWriteU64(head, head)
+    rawWriteU64(head + 8u64, head)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func dlIsEmpty(head: UInt64): Bool {
+    return rawReadU64(head + 8u64) == head
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func dlPushTail(head: UInt64, node: UInt64): Unit {
+    let tail = rawReadU64(head)
+    rawWriteU64(node, tail)
+    rawWriteU64(node + 8u64, head)
+    rawWriteU64(tail + 8u64, node)
+    rawWriteU64(head, node)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func dlPushHead(head: UInt64, node: UInt64): Unit {
+    let first = rawReadU64(head + 8u64)
+    rawWriteU64(node, head)
+    rawWriteU64(node + 8u64, first)
+    rawWriteU64(first, node)
+    rawWriteU64(head + 8u64, node)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func dlRemove(node: UInt64): Unit {
+    let prev = rawReadU64(node)
+    let next = rawReadU64(node + 8u64)
+    if (prev != 0u64 && next != 0u64) {
+        rawWriteU64(prev + 8u64, next)
+        rawWriteU64(next, prev)
+    }
+    rawWriteU64(node, node)
+    rawWriteU64(node + 8u64, node)
+}
+
+// =============================================================================
+// 8. Thread-Local Data (`ThreadLocalData*`) Accessors
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func schedGetTls(): UInt64 {
+    let fnPtr = g_getTlsFunc
+    if (fnPtr != 0u64) {
+        return asmCallFn3(fnPtr, 0u64, 0u64, 0u64)
+    }
+    return rtHook(SCHED_HOOK_GET_TLS, 0u64, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsGetCJThread(): UInt64 {
+    let tls = schedGetTls()
+    if (tls == 0u64) { return 0u64 }
+    return rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsSetCJThread(cjt: UInt64): Unit {
+    let tls = schedGetTls()
+    if (tls != 0u64) {
+        rawWriteU64(tls + UInt64(TLD_CJTHREAD_OFFSET), cjt)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsCJThreadSlotAddr(): UInt64 {
+    let tls = schedGetTls()
+    return tls + UInt64(TLD_CJTHREAD_OFFSET)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsGetSchedule(): UInt64 {
+    let tls = schedGetTls()
+    if (tls == 0u64) { return 0u64 }
+    return rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsSetSchedule(sch: UInt64): Unit {
+    let tls = schedGetTls()
+    if (tls != 0u64) {
+        rawWriteU64(tls + UInt64(TLD_SCHEDULE_OFFSET), sch)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsSetProtectAddr(addr: UInt64): Unit {
+    let tls = schedGetTls()
+    if (tls != 0u64) {
+        rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), addr)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsGetPreemptFlag(): UInt64 {
+    let tls = schedGetTls()
+    if (tls == 0u64) { return 0u64 }
+    return memLdU64(u64ToU64Ptr(tls + UInt64(TLD_PREEMPT_FLAG_OFFSET)), MEMORY_ORDER_ACQUIRE)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlsSetPreemptFlag(v: UInt64): Unit {
+    let tls = schedGetTls()
+    if (tls != 0u64) {
+        memStU64(u64ToU64Ptr(tls + UInt64(TLD_PREEMPT_FLAG_OFFSET)), v, MEMORY_ORDER_RELEASE)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func curThread(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    return rawReadU64(cjt + CJT_OFF_THREAD)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func curProcessor(): UInt64 {
+    let thr = curThread()
+    if (thr == 0u64) { return 0u64 }
+    return rawReadU64(thr + THR_OFF_PROCESSOR)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func procAt(sch: UInt64, idx: UInt64): UInt64 {
+    return rawReadU64(sch + SCH_OFF_PROC_GROUP) + idx * PROC_TOTAL_SIZE
+}
+
+// =============================================================================
+// 9. Scheduler Activation Flag & Manager Init
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func schedLiveSetActive(active: UInt64): UInt64 {
+    g_schedLiveActive = active
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func schedLiveIsActive(): Bool {
+    return g_schedLiveActive != 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ensureMgr(): UInt64 {
+    var mgr = g_schedMgrPtr
+    if (mgr != 0u64) {
+        return mgr
+    }
+    mgr = schedCalloc(MGR_TOTAL_ALLOC)
+    if (mgr == 0u64) {
+        return 0u64
+    }
+    dlInit(mgr + MGR_OFF_ALL_SCH_PREV)
+    dlInit(mgr + MGR_OFF_ALL_CJT_PREV)
+    dlInit(mgr + MGR_OFF_SINGLE_PREV)
+    memStU64(u64ToU64Ptr(mgr + MGR_OFF_CJT_ID_GEN), 1u64, MEMORY_ORDER_RELAXED)
+    memStU32(u64ToU32Ptr(mgr + MGR_OFF_PROC_ID_GEN), 1u32, MEMORY_ORDER_RELAXED)
+    g_schedMgrPtr = mgr
+    return mgr
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedReservedFreeze(): UInt64 {
+    var cur = g_cjthreadStackReservedState
+    if ((cur & 1u64) == 0u64) {
+        g_cjthreadStackReservedState = cur | 1u64
+        cur = cur | 1u64
+    }
+    return cur >> 1u64
+}
+
+// =============================================================================
+// 10. StableStack (L17 1 GiB Reservation + 256 KiB Retain) & Guard State Machine
+// =============================================================================
+
+// StackReservationSlab: base@0, used@8, live@16 (24B)
+const SLAB_OFF_BASE: UInt64 = 0u64
+const SLAB_OFF_USED: UInt64 = 8u64
+const SLAB_OFF_LIVE: UInt64 = 16u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func reserveStackSlot(cjt: UInt64, length: UInt64): UInt64 {
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+    var slab = g_schedAllocSlabPtr
+    if (slab == 0u64) {
+        slab = schedCalloc(24u64)
+        if (slab == 0u64) {
+            spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+            return 0u64
+        }
+        let bytes = length * STACK_RESERVATION_SLAB_SLOTS
+        let m = sysMmap(0u64, bytes, VMEM_PROT_NONE, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+        if (m.isErr()) {
+            schedFree(slab)
+            spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+            return 0u64
+        }
+        rawWriteU64(slab + SLAB_OFF_BASE, m.valU64())
+        rawWriteU64(slab + SLAB_OFF_USED, 0u64)
+        rawWriteU64(slab + SLAB_OFF_LIVE, 0u64)
+        g_schedAllocSlabPtr = slab
+    }
+    let used = rawReadU64(slab + SLAB_OFF_USED)
+    let live = rawReadU64(slab + SLAB_OFF_LIVE)
+    let slot = rawReadU64(slab + SLAB_OFF_BASE) + length * used
+    rawWriteU64(slab + SLAB_OFF_USED, used + 1u64)
+    rawWriteU64(slab + SLAB_OFF_LIVE, live + 1u64)
+    rawWriteU64(cjt + CJT_OFF_STK_SLAB, slab)
+    if (used + 1u64 == STACK_RESERVATION_SLAB_SLOTS) {
+        g_schedAllocSlabPtr = 0u64
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+    return slot
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func releaseStackRange(cjt: UInt64, base: UInt64, length: UInt64): Unit {
+    let _ = sysMunmap(base, length)
+    let slab = rawReadU64(cjt + CJT_OFF_STK_SLAB)
+    if (slab == 0u64) { return }
+    rawWriteU64(cjt + CJT_OFF_STK_SLAB, 0u64)
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+    let live = rawReadU64(slab + SLAB_OFF_LIVE) - 1u64
+    rawWriteU64(slab + SLAB_OFF_LIVE, live)
+    if (live == 0u64) {
+        if (slab == g_schedAllocSlabPtr) {
+            g_schedAllocSlabPtr = 0u64
+            let used = rawReadU64(slab + SLAB_OFF_USED)
+            let rem = STACK_RESERVATION_SLAB_SLOTS - used
+            if (rem > 0u64) {
+                let _ = sysMunmap(rawReadU64(slab + SLAB_OFF_BASE) + length * used, length * rem)
+            }
+        }
+        schedFree(slab)
+    }
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedStackSlabLock).toUIntNative() }))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func allocCJThreadStack(sch: UInt64, cjt: UInt64, stackSizeAlign: UInt64, stackGrow: Bool): Bool {
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        rawWriteU64(cjt + CJT_OFF_STK_PROTECT, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_TOTAL, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_TOP, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_GUARD, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_BASE, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_SIZE, stackSizeAlign)
+        rawWriteU64(cjt + CJT_OFF_STK_CJBASE, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_RESV, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_RESV_SZ, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_INIT_SZ, 0u64)
+        rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, if (stackGrow) { 0u32 } else { 1u32 })
+        rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+        return true
+    }
+    let page = g_pageSize
+    let protect = rawReadU32(sch + SCH_OFF_STK_PROTECT) != 0u32
+    let reserved = schedReservedFreeze()
+    if (stackGrow) {
+        if (stackSizeAlign == 0u64 || stackSizeAlign > CJTHREAD_MAX_STACK_SIZE || (stackSizeAlign & (page - 1u64)) != 0u64) {
+            return false
+        }
+        let length = CJTHREAD_MAX_STACK_SIZE + page
+        var mapping = 0u64
+        if (!protect) {
+            mapping = reserveStackSlot(cjt, length)
+        }
+        if (mapping == 0u64) {
+            let m = sysMmap(0u64, length, VMEM_PROT_NONE, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+            if (m.isErr()) { return false }
+            mapping = m.valU64()
+        }
+        let highBase = mapping + length
+        let top = highBase - stackSizeAlign
+        if (sysMprotect(top, stackSizeAlign, VMEM_PROT_RW).isErr()) {
+            releaseStackRange(cjt, mapping, length)
+            return false
+        }
+        rawWriteU64(cjt + CJT_OFF_STK_RESV, mapping)
+        rawWriteU64(cjt + CJT_OFF_STK_RESV_SZ, length)
+        rawWriteU64(cjt + CJT_OFF_STK_INIT_SZ, stackSizeAlign)
+        rawWriteU64(cjt + CJT_OFF_STK_TOP, top)
+        rawWriteU64(cjt + CJT_OFF_STK_BASE, highBase)
+        rawWriteU64(cjt + CJT_OFF_STK_SIZE, stackSizeAlign)
+        rawWriteU64(cjt + CJT_OFF_STK_TOTAL, stackSizeAlign + (if (protect) { page } else { 0u64 }))
+        rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { top - page } else { 0u64 })
+        rawWriteU64(cjt + CJT_OFF_STK_GUARD, top + reserved)
+        rawWriteU64(cjt + CJT_OFF_STK_CJBASE, alignDownU64(highBase, CJTHREAD_STACK_ALIGN))
+        rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, 0u32)
+        rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+        return true
+    }
+    // Non-growable stack (e.g., cjthread0 or stackGrow=false)
+    let total = stackSizeAlign + (if (protect) { page } else { 0u64 })
+    let m = sysMmap(0u64, total, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    if (m.isErr()) { return false }
+    let base = m.valU64()
+    let _ = sysMadvise(base, total, VMEM_MADV_NOHUGEPAGE)
+    var top = base
+    if (protect) {
+        if (sysMprotect(base, page, VMEM_PROT_NONE).isErr()) {
+            let _ = sysMunmap(base, total)
+            return false
+        }
+        top = base + page
+    }
+    let highBase = top + stackSizeAlign
+    rawWriteU64(cjt + CJT_OFF_STK_RESV, 0u64)
+    rawWriteU64(cjt + CJT_OFF_STK_RESV_SZ, 0u64)
+    rawWriteU64(cjt + CJT_OFF_STK_INIT_SZ, stackSizeAlign)
+    rawWriteU64(cjt + CJT_OFF_STK_TOP, top)
+    rawWriteU64(cjt + CJT_OFF_STK_BASE, highBase)
+    rawWriteU64(cjt + CJT_OFF_STK_SIZE, stackSizeAlign)
+    rawWriteU64(cjt + CJT_OFF_STK_TOTAL, total)
+    rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { base } else { 0u64 })
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, top + reserved)
+    rawWriteU64(cjt + CJT_OFF_STK_CJBASE, alignDownU64(highBase, CJTHREAD_STACK_ALIGN))
+    rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, 1u32)
+    rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func freeCJThreadStack(cjt: UInt64): Unit {
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (top == 0u64) { return }
+    let resv = rawReadU64(cjt + CJT_OFF_STK_RESV)
+    if (resv != 0u64) {
+        let resvSz = rawReadU64(cjt + CJT_OFF_STK_RESV_SZ)
+        releaseStackRange(cjt, resv, resvSz)
+        rawWriteU64(cjt + CJT_OFF_STK_RESV, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_RESV_SZ, 0u64)
+        rawWriteU64(cjt + CJT_OFF_STK_TOP, 0u64)
+        return
+    }
+    let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
+    let total = rawReadU64(cjt + CJT_OFF_STK_TOTAL)
+    let addr = if (prot != 0u64) { prot } else { top }
+    if (total != 0u64) {
+        let _ = sysMunmap(addr, total)
+    }
+    rawWriteU64(cjt + CJT_OFF_STK_TOP, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func resetCachedStack(cjt: UInt64): Bool {
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (top == 0u64) { return true }
+    let reserved = schedReservedFreeze()
+    let birthGuard = top + reserved
+    if (rawReadU64(cjt + CJT_OFF_STK_GUARD) != birthGuard) {
+        // Recover guard cleanly before reuse if an exception path left it expanded
+        let _ = schedLiveStackGuardRecoverFor(cjt, 0u64)
+        if (rawReadU64(cjt + CJT_OFF_STK_GUARD) != birthGuard) {
+            return false
+        }
+    }
+    rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+    let resv = rawReadU64(cjt + CJT_OFF_STK_RESV)
+    if (resv == 0u64) { return true }
+    let page = g_pageSize
+    let initSz = rawReadU64(cjt + CJT_OFF_STK_INIT_SZ)
+    let retain = stableStackRetainTarget(initSz, page)
+    let curSz = rawReadU64(cjt + CJT_OFF_STK_SIZE)
+    if (curSz <= retain) { return true }
+    let highBase = rawReadU64(cjt + CJT_OFF_STK_BASE)
+    let newTop = highBase - retain
+    let releaseBytes = newTop - top
+    if (sysMprotect(top, releaseBytes, VMEM_PROT_NONE).isErr()) {
+        return false
+    }
+    let _ = sysMadvise(top, releaseBytes, VMEM_MADV_DONTNEED)
+    let protect = rawReadU64(cjt + CJT_OFF_STK_PROTECT) != 0u64
+    rawWriteU64(cjt + CJT_OFF_STK_TOP, newTop)
+    rawWriteU64(cjt + CJT_OFF_STK_SIZE, retain)
+    rawWriteU64(cjt + CJT_OFF_STK_TOTAL, retain + (if (protect) { page } else { 0u64 }))
+    rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { newTop - page } else { 0u64 })
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, newTop + reserved)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveTryStackGrow(stackSize: UInt64, outOffsetPtr: UInt64): Int32 {
+    if (outOffsetPtr == 0u64) { return -1i32 }
+    rawWriteU64(outOffsetPtr, 0u64)
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return -1i32 }
+    if (rawReadU32(cjt + CJT_OFF_STK_GROW_CNT) != 0u32) {
+        return -1i32
+    }
+    let resv = rawReadU64(cjt + CJT_OFF_STK_RESV)
+    if (resv == 0u64) { return -1i32 }
+    let page = g_pageSize
+    let aligned = alignUpU64(stackSize, page)
+    let curSize = rawReadU64(cjt + CJT_OFF_STK_SIZE)
+    if (aligned > CJTHREAD_MAX_STACK_SIZE) {
+        return -1i32
+    }
+    if (aligned <= curSize) {
+        return 0i32
+    }
+    let oldTop = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    let highBase = rawReadU64(cjt + CJT_OFF_STK_BASE)
+    let newTop = highBase - aligned
+    let increase = oldTop - newTop
+    let protect = rawReadU64(cjt + CJT_OFF_STK_PROTECT) != 0u64
+    let expanded = rawReadU32(cjt + CJT_OFF_STK_EXPANDED) != 0u32
+    let extra = if (protect && expanded) { page } else { 0u64 }
+    let newlyAcc = newTop - extra
+    if (sysMprotect(newlyAcc, increase, VMEM_PROT_RW).isErr()) {
+        let _ = sysMprotect(newlyAcc, increase, VMEM_PROT_NONE)
+        return -1i32
+    }
+    let reserved = schedReservedFreeze()
+    let newGuard = newTop + (if (expanded) { 0u64 } else { reserved })
+    rawWriteU64(cjt + CJT_OFF_STK_TOP, newTop)
+    rawWriteU64(cjt + CJT_OFF_STK_SIZE, aligned)
+    rawWriteU64(cjt + CJT_OFF_STK_TOTAL, aligned + (if (protect) { page } else { 0u64 }))
+    rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { newTop - page } else { 0u64 })
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, newGuard)
+    tlsSetProtectAddr(newGuard)
+    return 1i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackGrow(stackSize: UInt64): Int64 {
+    var off: UInt64 = 0u64
+    let rc = schedLiveTryStackGrow(stackSize, UInt64(unsafe { CPointer<UInt8>(inout off).toUIntNative() }))
+    return if (rc >= 0i32) { Int64(off) } else { -1 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveHasStableStack(): Bool {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return false }
+    return rawReadU64(cjt + CJT_OFF_STK_RESV) != 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackGuardExpand(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (top == 0u64 || rawReadU32(cjt + CJT_OFF_STK_EXPANDED) != 0u32) {
+        return 0u64
+    }
+    let reserved = schedReservedFreeze()
+    let guard = rawReadU64(cjt + CJT_OFF_STK_GUARD)
+    if (guard < top + reserved) { return 0u64 }
+    let expanded = guard - reserved
+    let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
+    if (prot != 0u64) {
+        if (sysMprotect(prot, g_pageSize, VMEM_PROT_RW).isErr()) {
+            return 0u64
+        }
+    }
+    tlsSetProtectAddr(expanded)
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, expanded)
+    rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 1u32)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedLiveStackGuardRecoverFor(cjt: UInt64, curSp: UInt64): UInt64 {
+    if (cjt == 0u64) { return 0u64 }
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (top == 0u64 || rawReadU32(cjt + CJT_OFF_STK_EXPANDED) == 0u32) {
+        return 0u64
+    }
+    let reserved = schedReservedFreeze()
+    let reguarded = rawReadU64(cjt + CJT_OFF_STK_GUARD) + reserved
+    let sz = rawReadU64(cjt + CJT_OFF_STK_SIZE)
+    if (curSp != 0u64 && curSp >= top && curSp < top + sz && curSp <= reguarded) {
+        return 0u64
+    }
+    let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
+    if (prot != 0u64) {
+        if (sysMprotect(prot, g_pageSize, VMEM_PROT_NONE).isErr()) {
+            return 0u64
+        }
+    }
+    tlsSetProtectAddr(reguarded)
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, reguarded)
+    rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackGuardRecover(): UInt64 {
+    return schedLiveStackGuardRecoverFor(tlsGetCJThread(), asmReadSp())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackGuardGet(): UInt64 {
+    let tls = schedGetTls()
+    if (tls == 0u64) { return 0u64 }
+    let cjt = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+    if (cjt == 0u64) { return 0u64 }
+    let sch = rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET))
+    if (sch != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_EXCLUSIVE) {
+        return 0u64
+    }
+    return rawReadU64(cjt + CJT_OFF_STK_GUARD)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveIsStackGuardAddress(addr: UInt64): Bool {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return false }
+    let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (prot == 0u64 || top == 0u64) { return false }
+    return addr >= prot && addr < top
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackReversedSet(size: UInt64): Int32 {
+    if (tlsGetSchedule() != 0u64) { return ERRNO_SCHD_IS_RUNNING }
+    if (size < STACK_DEFAULT_RESERVED || size > (0xFFFFFFFFFFFFFFFFu64 >> 1u64)) {
+        return ERRNO_SCHD_CJTHREAD_ARG_INVALID
+    }
+    let cur = g_cjthreadStackReservedState
+    if ((cur & 1u64) != 0u64) { return ERRNO_SCHD_IS_RUNNING }
+    g_cjthreadStackReservedState = size << 1u64
+    g_cjthreadStackReservedSize = size
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackReversedGet(): UInt64 {
+    return g_cjthreadStackReservedState >> 1u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackAddrGet(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_TOP) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackAddrGetByCJThrd(cjtArg: UInt64): UInt64 {
+    let cjt = if (cjtArg != 0u64) { cjtArg } else { tlsGetCJThread() }
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_TOP) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackBaseAddrGet(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_CJBASE) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackBaseAddrGetByCJThrd(cjtArg: UInt64): UInt64 {
+    let cjt = if (cjtArg != 0u64) { cjtArg } else { tlsGetCJThread() }
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_CJBASE) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackSizeGet(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_SIZE) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackSizeGetByCJThrd(cjtArg: UInt64): UInt64 {
+    let cjt = if (cjtArg != 0u64) { cjtArg } else { tlsGetCJThread() }
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_STK_SIZE) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackSizeForLow(current: UInt64, base: UInt64, low: UInt64, reserved: UInt64, targetOut: UInt64): Bool {
+    if (targetOut == 0u64 || current == 0u64 || current > CJTHREAD_MAX_STACK_SIZE || low == 0u64 || low >= base) {
+        return false
+    }
+    let depth = base - low
+    if (depth > 0xFFFF_FFFF_FFFF_FFFFu64 - reserved) { return false }
+    let minimum = depth + reserved
+    if (minimum > CJTHREAD_MAX_STACK_SIZE) { return false }
+    var size = current
+    while (true) {
+        size = if (size > CJTHREAD_MAX_STACK_SIZE / 2u64) { CJTHREAD_MAX_STACK_SIZE } else { size * 2u64 }
+        if (size >= minimum) { break }
+    }
+    rawWriteU64(targetOut, size)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSetStackGrow(enable: Bool): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let cur = rawReadU32(cjt + CJT_OFF_STK_GROW_CNT)
+    if (enable) {
+        if (cur > 0u32) { rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, cur - 1u32) }
+    } else {
+        rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, cur + 1u32)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveOldStackFree(stackAddr: UInt64, stackSize: UInt64): UInt64 {
+    let _ = stackAddr
+    let _ = stackSize
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStackAdjust(cjt: UInt64, newStackSize: UInt64, sp: UInt64, fp: UInt64): Int64 {
+    let _ = cjt; let _ = sp; let _ = fp
+    return schedLiveStackGrow(newStackSize)
+}
+
+// =============================================================================
+// 11. CJThreadKey (Thread-Local Storage Keys on CJThread)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveKeyCreate(keyOut: UInt64, destructor: UInt64): Int32 {
+    if (keyOut == 0u64) { return ERRNO_SCHD_CJTHREAD_KEY_INVALID }
+    let countPtr = unsafe { CPointer<UInt32>(inout g_cjthreadKeysAbi) }
+    while (true) {
+        let idx = memLdU32(countPtr, MEMORY_ORDER_ACQUIRE)
+        if (idx >= CJTHREAD_KEYS_MAX) {
+            return ERRNO_SCHD_CJTHREAD_KEY_FULL
+        }
+        if (memCasU32(countPtr, idx, idx + 1u32) == idx) {
+            let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
+            rawWriteU64(keysBase + (UInt64(idx) + 1u64) * 8u64, destructor)
+            rawWriteU32(keyOut, idx)
+            return 0i32
+        }
+    }
+    return ERRNO_SCHD_CJTHREAD_KEY_FULL
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSetSpecific(key: UInt32, value: UInt64): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return ERRNO_SCHD_CJTHREAD_NULL }
+    let cnt = memLdU32(unsafe { CPointer<UInt32>(inout g_cjthreadKeysAbi) }, MEMORY_ORDER_ACQUIRE)
+    if (key >= CJTHREAD_KEYS_MAX || key >= cnt) { return ERRNO_SCHD_CJTHREAD_KEY_INVALID }
+    rawWriteU64(cjt + CJT_OFF_LOCAL_DATA + UInt64(key) * 8u64, value)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveGetSpecific(key: UInt32): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let cnt = memLdU32(unsafe { CPointer<UInt32>(inout g_cjthreadKeysAbi) }, MEMORY_ORDER_ACQUIRE)
+    if (key >= CJTHREAD_KEYS_MAX || key >= cnt) { return 0u64 }
+    return rawReadU64(cjt + CJT_OFF_LOCAL_DATA + UInt64(key) * 8u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cleanCJThreadKeys(cjt: UInt64): Unit {
+    let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
+    let cnt = memLdU32(u64ToU32Ptr(keysBase), MEMORY_ORDER_ACQUIRE)
+    var i: UInt32 = 0u32
+    while (i < cnt && i < CJTHREAD_KEYS_MAX) {
+        let slot = cjt + CJT_OFF_LOCAL_DATA + UInt64(i) * 8u64
+        let v = rawReadU64(slot)
+        if (v != 0u64) {
+            let dtor = rawReadU64(keysBase + (UInt64(i) + 1u64) * 8u64)
+            if (dtor != 0u64) {
+                let _ = asmCallFn3(dtor, v, 0u64, 0u64)
+            }
+            rawWriteU64(slot, 0u64)
+        }
+        i = i + 1u32
+    }
+}
+
+// =============================================================================
+// 12. Global/Local Runqueues, Carrier Freelists & Work Stealing (`work_deque.cj`)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schGlobalQueuePushList(sch: UInt64, listPtr: UInt64, num: UInt32): Int32 {
+    if (sch == 0u64 || num == 0u32) { return 0i32 }
+    spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    var i: UInt32 = 0u32
+    while (i < num) {
+        let cjt = rawReadU64(listPtr + UInt64(i) * 8u64)
+        if (cjt != 0u64) {
+            dlPushTail(sch + SCH_OFF_RUNQ_PREV, cjt + CJT_OFF_SCHD_PREV)
+        }
+        i = i + 1u32
+    }
+    let cur = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
+    memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), cur + UInt64(num), MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schGlobalQueuePushOne(sch: UInt64, cjt: UInt64): Int32 {
+    var one: UInt64 = cjt
+    return schGlobalQueuePushList(sch, UInt64(unsafe { CPointer<UInt8>(inout one).toUIntNative() }), 1u32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleGlobalWrite(listPtr: UInt64, num: UInt32): Int32 {
+    if (listPtr == 0u64 || num == 0u32) { return 0i32 }
+    let first = rawReadU64(listPtr)
+    if (first == 0u64) { return 0i32 }
+    let sch = rawReadU64(first + CJT_OFF_SCHEDULE)
+    return schGlobalQueuePushList(sch, listPtr, num)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
+    if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) == 0u64) {
+        return 0u64
+    }
+    spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    let queued = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
+    if (queued == 0u64 || dlIsEmpty(sch + SCH_OFF_RUNQ_PREV)) {
+        spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+        return 0u64
+    }
+    var readNum: UInt64 = 1u64
+    if (batch) {
+        let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+        let div = if (pnum > 0u64) { pnum } else { 1u64 }
+        readNum = (queued + div - 1u64) / div
+        if (readNum > 64u64) { readNum = 64u64 }
+    }
+    let head = sch + SCH_OFF_RUNQ_PREV
+    let firstNode = rawReadU64(head + 8u64)
+    dlRemove(firstNode)
+    let firstCjt = firstNode - CJT_OFF_SCHD_PREV
+    var taken: UInt64 = 1u64
+    var batchBuf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    let batchBase = UInt64(unsafe { CPointer<UInt8>(inout batchBuf).toUIntNative() })
+    var extra: UInt64 = 0u64
+    while (taken < readNum && !dlIsEmpty(head)) {
+        let nd = rawReadU64(head + 8u64)
+        dlRemove(nd)
+        rawWriteU64(batchBase + extra * 8u64, nd - CJT_OFF_SCHD_PREV)
+        extra = extra + 1u64
+        taken = taken + 1u64
+    }
+    memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), queued - taken, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    if (extra > 0u64 && proc != 0u64) {
+        let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+        var i: UInt64 = 0u64
+        while (i < extra) {
+            let item = rawReadU64(batchBase + i * 8u64)
+            if (!pushBottom(dq, item)) {
+                let _ = schGlobalQueuePushOne(sch, item)
+            }
+            i = i + 1u64
+        }
+    }
+    return firstCjt
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procEnqueue(proc: UInt64, cjt: UInt64, isResched: Bool): Int32 {
+    var task = cjt
+    if (!isResched) {
+        task = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), cjt)
+        if (task == 0u64) { return 0i32 }
+    }
+    let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+    if (pushBottom(dq, task)) {
+        return 0i32
+    }
+    // Spill 1/4 of local deque + overflow task to global queue
+    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    var spill: VArray<UInt64, $33> = VArray<UInt64, $33>(repeat: 0u64)
+    let spillBase = UInt64(unsafe { CPointer<UInt8>(inout spill).toUIntNative() })
+    var cnt: UInt64 = 0u64
+    while (cnt < 32u64) {
+        let sr = stealTop(dq)
+        if (sr.status == DEQUE_STEAL_SUCCESS) {
+            rawWriteU64(spillBase + cnt * 8u64, sr.item)
+            cnt = cnt + 1u64
+        } else if (sr.status == DEQUE_STEAL_EMPTY) {
+            break
+        }
+    }
+    rawWriteU64(spillBase + cnt * 8u64, task)
+    cnt = cnt + 1u64
+    return schGlobalQueuePushList(sch, spillBase, UInt32(cnt))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveProcessorLocalWrite(cjt: UInt64, isResched: Bool): Int32 {
+    let proc = curProcessor()
+    if (proc == 0u64) {
+        let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+        return schGlobalQueuePushOne(sch, cjt)
+    }
+    return procEnqueue(proc, cjt, isResched)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procStealFrom(localProc: UInt64, victimProc: UInt64): UInt64 {
+    let vdq = CPointer<WorkStealDeque>(u64ToU8Ptr(victimProc + PROC_OFF_DEQUE))
+    var buf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    let n = stealHalfBatch(vdq, unsafe { CPointer<UInt64>(inout buf) }, 64u64)
+    if (n == 0u64) {
+        // Also try stealing victim's cjthreadNext if handoffs stalled
+        let cand = memLdU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE)
+        if (cand != 0u64 && memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), cand, 0u64) == cand) {
+            return cand
+        }
+        return 0u64
+    }
+    let ldq = CPointer<WorkStealDeque>(u64ToU8Ptr(localProc + PROC_OFF_DEQUE))
+    let sch = rawReadU64(localProc + PROC_OFF_SCHEDULE)
+    let bufBase = UInt64(unsafe { CPointer<UInt8>(inout buf).toUIntNative() })
+    var i: UInt64 = 1u64
+    while (i < n) {
+        let item = rawReadU64(bufBase + i * 8u64)
+        if (!pushBottom(ldq, item)) {
+            let _ = schGlobalQueuePushOne(sch, item)
+        }
+        i = i + 1u64
+    }
+    return rawReadU64(bufBase)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procFreelistPut(proc: UInt64, cjt: UInt64): Unit {
+    if (proc == 0u64) {
+        let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+        spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
+        dlPushHead(sch + SCH_OFF_GFREE_PREV, cjt + CJT_OFF_SCHD_PREV)
+        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), 1u32)
+        spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+        return
+    }
+    let cc = CPointer<ProcessorCarrierCache>(u64ToU8Ptr(proc + PROC_OFF_CARRIER_CACHE))
+    let displaced = carrierCachePutRetired(cc, cjt)
+    if (displaced == 0u64) { return }
+    spinLockAddr(proc + PROC_OFF_FLOCK)
+    let fnum = rawReadU32(proc + PROC_OFF_FNUM)
+    if (fnum >= 128u32) {
+        // Move half to global freelist
+        let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+        var moved: UInt32 = 0u32
+        spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
+        while (moved < 64u32 && !dlIsEmpty(proc + PROC_OFF_FHEAD_PREV)) {
+            let nd = rawReadU64(proc + PROC_OFF_FHEAD_NEXT)
+            dlRemove(nd)
+            dlPushHead(sch + SCH_OFF_GFREE_PREV, nd)
+            moved = moved + 1u32
+        }
+        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), moved)
+        spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+        rawWriteU32(proc + PROC_OFF_FNUM, fnum - moved)
+    }
+    dlPushHead(proc + PROC_OFF_FHEAD_PREV, displaced + CJT_OFF_SCHD_PREV)
+    rawWriteU32(proc + PROC_OFF_FNUM, rawReadU32(proc + PROC_OFF_FNUM) + 1u32)
+    spinUnlockAddr(proc + PROC_OFF_FLOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procFreelistGet(proc: UInt64): UInt64 {
+    if (proc == 0u64) { return 0u64 }
+    let cc = CPointer<ProcessorCarrierCache>(u64ToU8Ptr(proc + PROC_OFF_CARRIER_CACHE))
+    let fast = carrierCacheTakeOwner(cc)
+    if (fast != 0u64) { return fast }
+    spinLockAddr(proc + PROC_OFF_FLOCK)
+    if (!dlIsEmpty(proc + PROC_OFF_FHEAD_PREV)) {
+        let nd = rawReadU64(proc + PROC_OFF_FHEAD_NEXT)
+        dlRemove(nd)
+        rawWriteU32(proc + PROC_OFF_FNUM, rawReadU32(proc + PROC_OFF_FNUM) - 1u32)
+        spinUnlockAddr(proc + PROC_OFF_FLOCK)
+        return nd - CJT_OFF_SCHD_PREV
+    }
+    spinUnlockAddr(proc + PROC_OFF_FLOCK)
+    // Try global freelist
+    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    return schGfreelistGet(sch)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schGfreelistGet(sch: UInt64): UInt64 {
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+        return 0u64
+    }
+    spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
+    if (dlIsEmpty(sch + SCH_OFF_GFREE_PREV)) {
+        spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+        return 0u64
+    }
+    let nd = rawReadU64(sch + SCH_OFF_GFREE_NEXT)
+    dlRemove(nd)
+    let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), 1u32)
+    spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+    return nd - CJT_OFF_SCHD_PREV
+}
+
+// =============================================================================
+// 13. All-CJThread Inventory & ZGC Root Visit Barrier
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func allCJThreadAdd(cjt: UInt64): Unit {
+    let mgr = ensureMgr()
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    dlPushTail(mgr + MGR_OFF_ALL_CJT_PREV, cjt + CJT_OFF_ALL_PREV)
+    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func allCJThreadRemove(cjt: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return }
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    dlRemove(cjt + CJT_OFF_ALL_PREV)
+    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadRootsAreArmed(cjt: UInt64, expectedColor: UInt64): Bool {
+    if (cjt == 0u64) { return false }
+    let saved = memLdU64(u64ToU64Ptr(cjt + CJT_OFF_ROOT_COLOR), MEMORY_ORDER_ACQUIRE)
+    return saved != 0u64 && saved != expectedColor
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadVisitRoots(cjt: UInt64, visitorFn: UInt64, handle: UInt64): UInt64 {
+    if (cjt == 0u64 || visitorFn == 0u64) { return 0u64 }
+    spinLockAddr(cjt + CJT_OFF_ROOT_LOCK)
+    let argStart = rawReadU64(cjt + CJT_OFF_ARG_START)
+    let color = memLdU64(u64ToU64Ptr(cjt + CJT_OFF_ROOT_COLOR), MEMORY_ORDER_ACQUIRE)
+    if (argStart != 0u64 && color != 0u64) {
+        let prev = rtHook(SCHED_HOOK_BIND_UNCOLORED_COLOR, cjt + CJT_OFF_ROOT_COLOR, 0u64, 0u64, 0u64)
+        let _ = asmCallFn3(visitorFn, argStart, handle, 0u64)
+        let _ = rtHook(SCHED_HOOK_BIND_UNCOLORED_COLOR, prev, 0u64, 0u64, 0u64)
+    }
+    spinUnlockAddr(cjt + CJT_OFF_ROOT_LOCK)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleAllCJThreadVisit(visitorFn: UInt64, handle: UInt64): UInt64 {
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64 || visitorFn == 0u64) { return 0u64 }
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    let head = mgr + MGR_OFF_ALL_CJT_PREV
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let next = rawReadU64(nd + 8u64)
+        let cjt = nd - CJT_OFF_ALL_PREV
+        let _ = schedLiveCJThreadVisitRoots(cjt, visitorFn, handle)
+        nd = next
+    }
+    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+    return 0u64
+}
+
+// =============================================================================
+// 14. CJThread Allocation, Creation, Entry, Exit, Park, Ready, Resched
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func nextThreadId(): UInt64 {
+    let mgr = ensureMgr()
+    let proc = curProcessor()
+    if (proc == 0u64) {
+        return memAddU64(u64ToU64Ptr(mgr + MGR_OFF_CJT_ID_GEN), 1u64)
+    }
+    let nextId = rawReadU64(proc + PROC_OFF_NEXT_TID)
+    let endId = rawReadU64(proc + PROC_OFF_END_TID)
+    if (nextId == endId) {
+        let base = memAddU64(u64ToU64Ptr(mgr + MGR_OFF_CJT_ID_GEN), 64u64)
+        rawWriteU64(proc + PROC_OFF_NEXT_TID, base + 1u64)
+        rawWriteU64(proc + PROC_OFF_END_TID, base + 64u64)
+        return base
+    }
+    rawWriteU64(proc + PROC_OFF_NEXT_TID, nextId + 1u64)
+    return nextId
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthreadMemFree(cjt: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    let dtorFn = if (mgr != 0u64) { rawReadU64(mgr + MGR_OFF_DESTRUCTOR_FN) } else { 0u64 }
+    let parkedMut = rawReadU64(cjt + CJT_OFF_PARKED_MUT)
+    if (parkedMut != 0u64) {
+        rawWriteU64(cjt + CJT_OFF_PARKED_MUT, 0u64)
+        if (dtorFn != 0u64) {
+            let _ = asmCallFn3(dtorFn, parkedMut, 0u64, 0u64)
+        }
+    }
+    freeCJThreadStack(cjt)
+    schedFree(cjt)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthreadFree(cjt: UInt64, reuse: Bool): Unit {
+    let mgr = g_schedMgrPtr
+    let dtorFn = if (mgr != 0u64) { rawReadU64(mgr + MGR_OFF_DESTRUCTOR_FN) } else { 0u64 }
+    let mutatorPtr = rawReadU64(cjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64 && dtorFn != 0u64) {
+        rawWriteU64(cjt + CJT_OFF_MUTATOR, 0u64)
+        let _ = asmCallFn3(dtorFn, mutatorPtr, 0u64, 0u64)
+    }
+    let targetSch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let curSch = tlsGetSchedule()
+    let defSize = if (targetSch != 0u64) { rawReadU64(targetSch + SCH_OFF_STK_SIZE) } else { 0u64 }
+    let initSize = rawReadU64(cjt + CJT_OFF_STK_INIT_SZ)
+    if (reuse && targetSch != 0u64 && curSch != 0u64 && initSize == defSize &&
+        memLdU32(u64ToU32Ptr(targetSch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_RUNNING) {
+        if (targetSch != curSch) {
+            procFreelistPut(0u64, cjt)
+        } else {
+            procFreelistPut(curProcessor(), cjt)
+        }
+        return
+    }
+    allCJThreadRemove(cjt)
+    cjthreadMemFree(cjt)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthreadMemAlloc(sch: UInt64, stackSizeAlign: UInt64, stackGrow: Bool): UInt64 {
+    let cjt = schedCalloc(CJT_TOTAL_ALLOC)
+    if (cjt == 0u64) { return 0u64 }
+    rawWriteU64(cjt + CJT_OFF_SCHEDULE, sch)
+    if (!allocCJThreadStack(sch, cjt, stackSizeAlign, stackGrow)) {
+        schedFree(cjt)
+        return 0u64
+    }
+    dlInit(cjt + CJT_OFF_SCHD_PREV)
+    dlInit(cjt + CJT_OFF_ALL_PREV)
+    dlInit(cjt + CJT_OFF_SINGLE_PREV)
+    return cjt
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColor: UInt64): Unit {
+    spinLockAddr(cjt + CJT_OFF_ROOT_LOCK)
+    rawWriteU32(cjt + CJT_OFF_ARG_SIZE, argSize)
+    if (argStart != 0u64 && argSize > 0u32) {
+        let copySz = if (UInt64(argSize) > COARGS_SIZE_MAX) { COARGS_SIZE_MAX } else { UInt64(argSize) }
+        rawMemCopy(cjt + CJT_OFF_ARG_BUF, argStart, copySz)
+        rawWriteU64(cjt + CJT_OFF_ARG_START, cjt + CJT_OFF_ARG_BUF)
+    } else {
+        rawWriteU64(cjt + CJT_OFF_ARG_START, 0u64)
+    }
+    rawWriteU64(cjt + CJT_OFF_BOUND_THR, 0u64)
+    rawWriteU64(cjt + CJT_OFF_POLL_OWNER, 0u64)
+    rawWriteU32(cjt + CJT_OFF_PREEMPT_OFF, 0u32)
+    rawWriteU32(cjt + CJT_OFF_RESULT, 0u32)
+    rawWriteU32(cjt + CJT_OFF_FLAGS, CJT_FLAG_AWAITING_FIRST)
+    rawWriteU8(cjt + CJT_OFF_NAME, 0u8)
+    dlInit(cjt + CJT_OFF_SCHD_PREV)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_IDLE, MEMORY_ORDER_RELAXED)
+    memStU64(u64ToU64Ptr(cjt + CJT_OFF_ROOT_COLOR), rootColor, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(cjt + CJT_OFF_ROOT_LOCK)
+}
+
+// Trampoline `@C` functions for CJThreadMcall / CJThreadMcallNosave / CJThreadContextInit:
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampMexit(delCjt: UInt64): UInt64 {
+    let sch = rawReadU64(delCjt + CJT_OFF_SCHEDULE)
+    spinLockAddr(delCjt + CJT_OFF_ROOT_LOCK)
+    rawWriteU64(delCjt + CJT_OFF_ARG_START, 0u64)
+    memStU64(u64ToU64Ptr(delCjt + CJT_OFF_ROOT_COLOR), 0u64, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(delCjt + CJT_OFF_ROOT_LOCK)
+    memStU32(u64ToU32Ptr(delCjt + CJT_OFF_STATE), CJTHREAD_STATE_IDLE, MEMORY_ORDER_RELAXED)
+    cleanCJThreadKeys(delCjt)
+    cjthreadFree(delCjt, true)
+    if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT) {
+        let _ = memSubU64(u64ToU64Ptr(sch + SCH_OFF_CJT_NUM), 1u64)
+    }
+    processorScheduleLoop()
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampEntry(cjt: UInt64): UInt64 {
+    let fnPtr = rawReadU64(cjt + CJT_OFF_FUNC)
+    let arg = rawReadU64(cjt + CJT_OFF_ARG_START)
+    let argSz = UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE))
+    if (fnPtr != 0u64) {
+        let _ = asmCallFn3(fnPtr, arg, argSz, 0u64)
+    }
+    let mexitFn: CFunc<(UInt64) -> UInt64> = schedTrampMexit
+    unsafe {
+        CJThreadMcallNosave(CPointer<Unit>(mexitFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampEntryInitMutator(cjt: UInt64): UInt64 {
+    let mgr = g_schedMgrPtr
+    if (mgr != 0u64) {
+        let createMut = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_CREATE_MUTATOR) * 8u64)
+        if (createMut != 0u64) {
+            let _ = asmCallFn3(createMut, 0u64, 0u64, 0u64)
+        }
+    }
+    let fnPtr = rawReadU64(cjt + CJT_OFF_FUNC)
+    let arg = rawReadU64(cjt + CJT_OFF_ARG_START)
+    let argSz = UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE))
+    if (fnPtr != 0u64) {
+        let _ = asmCallFn3(fnPtr, arg, argSz, 0u64)
+    }
+    if (mgr != 0u64) {
+        let destroyMut = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_DESTROY_MUTATOR) * 8u64)
+        if (destroyMut != 0u64) {
+            let _ = asmCallFn3(destroyMut, 0u64, 0u64, 0u64)
+        }
+    }
+    let mexitFn: CFunc<(UInt64) -> UInt64> = schedTrampMexit
+    unsafe {
+        CJThreadMcallNosave(CPointer<Unit>(mexitFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampMpark(parkCjt: UInt64): UInt64 {
+    let sch = rawReadU64(parkCjt + CJT_OFF_SCHEDULE)
+    let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
+    let tls = schedGetTls()
+    if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_UI) {
+        let _ = rtHook(SCHED_HOOK_SET_MUTATOR, tls, 0u64, 0u64, 0u64)
+    }
+    if (mutatorPtr != 0u64) {
+        let pc = rawReadU64(parkCjt + CJT_CTX_PC_OFF)
+        let fp = rawReadU64(parkCjt + CJT_CTX_FP_OFF)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_PARK, mutatorPtr, pc, fp, 0u64)
+    }
+    memStU32(u64ToU32Ptr(parkCjt + CJT_OFF_STATE), CJTHREAD_STATE_PENDING, MEMORY_ORDER_RELEASE)
+    let cjt0 = tlsGetCJThread()
+    let cbFn = rawReadU64(cjt0 + CJT_OFF_FUNC)
+    let cbArg = rawReadU64(cjt0 + CJT_OFF_ARG_START)
+    if (cbFn != 0u64) {
+        let err = Int32(asmCallFn3(cbFn, cbArg, parkCjt, 0u64))
+        if (err != 0i32) {
+            // Rollback park: resume parkCjt immediately
+            memStU32(u64ToU32Ptr(parkCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
+            rawWriteU32(parkCjt + CJT_OFF_RESULT, UInt32(err))
+            if (mutatorPtr != 0u64) {
+                let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, mutatorPtr, 0u64, 0u64)
+                let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, mutatorPtr, tls, 0u64, 0u64)
+            }
+            unsafe {
+                CJThreadExecute(u64ToUnitPtr(parkCjt), CPointer<CPointer<Unit>>(u64ToU8Ptr(tls + UInt64(TLD_CJTHREAD_OFFSET))))
+            }
+            return 0u64
+        }
+    }
+    processorScheduleLoop()
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampMresched(reCjt: UInt64): UInt64 {
+    let sch = rawReadU64(reCjt + CJT_OFF_SCHEDULE)
+    let mutatorPtr = rawReadU64(reCjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64) {
+        let pc = rawReadU64(reCjt + CJT_CTX_PC_OFF)
+        let fp = rawReadU64(reCjt + CJT_CTX_FP_OFF)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_PARK, mutatorPtr, pc, fp, 0u64)
+    }
+    memStU32(u64ToU32Ptr(reCjt + CJT_OFF_STATE), CJTHREAD_STATE_READY, MEMORY_ORDER_RELEASE)
+    let _ = schGlobalQueuePushOne(sch, reCjt)
+    wakeAfterEnqueue(sch)
+    processorScheduleLoop()
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampMraw(parkCjt: UInt64): UInt64 {
+    let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64) {
+        let pc = rawReadU64(parkCjt + CJT_CTX_PC_OFF)
+        let fp = rawReadU64(parkCjt + CJT_CTX_FP_OFF)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_PARK, mutatorPtr, pc, fp, 0u64)
+    }
+    memStU32(u64ToU32Ptr(parkCjt + CJT_OFF_STATE), CJTHREAD_STATE_PENDING, MEMORY_ORDER_RELEASE)
+    let cjt0 = tlsGetCJThread()
+    let nextCjt = rawReadU64(cjt0 + CJT_OFF_ARG_START)
+    memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
+    let tls = schedGetTls()
+    rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(nextCjt + CJT_OFF_STK_GUARD))
+    let nextMut = rawReadU64(nextCjt + CJT_OFF_MUTATOR)
+    if (nextMut != 0u64) {
+        let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, nextMut, 0u64, 0u64)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, nextMut, tls, 0u64, 0u64)
+    }
+    unsafe {
+        CJThreadExecute(u64ToUnitPtr(nextCjt), CPointer<CPointer<Unit>>(u64ToU8Ptr(tls + UInt64(TLD_CJTHREAD_OFFSET))))
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthreadMake(cjt: UInt64, fnPtr: UInt64, cjFromC: Bool): Unit {
+    let _ = rtHook(SCHED_HOOK_CONSTRUCT_MUTATOR, cjt, 0u64, 0u64, 0u64)
+    rawWriteU64(cjt + CJT_OFF_FUNC, fnPtr)
+    rawMemZero(cjt + CJT_OFF_CONTEXT, CJT_CTX_SIZE)
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        return
+    }
+    let stackBase = rawReadU64(cjt + CJT_OFF_STK_CJBASE)
+    if (cjFromC) {
+        let eFn: CFunc<(UInt64) -> UInt64> = schedTrampEntryInitMutator
+        unsafe { CJThreadContextInit(u64ToUnitPtr(cjt + CJT_OFF_CONTEXT), CPointer<Unit>(eFn), u64ToU8Ptr(stackBase)) }
+    } else {
+        let eFn: CFunc<(UInt64) -> UInt64> = schedTrampEntry
+        unsafe { CJThreadContextInit(u64ToUnitPtr(cjt + CJT_OFF_CONTEXT), CPointer<Unit>(eFn), u64ToU8Ptr(stackBase)) }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjthread0Make(cjt0: UInt64): Unit {
+    let sch = rawReadU64(cjt0 + CJT_OFF_SCHEDULE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    rawWriteU64(cjt0 + CJT_OFF_ID, 0u64)
+    rawWriteU32(cjt0 + CJT_OFF_FLAGS, CJT_FLAG_THREAD0)
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        return
+    }
+    let stackBase = rawReadU64(cjt0 + CJT_OFF_STK_CJBASE)
+    unsafe { CJThreadContextInit(u64ToUnitPtr(cjt0 + CJT_OFF_CONTEXT), CPointer<Unit>(), u64ToU8Ptr(stackBase)) }
+}
+
+// `CJThreadAttrInner` layout (120B, matching `cjthread.h:126-133`):
+// stackSize@0 (8B), cjFromC@8 (1B), named@9 (1B), name@10 (32B), hasSpecificData@42 (1B), pad, specificData@48 (72B)
+const ATTR_OFF_STK_SIZE: UInt64 = 0u64
+const ATTR_OFF_CJ_FROM_C: UInt64 = 8u64
+const ATTR_OFF_NAMED: UInt64 = 9u64
+const ATTR_OFF_NAME: UInt64 = 10u64
+const ATTR_OFF_HAS_SPEC: UInt64 = 42u64
+const ATTR_OFF_SPEC_DATA: UInt64 = 48u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAttrInit(attr: UInt64): UInt64 {
+    if (attr != 0u64) {
+        rawMemZero(attr, 120u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAttrNameSet(attr: UInt64, namePtr: UInt64): Int32 {
+    if (attr == 0u64 || namePtr == 0u64) { return ERRNO_SCHD_CJTHREAD_ARG_INVALID }
+    var i: UInt64 = 0u64
+    while (i < CJTHREAD_NAME_SIZE - 1u64) {
+        let ch = rawReadU8(namePtr + i)
+        rawWriteU8(attr + ATTR_OFF_NAME + i, ch)
+        if (ch == 0u8) { break }
+        i = i + 1u64
+    }
+    rawWriteU8(attr + ATTR_OFF_NAME + i, 0u8)
+    rawWriteU8(attr + ATTR_OFF_NAMED, 1u8)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAttrStackSizeSet(attr: UInt64, sz: UInt32): UInt64 {
+    if (attr != 0u64) { rawWriteU64(attr + ATTR_OFF_STK_SIZE, UInt64(sz)) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAttrCjFromCSet(attr: UInt64, flag: Bool): UInt64 {
+    if (attr != 0u64) { rawWriteU8(attr + ATTR_OFF_CJ_FROM_C, if (flag) { 1u8 } else { 0u8 }) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAttrSpecificSet(attr: UInt64, num: UInt32, dataPtr: UInt64): Int32 {
+    if (num > CJTHREAD_KEYS_MAX) { return ERRNO_SCHD_CJTHREAD_ARG_INVALID }
+    if (num == 0u32) { return 0i32 }
+    if (attr == 0u64 || dataPtr == 0u64) { return ERRNO_SCHD_CJTHREAD_ARG_INVALID }
+    rawMemZero(attr + ATTR_OFF_SPEC_DATA, UInt64(CJTHREAD_KEYS_MAX) * 8u64)
+    // Each CJThreadSpecificDataInner is { key: u32 (0), pad (4), value: void* (8) } = 16 bytes
+    var i: UInt32 = 0u32
+    while (i < num) {
+        let key = rawReadU32(dataPtr + UInt64(i) * 16u64)
+        let val = rawReadU64(dataPtr + UInt64(i) * 16u64 + 8u64)
+        if (key < CJTHREAD_KEYS_MAX) {
+            rawWriteU64(attr + ATTR_OFF_SPEC_DATA + UInt64(key) * 8u64, val)
+        }
+        i = i + 1u32
+    }
+    rawWriteU8(attr + ATTR_OFF_HAS_SPEC, 1u8)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wakeAfterEnqueue(sch: UInt64): Unit {
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType != SCHD_TYPE_DEFAULT ||
+        memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadNewCore(
+    sch: UInt64,
+    attr: UInt64,
+    fnPtr: UInt64,
+    argStart: UInt64,
+    argSize: UInt32,
+    rootColor: UInt64,
+    creatorPc: UInt64,
+    creatorFd: UInt64,
+    creatorLn: UInt64,
+    creatorFlg: UInt64
+): UInt64 {
+    if (sch == 0u64 || fnPtr == 0u64) { return 0u64 }
+    let defStkSize = rawReadU64(sch + SCH_OFF_STK_SIZE)
+    let reqStk = if (attr != 0u64) { rawReadU64(attr + ATTR_OFF_STK_SIZE) } else { 0u64 }
+    let stkAlign = if (reqStk == 0u64) { defStkSize } else { alignUpU64(reqStk, g_pageSize) }
+    let stkGrow = rawReadU32(sch + SCH_OFF_STK_GROW) != 0u32
+    let cjFromC = attr != 0u64 && rawReadU8(attr + ATTR_OFF_CJ_FROM_C) != 0u8
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+
+    let cid = nextThreadId()
+    var cjt = 0u64
+    let curSch = tlsGetSchedule()
+    if (stkAlign == defStkSize && schType == SCHD_TYPE_DEFAULT) {
+        if (curSch == sch) {
+            let p = curProcessor()
+            if (p != 0u64) {
+                cjt = procFreelistGet(p)
+            }
+        }
+        if (cjt == 0u64) {
+            cjt = schGfreelistGet(sch)
+        }
+        if (cjt != 0u64 && !resetCachedStack(cjt)) {
+            allCJThreadRemove(cjt)
+            cjthreadMemFree(cjt)
+            cjt = 0u64
+        }
+    }
+    var newlyCreated = false
+    if (cjt == 0u64) {
+        cjt = cjthreadMemAlloc(sch, stkAlign, stkGrow)
+        if (cjt == 0u64) { return 0u64 }
+        newlyCreated = true
+    }
+    rawWriteU64(cjt + CJT_OFF_SCHEDULE, sch)
+    cjthreadInitFields(cjt, argStart, argSize, rootColor)
+    if (attr != 0u64) {
+        if (rawReadU8(attr + ATTR_OFF_NAMED) != 0u8) {
+            rawMemCopy(cjt + CJT_OFF_NAME, attr + ATTR_OFF_NAME, CJTHREAD_NAME_SIZE)
+        }
+        if (rawReadU8(attr + ATTR_OFF_HAS_SPEC) != 0u8) {
+            rawMemCopy(cjt + CJT_OFF_LOCAL_DATA, attr + ATTR_OFF_SPEC_DATA, UInt64(CJTHREAD_KEYS_MAX) * 8u64)
+        }
+    }
+    rawWriteU64(cjt + CJT_OFF_ID, cid)
+    rawWriteU64(cjt + CJT_OFF_CREATOR_PC, creatorPc)
+    rawWriteU64(cjt + CJT_OFF_CREATOR_FD, creatorFd)
+    rawWriteU64(cjt + CJT_OFF_CREATOR_LN, creatorLn)
+    rawWriteU64(cjt + CJT_OFF_CREATOR_FLG, creatorFlg)
+    if (newlyCreated) {
+        allCJThreadAdd(cjt)
+    }
+    cjthreadMake(cjt, fnPtr, cjFromC)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_READY, MEMORY_ORDER_RELEASE)
+    if (schType != SCHD_TYPE_DEFAULT) {
+        let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_CJT_NUM), 1u64)
+    }
+    if (schType == SCHD_TYPE_EXCLUSIVE) {
+        return cjt
+    }
+    // Enqueue onto local processor if on same schedule, else global queue
+    let localProc = curProcessor()
+    if (localProc != 0u64 && rawReadU64(localProc + PROC_OFF_SCHEDULE) == sch) {
+        let _ = procEnqueue(localProc, cjt, false)
+    } else {
+        let _ = schGlobalQueuePushOne(sch, cjt)
+    }
+    wakeAfterEnqueue(sch)
+    return cjt
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadNew(
+    sch: UInt64,
+    attr: UInt64,
+    fnPtr: UInt64,
+    argStart: UInt64,
+    argSize: UInt32,
+    createSource: UInt32,
+    rootColor: UInt64
+): UInt64 {
+    let _ = createSource
+    return schedLiveCJThreadNewCore(sch, attr, fnPtr, argStart, argSize, rootColor, 0u64, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadNewWithCreator(
+    sch: UInt64,
+    attr: UInt64,
+    fnPtr: UInt64,
+    argStart: UInt64,
+    argSize: UInt32,
+    createSource: UInt32,
+    rootColor: UInt64,
+    creatorPtr: UInt64
+): UInt64 {
+    let _ = createSource
+    var ip = 0u64
+    var funcStart = 0u64
+    var funcDesc = 0u64
+    if (creatorPtr != 0u64) {
+        ip = rawReadU64(creatorPtr + 0u64)
+        funcStart = rawReadU64(creatorPtr + 8u64)
+        funcDesc = rawReadU64(creatorPtr + 16u64)
+    }
+    return schedLiveCJThreadNewCore(sch, attr, fnPtr, argStart, argSize, rootColor, ip, funcStart, funcDesc, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadNewToDefault(attr: UInt64, fnPtr: UInt64, argStart: UInt64, argSize: UInt32): UInt64 {
+    let defSch = g_schedManagerAbi.words[1]
+    return schedLiveCJThreadNewCore(defSch, attr, fnPtr, argStart, argSize, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadParkInForeign(cjt: UInt64, cbFn: UInt64, arg: UInt64): Int32 {
+    unsafe { CJThreadContextGet(u64ToUnitPtr(cjt + CJT_OFF_CONTEXT)) }
+    let mutatorPtr = rawReadU64(cjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64) {
+        let pc = rawReadU64(cjt + CJT_CTX_PC_OFF)
+        let fp = rawReadU64(cjt + CJT_CTX_FP_OFF)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_PARK, mutatorPtr, pc, fp, 0u64)
+    }
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_PRE_SLEEP, MEMORY_ORDER_SEQ_CST)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_PENDING, MEMORY_ORDER_RELEASE)
+    if (cbFn != 0u64) {
+        let err = Int32(asmCallFn3(cbFn, arg, cjt, 0u64))
+        if (err != 0i32) {
+            memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
+            rawWriteU32(cjt + CJT_OFF_RESULT, UInt32(err))
+            memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+            let tls = schedGetTls()
+            if (mutatorPtr != 0u64) {
+                let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, mutatorPtr, 0u64, 0u64)
+                let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, mutatorPtr, tls, 0u64, 0u64)
+            }
+            return err
+        }
+    }
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_SLEEP, MEMORY_ORDER_SEQ_CST)
+    futexSemWait(thr + THR_OFF_SEM)
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
+    let tls = schedGetTls()
+    if (mutatorPtr != 0u64) {
+        let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, mutatorPtr, 0u64, 0u64)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, mutatorPtr, tls, 0u64, 0u64)
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadPark(cbFn: UInt64, traceEv: UInt32, arg: UInt64): Int32 {
+    let _ = traceEv
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return ERRNO_SCHD_CJTHREAD_NULL }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        return schedLiveCJThreadParkInForeign(cjt, cbFn, arg)
+    }
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    let cjt0 = rawReadU64(thr + THR_OFF_CJTHREAD0)
+    rawWriteU64(cjt0 + CJT_OFF_FUNC, cbFn)
+    rawWriteU64(cjt0 + CJT_OFF_ARG_START, arg)
+    rawWriteU32(cjt + CJT_OFF_RESULT, 0u32)
+    rawWriteU64(cjt + CJT_OFF_POLL_OWNER, rawReadU64(thr + THR_OFF_PROCESSOR))
+    let mparkFn: CFunc<(UInt64) -> UInt64> = schedTrampMpark
+    unsafe {
+        CJThreadMcall(CPointer<Unit>(mparkFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    return Int32(rawReadU32(cjt + CJT_OFF_RESULT))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadReadyForBroadcast(cjt: UInt64, deferWakeSch: UInt64): Bool {
+    if (cjt == 0u64) { return false }
+    let stPtr = u64ToU32Ptr(cjt + CJT_OFF_STATE)
+    if (memCasU32(stPtr, CJTHREAD_STATE_PENDING, CJTHREAD_STATE_READY) != CJTHREAD_STATE_PENDING) {
+        return false
+    }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+        return false
+    }
+    let local = curProcessor()
+    if (local != 0u64 && rawReadU64(local + PROC_OFF_SCHEDULE) == sch) {
+        let _ = procEnqueue(local, cjt, false)
+    } else {
+        let _ = schGlobalQueuePushOne(sch, cjt)
+    }
+    if (sch == deferWakeSch && deferWakeSch != 0u64) {
+        return true
+    }
+    wakeAfterEnqueue(sch)
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadReady(cjt: UInt64): UInt64 {
+    let _ = schedLiveCJThreadReadyForBroadcast(cjt, 0u64)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
+    if (listPtr == 0u64 || num == 0u32) { return 0i32 }
+    let first = rawReadU64(listPtr)
+    if (first == 0u64) { return 0i32 }
+    let sch = rawReadU64(first + CJT_OFF_SCHEDULE)
+    if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_FOREIGN) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+        return 0i32
+    }
+    let _ = schGlobalQueuePushList(sch, listPtr, num)
+    var i: UInt32 = 0u32
+    while (i < num) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+        i = i + 1u32
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveResched(): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0i32 }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
+        return 0i32
+    }
+    if (rawReadU64(cjt + CJT_OFF_BOUND_THR) != 0u64) {
+        return 0i32
+    }
+    let mreschedFn: CFunc<(UInt64) -> UInt64> = schedTrampMresched
+    unsafe {
+        CJThreadMcall(CPointer<Unit>(mreschedFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveTryResched(): Int32 {
+    let p = curProcessor()
+    if (p == 0u64) { return 0i32 }
+    let overload = rawReadU64(p + PROC_OFF_SCHED_CNT) - rawReadU64(p + PROC_OFF_LAST_SCHED_CNT)
+    if (overload > 100u64 && (overload % 100u64) != 0u64) {
+        return 1i32
+    }
+    return schedLiveResched()
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLivePreemptResched(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    if (tlsGetPreemptFlag() != PREEMPT_DO_FLAG) { return 0u64 }
+    tlsSetPreemptFlag(0u64)
+    if (rawReadU32(cjt + CJT_OFF_PREEMPT_OFF) != 0u32) { return 0u64 }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_PREEMPT_CNT), 1u64)
+    let _ = schedLiveResched()
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadWait(): UInt64 {
+    let _ = schedLiveCJThreadPark(0u64, 0u32, 0u64)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadResumeAndWait(readyCjt: UInt64): UInt64 {
+    let thr = curThread()
+    if (thr == 0u64) { return 0u64 }
+    let cjt0 = rawReadU64(thr + THR_OFF_CJTHREAD0)
+    rawWriteU64(cjt0 + CJT_OFF_ARG_START, readyCjt)
+    let mrawFn: CFunc<(UInt64) -> UInt64> = schedTrampMraw
+    unsafe {
+        CJThreadMcall(CPointer<Unit>(mrawFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    return 0u64
+}
+
+// =============================================================================
+// 15. Processor & Carrier OS Thread Scheduling Engine
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procRelease(proc: UInt64): Unit {
+    if (proc == 0u64) { return }
+    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    let thr = rawReadU64(proc + PROC_OFF_THREAD)
+    rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
+    if (thr != 0u64) {
+        rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
+    }
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+        memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_EXITING, MEMORY_ORDER_RELEASE)
+        let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schedExitEpoch) }, 1u32)
+        let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedExitEpoch).toUIntNative() }), 0x7FFF_FFFFi32)
+    } else {
+        memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELEASE)
+        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procAlloc(sch: UInt64, hint: UInt64): UInt64 {
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+        return 0u64
+    }
+    if (hint != 0u64) {
+        if (memCasU32(u64ToU32Ptr(hint + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) == PROC_STATE_IDLE) {
+            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+            return hint
+        }
+    }
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    var i: UInt64 = 0u64
+    while (i < pnum) {
+        let p = procAt(sch, i)
+        if (memLdU32(u64ToU32Ptr(p + PROC_OFF_STATE), MEMORY_ORDER_RELAXED) == PROC_STATE_IDLE) {
+            if (memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) == PROC_STATE_IDLE) {
+                let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+                return p
+            }
+        }
+        i = i + 1u64
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procFreeBack(sch: UInt64, proc: UInt64): Unit {
+    rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
+    memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELEASE)
+    let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procThreadExit(): Unit {
+    let thr = curThread()
+    if (thr == 0u64) { return }
+    let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
+    if (proc != 0u64) {
+        procRelease(proc)
+    }
+    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
+        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+        let sch = tlsGetSchedule()
+        if (sch != 0u64) {
+            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+        }
+    }
+    unsafe { CJThreadContextSet(u64ToUnitPtr(thr + THR_OFF_CONTEXT)) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampThreadEntry(thr: UInt64): UInt64 {
+    let _ = rtHook(SCHED_HOOK_SET_CJ_PROC_FLAG, 1u64, 0u64, 0u64, 0u64)
+    let _ = rtHook(SCHED_HOOK_INSTALL_ALT_STACK, 0u64, 0u64, 0u64, 0u64)
+    futexSemWait(thr + THR_OFF_SEM)
+    let cjt0 = rawReadU64(thr + THR_OFF_CJTHREAD0)
+    if (cjt0 == 0u64) { return 0u64 }
+    let sch = rawReadU64(cjt0 + CJT_OFF_SCHEDULE)
+    tlsSetSchedule(sch)
+    if (rawReadU64(thr + THR_OFF_PROCESSOR) == 0u64) { return 0u64 }
+    rawWriteU64(cjt0 + CJT_OFF_THREAD, thr)
+    rawWriteU64(thr + THR_OFF_CJTHREAD, cjt0)
+    rawWriteU64(thr + THR_OFF_TID, UInt64(sysGetTid()))
+    tlsSetCJThread(cjt0)
+    let tls = schedGetTls()
+    tlsSetPreemptFlag(0u64)
+    rawWriteU64(thr + THR_OFF_PREEMPT_FLAG, tls + UInt64(TLD_PREEMPT_FLAG_OFFSET))
+    rawWriteU64(thr + THR_OFF_PREEMPT_REQ, tls + 48u64) // offsetof(ThreadLocalData, pollingWord)
+    unsafe { CJThreadContextGet(u64ToUnitPtr(thr + THR_OFF_CONTEXT)) }
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (st == SCHD_STATE_RUNNING || st == SCHD_STATE_SUSPENDING) {
+        processorScheduleLoop()
+    }
+    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
+        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+    }
+    procRelease(rawReadU64(thr + THR_OFF_PROCESSOR))
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func threadCreate(sch: UInt64): UInt64 {
+    let thr = schedCalloc(THR_TOTAL_ALLOC)
+    if (thr == 0u64) { return 0u64 }
+    let defStk = rawReadU64(sch + SCH_OFF_STK_SIZE)
+    let cjt0 = cjthreadMemAlloc(sch, defStk, false)
+    if (cjt0 == 0u64) {
+        schedFree(thr)
+        return 0u64
+    }
+    cjthread0Make(cjt0)
+    dlInit(thr + THR_OFF_LINK_PREV)
+    dlInit(thr + THR_OFF_ALL_PREV)
+    rawWriteU32(thr + THR_OFF_STATE, THR_STATE_INIT)
+    rawWriteU64(thr + THR_OFF_CJTHREAD0, cjt0)
+    rawWriteU32(thr + THR_OFF_SEM, 0u32)
+    let thrStk = rawReadU64(sch + SCH_OFF_THR_STK_SIZE)
+    let entryFn: CFunc<(UInt64) -> UInt64> = schedTrampThreadEntry
+    let err = rtHook(SCHED_HOOK_PTHREAD_CREATE, thr + THR_OFF_OS_THREAD, thrStk, UInt64(CPointer<Unit>(entryFn).toUIntNative()), thr)
+    if (err != 0u64) {
+        cjthreadMemFree(cjt0)
+        schedFree(thr)
+        return 0u64
+    }
+    spinLockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+    dlPushTail(sch + SCH_OFF_ALLTHR_PREV, thr + THR_OFF_ALL_PREV)
+    spinUnlockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+    return thr
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func threadAlloc(sch: UInt64): UInt64 {
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), MEMORY_ORDER_ACQUIRE) > 0u32) {
+        spinLockAddr(sch + SCH_OFF_THR_LOCK)
+        if (!dlIsEmpty(sch + SCH_OFF_THR_HEAD_PREV)) {
+            let nd = rawReadU64(sch + SCH_OFF_THR_HEAD_NEXT)
+            dlRemove(nd)
+            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), 1u32)
+            spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
+            return nd - THR_OFF_LINK_PREV
+        }
+        spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
+    }
+    return threadCreate(sch)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
+    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    let thr = threadAlloc(sch)
+    if (thr == 0u64) {
+        procFreeBack(sch, proc)
+        return false
+    }
+    rawWriteU64(thr + THR_OFF_PROCESSOR, proc)
+    rawWriteU32(thr + THR_OFF_SEARCHING, if (searching) { 1u32 } else { 0u32 })
+    rawWriteU64(proc + PROC_OFF_THREAD, thr)
+    futexSemPost(thr + THR_OFF_SEM)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func threadSleepLoop(thr: UInt64): Unit {
+    let sch = tlsGetSchedule()
+    while (true) {
+        futexSemWait(thr + THR_OFF_SEM)
+        let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+            procThreadExit()
+        }
+        if (rawReadU64(thr + THR_OFF_PROCESSOR) != 0u64) {
+            return
+        }
+        if (rawReadU64(thr + THR_OFF_BOUND_CJT) != 0u64 && rawReadU64(thr + THR_OFF_NEXT_PROC) != 0u64) {
+            return
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func threadStop(sch: UInt64): Unit {
+    let thr = curThread()
+    if (thr == 0u64) { return }
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_INIT, MEMORY_ORDER_RELAXED)
+    spinLockAddr(sch + SCH_OFF_THR_LOCK)
+    dlPushHead(sch + SCH_OFF_THR_HEAD_PREV, thr + THR_OFF_LINK_PREV)
+    let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), 1u32)
+    spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
+    if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT && scheduleHasAnyWork(sch)) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+    }
+    threadSleepLoop(thr)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleHasAnyWork(sch: UInt64): Bool {
+    if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_SEQ_CST) != 0u64) {
+        return true
+    }
+    if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_SEQ_CST) != 0u64) {
+        return true
+    }
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    var i: UInt64 = 0u64
+    while (i < pnum) {
+        let p = procAt(sch, i)
+        if (memLdU64(u64ToU64Ptr(p + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE) != 0u64) {
+            return true
+        }
+        if (!dequeIsEmpty(CPointer<WorkStealDeque>(u64ToU8Ptr(p + PROC_OFF_DEQUE)))) {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
+    if (sch == 0u64) { return 0u64 }
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (st == SCHD_STATE_INIT || st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+        return 0u64
+    }
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType != SCHD_TYPE_DEFAULT) {
+        let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
+        if (thr0 == 0u64) { return 0u64 }
+        while (memLdU32(u64ToU32Ptr(thr0 + THR_OFF_STATE), MEMORY_ORDER_ACQUIRE) == THR_STATE_PRE_SLEEP) {
+            asmCpuPause()
+        }
+        if (memLdU32(u64ToU32Ptr(thr0 + THR_OFF_STATE), MEMORY_ORDER_ACQUIRE) == THR_STATE_SLEEP) {
+            futexSemPost(thr0 + THR_OFF_SEM)
+        }
+        return 0u64
+    }
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
+        return 0u64
+    }
+    let proc = procAlloc(sch, hintProc)
+    if (proc == 0u64) { return 0u64 }
+    let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+    if (!threadAllocBindProcessor(proc, true)) {
+        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procStopWithLastCheck(oldProc: UInt64): Unit {
+    let sch = rawReadU64(oldProc + PROC_OFF_SCHEDULE)
+    let thr = curThread()
+    procRelease(oldProc)
+    let wasSearching = rawReadU32(thr + THR_OFF_SEARCHING) != 0u32
+    if (wasSearching) {
+        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+    }
+    atomicFence(MEMORY_ORDER_SEQ_CST)
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+        procThreadExit()
+    }
+    if (scheduleHasAnyWork(sch) || timerAnyReadyInSchedule(sch)) {
+        let newP = procAlloc(sch, oldProc)
+        if (newP != 0u64) {
+            rawWriteU64(thr + THR_OFF_PROCESSOR, newP)
+            rawWriteU64(newP + PROC_OFF_THREAD, thr)
+            return
+        }
+    }
+    threadStop(sch)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func nonDefaultWaitWithLastCheck(sch: UInt64): Unit {
+    let thr = curThread()
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_PRE_SLEEP, MEMORY_ORDER_SEQ_CST)
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (scheduleHasAnyWork(sch) || st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+        memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+        return
+    }
+    if (rawReadU32(sch + SCH_OFF_NOWAIT_FLAG) != 0u32) {
+        memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+        unsafe { CJThreadContextSet(u64ToUnitPtr(thr + THR_OFF_CONTEXT)) }
+    }
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_SLEEP, MEMORY_ORDER_SEQ_CST)
+    futexSemWait(thr + THR_OFF_SEM)
+    memStU32(u64ToU32Ptr(thr + THR_OFF_STATE), THR_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func nextRunnable(procArg: UInt64): UInt64 {
+    var proc = procArg
+    var sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    var pollBuf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    while (true) {
+        let thr = curThread()
+        proc = rawReadU64(thr + THR_OFF_PROCESSOR)
+        sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+        let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+            procThreadExit()
+        }
+        // 1. Check local timers
+        var now: UInt64 = 0u64
+        timerTriggerProc(proc, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
+
+        let schedCnt = rawReadU64(proc + PROC_OFF_SCHED_CNT)
+        // 2. Periodically sample global queue (every 32 dispatches) for fairness
+        if ((schedCnt & 31u64) == 0u64) {
+            let g = procGlobalRead(sch, proc, false)
+            if (g != 0u64) {
+                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                return g
+            }
+        }
+        // 3. Local priority LIFO slot `cjthreadNext`
+        let nextSlot = memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED)
+        if (nextSlot != 0u64) {
+            let hit = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
+            if (hit != 0u64) {
+                let h = memLdU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), MEMORY_ORDER_RELAXED)
+                memStU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), h + 1u64, MEMORY_ORDER_RELAXED)
+                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                return hit
+            }
+        }
+        // 4. Local Chase-Lev WorkStealDeque
+        let pr = popBottom(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))
+        if (pr.ok && pr.item != 0u64) {
+            rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+            return pr.item
+        }
+        // 5. Scheduler `lastCJThread` slot
+        let last = memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_ACQUIRE)
+        if (last != 0u64 && memCasU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), last, 0u64) == last) {
+            rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+            return last
+        }
+        // 6. Global runqueue (batch read)
+        let gb = procGlobalRead(sch, proc, true)
+        if (gb != 0u64) {
+            rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+            return gb
+        }
+        // 7. Non-blocking Netpoll (epoll_pwait timeout=0)
+        if (rawReadU64(sch + SCH_OFF_NP_FD) != 0u64) {
+            let nReady = schedLiveSchdpollAcquire(sch, UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }), 64u32, 0i32)
+            if (nReady > 0i32) {
+                if (nReady > 1i32) {
+                    let _ = schedLiveCJThreadAddBatch(
+                        UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }) + 8u64,
+                        UInt32(nReady - 1i32)
+                    )
+                }
+                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                return pollBuf[0]
+            }
+        }
+        // 8. Work stealing + timer stealing across sibling processors
+        let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+        if (schType == SCHD_TYPE_DEFAULT) {
+            let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+            if (pnum > 1u64) {
+                var round: UInt32 = 0u32
+                var stolen = 0u64
+                while (round < 2u32 && stolen == 0u64) {
+                    let seed = g_randSeed * 6364136223846793005u64 + 1442695040888963407u64
+                    g_randSeed = seed
+                    let start = (seed >> 32u64) % pnum
+                    var k: UInt64 = 0u64
+                    while (k < pnum) {
+                        let victim = procAt(sch, (start + k) % pnum)
+                        if (victim != proc) {
+                            stolen = procStealFrom(proc, victim)
+                            if (stolen != 0u64) { break }
+                            timerTriggerProc(victim, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
+                        }
+                        k = k + 1u64
+                    }
+                    round = round + 1u32
+                }
+                if (stolen != 0u64) {
+                    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
+                        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+                        let prevS = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+                        if (prevS == 1u32) {
+                            let _ = schedLiveProcessorWake(sch, 0u64)
+                        }
+                    }
+                    rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                    return stolen
+                }
+            }
+            // Check again after timer stealing may have woken a task
+            let g2 = procGlobalRead(sch, proc, false)
+            if (g2 != 0u64) {
+                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                return g2
+            }
+            procStopWithLastCheck(proc)
+        } else {
+            nonDefaultWaitWithLastCheck(sch)
+        }
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func processorScheduleLoop(): Unit {
+    let tls = schedGetTls()
+    let _ = rtHook(SCHED_HOOK_REGISTER_MARK_FLUSH, 0u64, 0u64, 0u64, 0u64)
+    while (true) {
+        let cjt0 = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+        let thr = rawReadU64(cjt0 + CJT_OFF_THREAD)
+        let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
+        let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+        let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT && st == SCHD_STATE_EXITING) {
+            procThreadExit()
+        }
+        let boundCjt = rawReadU64(thr + THR_OFF_BOUND_CJT)
+        if (boundCjt != 0u64) {
+            // Stop bound thread until bound CJThread wakes up
+            rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
+            rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
+            let _ = threadAllocBindProcessor(proc, false)
+            threadSleepLoop(thr)
+            let nextP = rawReadU64(thr + THR_OFF_NEXT_PROC)
+            rawWriteU64(thr + THR_OFF_PROCESSOR, nextP)
+            rawWriteU64(nextP + PROC_OFF_THREAD, thr)
+            rawWriteU64(thr + THR_OFF_NEXT_PROC, 0u64)
+            rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(boundCjt + CJT_OFF_STK_GUARD))
+            let bmut = rawReadU64(boundCjt + CJT_OFF_MUTATOR)
+            if (bmut != 0u64) {
+                let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, bmut, 0u64, 0u64)
+                let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, bmut, tls, 0u64, 0u64)
+            }
+            unsafe {
+                CJThreadExecute(u64ToUnitPtr(boundCjt), CPointer<CPointer<Unit>>(u64ToU8Ptr(tls + UInt64(TLD_CJTHREAD_OFFSET))))
+            }
+            continue
+        }
+        let nextCjt = nextRunnable(proc)
+        if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
+            rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+        }
+        let flg = rawReadU32(nextCjt + CJT_OFF_FLAGS)
+        rawWriteU32(nextCjt + CJT_OFF_FLAGS, flg & (!CJT_FLAG_AWAITING_FIRST))
+        memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
+        rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(nextCjt + CJT_OFF_STK_GUARD))
+        let boundThr = rawReadU64(nextCjt + CJT_OFF_BOUND_THR)
+        if (boundThr != 0u64) {
+            let curP = rawReadU64(thr + THR_OFF_PROCESSOR)
+            var useP = procAlloc(sch, 0u64)
+            if (useP == 0u64) {
+                useP = curP
+                rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
+                rawWriteU64(thr + THR_OFF_CJTHREAD, 0u64)
+            }
+            rawWriteU64(boundThr + THR_OFF_NEXT_PROC, useP)
+            futexSemPost(boundThr + THR_OFF_SEM)
+            if (useP == curP) {
+                threadStop(sch)
+            }
+            continue
+        }
+        let mutatorPtr = rawReadU64(nextCjt + CJT_OFF_MUTATOR)
+        if (mutatorPtr != 0u64) {
+            let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, mutatorPtr, 0u64, 0u64)
+            let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, mutatorPtr, tls, 0u64, 0u64)
+        }
+        unsafe {
+            CJThreadExecute(u64ToUnitPtr(nextCjt), CPointer<CPointer<Unit>>(u64ToU8Ptr(tls + UInt64(TLD_CJTHREAD_OFFSET))))
+        }
+        return
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveProcessorSchedule(): UInt64 {
+    processorScheduleLoop()
+    return 0u64
+}
+
+// =============================================================================
+// 16. Schmon Monitor Thread (10ms Netpoll + Timer + Syscall Retake + Preempt)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampSchmonEntry(sch: UInt64): UInt64 {
+    var pollBuf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    while (true) {
+        let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+            break
+        }
+        let curW = memLdU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, MEMORY_ORDER_ACQUIRE)
+        let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), curW, 10_000_000u64)
+        let st2 = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st2 == SCHD_STATE_EXITING || st2 == SCHD_STATE_EXITED) {
+            break
+        }
+        let now = UInt64(schedMonotonicNanos())
+        // 1. Poll netpoll (non-blocking) and dispatch ready cjthreads
+        if (rawReadU64(sch + SCH_OFF_NP_FD) != 0u64) {
+            let nReady = schedLiveSchdpollAcquire(sch, UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }), 64u32, 0i32)
+            if (nReady > 0i32) {
+                let _ = schedLiveCJThreadAddBatch(UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }), UInt32(nReady))
+            }
+        }
+        // 2. Check all schedules' processors for timers, syscall retake, and cooperative preemption
+        let mgr = g_schedMgrPtr
+        if (mgr != 0u64) {
+            spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+            let head = mgr + MGR_OFF_ALL_SCH_PREV
+            var nd = rawReadU64(head + 8u64)
+            while (nd != head) {
+                let s = nd - SCH_OFF_ALL_PREV
+                let sType = Int32(rawReadU32(s + SCH_OFF_TYPE))
+                let pnum = UInt64(rawReadU32(s + SCH_OFF_PROC_NUM))
+                var i: UInt64 = 0u64
+                while (i < pnum) {
+                    let p = procAt(s, i)
+                    timerSchmonCheckProc(p, now)
+                    if (sType == SCHD_TYPE_DEFAULT) {
+                        schmonCheckProcPreempt(p, now, s)
+                    }
+                    i = i + 1u64
+                }
+                nd = rawReadU64(nd + 8u64)
+            }
+            spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+        }
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Unit {
+    let pState = memLdU32(u64ToU32Ptr(proc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (pState == PROC_STATE_IDLE || pState == PROC_STATE_EXITING) { return }
+    let sc = rawReadU64(proc + PROC_OFF_SCHED_CNT)
+    let lastSc = rawReadU64(proc + PROC_OFF_LAST_SCHED_CNT)
+    if (sc != lastSc) {
+        rawWriteU64(proc + PROC_OFF_LAST_SCHED_CNT, sc)
+        rawWriteU64(proc + PROC_OFF_LAST_TIME, now)
+        return
+    }
+    let lastT = rawReadU64(proc + PROC_OFF_LAST_TIME)
+    if (now < lastT + 10_000_000u64) { return }
+    if (pState == PROC_STATE_SYSCALL) {
+        if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+            if (scheduleHasAnyWork(sch) || timerCheckReadyProc(proc)) {
+                if (memCasU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_SYSCALL, PROC_STATE_RUNNING) == PROC_STATE_SYSCALL) {
+                    let _ = threadAllocBindProcessor(proc, false)
+                    let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_PREEMPT_SYS_CNT), 1u64)
+                }
+            }
+        }
+        return
+    }
+    if (pState == PROC_STATE_RUNNING) {
+        let thr = rawReadU64(proc + PROC_OFF_THREAD)
+        if (thr == 0u64) { return }
+        let pFlagAddr = rawReadU64(thr + THR_OFF_PREEMPT_FLAG)
+        if (pFlagAddr != 0u64) {
+            memStU64(u64ToU64Ptr(pFlagAddr), PREEMPT_DO_FLAG, MEMORY_ORDER_RELEASE)
+        }
+        let mgr = g_schedMgrPtr
+        if (mgr != 0u64) {
+            let preFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
+            let pReqAddr = rawReadU64(thr + THR_OFF_PREEMPT_REQ)
+            if (preFn != 0u64 && pReqAddr != 0u64) {
+                let req = asmCallFn3(preFn, 0u64, 0u64, 0u64)
+                memStU64(u64ToU64Ptr(pReqAddr), req, MEMORY_ORDER_RELEASE)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 17. Schedule Lifecycle (`ScheduleNew`, `ScheduleStart`, `ScheduleStop`, etc.)
+// =============================================================================
+
+// `ScheduleAttrInner` layout (24B): thstackSize@0, costackSize@8, stackProtect@16, stackGrow@17, processorNum@20
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleAttrInit(attr: UInt64): Int32 {
+    if (attr == 0u64) { return ERRNO_SCHD_ATTR_INVALID }
+    rawWriteU64(attr + 0u64, 128u64 * 1024u64)
+    rawWriteU64(attr + 8u64, COSTACK_SIZE_DEFAULT_LINUX_X64)
+    rawWriteU8(attr + 16u64, 0u8)
+    rawWriteU8(attr + 17u64, 1u8)
+    let nprocs = rtHook(SCHED_HOOK_GET_NPROCS, 0u64, 0u64, 0u64, 0u64)
+    rawWriteU32(attr + 20u64, if (nprocs > 0u64) { UInt32(nprocs) } else { 8u32 })
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleAttrInitWithParams(
+    attr: UInt64,
+    thStackKB: UInt64,
+    coStackKB: UInt64,
+    procNum: UInt32,
+    stackProtect: Bool,
+    stackGrow: Bool
+): Int32 {
+    if (attr == 0u64) { return ERRNO_SCHD_ATTR_INVALID }
+    rawWriteU64(attr + 0u64, thStackKB * 1024u64)
+    rawWriteU64(attr + 8u64, coStackKB * 1024u64)
+    rawWriteU8(attr + 16u64, if (stackProtect) { 1u8 } else { 0u8 })
+    rawWriteU8(attr + 17u64, if (stackGrow) { 1u8 } else { 0u8 })
+    rawWriteU32(attr + 20u64, procNum)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
+    let mgr = ensureMgr()
+    if (mgr == 0u64) { return 0u64 }
+    if (schType != SCHD_TYPE_FOREIGN && schType != SCHD_TYPE_EXCLUSIVE && tlsGetCJThread() != 0u64) {
+        return 0u64
+    }
+    var thStk: UInt64 = 1024u64 * 1024u64
+    var coStk: UInt64 = COSTACK_SIZE_DEFAULT_LINUX_X64
+    var stkProt: Bool = false
+    var stkGrow: Bool = true
+    var pnum: UInt32 = 0u32
+    if (attr != 0u64) {
+        thStk = rawReadU64(attr + 0u64)
+        coStk = rawReadU64(attr + 8u64)
+        stkProt = rawReadU8(attr + 16u64) != 0u8
+        stkGrow = rawReadU8(attr + 17u64) != 0u8
+        pnum = rawReadU32(attr + 20u64)
+    }
+    if (thStk < 128u64 * 1024u64) { thStk = 128u64 * 1024u64 }
+    if (coStk < 64u64 * 1024u64) { coStk = COSTACK_SIZE_DEFAULT_LINUX_X64 }
+    if (pnum == 0u32) {
+        let np = rtHook(SCHED_HOOK_GET_NPROCS, 0u64, 0u64, 0u64, 0u64)
+        pnum = if (np > 0u64) { UInt32(np) } else { 8u32 }
+    }
+    if (schType != SCHD_TYPE_DEFAULT) { pnum = 1u32 }
+
+    let sch = schedCalloc(SCH_TOTAL_ALLOC)
+    if (sch == 0u64) { return 0u64 }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, MEMORY_ORDER_RELAXED)
+    rawWriteU32(sch + SCH_OFF_TYPE, UInt32(schType))
+    dlInit(sch + SCH_OFF_ALL_PREV)
+    dlInit(sch + SCH_OFF_RUNQ_PREV)
+    dlInit(sch + SCH_OFF_GFREE_PREV)
+    dlInit(sch + SCH_OFF_THR_HEAD_PREV)
+    dlInit(sch + SCH_OFF_ALLTHR_PREV)
+    rawWriteU64(sch + SCH_OFF_STK_SIZE, alignUpU64(coStk, g_pageSize))
+    rawWriteU32(sch + SCH_OFF_STK_PROTECT, if (stkProt) { 1u32 } else { 0u32 })
+    rawWriteU32(sch + SCH_OFF_STK_GROW, if (stkGrow) { 1u32 } else { 0u32 })
+    rawWriteU64(sch + SCH_OFF_THR_STK_SIZE, thStk)
+
+    if (schType == SCHD_TYPE_DEFAULT) {
+        rawWriteU64(mgr + MGR_OFF_DEFAULT_SCH, sch)
+        rawWriteU32(mgr + MGR_OFF_INIT, 1u32)
+        // Mirror into ABI-exact CJ_GScheduleManager (defaultSchedule @ +8, schdfdManager @ +416)
+        g_schedManagerAbi.words[0] = 1u64
+        g_schedManagerAbi.words[1] = sch
+        if (rawReadU64(mgr + MGR_OFF_SCHDFD_MGR) == 0u64) {
+            let sfdMgr = schedLiveSchdfdManagerInit()
+            rawWriteU64(mgr + MGR_OFF_SCHDFD_MGR, sfdMgr)
+            g_schedManagerAbi.words[52] = sfdMgr
+        }
+    }
+    tlsSetSchedule(sch)
+
+    // Init thread0 & cjthread0 (except exclusive schedule)
+    if (schType != SCHD_TYPE_EXCLUSIVE) {
+        let cjt0 = cjthreadMemAlloc(sch, rawReadU64(sch + SCH_OFF_STK_SIZE), false)
+        if (cjt0 == 0u64) {
+            schedFree(sch)
+            return 0u64
+        }
+        cjthread0Make(cjt0)
+        let thr0 = schedCalloc(THR_TOTAL_ALLOC)
+        if (thr0 == 0u64) {
+            cjthreadMemFree(cjt0)
+            schedFree(sch)
+            return 0u64
+        }
+        dlInit(thr0 + THR_OFF_LINK_PREV)
+        dlInit(thr0 + THR_OFF_ALL_PREV)
+        rawWriteU32(thr0 + THR_OFF_STATE, THR_STATE_INIT)
+        rawWriteU64(thr0 + THR_OFF_CJTHREAD0, cjt0)
+        rawWriteU64(thr0 + THR_OFF_CJTHREAD, cjt0)
+        rawWriteU64(cjt0 + CJT_OFF_THREAD, thr0)
+        rawWriteU64(thr0 + THR_OFF_OS_THREAD, rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64))
+        rawWriteU64(thr0 + THR_OFF_TID, UInt64(sysGetTid()))
+        rawWriteU64(sch + SCH_OFF_THREAD0, thr0)
+        tlsSetCJThread(cjt0)
+        let tls = schedGetTls()
+        tlsSetPreemptFlag(0u64)
+        rawWriteU64(thr0 + THR_OFF_PREEMPT_FLAG, tls + UInt64(TLD_PREEMPT_FLAG_OFFSET))
+        rawWriteU64(thr0 + THR_OFF_PREEMPT_REQ, tls + 48u64) // offsetof(ThreadLocalData, pollingWord)
+        dlPushTail(sch + SCH_OFF_ALLTHR_PREV, thr0 + THR_OFF_ALL_PREV)
+    }
+
+    // Init processor group
+    let pGroup = schedCalloc(UInt64(pnum) * PROC_TOTAL_SIZE)
+    if (pGroup == 0u64) {
+        schedFree(sch)
+        return 0u64
+    }
+    rawWriteU32(sch + SCH_OFF_PROC_NUM, pnum)
+    rawWriteU64(sch + SCH_OFF_PROC_GROUP, pGroup)
+    var i: UInt32 = 0u32
+    while (i < pnum) {
+        let p = pGroup + UInt64(i) * PROC_TOTAL_SIZE
+        let pid = memAddU32(u64ToU32Ptr(mgr + MGR_OFF_PROC_ID_GEN), 1u32)
+        rawWriteU32(p + PROC_OFF_ID, pid)
+        memStU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELAXED)
+        rawWriteU64(p + PROC_OFF_SCHEDULE, sch)
+        dlInit(p + PROC_OFF_FHEAD_PREV)
+        let _ = dequeInit(
+            CPointer<WorkStealDeque>(u64ToU8Ptr(p + PROC_OFF_DEQUE)),
+            u64ToU64Ptr(p + PROC_OFF_DEQUE_BUF),
+            PROCESSOR_DEQUE_DEFAULT_CAPACITY
+        )
+        i = i + 1u32
+    }
+    let thr0 = if (schType == SCHD_TYPE_EXCLUSIVE) { curThread() } else { rawReadU64(sch + SCH_OFF_THREAD0) }
+    if (schType == SCHD_TYPE_EXCLUSIVE) {
+        rawWriteU64(sch + SCH_OFF_THREAD0, thr0)
+    } else if (thr0 != 0u64) {
+        rawWriteU64(thr0 + THR_OFF_PROCESSOR, pGroup)
+    }
+    rawWriteU64(pGroup + PROC_OFF_THREAD, thr0)
+    memStU32(u64ToU32Ptr(pGroup + PROC_OFF_STATE), PROC_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), pnum - 1u32, MEMORY_ORDER_RELEASE)
+
+    spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+    dlPushTail(mgr + MGR_OFF_ALL_SCH_PREV, sch + SCH_OFF_ALL_PREV)
+    spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+    return sch
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStart(): Int32 {
+    let sch = tlsGetSchedule()
+    if (sch == 0u64) { return ERRNO_SCHD_UNINITED }
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) != SCHD_STATE_INIT) {
+        return ERRNO_SCHD_IS_RUNNING
+    }
+    if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT) {
+        let smFn: CFunc<(UInt64) -> UInt64> = schedTrampSchmonEntry
+        let _ = rtHook(
+            SCHED_HOOK_PTHREAD_CREATE,
+            UInt64(unsafe { CPointer<UInt8>(inout g_schmonThreadId).toUIntNative() }),
+            128u64 * 1024u64,
+            UInt64(CPointer<Unit>(smFn).toUIntNative()),
+            sch
+        )
+    }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    let _ = rtHook(SCHED_HOOK_NOTIFY_READY, sch, 0u64, 0u64, 0u64)
+    g_tryExitFlag = 0u64
+    let thr0 = curThread()
+    unsafe { CJThreadContextGet(u64ToUnitPtr(thr0 + THR_OFF_CONTEXT)) }
+    let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (g_tryExitFlag != 0u64 || st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
+        if (g_tryExitFlag == 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT) {
+            procRelease(rawReadU64(thr0 + THR_OFF_PROCESSOR))
+        }
+        return 0i32
+    }
+    processorScheduleLoop()
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStartNoWait(timeoutMs: UInt64): Int32 {
+    let sch = tlsGetSchedule()
+    if (sch == 0u64 || Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT ||
+        memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) != SCHD_STATE_INIT) {
+        return ERRNO_SCHD_ATTR_INVALID
+    }
+    if (!scheduleHasAnyWork(sch) && !timerAnyReadyInSchedule(sch)) {
+        return 0i32
+    }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    let thr0 = curThread()
+    unsafe { CJThreadContextGet(u64ToUnitPtr(thr0 + THR_OFF_CONTEXT)) }
+    if (rawReadU32(sch + SCH_OFF_NOWAIT_FLAG) != 0u32) {
+        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, MEMORY_ORDER_RELEASE)
+        rawWriteU32(sch + SCH_OFF_NOWAIT_FLAG, 0u32)
+        return 0i32
+    }
+    rawWriteU32(sch + SCH_OFF_NOWAIT_FLAG, 1u32)
+    rawWriteU64(sch + SCH_OFF_NOWAIT_TIMEOUT, timeoutMs * 1_000_000u64)
+    rawWriteU64(sch + SCH_OFF_NOWAIT_START, UInt64(schedMonotonicNanos()))
+    processorScheduleLoop()
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonPreemptProcessor(proc: UInt64): Unit {
+    let thr = rawReadU64(proc + PROC_OFF_THREAD)
+    if (thr == 0u64) { return }
+    let pFlagAddr = rawReadU64(thr + THR_OFF_PREEMPT_FLAG)
+    if (pFlagAddr != 0u64) {
+        memStU64(u64ToU64Ptr(pFlagAddr), PREEMPT_DO_FLAG, MEMORY_ORDER_RELEASE)
+    }
+    let mgr = g_schedMgrPtr
+    if (mgr != 0u64) {
+        let preFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
+        let pReqAddr = rawReadU64(thr + THR_OFF_PREEMPT_REQ)
+        if (preFn != 0u64 && pReqAddr != 0u64) {
+            let req = asmCallFn3(preFn, 0u64, 0u64, 0u64)
+            memStU64(u64ToU64Ptr(pReqAddr), req, MEMORY_ORDER_RELEASE)
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleProcessorsExit(sch: UInt64): Unit {
+    let curP = if (tlsGetCJThread() != 0u64) { curProcessor() } else { 0u64 }
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    var i: UInt64 = 0u64
+    while (i < pnum) {
+        let p = procAt(sch, i)
+        if (p != curP) {
+            let ps = memLdU32(u64ToU32Ptr(p + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+            if (ps == PROC_STATE_IDLE || ps == PROC_STATE_SYSCALL) {
+                let _ = memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), ps, PROC_STATE_EXITING)
+            } else if (ps == PROC_STATE_RUNNING) {
+                schmonPreemptProcessor(p)
+            }
+        }
+        i = i + 1u64
+    }
+    // Wait briefly for running processors to park cleanly before FiniAndDelete.
+    var spins: UInt32 = 0u32
+    while (spins < 2000u32) {
+        var allParked = true
+        var j: UInt64 = 0u64
+        while (j < pnum) {
+            let p = procAt(sch, j)
+            if (p != curP) {
+                let ps = memLdU32(u64ToU32Ptr(p + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+                if (ps == PROC_STATE_IDLE || ps == PROC_STATE_SYSCALL) {
+                    let _ = memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), ps, PROC_STATE_EXITING)
+                } else if (ps == PROC_STATE_RUNNING) {
+                    schmonPreemptProcessor(p)
+                    allParked = false
+                } else if (ps != PROC_STATE_EXITING || rawReadU64(p + PROC_OFF_THREAD) != 0u64) {
+                    allParked = false
+                }
+            }
+            j = j + 1u64
+        }
+        if (allParked) { break }
+        let ep = memLdU32(unsafe { CPointer<UInt32>(inout g_schedExitEpoch) }, MEMORY_ORDER_ACQUIRE)
+        let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schedExitEpoch).toUIntNative() }), ep, 1_000_000u64)
+        spins = spins + 1u32
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStop(sch: UInt64): Int32 {
+    if (sch == 0u64) { return ERRNO_SCHD_INVALID }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (schType == SCHD_TYPE_DEFAULT) {
+        // Wake and join schmon
+        let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
+        let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), 0x7FFF_FFFFi32)
+        if (g_schmonThreadId != 0u64) {
+            let _ = rtHook(SCHED_HOOK_PTHREAD_JOIN, g_schmonThreadId, 0u64, 0u64, 0u64)
+            g_schmonThreadId = 0u64
+        }
+        scheduleProcessorsExit(sch)
+        let mgr = g_schedMgrPtr
+        if (mgr != 0u64) {
+            let stopGcFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_STOP) * 8u64)
+            if (stopGcFn != 0u64) {
+                let _ = asmCallFn3(stopGcFn, 0u64, 0u64, 0u64)
+            }
+        }
+    } else {
+        let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
+        if (thr0 != 0u64) {
+            futexSemPost(thr0 + THR_OFF_SEM)
+            let selfTid = rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64)
+            let osTid = rawReadU64(thr0 + THR_OFF_OS_THREAD)
+            if (osTid != 0u64 && osTid != selfTid) {
+                let _ = rtHook(SCHED_HOOK_PTHREAD_JOIN, osTid, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITED, MEMORY_ORDER_RELEASE)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStopOutside(sch: UInt64): Int32 {
+    return schedLiveScheduleStop(sch)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleSuspend(): Int32 {
+    let sch = g_schedManagerAbi.words[1]
+    if (sch == 0u64) { return ERRNO_SCHD_UNINITED }
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, SCHD_STATE_SUSPENDING) != SCHD_STATE_RUNNING) {
+        return ERRNO_SCHD_INVALID
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleResume(): Int32 {
+    let sch = g_schedManagerAbi.words[1]
+    if (sch == 0u64) { return ERRNO_SCHD_UNINITED }
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_SUSPENDING, SCHD_STATE_RUNNING) != SCHD_STATE_SUSPENDING) {
+        return ERRNO_SCHD_INVALID
+    }
+    let _ = schedLiveProcessorWake(sch, 0u64)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleNonDefaultFree(sch: UInt64): UInt64 {
+    if (sch == 0u64) { return 0u64 }
+    let mgr = g_schedMgrPtr
+    if (mgr != 0u64) {
+        spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+        dlRemove(sch + SCH_OFF_ALL_PREV)
+        spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+    }
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    var i: UInt64 = 0u64
+    while (i < pnum) {
+        timerExitProc(procAt(sch, i))
+        i = i + 1u64
+    }
+    let pGroup = rawReadU64(sch + SCH_OFF_PROC_GROUP)
+    if (pGroup != 0u64) { schedFree(pGroup) }
+    let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
+    if (thr0 != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_EXCLUSIVE) {
+        let cjt0 = rawReadU64(thr0 + THR_OFF_CJTHREAD0)
+        if (cjt0 != 0u64) { cjthreadMemFree(cjt0) }
+        schedFree(thr0)
+    }
+    schedFree(sch)
+    return 0u64
+}
+
+// =============================================================================
+// 18. SyscallEnter / SyscallExit / Blocking Syscalls
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSyscallEnter(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    if (thr == 0u64) { return 0u64 }
+    let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
+    if (proc == 0u64) { return 0u64 }
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_SYSCALL, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_SYSCALL, MEMORY_ORDER_RELEASE)
+    rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
+    rawWriteU64(thr + THR_OFF_OLD_PROC, proc)
+    rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampSyscallExit0(cjt: UInt64): UInt64 {
+    let thr = curThread()
+    let mutatorPtr = rawReadU64(cjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64) {
+        let pc = rawReadU64(cjt + CJT_CTX_PC_OFF)
+        let fp = rawReadU64(cjt + CJT_CTX_FP_OFF)
+        let _ = rtHook(SCHED_HOOK_PREPARED_TO_PARK, mutatorPtr, pc, fp, 0u64)
+    }
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_READY, MEMORY_ORDER_RELEASE)
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let proc = procAlloc(sch, 0u64)
+    if (proc == 0u64) {
+        rawWriteU64(thr + THR_OFF_CJTHREAD, 0u64)
+        rawWriteU64(cjt + CJT_OFF_THREAD, 0u64)
+        let _ = schGlobalQueuePushOne(sch, cjt)
+        let _ = schedLiveProcessorWake(sch, 0u64)
+        threadStop(sch)
+    } else {
+        rawWriteU64(thr + THR_OFF_PROCESSOR, proc)
+        rawWriteU64(proc + PROC_OFF_THREAD, thr)
+        let _ = procEnqueue(proc, cjt, false)
+    }
+    processorScheduleLoop()
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSyscallExit(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let savedErrno = rtHook(SCHED_HOOK_READ_ERRNO, 0u64, 0u64, 0u64, 0u64)
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    let oldP = rawReadU64(thr + THR_OFF_OLD_PROC)
+    if (oldP != 0u64 && memCasU32(u64ToU32Ptr(oldP + PROC_OFF_STATE), PROC_STATE_SYSCALL, PROC_STATE_RUNNING) == PROC_STATE_SYSCALL) {
+        rawWriteU64(thr + THR_OFF_PROCESSOR, oldP)
+        rawWriteU64(oldP + PROC_OFF_THREAD, thr)
+        memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+        let _ = rtHook(SCHED_HOOK_WRITE_ERRNO, savedErrno, 0u64, 0u64, 0u64)
+        return 0u64
+    }
+    let exit0Fn: CFunc<(UInt64) -> UInt64> = schedTrampSyscallExit0
+    unsafe {
+        CJThreadMcall(CPointer<Unit>(exit0Fn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
+    }
+    let _ = rtHook(SCHED_HOOK_WRITE_ERRNO, savedErrno, 0u64, 0u64, 0u64)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWakeIdleBeforeBlock(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    if (sch == 0u64 || rawReadU64(cjt + CJT_OFF_THREAD) == 0u64) { return 0u64 }
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_RELAXED) > 0u32) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveEnterTaskResultWait(): Bool {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return false }
+    if (memLdU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), MEMORY_ORDER_ACQUIRE) != CJTHREAD_STATE_RUNNING) {
+        return false
+    }
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    if (thr == 0u64 || rawReadU64(thr + THR_OFF_PROCESSOR) == 0u64) {
+        return false
+    }
+    let _ = schedLiveWakeIdleBeforeBlock()
+    let _ = schedLiveSyscallEnter()
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveExitTaskResultWait(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    if (memLdU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), MEMORY_ORDER_ACQUIRE) != CJTHREAD_STATE_SYSCALL) {
+        return 0u64
+    }
+    return schedLiveSyscallExit()
+}
+
+// =============================================================================
+// 19. Pure-Cangjie Waitqueue & Sema (Fits Inside Caller 72B/88B ABI Structs)
+// =============================================================================
+
+// Waitqueue layout (32B <= 72B caller buffer):
+const WQ_OFF_LOCK: UInt64 = 0u64         // UInt32 spinlock
+const WQ_OFF_NWAIT: UInt64 = 4u64        // UInt32 atomic
+const WQ_OFF_TIMER_NWAIT: UInt64 = 8u64  // UInt32 atomic
+const WQ_OFF_HEAD_NEXT: UInt64 = 16u64   // WaitqueueNode*
+const WQ_OFF_TAIL: UInt64 = 24u64        // WaitqueueNode*
+
+// WaitqueueNode layout (48B):
+const WQN_OFF_PREV: UInt64 = 0u64
+const WQN_OFF_NEXT: UInt64 = 8u64
+const WQN_OFF_QUEUE: UInt64 = 16u64
+const WQN_OFF_CJT: UInt64 = 24u64
+const WQN_OFF_TIMEOUT_PTR: UInt64 = 32u64
+const WQN_OFF_TIMER: UInt64 = 40u64
+const WQN_SIZE: UInt64 = 48u64
+
+// Sema layout (80B <= 88B caller buffer; semaVal @ +72 matches C++ SemaInner!):
+const SEMA_OFF_WQ: UInt64 = 0u64
+const SEMA_OFF_VAL: UInt64 = 72u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueueNew(wq: UInt64): Int32 {
+    if (wq == 0u64) { return ERRNO_SCHD_ATTR_INVALID }
+    rawMemZero(wq, 32u64)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueueDelete(wq: UInt64): Int32 {
+    if (wq == 0u64) { return ERRNO_WQ_DOESNT_EXIST }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueueGetWaitNum(wq: UInt64): UInt32 {
+    if (wq == 0u64) { return 0u32 }
+    return memLdU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), MEMORY_ORDER_ACQUIRE)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wqUnlinkNode(wq: UInt64, node: UInt64): Unit {
+    let prev = rawReadU64(node + WQN_OFF_PREV)
+    let next = rawReadU64(node + WQN_OFF_NEXT)
+    if (prev != 0u64) {
+        rawWriteU64(prev + WQN_OFF_NEXT, next)
+    } else {
+        rawWriteU64(wq + WQ_OFF_HEAD_NEXT, next)
+    }
+    if (next != 0u64) {
+        rawWriteU64(next + WQN_OFF_PREV, prev)
+    } else {
+        rawWriteU64(wq + WQ_OFF_TAIL, prev)
+    }
+    rawWriteU64(node + WQN_OFF_PREV, 0u64)
+    rawWriteU64(node + WQN_OFF_NEXT, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampWqParkUnlock(wq: UInt64, handle: UInt64): UInt64 {
+    let _ = handle
+    spinUnlockAddr(wq + WQ_OFF_LOCK)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampWqTimerCb(node: UInt64): UInt64 {
+    let wq = rawReadU64(node + WQN_OFF_QUEUE)
+    spinLockAddr(wq + WQ_OFF_LOCK)
+    let timer = rawReadU64(node + WQN_OFF_TIMER)
+    if (timer == 0u64) {
+        schedFree(node)
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return 0u64
+    }
+    wqUnlinkNode(wq, node)
+    let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+    let _ = schedLiveTimerRelease(timer)
+    rawWriteU64(node + WQN_OFF_TIMER, 0u64)
+    let tOutPtr = rawReadU64(node + WQN_OFF_TIMEOUT_PTR)
+    if (tOutPtr != 0u64) {
+        rawWriteU32(tOutPtr, 1u32)
+    }
+    let cjt = rawReadU64(node + WQN_OFF_CJT)
+    schedFree(node)
+    let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+    spinUnlockAddr(wq + WQ_OFF_LOCK)
+    let _ = schedLiveCJThreadReady(cjt)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UInt64, toHead: Bool): Int32 {
+    if (wq == 0u64) { return ERRNO_WQ_DOESNT_EXIST }
+    if (ns <= 0) { return ERRNO_WQ_DURATION_INVALID }
+    var localNode: VArray<UInt64, $6> = VArray<UInt64, $6>(repeat: 0u64)
+    var isTimeout: UInt32 = 0u32
+    let untimed = ns == LLONG_MAX_I64
+    var node: UInt64 = 0u64
+
+    spinLockAddr(wq + WQ_OFF_LOCK)
+    let prevWait = memAddU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+    if (prevWait == 0xFFFF_FFFFu32) {
+        let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return ERRNO_WQ_MAX_NUM
+    }
+    if (cbFn != 0u64) {
+        if ((asmCallFn3(cbFn, arg, 0u64, 0u64) & 0xFFu64) != 0u64) {
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+            spinUnlockAddr(wq + WQ_OFF_LOCK)
+            return ERRNO_WQ_CALLBACK_TRUE
+        }
+    }
+    if (untimed) {
+        node = UInt64(unsafe { CPointer<UInt8>(inout localNode).toUIntNative() })
+    } else {
+        node = schedCalloc(WQN_SIZE)
+        if (node == 0u64) {
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+            spinUnlockAddr(wq + WQ_OFF_LOCK)
+            return ERRNO_WQ_MALLOC_FAILED
+        }
+    }
+    rawWriteU64(node + WQN_OFF_QUEUE, wq)
+    rawWriteU64(node + WQN_OFF_CJT, tlsGetCJThread())
+    rawWriteU64(node + WQN_OFF_PREV, 0u64)
+    rawWriteU64(node + WQN_OFF_NEXT, 0u64)
+    rawWriteU64(node + WQN_OFF_TIMER, 0u64)
+    rawWriteU64(node + WQN_OFF_TIMEOUT_PTR, 0u64)
+
+    let oldHead = rawReadU64(wq + WQ_OFF_HEAD_NEXT)
+    if (oldHead == 0u64) {
+        rawWriteU64(wq + WQ_OFF_HEAD_NEXT, node)
+        rawWriteU64(wq + WQ_OFF_TAIL, node)
+    } else if (toHead) {
+        rawWriteU64(node + WQN_OFF_NEXT, oldHead)
+        rawWriteU64(oldHead + WQN_OFF_PREV, node)
+        rawWriteU64(wq + WQ_OFF_HEAD_NEXT, node)
+    } else {
+        let oldTail = rawReadU64(wq + WQ_OFF_TAIL)
+        rawWriteU64(oldTail + WQN_OFF_NEXT, node)
+        rawWriteU64(node + WQN_OFF_PREV, oldTail)
+        rawWriteU64(wq + WQ_OFF_TAIL, node)
+    }
+
+    let unlockFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampWqParkUnlock
+    let unlockAddr = UInt64(CPointer<Unit>(unlockFn).toUIntNative())
+    if (untimed) {
+        let _ = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+        return 0i32
+    }
+    let _ = memAddU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+    rawWriteU64(node + WQN_OFF_TIMEOUT_PTR, UInt64(unsafe { CPointer<UInt8>(inout isTimeout).toUIntNative() }))
+    let tcbFn: CFunc<(UInt64) -> UInt64> = schedTrampWqTimerCb
+    let t = schedLiveTimerNew(UInt64(ns), 0u64, UInt64(CPointer<Unit>(tcbFn).toUIntNative()), node)
+    if (t == 0u64) {
+        wqUnlinkNode(wq, node)
+        let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+        let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+        schedFree(node)
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return ERRNO_WQ_MALLOC_FAILED
+    }
+    rawWriteU64(node + WQN_OFF_TIMER, t)
+    let _ = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+    if (isTimeout != 0u32) {
+        return WAIT_QUEUE_TIMEOUT_ERR
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueueWakeOne(wq: UInt64, cbFn: UInt64, arg: UInt64): Int32 {
+    if (wq == 0u64) { return ERRNO_WQ_DOESNT_EXIST }
+    spinLockAddr(wq + WQ_OFF_LOCK)
+    if (cbFn != 0u64 && (asmCallFn3(cbFn, arg, 0u64, 0u64) & 0xFFu64) != 0u64) {
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return ERRNO_WQ_CALLBACK_TRUE
+    }
+    var nd = rawReadU64(wq + WQ_OFF_HEAD_NEXT)
+    while (nd != 0u64) {
+        let timer = rawReadU64(nd + WQN_OFF_TIMER)
+        if (timer != 0u64 && schedLiveTimerTryStop(timer) != 0i32) {
+            nd = rawReadU64(nd + WQN_OFF_NEXT)
+            continue
+        }
+        wqUnlinkNode(wq, nd)
+        let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+        let cjt = rawReadU64(nd + WQN_OFF_CJT)
+        if (timer != 0u64) {
+            let _ = schedLiveTimerRelease(timer)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+            schedFree(nd)
+        }
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        let _ = schedLiveCJThreadReady(cjt)
+        return 0i32
+    }
+    spinUnlockAddr(wq + WQ_OFF_LOCK)
+    return ERRNO_WQ_IS_EMPTY
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWaitqueueWakeAll(wq: UInt64, cbFn: UInt64, arg: UInt64): Int32 {
+    if (wq == 0u64) { return ERRNO_WQ_DOESNT_EXIST }
+    spinLockAddr(wq + WQ_OFF_LOCK)
+    if (cbFn != 0u64 && (asmCallFn3(cbFn, arg, 0u64, 0u64) & 0xFFu64) != 0u64) {
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return ERRNO_WQ_CALLBACK_TRUE
+    }
+    var local = tlsGetSchedule()
+    if (local != 0u64 && (Int32(rawReadU32(local + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT || tlsGetCJThread() == 0u64)) {
+        local = 0u64
+    }
+    var wakeLocal = false
+    if (memLdU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), MEMORY_ORDER_RELAXED) == 0u32) {
+        var nd = rawReadU64(wq + WQ_OFF_HEAD_NEXT)
+        rawWriteU64(wq + WQ_OFF_HEAD_NEXT, 0u64)
+        rawWriteU64(wq + WQ_OFF_TAIL, 0u64)
+        memStU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 0u32, MEMORY_ORDER_RELEASE)
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        while (nd != 0u64) {
+            let next = rawReadU64(nd + WQN_OFF_NEXT)
+            let cjt = rawReadU64(nd + WQN_OFF_CJT)
+            if (schedLiveCJThreadReadyForBroadcast(cjt, local)) {
+                wakeLocal = true
+            }
+            nd = next
+        }
+        if (wakeLocal) {
+            let _ = schedLiveProcessorWake(local, 0u64)
+        }
+        return 0i32
+    }
+    var nd = rawReadU64(wq + WQ_OFF_HEAD_NEXT)
+    while (nd != 0u64) {
+        let next = rawReadU64(nd + WQN_OFF_NEXT)
+        let timer = rawReadU64(nd + WQN_OFF_TIMER)
+        if (timer != 0u64 && schedLiveTimerTryStop(timer) != 0i32) {
+            nd = next
+            continue
+        }
+        wqUnlinkNode(wq, nd)
+        let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+        let cjt = rawReadU64(nd + WQN_OFF_CJT)
+        if (timer != 0u64) {
+            let _ = schedLiveTimerRelease(timer)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+            schedFree(nd)
+        }
+        if (schedLiveCJThreadReadyForBroadcast(cjt, local)) {
+            wakeLocal = true
+        }
+        nd = next
+    }
+    spinUnlockAddr(wq + WQ_OFF_LOCK)
+    if (wakeLocal) {
+        let _ = schedLiveProcessorWake(local, 0u64)
+    }
+    return 0i32
+}
+
+// Sema:
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaNew(sema: UInt64, initVal: UInt32): Int32 {
+    if (sema == 0u64) { return ERRNO_SCHD_ATTR_INVALID }
+    memStU32(u64ToU32Ptr(sema + SEMA_OFF_VAL), initVal, MEMORY_ORDER_RELEASE)
+    return schedLiveWaitqueueNew(sema + SEMA_OFF_WQ)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaTryAcquire(sema: UInt64): Bool {
+    if (sema == 0u64) { return false }
+    let p = u64ToU32Ptr(sema + SEMA_OFF_VAL)
+    while (true) {
+        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        if (cur == 0u32) { return false }
+        if (memCasU32(p, cur, cur - 1u32) == cur) { return true }
+    }
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampSemaTryAcq(sema: UInt64): UInt64 {
+    return if (schedLiveSemaTryAcquire(sema)) { 1u64 } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaAcquire(sema: UInt64, toHead: Bool): Int32 {
+    if (sema == 0u64) { return ERRNO_SEMA_DOESNT_EXIST }
+    if (schedLiveSemaTryAcquire(sema)) { return 0i32 }
+    let tryFn: CFunc<(UInt64) -> UInt64> = schedTrampSemaTryAcq
+    let tryAddr = UInt64(CPointer<Unit>(tryFn).toUIntNative())
+    while (true) {
+        let ret = schedLiveWaitqueuePark(sema + SEMA_OFF_WQ, LLONG_MAX_I64, tryAddr, sema, toHead)
+        if (ret == ERRNO_WQ_CALLBACK_TRUE) { return 0i32 }
+        if (ret != 0i32) { return ret }
+        if (schedLiveSemaTryAcquire(sema)) { return 0i32 }
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaRelease(sema: UInt64): Int32 {
+    if (sema == 0u64) { return ERRNO_SEMA_DOESNT_EXIST }
+    let p = u64ToU32Ptr(sema + SEMA_OFF_VAL)
+    while (true) {
+        let old = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        if (old == 0xFFFF_FFFFu32) { return ERRNO_SEMA_OVERFLOW }
+        if (memCasU32(p, old, old + 1u32) == old) { break }
+    }
+    if (schedLiveWaitqueueGetWaitNum(sema + SEMA_OFF_WQ) == 0u32) {
+        return 0i32
+    }
+    let ret = schedLiveWaitqueueWakeOne(sema + SEMA_OFF_WQ, 0u64, 0u64)
+    if (ret != 0i32 && ret != ERRNO_WQ_IS_EMPTY) { return ret }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaDelete(sema: UInt64): Int32 {
+    if (sema == 0u64) { return ERRNO_SEMA_DOESNT_EXIST }
+    return schedLiveWaitqueueDelete(sema + SEMA_OFF_WQ)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSemaGetValue(sema: UInt64, outPtr: UInt64): Int32 {
+    if (sema == 0u64) { return ERRNO_SEMA_DOESNT_EXIST }
+    if (outPtr == 0u64) { return ERRNO_SEMA_ARG_INVALID }
+    let v = Int32(memLdU32(u64ToU32Ptr(sema + SEMA_OFF_VAL), MEMORY_ORDER_ACQUIRE)) -
+        Int32(schedLiveWaitqueueGetWaitNum(sema + SEMA_OFF_WQ))
+    rawWriteU32(outPtr, UInt32(v))
+    return 0i32
+}
+
+// =============================================================================
+// 20. Query / Accessor / Hook Registration / Foreign / Exclusive / Lua APIs
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveThreadId(): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return 0u64 }
+    var id = rawReadU64(cjt + CJT_OFF_ID)
+    if (id == CJTHREAD_UNASSIGNED_ID) {
+        id = nextThreadId()
+        rawWriteU64(cjt + CJT_OFF_ID, id)
+    }
+    return id
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetId(cjt: UInt64): UInt64 {
+    if (cjt == 0u64) { return 0u64 }
+    var id = rawReadU64(cjt + CJT_OFF_ID)
+    if (id == CJTHREAD_UNASSIGNED_ID) {
+        id = nextThreadId()
+        rawWriteU64(cjt + CJT_OFF_ID, id)
+    }
+    return id
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetId(cjt: UInt64, id: UInt64): UInt64 {
+    if (cjt != 0u64 && rawReadU64(cjt + CJT_OFF_ID) == CJTHREAD_UNASSIGNED_ID) {
+        rawWriteU64(cjt + CJT_OFF_ID, id)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetHandle(): UInt64 { return tlsGetCJThread() }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetArg(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_ARG_START) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetMutator(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_MUTATOR) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetMutator(mutatorPtr: UInt64): UInt64 {
+    let cjt = tlsGetCJThread()
+    if (cjt != 0u64) { rawWriteU64(cjt + CJT_OFF_MUTATOR, mutatorPtr) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetMutatorOf(cjt: UInt64): UInt64 {
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_MUTATOR) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetMutatorOf(cjt: UInt64, mutatorPtr: UInt64): UInt64 {
+    if (cjt != 0u64) { rawWriteU64(cjt + CJT_OFF_MUTATOR, mutatorPtr) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetParkedMutator(cjt: UInt64): UInt64 {
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_PARKED_MUT) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetParkedMutator(cjt: UInt64, mutatorPtr: UInt64): UInt64 {
+    if (cjt != 0u64) { rawWriteU64(cjt + CJT_OFF_PARKED_MUT, mutatorPtr) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadIsDefaultSchedule(cjt: UInt64): Bool {
+    if (cjt == 0u64) { return false }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    return sch != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetCreatorFrame(outPtr: UInt64): UInt64 {
+    if (outPtr == 0u64) { return 0u64 }
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64 || (rawReadU32(cjt + CJT_OFF_FLAGS) & CJT_FLAG_THREAD0) != 0u32) {
+        rawWriteU64(outPtr + 0u64, 0u64)
+        rawWriteU64(outPtr + 8u64, 0u64)
+        rawWriteU64(outPtr + 16u64, 0u64)
+        return 0u64
+    }
+    rawWriteU64(outPtr + 0u64, rawReadU64(cjt + CJT_OFF_CREATOR_PC))
+    rawWriteU64(outPtr + 8u64, rawReadU64(cjt + CJT_OFF_CREATOR_FD))
+    rawWriteU64(outPtr + 16u64, rawReadU64(cjt + CJT_OFF_CREATOR_LN))
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCarrierWakeIfNotSearching(cjt: UInt64): UInt64 {
+    if (cjt == 0u64) { return 0u64 }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    if (sch != 0u64 && memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveProcClaimNextForTail(donorCjt: UInt64, outProcPtr: UInt64): UInt64 {
+    if (donorCjt == 0u64) { return 0u64 }
+    let thr = rawReadU64(donorCjt + CJT_OFF_THREAD)
+    if (thr == 0u64) { return 0u64 }
+    let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
+    if (proc == 0u64) { return 0u64 }
+    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
+    if (next == 0u64) { return 0u64 }
+    if (outProcPtr != 0u64) { rawWriteU64(outProcPtr, proc) }
+    return next
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadAwaitingFirst(cjt: UInt64): Bool {
+    if (cjt == 0u64) { return false }
+    return (rawReadU32(cjt + CJT_OFF_FLAGS) & CJT_FLAG_AWAITING_FIRST) != 0u32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveProcRestoreNextAfterTail(proc: UInt64, nextCjt: UInt64): UInt64 {
+    if (proc == 0u64 || nextCjt == 0u64) { return 0u64 }
+    if (memCasU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64, nextCjt) != 0u64) {
+        let sch = rawReadU64(nextCjt + CJT_OFF_SCHEDULE)
+        let _ = schGlobalQueuePushOne(sch, nextCjt)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveRunResolveCycle(fnPtr: UInt64): UInt64 {
+    let mgr = ensureMgr()
+    let postTask = rawReadU64(mgr + MGR_OFF_POST_TASK_FN)
+    if (postTask == 0u64 || fnPtr == 0u64) { return 0u64 }
+    while (asmCallFn3(postTask, fnPtr, 0u64, 0u64) == 0u64) {}
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetName(cjt: UInt64): UInt64 {
+    return if (cjt != 0u64) { cjt + CJT_OFF_NAME } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetName(cjt: UInt64, namePtr: UInt64, len: UInt64): UInt64 {
+    if (cjt == 0u64 || namePtr == 0u64) { return 0u64 }
+    let n = if (len > CJTHREAD_NAME_SIZE - 1u64) { CJTHREAD_NAME_SIZE - 1u64 } else { len }
+    rawMemCopy(cjt + CJT_OFF_NAME, namePtr, n)
+    rawWriteU8(cjt + CJT_OFF_NAME + n, 0u8)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadGetState(cjt: UInt64): Int32 {
+    if (cjt == 0u64) { return -1i32 }
+    return Int32(memLdU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), MEMORY_ORDER_ACQUIRE))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadSetState(cjt: UInt64, state: Int32): UInt64 {
+    if (cjt != 0u64 && state >= 0i32 && state <= 4i32) {
+        memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), UInt32(state), MEMORY_ORDER_RELEASE)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJThreadHasLiveMutator(): Bool {
+    let cjt = tlsGetCJThread()
+    return cjt != 0u64 && rawReadU64(cjt + CJT_OFF_MUTATOR) != 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLivePreemptOffAdd(): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return ERRNO_SCHD_PREEMPT_CNT_INVALID }
+    let c = rawReadU32(cjt + CJT_OFF_PREEMPT_OFF)
+    if (c == 0xFFFF_FFFFu32) { return ERRNO_SCHD_PREEMPT_CNT_INVALID }
+    rawWriteU32(cjt + CJT_OFF_PREEMPT_OFF, c + 1u32)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLivePreemptOffSub(): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return ERRNO_SCHD_PREEMPT_CNT_INVALID }
+    let c = rawReadU32(cjt + CJT_OFF_PREEMPT_OFF)
+    if (c == 0u32) { return ERRNO_SCHD_PREEMPT_CNT_INVALID }
+    rawWriteU32(cjt + CJT_OFF_PREEMPT_OFF, c - 1u32)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCanSpin(): Bool {
+    let sch = tlsGetSchedule()
+    if (sch == 0u64) { return false }
+    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    if (pnum <= 1u32) { return false }
+    let proc = curProcessor()
+    if (proc == 0u64) { return false }
+    if (memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED) != 0u64) { return false }
+    if (!dequeIsEmpty(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))) { return false }
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveMicros(): UInt64 {
+    return UInt64(schedMonotonicNanos()) / 1000u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveGetTlsHookRegister(fnPtr: UInt64): Int32 {
+    if (g_getTlsFunc != 0u64) { return ERRNO_SCHD_HOOK_REGISTED }
+    g_getTlsFunc = fnPtr
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSchdHookRegister(fnPtr: UInt64, hookType: UInt32): Int32 {
+    if (hookType >= SCHD_HOOK_COUNT) { return ERRNO_SCHD_HOOK_INVALID }
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_HOOK_BASE + UInt64(hookType) * 8u64, fnPtr)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveDestructorHookRegister(fnPtr: UInt64): Int32 {
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_DESTRUCTOR_FN, fnPtr)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveMutatorStatusHookRegister(fnPtr: UInt64): Int32 {
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_MUT_STATUS_FN, fnPtr)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveGetCJThreadScheduler(): UInt64 {
+    let cjt = tlsGetCJThread()
+    return if (cjt != 0u64) { rawReadU64(cjt + CJT_OFF_SCHEDULE) } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSetSchedulerState(state: Int32): UInt64 {
+    let sch = tlsGetSchedule()
+    if (sch != 0u64) {
+        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), UInt32(state), MEMORY_ORDER_RELEASE)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleSetToCurrentThread(sch: UInt64): UInt64 {
+    tlsSetSchedule(sch)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleGetType(sch: UInt64): Int32 {
+    if (sch == 0u64) { return SCHD_TYPE_DEFAULT }
+    return Int32(rawReadU32(sch + SCH_OFF_TYPE))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleGetProcessorNum(): UInt32 {
+    let sch = tlsGetSchedule()
+    if (sch != 0u64) { return rawReadU32(sch + SCH_OFF_PROC_NUM) }
+    let defSch = g_schedManagerAbi.words[1]
+    if (defSch != 0u64) { return rawReadU32(defSch + SCH_OFF_PROC_NUM) }
+    return 1u32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleAnyCJThreadOrTimer(): Bool {
+    let sch = g_schedManagerAbi.words[1]
+    if (sch == 0u64) { return false }
+    if (scheduleHasAnyWork(sch)) { return true }
+    return timerAnyExistenceInSchedule(sch)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleCJThreadCountPublic(countType: Int32): UInt64 {
+    // 0=running, 1=blocking, 2=all
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return 0u64 }
+    var count: UInt64 = 0u64
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    let head = mgr + MGR_OFF_ALL_CJT_PREV
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let cjt = nd - CJT_OFF_ALL_PREV
+        let st = memLdU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st != CJTHREAD_STATE_IDLE) {
+            if (countType == 1i32) {
+                if (st == CJTHREAD_STATE_PENDING || st == CJTHREAD_STATE_SYSCALL) {
+                    count = count + 1u64
+                }
+            } else {
+                count = count + 1u64
+            }
+        }
+        nd = rawReadU64(nd + 8u64)
+    }
+    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+    return count
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleRunningOSThreadCount(): UInt64 {
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return 0u64 }
+    var total: UInt64 = 0u64
+    spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+    let head = mgr + MGR_OFF_ALL_SCH_PREV
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let s = nd - SCH_OFF_ALL_PREV
+        spinLockAddr(s + SCH_OFF_ALLTHR_LOCK)
+        let th = s + SCH_OFF_ALLTHR_PREV
+        var tnd = rawReadU64(th + 8u64)
+        while (tnd != th) {
+            total = total + 1u64
+            tnd = rawReadU64(tnd + 8u64)
+        }
+        spinUnlockAddr(s + SCH_OFF_ALLTHR_LOCK)
+        nd = rawReadU64(nd + 8u64)
+    }
+    spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+    return total
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveRebindCJThread(cjt: UInt64): UInt64 {
+    if (cjt == 0u64) { return 0u64 }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
+    if (thr0 == 0u64) { return 0u64 }
+    rawWriteU64(cjt + CJT_OFF_THREAD, thr0)
+    rawWriteU64(thr0 + THR_OFF_CJTHREAD, cjt)
+    tlsSetCJThread(cjt)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCJForeignThreadExit(foreignCjt: UInt64): UInt64 {
+    if (foreignCjt == 0u64) { return 0u64 }
+    let sch = rawReadU64(foreignCjt + CJT_OFF_SCHEDULE)
+    allCJThreadRemove(foreignCjt)
+    cjthreadMemFree(foreignCjt)
+    if (sch != 0u64) {
+        let _ = schedLiveScheduleNonDefaultFree(sch)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleExitMode(sch: UInt64): UInt64 {
+    if (sch != 0u64) {
+        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITED, MEMORY_ORDER_RELEASE)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveBindOSThread(): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return -1i32 }
+    let thr = curThread()
+    if (rawReadU64(cjt + CJT_OFF_BOUND_THR) != 0u64) { return -1i32 }
+    rawWriteU64(cjt + CJT_OFF_BOUND_THR, thr)
+    rawWriteU64(thr + THR_OFF_BOUND_CJT, cjt)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveUnbindOSThread(): Int32 {
+    let cjt = tlsGetCJThread()
+    if (cjt == 0u64) { return -1i32 }
+    let thr = curThread()
+    if (rawReadU64(cjt + CJT_OFF_BOUND_THR) == 0u64) { return -1i32 }
+    rawWriteU64(cjt + CJT_OFF_BOUND_THR, 0u64)
+    rawWriteU64(thr + THR_OFF_BOUND_CJT, 0u64)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveExclusiveCJThreadNew(fnPtr: UInt64, argStart: UInt64, argSize: UInt32, rootColor: UInt64): UInt64 {
+    let sch = rtHook(SCHED_HOOK_CREATE_SUB_SCHED, UInt64(SCHD_TYPE_EXCLUSIVE), 0u64, 0u64, 0u64)
+    if (sch == 0u64) { return 0u64 }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    return schedLiveCJThreadNewCore(sch, 0u64, fnPtr, argStart, argSize, rootColor, 0u64, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveIsExclusiveCJThread(cjt: UInt64): Bool {
+    if (cjt == 0u64) { return false }
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    return sch != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_EXCLUSIVE
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveExclusiveGetThreadContext(oldCjt: UInt64, newCjt: UInt64): UInt64 {
+    if (oldCjt == 0u64 || newCjt == 0u64) { return 0u64 }
+    let thr = rawReadU64(oldCjt + CJT_OFF_THREAD)
+    let oldProc = rawReadU64(thr + THR_OFF_PROCESSOR)
+    let newSch = rawReadU64(newCjt + CJT_OFF_SCHEDULE)
+    let newProc = procAt(newSch, 0u64)
+    rawWriteU64(thr + THR_OFF_PROCESSOR, newProc)
+    rawWriteU64(newProc + PROC_OFF_THREAD, thr)
+    rawWriteU64(newCjt + CJT_OFF_THREAD, thr)
+    rawWriteU64(thr + THR_OFF_CJTHREAD, newCjt)
+    tlsSetSchedule(newSch)
+    tlsSetCJThread(newCjt)
+    let tls = schedGetTls()
+    let mutatorPtr = rawReadU64(newCjt + CJT_OFF_MUTATOR)
+    if (mutatorPtr != 0u64) {
+        let _ = rtHook(SCHED_HOOK_SET_MUTATOR, tls, mutatorPtr, 0u64, 0u64)
+    }
+    tlsSetProtectAddr(0u64)
+    return oldProc
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveExclusiveExecutor(newCjt: UInt64): UInt64 {
+    if (newCjt == 0u64) { return 0u64 }
+    let fnPtr = rawReadU64(newCjt + CJT_OFF_FUNC)
+    let arg = rawReadU64(newCjt + CJT_OFF_ARG_START)
+    let argSz = UInt64(rawReadU32(newCjt + CJT_OFF_ARG_SIZE))
+    if (fnPtr != 0u64) {
+        let _ = asmCallFn3(fnPtr, arg, argSz, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveExclusiveRestore(oldCjt: UInt64, newCjt: UInt64, oldProc: UInt64): UInt64 {
+    if (oldCjt == 0u64 || newCjt == 0u64) { return 0u64 }
+    let thr = rawReadU64(newCjt + CJT_OFF_THREAD)
+    let oldSch = rawReadU64(oldCjt + CJT_OFF_SCHEDULE)
+    let newSch = rawReadU64(newCjt + CJT_OFF_SCHEDULE)
+    rawWriteU64(thr + THR_OFF_PROCESSOR, oldProc)
+    if (oldProc != 0u64) { rawWriteU64(oldProc + PROC_OFF_THREAD, thr) }
+    tlsSetSchedule(oldSch)
+    tlsSetCJThread(oldCjt)
+    rawWriteU64(thr + THR_OFF_CJTHREAD, oldCjt)
+    let tls = schedGetTls()
+    let _ = rtHook(SCHED_HOOK_SET_MUTATOR, tls, rawReadU64(oldCjt + CJT_OFF_MUTATOR), 0u64, 0u64)
+    tlsSetProtectAddr(rawReadU64(oldCjt + CJT_OFF_STK_GUARD))
+    allCJThreadRemove(newCjt)
+    schedFree(newCjt)
+    let _ = schedLiveScheduleNonDefaultFree(newSch)
+    return 0u64
+}
+
+// =============================================================================
+// 21. Lua/External Coroutine APIs (`CreateCJThread` / `Suspend` / `Resume` / `Destroy`)
+// =============================================================================
+
+// LuaCJThread layout (160B): cjt@0, func@8, arg@16, result@24, sem@32 (u32), state@36 (i32)
+const LUA_OFF_CJT: UInt64 = 0u64
+const LUA_OFF_FUNC: UInt64 = 8u64
+const LUA_OFF_ARG: UInt64 = 16u64
+const LUA_OFF_RES: UInt64 = 24u64
+const LUA_OFF_SEM: UInt64 = 32u64
+const LUA_OFF_STATE: UInt64 = 36u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedTrampLuaWrap(argPtr: UInt64, argSz: UInt64): UInt64 {
+    let _ = argSz
+    let lua = rawReadU64(argPtr)
+    let fnPtr = rawReadU64(lua + LUA_OFF_FUNC)
+    let uarg = rawReadU64(lua + LUA_OFF_ARG)
+    let res = asmCallFn3(fnPtr, uarg, 0u64, 0u64)
+    rawWriteU64(lua + LUA_OFF_RES, res)
+    memStU32(u64ToU32Ptr(lua + LUA_OFF_STATE), 2u32, MEMORY_ORDER_RELEASE) // finished
+    futexSemPost(lua + LUA_OFF_SEM)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaCreate(fnPtr: UInt64, arg: UInt64, stackSize: UInt64): UInt64 {
+    if (fnPtr == 0u64) { return 0u64 }
+    let lua = schedCalloc(64u64)
+    if (lua == 0u64) { return 0u64 }
+    rawWriteU64(lua + LUA_OFF_FUNC, fnPtr)
+    rawWriteU64(lua + LUA_OFF_ARG, arg)
+    rawWriteU32(lua + LUA_OFF_SEM, 0u32)
+    rawWriteU32(lua + LUA_OFF_STATE, 0u32) // suspended/created
+    var attr: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+    let attrAddr = UInt64(unsafe { CPointer<UInt8>(inout attr).toUIntNative() })
+    let _ = schedLiveCJThreadAttrInit(attrAddr)
+    if (stackSize > 0u64) {
+        let _ = schedLiveCJThreadAttrStackSizeSet(attrAddr, UInt32(stackSize))
+    }
+    let _ = schedLiveCJThreadAttrCjFromCSet(attrAddr, true)
+    var luaPtr: UInt64 = lua
+    let wrapFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampLuaWrap
+    let defSch = g_schedManagerAbi.words[1]
+    let cjt = schedLiveCJThreadNewCore(
+        defSch, attrAddr,
+        UInt64(CPointer<Unit>(wrapFn).toUIntNative()),
+        UInt64(unsafe { CPointer<UInt8>(inout luaPtr).toUIntNative() }),
+        8u32, 0u64, 0u64, 0u64, 0u64, 0u64
+    )
+    if (cjt == 0u64) {
+        schedFree(lua)
+        return 0u64
+    }
+    rawWriteU64(lua + LUA_OFF_CJT, cjt)
+    return lua
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaResume(lua: UInt64): Int32 {
+    if (lua == 0u64) { return -1i32 }
+    futexSemWait(lua + LUA_OFF_SEM)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaYield(): Int32 {
+    return schedLiveResched()
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaStateGet(lua: UInt64): Int32 {
+    if (lua == 0u64) { return -1i32 }
+    return Int32(memLdU32(u64ToU32Ptr(lua + LUA_OFF_STATE), MEMORY_ORDER_ACQUIRE))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaResultGet(lua: UInt64): UInt64 {
+    if (lua == 0u64) { return 0u64 }
+    return rawReadU64(lua + LUA_OFF_RES)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLuaDestroy(lua: UInt64): Int32 {
+    if (lua == 0u64) { return -1i32 }
+    schedFree(lua)
+    return 0i32
+}
+
+// =============================================================================
+// 22. Logging & Trace Stubs + EventHandler Registration
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLogRegister(logFn: UInt64, enable: Bool, level: Int32): UInt64 {
+    g_logFunc = logFn
+    g_logEnable = if (enable) { 1u64 } else { 0u64 }
+    g_logLevel = UInt64(level)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLogInfoWritable(): Bool {
+    return g_logLevel >= 1u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveLogWrite(level: Int32, errCode: UInt32, fileName: UInt64, line: UInt16, fmt: UInt64): UInt64 {
+    let _ = errCode; let _ = fileName; let _ = line; let _ = fmt
+    if (level == 4i32) {
+        let _ = rtHook(SCHED_HOOK_ABORT, 0u64, 0u64, 0u64, 0u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveRegisterEventHandler(postTask: UInt64, higherPrio: UInt64): UInt64 {
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_POST_TASK_FN, postTask)
+    rawWriteU64(mgr + MGR_OFF_HIGHER_PRIO_FN, higherPrio)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveRegisterStackInfo(updateFn: UInt64): UInt64 {
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_UPDATE_STK_FN, updateFn)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveRegisterArkVM(vm: UInt64): UInt64 {
+    let mgr = ensureMgr()
+    rawWriteU64(mgr + MGR_OFF_ARK_VM, vm)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStartTrace(traceType: UInt16): Bool {
+    let _ = traceType
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveStopTrace(): Bool { return false }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveDumpTrace(lenOut: UInt64): UInt64 {
+    if (lenOut != 0u64) { rawWriteU32(lenOut, 0u32) }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleTraceEvent(ev: UInt32, skip: Int32, cjt: UInt64, argNum: Int32): UInt64 {
+    let _ = ev
+    let _ = skip
+    let _ = cjt
+    let _ = argNum
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleRecursiveLockCreate(mutexPtr: UInt64): Int32 {
+    if (mutexPtr == 0u64) { return -1i32 }
+    return Int32(rtHook(SCHED_HOOK_PTHREAD_MUTEX_INIT, mutexPtr, 1u64, 0u64, 0u64))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCurrentNanotimeGet(): UInt64 {
+    return UInt64(schedMonotonicNanos())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCurrentCPUTicks(): UInt64 {
+    return asmCpuTicks()
+}

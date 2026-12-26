@@ -1123,6 +1123,52 @@ func testProcessorCarrierCacheAndRunQueue(): Unit {
     println("[PASS] testProcessorCarrierCacheAndRunQueue")
 }
 
+func testLiveEngineNetpollSemaWaitqueueAndClock(): Unit {
+    // 1. Live Linux epoll netpoll create / 0ms wait / exit
+    let npfd = schedLiveNetpollCreate()
+    expectTrue("netpoll.create", npfd != 0u64)
+    var evBuf: VArray<UInt64, $8> = VArray<UInt64, $8>(repeat: 0u64)
+    let evAddr = UInt64(unsafe { CPointer<UInt8>(inout evBuf).toUIntNative() })
+    let nReady = schedLiveNetpollWait(npfd, evAddr, 4i32, 0i32)
+    expectEqI32("netpoll.wait0", nReady, 0i32)
+    let _ = schedLiveNetpollExit(npfd)
+
+    // 2. Live Waitqueue lifecycle
+    var wqBuf: VArray<UInt64, $9> = VArray<UInt64, $9>(repeat: 0u64)
+    let wqAddr = UInt64(unsafe { CPointer<UInt8>(inout wqBuf).toUIntNative() })
+    expectEqI32("wq.new", schedLiveWaitqueueNew(wqAddr), 0i32)
+    expectEqU64("wq.waitnum0", UInt64(schedLiveWaitqueueGetWaitNum(wqAddr)), 0u64)
+    expectEqI32("wq.del", schedLiveWaitqueueDelete(wqAddr), 0i32)
+
+    // 3. Live Sema non-blocking acquire/release/getValue
+    var semBuf: VArray<UInt64, $11> = VArray<UInt64, $11>(repeat: 0u64)
+    let semAddr = UInt64(unsafe { CPointer<UInt8>(inout semBuf).toUIntNative() })
+    expectEqI32("sema.new", schedLiveSemaNew(semAddr, 2u32), 0i32)
+    var valOut: UInt32 = 0u32
+    let valOutAddr = UInt64(unsafe { CPointer<UInt8>(inout valOut).toUIntNative() })
+    expectEqI32("sema.getval2", schedLiveSemaGetValue(semAddr, valOutAddr), 0i32)
+    expectEqU64("sema.val==2", UInt64(valOut), 2u64)
+    expectTrue("sema.tryAcq1", schedLiveSemaTryAcquire(semAddr))
+    expectTrue("sema.tryAcq2", schedLiveSemaTryAcquire(semAddr))
+    expectFalse("sema.tryAcq3.empty", schedLiveSemaTryAcquire(semAddr))
+    expectEqI32("sema.release", schedLiveSemaRelease(semAddr), 0i32)
+    expectTrue("sema.tryAcqAfterRel", schedLiveSemaTryAcquire(semAddr))
+    expectEqI32("sema.del", schedLiveSemaDelete(semAddr), 0i32)
+
+    // 4. Live CJThreadKey creation & monotonic clock / CPU ticks
+    var k0: UInt32 = 99u32
+    var k1: UInt32 = 99u32
+    expectEqI32("key.create0", schedLiveKeyCreate(UInt64(unsafe { CPointer<UInt8>(inout k0).toUIntNative() }), 0u64), 0i32)
+    expectEqI32("key.create1", schedLiveKeyCreate(UInt64(unsafe { CPointer<UInt8>(inout k1).toUIntNative() }), 0u64), 0i32)
+    expectEqU64("key.k0==0", UInt64(k0), 0u64)
+    expectEqU64("key.k1==1", UInt64(k1), 1u64)
+    let t0 = schedLiveCurrentNanotimeGet()
+    let t1 = schedLiveCurrentNanotimeGet()
+    expectTrue("clock.mono", t0 > 0u64 && t1 >= t0)
+    expectTrue("ticks.nonzero", schedLiveCurrentCPUTicks() > 0u64)
+    println("[PASS] testLiveEngineNetpollSemaWaitqueueAndClock")
+}
+
 main(): Int64 {
     testAbiOffsetsAndSizes()
     testWorkDequeSingleThreadAndGrow()
@@ -1133,6 +1179,7 @@ main(): Int64 {
     testHandshakeMultiThreadedStress()
     testCJThreadStableStackAndGuardPolicy()
     testProcessorCarrierCacheAndRunQueue()
-    println("=== ALL 9 RT_SCHED TEST SUITES PASSED ===")
+    testLiveEngineNetpollSemaWaitqueueAndClock()
+    println("=== ALL 10 RT_SCHED TEST SUITES PASSED ===")
     return 0
 }

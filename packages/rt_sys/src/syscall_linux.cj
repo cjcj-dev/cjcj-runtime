@@ -47,6 +47,10 @@ public const SYS_NR_MPROTECT: Int64 = 10
 @When[arch == "x86_64"]
 public const SYS_NR_MUNMAP: Int64 = 11
 @When[arch == "x86_64"]
+public const SYS_NR_RT_SIGACTION: Int64 = 13
+@When[arch == "x86_64"]
+public const SYS_NR_RT_SIGPROCMASK: Int64 = 14
+@When[arch == "x86_64"]
 public const SYS_NR_SCHED_YIELD: Int64 = 24
 @When[arch == "x86_64"]
 public const SYS_NR_MREMAP: Int64 = 25
@@ -59,7 +63,11 @@ public const SYS_NR_GETPID: Int64 = 39
 @When[arch == "x86_64"]
 public const SYS_NR_KILL: Int64 = 62
 @When[arch == "x86_64"]
+<<<<<<< HEAD
 public const SYS_NR_SYSINFO: Int64 = 99
+=======
+public const SYS_NR_PRCTL: Int64 = 157
+>>>>>>> 04dc5f2 (feat(rt_sched): implement live pure-Cangjie M:N CJThread scheduler, netpoll, timer wheel, and signal stack)
 @When[arch == "x86_64"]
 public const SYS_NR_GETTID: Int64 = 186
 @When[arch == "x86_64"]
@@ -114,6 +122,15 @@ public const SYS_NR_KILL: Int64 = 129
 @When[arch == "aarch64"]
 public const SYS_NR_TGKILL: Int64 = 131
 @When[arch == "aarch64"]
+<<<<<<< HEAD
+=======
+public const SYS_NR_RT_SIGACTION: Int64 = 134
+@When[arch == "aarch64"]
+public const SYS_NR_RT_SIGPROCMASK: Int64 = 135
+@When[arch == "aarch64"]
+public const SYS_NR_PRCTL: Int64 = 167
+@When[arch == "aarch64"]
+>>>>>>> 04dc5f2 (feat(rt_sched): implement live pure-Cangjie M:N CJThread scheduler, netpoll, timer wheel, and signal stack)
 public const SYS_NR_GETPID: Int64 = 172
 @When[arch == "aarch64"]
 public const SYS_NR_GETTID: Int64 = 178

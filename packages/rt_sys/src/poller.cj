@@ -143,3 +143,45 @@ public func sysEpollPwaitX64(
 public func sysEventfd2(initVal: UInt32, flags: Int32): SysResult {
     return sysSyscall2(SYS_NR_EVENTFD2, Int64(initVal), Int64(flags))
 }
+
+// Raw-address epoll helpers for architecture-neutral runtime callers (avoids CPointer<EpollEventX64>
+// vs CPointer<EpollEventA64> type mismatch across x86_64 and AArch64 targets).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEpollCtlRaw(epfd: Int32, op: Int32, fd: Int32, evAddr: UInt64): SysResult {
+    return sysSyscall4(SYS_NR_EPOLL_CTL, Int64(epfd), Int64(op), Int64(fd), Int64(evAddr))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysEpollPwaitRaw(epfd: Int32, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): SysResult {
+    return sysSyscall6(SYS_NR_EPOLL_PWAIT, Int64(epfd), Int64(eventsAddr), Int64(maxEvents), Int64(timeoutMs), 0, 8)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysPrctl(option: Int32, a2: UInt64, a3: UInt64, a4: UInt64, a5: UInt64): SysResult {
+    return sysSyscall5(SYS_NR_PRCTL, Int64(option), Int64(a2), Int64(a3), Int64(a4), Int64(a5))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysTgkill(tgid: Int32, tid: Int32, sig: Int32): SysResult {
+    return sysSyscall3(SYS_NR_TGKILL, Int64(tgid), Int64(tid), Int64(sig))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysKill(pid: Int32, sig: Int32): SysResult {
+    return sysSyscall2(SYS_NR_KILL, Int64(pid), Int64(sig))
+}

@@ -186,3 +186,61 @@ public func osAddrWakeAll32(uaddr: CPointer<UInt32>): Int32 {
     let res = sysFutexWakePrivate(uaddr, 0x7FFF_FFFFi32)
     return if (res.isOk()) { res.valI32() } else { -res.errno() }
 }
+
+// Raw-address futex wait/wake helpers for runtime schedulers and signal dispatchers.
+@FastNative
+foreign func cj_sys_syscall6(
+    nr: Int64,
+    a0: Int64,
+    a1: Int64,
+    a2: Int64,
+    a3: CPointer<KernelTimespec>,
+    a4: Int64,
+    a5: Int64
+): Int64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysFutexWaitRelNanos(uaddr: UInt64, expected: UInt32, timeoutNs: UInt64): Int32 {
+    if (timeoutNs == 0u64) {
+        let nullTs = CPointer<KernelTimespec>()
+        let raw = unsafe {
+            cj_sys_syscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(FUTEX_WAIT_PRIVATE), Int64(expected), nullTs, 0, 0)
+        }
+        if (raw >= 0 || raw < -4095) {
+            return 0i32
+        }
+        let err = Int32(-raw)
+        if (err == SYS_EAGAIN || err == SYS_EINTR) {
+            return 0i32
+        }
+        return -err
+    }
+    var ts = KernelTimespec.fromNanos(timeoutNs)
+    let raw = unsafe {
+        cj_sys_syscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(FUTEX_WAIT_PRIVATE), Int64(expected), inout ts, 0, 0)
+    }
+    if (raw >= 0 || raw < -4095) {
+        return 0i32
+    }
+    let err = Int32(-raw)
+    if (err == SYS_EAGAIN || err == SYS_EINTR) {
+        return 0i32
+    }
+    return -err
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func sysFutexWakeAddr(uaddr: UInt64, maxWake: Int32): Int32 {
+    let raw = sysSyscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(FUTEX_WAKE_PRIVATE), Int64(maxWake), 0, 0, 0).raw
+    if (raw < 0 && raw >= -4095) {
+        return Int32(raw)
+    }
+    return Int32(raw)
+}

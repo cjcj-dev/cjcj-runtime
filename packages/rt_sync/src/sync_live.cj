@@ -26,6 +26,7 @@ import rt_mem.{
     atomicStoreReleaseU64,
     atomicCasValU32,
     atomicCasValU64,
+    atomicFetchAddU32,
     atomicFetchAddU64,
     atomicFetchSubU64,
     atomicFenceSeqCst,
@@ -35,6 +36,21 @@ import rt_mem.{
     rawReadU64,
     rawWriteU64,
     MEMORY_ORDER_SEQ_CST
+}
+import rt_sched.{
+    WAIT_QUEUE_TIMEOUT_ERR,
+    schedLiveIsActive,
+    schedLiveThreadId,
+    schedLiveCanSpin,
+    schedMonotonicNanos,
+    schedLiveSemaAcquire,
+    schedLiveSemaRelease,
+    schedLiveWaitqueuePark,
+    schedLiveWaitqueueWakeOne,
+    schedLiveWaitqueueWakeAll,
+    schedLiveWaitqueueGetWaitNum,
+    schedLiveTimerSleep,
+    schedLiveTryResched
 }
 
 // Hook indexes. `Sync.cpp` builds `g_syncHooks` in the same order.
@@ -80,6 +96,8 @@ const LN_DEDICATED: UInt64 = 16u64
 const LN_WAIT_NATIVE: UInt64 = 24u64
 const LQ_INIT: UInt64 = 8u64
 const LQ_WAIT_NATIVE: UInt64 = 16u64
+// NativeMutexWait layout (`Sync.h`): Sema (88B) @ 0, WeakHandle (8B) @ 88, atomic<int> busy @ 96.
+const LNM_BUSY_OFF: UInt64 = 96u64
 
 const LIVE_NO_OWNER: UInt64 = 0xFFFFFFFFFFFFFFFFu64
 const LIVE_SPINNING: UInt64 = 1u64
@@ -99,6 +117,145 @@ const LIVE_FUTURE_TRIES: Int64 = 33
 @NoWriteBarrierRec
 func liveHook(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
     return asmSyncHookCall(op, arg0, arg1, arg2)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func syncLiveFutureNodeIsCompleteCb(node: UInt64): Bool {
+    return syncLiveFutureNodeIsComplete(node)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func syncLiveMutexFullyUnlockCb(mutex: UInt64): Bool {
+    return syncLiveMutexFullyUnlock(mutex)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveThreadId(): UInt64 {
+    if (schedLiveIsActive()) {
+        return schedLiveThreadId()
+    }
+    return liveHook(HOOK_THREAD_ID, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveCanSpin(): Bool {
+    if (schedLiveIsActive()) {
+        return schedLiveCanSpin()
+    }
+    return liveHook(HOOK_CAN_SPIN, 0u64, 0u64, 0u64) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveMicros(): UInt64 {
+    if (schedLiveIsActive()) {
+        return UInt64(schedMonotonicNanos()) / 1000u64
+    }
+    return liveHook(HOOK_MICROS, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveSemAcquireAndResolve(node: UInt64, toHead: UInt64): UInt64 {
+    if (schedLiveIsActive()) {
+        let _ = atomicFetchAddU32(syncAddrToU32Ptr(node + LNM_BUSY_OFF), 1u32)
+        let _ = schedLiveSemaAcquire(node, toHead != 0u64)
+        let mutex = liveHook(HOOK_PINNED_MUTEX, node, 0u64, 0u64)
+        let _ = liveHook(HOOK_UNPIN_MUTEX, node, 0u64, 0u64)
+        return mutex
+    }
+    return liveHook(HOOK_SEM_ACQUIRE, node, toHead, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveSemRelease(node: UInt64): Unit {
+    if (schedLiveIsActive()) {
+        let _ = schedLiveSemaRelease(node)
+        return
+    }
+    let _ = liveHook(HOOK_SEM_RELEASE, node, 0u64, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveFuturePark(node: UInt64, timeoutNs: Int64): Unit {
+    if (schedLiveIsActive()) {
+        let cbFn = UInt64(unsafe { CPointer<Unit>(syncLiveFutureNodeIsCompleteCb).toUIntNative() })
+        let _ = schedLiveWaitqueuePark(node, timeoutNs, cbFn, node, false)
+        return
+    }
+    let _ = liveHook(HOOK_FUTURE_PARK, node, UInt64(timeoutNs), 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveMonitorPark(node: UInt64, timeoutNs: Int64, mutex: UInt64): Bool {
+    if (schedLiveIsActive()) {
+        let cbFn = UInt64(unsafe { CPointer<Unit>(syncLiveMutexFullyUnlockCb).toUIntNative() })
+        let err = schedLiveWaitqueuePark(node, timeoutNs, cbFn, mutex, false)
+        return err != WAIT_QUEUE_TIMEOUT_ERR
+    }
+    return liveHook(HOOK_MONITOR_PARK, node, UInt64(timeoutNs), mutex) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveWakeOne(node: UInt64): Unit {
+    if (schedLiveIsActive()) {
+        let _ = schedLiveWaitqueueWakeOne(node, 0u64, 0u64)
+        return
+    }
+    let _ = liveHook(HOOK_WAKE_ONE, node, 0u64, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveWakeAll(node: UInt64, callbackObj: UInt64): Unit {
+    if (schedLiveIsActive()) {
+        let _ = schedLiveWaitqueueWakeAll(node, 0u64, callbackObj)
+        return
+    }
+    let _ = liveHook(HOOK_WAKE_ALL, node, callbackObj, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func liveWaiters(node: UInt64): UInt64 {
+    if (schedLiveIsActive()) {
+        return UInt64(schedLiveWaitqueueGetWaitNum(node))
+    }
+    return liveHook(HOOK_WAITERS, node, 0u64, 0u64)
 }
 
 @OverflowWrapping
@@ -148,7 +305,7 @@ func liveMutexTake(mutex: UInt64, owner: UInt64, count: UInt64): Unit {
 @NoWriteBarrierRec
 func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
     var mutex = mutexAddr
-    let self = liveHook(HOOK_THREAD_ID, 0u64, 0u64, 0u64)
+    let self = liveThreadId()
     if (liveLoad64(mutex + LM_OWNER) == self) {
         rawWriteU64(mutex + LM_COUNT, rawReadU64(mutex + LM_COUNT) + count)
         return true
@@ -162,7 +319,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         let locked = (cur & LIVE_LOCKED) != 0u64
         let starving = (cur & LIVE_STARVING) != 0u64
         if (!starving && locked && tries < LIVE_SPIN_TRIES &&
-            liveHook(HOOK_CAN_SPIN, 0u64, 0u64, 0u64) != 0u64) {
+            liveCanSpin()) {
             if (!spinFlag && (cur & LIVE_SPINNING) == 0u64 && (cur >> LIVE_WAITER_SHIFT) > 0u64 &&
                 atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, cur | LIVE_SPINNING) == cur) {
                 spinFlag = true
@@ -202,13 +359,13 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         }
         let toHead = if (firstWait != 0u64) { 1u64 } else { 0u64 }
         if (firstWait == 0u64) {
-            firstWait = liveHook(HOOK_MICROS, 0u64, 0u64, 0u64)
+            firstWait = liveMicros()
         }
         // Parks this cjthread. The collector may move the mutex, so only the
         // address returned here is valid afterwards.
-        mutex = liveHook(HOOK_SEM_ACQUIRE, node, toHead, 0u64)
+        mutex = liveSemAcquireAndResolve(node, toHead)
         if (!starved) {
-            starved = liveHook(HOOK_MICROS, 0u64, 0u64, 0u64) - firstWait > LIVE_STARVING_MICROS
+            starved = liveMicros() - firstWait > LIVE_STARVING_MICROS
         }
         let woken = liveLoad64(mutex + LM_STATE)
         if ((woken & LIVE_STARVING) == 0u64) {
@@ -241,7 +398,7 @@ func liveMutexLock(mutex: UInt64, count: UInt64, knownOwner: UInt64): Bool {
     if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), 0u64, LIVE_LOCKED) == 0u64) {
         var owner = knownOwner
         if (owner == LIVE_NO_OWNER) {
-            owner = liveHook(HOOK_THREAD_ID, 0u64, 0u64, 0u64)
+            owner = liveThreadId()
         }
         liveMutexTake(mutex, owner, rawReadU64(mutex + LM_COUNT) + count)
         return true
@@ -272,7 +429,7 @@ public func syncLiveMutexLockSlowPath(mutex: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexTryLock(mutex: UInt64): Bool {
-    let self = liveHook(HOOK_THREAD_ID, 0u64, 0u64, 0u64)
+    let self = liveThreadId()
     let owner = liveLoad64(mutex + LM_OWNER)
     if (owner == self) {
         rawWriteU64(mutex + LM_COUNT, rawReadU64(mutex + LM_COUNT) + 1u64)
@@ -297,7 +454,7 @@ public func syncLiveMutexTryLock(mutex: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexCheckStatus(mutex: UInt64): Bool {
-    return liveLoad64(mutex + LM_OWNER) == liveHook(HOOK_THREAD_ID, 0u64, 0u64, 0u64)
+    return liveLoad64(mutex + LM_OWNER) == liveThreadId()
 }
 
 @OverflowWrapping
@@ -316,14 +473,14 @@ func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
         return
     }
     if ((cur & LIVE_STARVING) != 0u64) {
-        let _ = liveHook(HOOK_SEM_RELEASE, liveLoad64(mutex + LM_WAIT_NATIVE), 0u64, 0u64)
+        liveSemRelease(liveLoad64(mutex + LM_WAIT_NATIVE))
         return
     }
     while ((cur >> LIVE_WAITER_SHIFT) != 0u64 &&
         (cur & (LIVE_LOCKED | LIVE_SPINNING | LIVE_STARVING)) == 0u64) {
         let next = (cur - LIVE_WAITER_UNIT) | LIVE_SPINNING
         if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, next) == cur) {
-            let _ = liveHook(HOOK_SEM_RELEASE, liveLoad64(mutex + LM_WAIT_NATIVE), 0u64, 0u64)
+            liveSemRelease(liveLoad64(mutex + LM_WAIT_NATIVE))
             return
         }
         cur = liveLoad64(mutex + LM_STATE)
@@ -451,7 +608,7 @@ public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
         let _ = liveHook(HOOK_REPORT, REPORT_FUTURE_QUEUE, 0u64, 0u64)
         return 0u64
     }
-    let _ = liveHook(HOOK_FUTURE_PARK, node, UInt64(timeoutNs), 0u64)
+    liveFuturePark(node, timeoutNs)
     liveFutureQueueRelease(node)
     return 0u64
 }
@@ -473,7 +630,7 @@ public func syncLiveFutureNotifyAll(future: UInt64): UInt64 {
     }
     atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), if (node != 0u64) { 1u32 } else { 0u32 })
     if (node != 0u64) {
-        let _ = liveHook(HOOK_WAKE_ALL, node, node, 0u64)
+        liveWakeAll(node, node)
         liveFutureQueueRelease(node)
     }
     return 0u64
@@ -521,7 +678,7 @@ public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): 
     let owner = liveLoad64(mutex + LM_OWNER)
     let depth = rawReadU64(mutex + LM_COUNT)
     let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 1u64, 0u64)
-    let notified = liveHook(HOOK_MONITOR_PARK, node, UInt64(timeoutNs), mutex) != 0u64
+    let notified = liveMonitorPark(node, timeoutNs, mutex)
     let _ = liveMutexLock(liveHook(HOOK_PINNED_MUTEX, pin, 0u64, 0u64), depth, owner)
     let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, LIVE_NO_OWNER, 0u64)
     let _ = liveHook(HOOK_UNPIN_MUTEX, pin, 0u64, 0u64)
@@ -566,8 +723,8 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
 @NoWriteBarrierRec
 public func syncLiveMonitorNotify(monitor: UInt64): UInt64 {
     let node = liveLoad64(monitor + LN_WAIT_NATIVE)
-    if (node != 0u64 && liveHook(HOOK_WAITERS, node, 0u64, 0u64) != 0u64) {
-        let _ = liveHook(HOOK_WAKE_ONE, node, 0u64, 0u64)
+    if (node != 0u64 && liveWaiters(node) != 0u64) {
+        liveWakeOne(node)
     }
     return 0u64
 }
@@ -578,8 +735,8 @@ public func syncLiveMonitorNotify(monitor: UInt64): UInt64 {
 @NoWriteBarrierRec
 public func syncLiveMonitorNotifyAll(monitor: UInt64): UInt64 {
     let node = liveLoad64(monitor + LN_WAIT_NATIVE)
-    if (node != 0u64 && liveHook(HOOK_WAITERS, node, 0u64, 0u64) != 0u64) {
-        let _ = liveHook(HOOK_WAKE_ALL, node, 0u64, 0u64)
+    if (node != 0u64 && liveWaiters(node) != 0u64) {
+        liveWakeAll(node, 0u64)
     }
     return 0u64
 }
@@ -598,7 +755,7 @@ public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: 
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorNotify(_: UInt64, queue: UInt64): UInt64 {
-    let _ = liveHook(HOOK_WAKE_ONE, rawReadU64(queue + LQ_WAIT_NATIVE), 0u64, 0u64)
+    liveWakeOne(rawReadU64(queue + LQ_WAIT_NATIVE))
     return 0u64
 }
 
@@ -607,7 +764,7 @@ public func syncLiveMultiMonitorNotify(_: UInt64, queue: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorNotifyAll(_: UInt64, queue: UInt64): UInt64 {
-    let _ = liveHook(HOOK_WAKE_ALL, rawReadU64(queue + LQ_WAIT_NATIVE), 0u64, 0u64)
+    liveWakeAll(rawReadU64(queue + LQ_WAIT_NATIVE), 0u64)
     return 0u64
 }
 
@@ -621,7 +778,15 @@ public func syncLiveMultiMonitorNotifyAll(_: UInt64, queue: UInt64): UInt64 {
 @NoWriteBarrierRec
 public func syncLiveSleep(ns: Int64): UInt64 {
     if (ns <= 0) {
+        if (schedLiveIsActive()) {
+            let _ = schedLiveTryResched()
+            return 0u64
+        }
         let _ = liveHook(HOOK_RESCHED, 0u64, 0u64, 0u64)
+        return 0u64
+    }
+    if (schedLiveIsActive()) {
+        let _ = schedLiveTimerSleep(ns)
         return 0u64
     }
     let _ = liveHook(HOOK_SLEEP, UInt64(ns), 0u64, 0u64)
