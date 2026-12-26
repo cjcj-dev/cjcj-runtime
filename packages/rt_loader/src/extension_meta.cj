@@ -27,6 +27,7 @@ const XM_TI_OFF_COMPONENT: UInt64 = 64u64
 const XM_ECI_OFF_TYPE_INFO: UInt64 = 8u64
 // `TypeExt::size`; records are laid out on 16-byte boundaries.
 const XM_TYPE_EXT_OFF_SIZE: UInt64 = 12u64
+const XM_TYPE_EXT_BYTES: UInt64 = 16u64
 // `SemanticVersionInfo`, `CjSemanticVersion::stableSemanticVersionInfo`
 const XM_SVI_OFF_MINOR: UInt64 = 8u64
 const XM_SVI_OFF_PATCH: UInt64 = 16u64
@@ -206,14 +207,27 @@ public func extRelativeRef(slot: UInt64): UInt64 {
     return slot + UInt64(Int64(Int32(rawReadU32(slot))))
 }
 
-// Address of the `TypeExt` record after `record`.
+// Address of the `TypeExt` record after `record`, or 0 when the record is malformed: its header or its `size`
+// bytes do not fit before `end`, or `size` is smaller than the header or overflows when aligned. Records are 16-byte
+// aligned, but compilers do not pad the last one, so the result is capped at `end`.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-public func typeExtNext(record: UInt64): UInt64 {
-    return record + UInt64((rawReadU32(record + XM_TYPE_EXT_OFF_SIZE) + 15u32) & 0xFFFF_FFF0u32)
+public func typeExtNext(record: UInt64, end: UInt64): UInt64 {
+    if (record >= end || end - record < XM_TYPE_EXT_BYTES) {
+        return 0u64
+    }
+    let size = rawReadU32(record + XM_TYPE_EXT_OFF_SIZE)
+    if (size < UInt32(XM_TYPE_EXT_BYTES) || size > 0xFFFF_FFF0u32 || UInt64(size) > end - record) {
+        return 0u64
+    }
+    let next = record + UInt64((size + 15u32) & 0xFFFF_FFF0u32)
+    if (next <= record || next > end) {
+        return end
+    }
+    return next
 }
 
 // `out == 0` only measures.

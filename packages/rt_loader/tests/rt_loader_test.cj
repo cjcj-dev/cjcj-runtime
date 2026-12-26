@@ -861,8 +861,23 @@ func testExtensionMeta(): Unit {
     checkEqU64("forward relative reference", extRelativeRef(slot), slot + 0x20u64)
     for ((size, step) in [(16u32, 16u64), (17u32, 32u64), (40u32, 48u64)]) {
         rawWriteU32(slot + 12u64, size)
-        checkEqU64("next TypeExt after size ${size}", typeExtNext(slot), slot + step)
+        checkEqU64("next TypeExt after size ${size}", typeExtNext(slot, slot + 48u64), slot + step)
+        checkEqU64("last TypeExt of size ${size}", typeExtNext(slot, slot + step), slot + step)
+        checkEqU64("last unpadded TypeExt of size ${size}", typeExtNext(slot, slot + UInt64(size)), slot + UInt64(size))
+        checkEqU64("TypeExt of size ${size} past the table end", typeExtNext(slot, slot + UInt64(size) - 1u64), 0u64)
     }
+    // No valid step: `size` below the header size, or `size + 15` overflowing 32 bits.
+    for (size in [0u32, 1u32, 12u32, 15u32, 0xFFFF_FFF1u32, 0xFFFF_FFFFu32]) {
+        rawWriteU32(slot + 12u64, size)
+        checkEqU64("invalid TypeExt size ${size}", typeExtNext(slot, UInt64.Max), 0u64)
+    }
+    rawWriteU32(slot + 12u64, 0xFFFF_FFF0u32)
+    checkEqU64("largest TypeExt size", typeExtNext(slot, UInt64.Max), slot + 0xFFFF_FFF0u64)
+    checkEqU64("largest TypeExt size out of bounds", typeExtNext(slot, slot + 48u64), 0u64)
+    rawWriteU32(slot + 12u64, 16u32)
+    checkEqU64("truncated TypeExt header", typeExtNext(slot, slot + 15u64), 0u64)
+    checkEqU64("TypeExt at the table end", typeExtNext(slot, slot), 0u64)
+    checkEqU64("TypeExt after the table end", typeExtNext(slot, slot - 16u64), 0u64)
 
     // Version stability: `stable` is 1.2.3
     let self = p + 0x200u64
