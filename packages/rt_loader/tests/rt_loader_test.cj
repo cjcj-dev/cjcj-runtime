@@ -1110,6 +1110,64 @@ func testCjFileAccess(): Unit {
     let _ = sysMunmap(self, 4096u64)
 }
 
+// Field and value record layout of the reflection object model
+func testFieldInfo(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap field info page", r.isOk())
+    let ti = r.valU64()
+    let field = ti + 0x100u64
+    let offsets = ti + 0x200u64
+    let types = ti + 0x300u64
+    rawWriteU8(ti + 10u64, 2u8)
+    rawWriteU64(ti + 32u64, offsets)
+    rawWriteU64(ti + 56u64, types)
+    for ((offset, index) in [(0u32, 0u32), (24u32, 1u32)]) {
+        rawWriteU32(offsets + UInt64(index) * 4u64, offset)
+        rawWriteU64(types + UInt64(index) * 8u64, 0x1000u64 + UInt64(index))
+        rawWriteU32(field + 4u64, index)
+        checkEqU64("offset of field ${index}", fiFieldOffset(field, ti), UInt64(offset))
+        checkEqU64("type of field ${index}", fiFieldType(field, ti), 0x1000u64 + UInt64(index))
+    }
+    for (index in [2u32, 0xFFFF_FFFFu32]) {
+        rawWriteU32(field + 4u64, index)
+        checkEqU64("offset of missing field ${index}", fiFieldOffset(field, ti), UInt64.Max)
+        checkEqU64("type of missing field ${index}", fiFieldType(field, ti), 0u64)
+    }
+
+    // (kind, storage, value record): references, primitives, VArray, tuple, struct, enum, unknown
+    let kinds = [(128u8, 0u32, false), (132u8, 0u32, false), (136u8, 0u32, false), (254u8, 0u32, false),
+        (255u8, 0u32, false), (0u8, 2u32, false), (12u8, 2u32, false), (19u8, 2u32, false), (20u8, 3u32, true),
+        (21u8, 1u32, true), (22u8, 1u32, true), (23u8, 1u32, false), (24u8, 4u32, false), (127u8, 4u32, false)]
+    rawWriteU32(ti + 12u64, 13u32)
+    for ((kind, storage, isRecord) in kinds) {
+        rawWriteU8(ti + 8u64, kind)
+        checkEqU64("storage of kind ${kind}", UInt64(fiValueKind(ti)), UInt64(storage))
+        checkEqU64("value record of kind ${kind}", UInt64(miValueRecordSize(ti)), if (isRecord) { 13u64 } else { 0u64 })
+    }
+    for ((size, box) in [(0u32, 8u64), (1u32, 16u64), (8u32, 16u64), (9u32, 24u64), (24u32, 32u64)]) {
+        rawWriteU32(ti + 12u64, size)
+        checkEqU64("box of ${size} bytes", UInt64(fiBoxSize(ti)), box)
+    }
+
+    // Enum constructor types without enum metadata are zero-sized exactly when their instances are.
+    for ((kind, size, index) in [(22u8, 8u32, 3u64), (23u8, 0u32, 3u64), (23u8, 8u32, 4u64), (132u8, 8u32, 4u64)]) {
+        rawWriteU8(ti + 8u64, kind)
+        rawWriteU32(ti + 12u64, size)
+        checkEqU64("argument field of kind ${kind} size ${size}", fiArgFieldIndex(ti, 3u64), index)
+    }
+
+    let views = [(0u64, 0u64, 0u64, true), (0u64, 4u64, 4u64, true), (4u64, 0u64, 4u64, true), (3u64, 2u64, 4u64, false),
+        (5u64, 0u64, 4u64, false), (1u64, UInt64.Max, 4u64, false), (UInt64.Max, 2u64, 4u64, false)]
+    for ((start, length, total, valid) in views) {
+        check("array view ${start} ${length} ${total}", (miArrayViewInBounds(start, length, total) != 0u32) == valid)
+    }
+    for ((size, footprint) in [(0u64, 0u64), (1u64, 16u64), (16u64, 16u64), (17u64, 32u64),
+        (UInt64.Max - 15u64, UInt64.Max - 15u64), (UInt64.Max - 14u64, UInt64.Max), (UInt64.Max, UInt64.Max)]) {
+        checkEqU64("value record footprint ${size}", miValueRecordFootprint(size), footprint)
+    }
+    let _ = sysMunmap(ti, 4096u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
@@ -1119,6 +1177,7 @@ main(): Int64 {
     testCjFileMetaLoad()
     testExtensionMeta()
     testTypeLayout()
+    testFieldInfo()
     testCjFileAccess()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
