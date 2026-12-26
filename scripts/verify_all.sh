@@ -356,9 +356,10 @@ echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoin
 run_bin "${BUILD_DIR}/rt_eh_test"
 
 echo "  --- (j) L5 rt_diag test (pure-Cangjie diagnostic state machine) ---"
-"${CJC}" "${ROOT_DIR}/packages/rt_diag/tests/rt_diag_test.cj" \
+"${CJC}" "${ROOT_DIR}/packages/rt_diag/src/diag.cj" \
+    "${ROOT_DIR}/packages/rt_diag/tests/rt_diag_test.cj" \
     --import-path "${BUILD_DIR}" \
-    "${BUILD_DIR}/librt_diag.a" \
+    "${BUILD_DIR}/librt_mem.a" \
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \

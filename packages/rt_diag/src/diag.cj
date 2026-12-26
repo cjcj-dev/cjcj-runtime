@@ -6,27 +6,62 @@
 
 package rt_diag
 
-import rt_sys.{sysClockMonotonicNanos, sysGetPid, sysWrite, vmemCommitAnon, KernelTimespec}
+import rt_mem.*
+import rt_sys.{sysClockMonotonicNanos, sysGetPid, sysWrite, vmemCommitAnon, vmemRelease, SYS_EINTR, KernelTimespec}
 
 const DIAG_BUFFER_BYTES: UInt64 = 4096u64
+const DIAG_STATE_BYTES: UInt64 = 16u64
 const DIAG_BUFFER_TS_OFFSET: UInt64 = 256u64
 const DIAG_BUFFER_STATE_OFFSET: UInt64 = 264u64
 
-// A single off-heap page is enough for all fixed diagnostic records.  It is
-// allocated lazily because the compiler-call entrypoints may be used before
-// the managed runtime has completed initialization.
-public var g_diagBufferAddr: UInt64 = 0u64
-public var g_diagProfiling: UInt64 = 0u64
+// The state cells live outside the managed heap so every entrypoint can use
+// rt_mem's direct atomic operations without generating a Cangjie-to-native
+// wrapper.  The diagnostic data buffer itself remains lazy.
+let g_diagStateBase: UInt64 = vmemCommitAnon(DIAG_STATE_BYTES)
+public let g_diagBufferAddr: CPointer<UInt64> = if (g_diagStateBase == 0u64) {
+    CPointer<UInt64>()
+} else {
+    unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(g_diagStateBase)) }
+}
+public let g_diagProfiling: CPointer<UInt64> = if (g_diagStateBase == 0u64) {
+    CPointer<UInt64>()
+} else {
+    unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(g_diagStateBase + 8u64)) }
+}
+
+func diagStateInit(): Unit {
+    if (g_diagStateBase != 0u64) {
+        atomicStoreU64(g_diagBufferAddr, 0u64, MEMORY_ORDER_RELEASE)
+        atomicStoreU64(g_diagProfiling, 0u64, MEMORY_ORDER_RELEASE)
+    }
+}
+
+let g_diagStateInitialized: Unit = diagStateInit()
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func diagBuffer(): UInt64 {
-    if (g_diagBufferAddr == 0u64) {
-        g_diagBufferAddr = vmemCommitAnon(DIAG_BUFFER_BYTES)
+    if (g_diagBufferAddr.isNull()) {
+        return 0u64
     }
-    return g_diagBufferAddr
+    let published = atomicLoadU64(g_diagBufferAddr, MEMORY_ORDER_ACQUIRE)
+    if (published != 0u64) {
+        return published
+    }
+
+    let candidate = vmemCommitAnon(DIAG_BUFFER_BYTES)
+    if (candidate == 0u64) {
+        return 0u64
+    }
+    if (atomicCasBoolU64(g_diagBufferAddr, 0u64, candidate)) {
+        return candidate
+    }
+
+    // Another caller published first.  Do not leak the losing mapping.
+    let _ = vmemRelease(candidate, DIAG_BUFFER_BYTES)
+    return atomicLoadU64(g_diagBufferAddr, MEMORY_ORDER_ACQUIRE)
 }
 
 @OverflowWrapping
@@ -45,8 +80,26 @@ func diagWrite(fd: Int32, addr: UInt64, bytes: UInt64): Bool {
     if (fd < 0i32 || addr == 0u64 || bytes == 0u64) {
         return false
     }
-    let result = sysWrite(fd, diagBytePtr(addr), bytes)
-    return !result.isErr() && result.valU64() == bytes
+
+    var cursor = addr
+    var remaining = bytes
+    while (remaining > 0u64) {
+        let result = sysWrite(fd, diagBytePtr(cursor), remaining)
+        if (result.isErr()) {
+            if (result.errno() == SYS_EINTR) {
+                continue
+            }
+            return false
+        }
+
+        let written = result.valU64()
+        if (written == 0u64 || written > remaining) {
+            return false
+        }
+        cursor = cursor + written
+        remaining = remaining - written
+    }
+    return true
 }
 
 @OverflowWrapping
@@ -110,9 +163,10 @@ public func diagDumpHeap(fd: Int32): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func diagStartCpuProfiling(): Bool {
-    if (g_diagProfiling != 0u64) { return false }
-    g_diagProfiling = 1u64
-    return true
+    if (g_diagProfiling.isNull()) {
+        return false
+    }
+    return atomicCasBoolU64(g_diagProfiling, 0u64, 1u64)
 }
 
 @OverflowWrapping
@@ -120,8 +174,12 @@ public func diagStartCpuProfiling(): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func diagStopCpuProfiling(fd: Int32): Bool {
-    if (g_diagProfiling == 0u64) { return false }
-    g_diagProfiling = 0u64
+    if (g_diagProfiling.isNull()) {
+        return false
+    }
+    if (!atomicCasBoolU64(g_diagProfiling, 1u64, 0u64)) {
+        return false
+    }
     if (fd < 0i32) { return false }
     if (!diagWriteHeader(fd, 2u8)) { return false }
     let buf = diagBuffer()
@@ -133,5 +191,8 @@ public func diagStopCpuProfiling(fd: Int32): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func diagIsCpuProfiling(): Bool {
-    return g_diagProfiling != 0u64
+    if (g_diagProfiling.isNull()) {
+        return false
+    }
+    return atomicLoadU64(g_diagProfiling, MEMORY_ORDER_ACQUIRE) != 0u64
 }
