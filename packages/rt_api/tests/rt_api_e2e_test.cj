@@ -13,7 +13,7 @@
 package rt_api_e2e_test
 
 import rt_sys.{vmemCommitAnon, vmemRelease}
-import rt_mem.{rawReadU64, rawWriteU64}
+import rt_mem.{rawReadU64, rawWriteU64, rawWriteU8, rawMemSet}
 import rt_obj.{
     ARRAY_LENGTH_OFFSET,
     TYPE_KIND_CLASS,
@@ -425,6 +425,50 @@ func testCoreBaseOsAndLiveApi(): Unit {
     check(readCStr(rawReadU64(storedArgv)) == "prog", "T8.args: argv[0] deep-copied")
     check(readCStr(rawReadU64(storedArgv + 8u64)) == "--flag=val", "T8.args: argv[1] deep-copied")
     check(rawReadU64(storedArgv + 16u64) == 0u64, "T8.args: argv[2] NULL terminator")
+
+    // R2G: every rejected deep-copy input must leave the previously saved argv untouched.
+    let preservedArgv = rtApiCmdArgsGet()
+    let preservedCount = rtApiCmdArgsCount()
+    check(rtApiCmdArgsSet(Int32(RT_API_CMD_ARGS_MAX + 1u64), argvArr) == RT_E_ARGS,
+        "R2G.args: oversized argc rejected before allocation")
+    check(rtApiCmdArgsGet() == preservedArgv && rtApiCmdArgsCount() == preservedCount &&
+        readCStr(rawReadU64(preservedArgv)) == "prog",
+        "R2G.args: oversized argc preserves saved argv")
+
+    let longPage = vmemCommitAnon(2u64 * 1024u64 * 1024u64)
+    let longArgv = longPage
+    let longStr = longPage + 4096u64
+    rawMemSet(longStr, 65u8, RT_API_CMD_ARG_MAX_BYTES + 1u64)
+    rawWriteU64(longArgv, longStr)
+    check(rtApiCmdArgsSet(1i32, longArgv) == RT_E_ARGS,
+        "R2G.args: unterminated string beyond per-arg limit rejected")
+    check(rtApiCmdArgsGet() == preservedArgv && rtApiCmdArgsCount() == preservedCount,
+        "R2G.args: unterminated string preserves saved argv")
+    rawWriteU8(longStr + RT_API_CMD_ARG_MAX_BYTES + 1u64, 0u8)
+    check(rtApiCmdArgsSet(1i32, longArgv) == RT_E_ARGS,
+        "R2G.args: oversized terminated string rejected")
+    check(rtApiCmdArgsGet() == preservedArgv && rtApiCmdArgsCount() == preservedCount,
+        "R2G.args: oversized string preserves saved argv")
+    let _ = vmemRelease(longPage, 2u64 * 1024u64 * 1024u64)
+
+    let totalPage = vmemCommitAnon(2u64 * 1024u64 * 1024u64)
+    let totalArgv = totalPage
+    let totalStr = totalPage + 262144u64
+    let totalArgc: Int32 = 16384i32
+    rawMemSet(totalStr, 66u8, 1024u64)
+    rawWriteU8(totalStr + 1024u64, 0u8)
+    var totalI: UInt64 = 0u64
+    while (totalI < UInt64(totalArgc)) {
+        rawWriteU64(totalArgv + totalI * 8u64, totalStr)
+        totalI = totalI + 1u64
+    }
+    check(rtApiCmdArgsSet(totalArgc, totalArgv) == RT_E_ARGS,
+        "R2G.args: total allocation byte limit rejected")
+    check(rtApiCmdArgsGet() == preservedArgv && rtApiCmdArgsCount() == preservedCount &&
+        readCStr(rawReadU64(preservedArgv + 8u64)) == "--flag=val",
+        "R2G.args: total byte rejection preserves saved argv")
+    let _ = vmemRelease(totalPage, 2u64 * 1024u64 * 1024u64)
+
     let _ = rtApiCmdArgsFree()
     check(rtApiCmdArgsGet() == 0u64 && rtApiCmdArgsCount() == 0i32, "T8.args: freed cleanly")
 

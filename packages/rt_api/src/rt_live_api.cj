@@ -136,6 +136,14 @@ const MIN_CO_STACK_KB: UInt64 = 64u64
 const MIN_REGION_KB: UInt64 = 4u64
 const MAX_REGION_KB: UInt64 = 2048u64
 
+// Command-line deep-copy limits. These bounds are deliberately independent of
+// the host's address space so malformed argv input cannot drive unbounded scans
+// or wrapping allocation arithmetic.
+public const RT_API_CMD_ARGS_MAX: UInt64 = 65536u64
+public const RT_API_CMD_ARG_MAX_BYTES: UInt64 = 1024u64 * 1024u64
+public const RT_API_CMD_TOTAL_MAX_BYTES: UInt64 = 16u64 * 1024u64 * 1024u64
+const RT_API_U64_MAX: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -155,6 +163,32 @@ func apiHook(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): UInt64
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func rtApiCStrLenBounded(cstr: UInt64, maxLen: UInt64): UInt64 {
+    if (cstr == 0u64) {
+        return 0u64
+    }
+    if (maxLen >= RT_API_U64_MAX || cstr > RT_API_U64_MAX - maxLen) {
+        return RT_API_U64_MAX
+    }
+    var n: UInt64 = 0u64
+    while (n < maxLen) {
+        if (rawReadU8(cstr + n) == 0u8) {
+            return n
+        }
+        n = n + 1u64
+    }
+    // Check the terminator at the first byte beyond the permitted payload so
+    // an exactly-maxLen string remains valid while longer strings are rejected.
+    if (rawReadU8(cstr + n) == 0u8) {
+        return n
+    }
+    return maxLen + 1u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
 public func rtApiCmdArgsSet(argc: Int32, argv: UInt64): Int32 {
     let slab = apiLiveSlab()
     if (slab == 0u64) {
@@ -164,21 +198,51 @@ public func rtApiCmdArgsSet(argc: Int32, argv: UInt64): Int32 {
         return RT_E_OK
     }
     let n = UInt64(argc)
-    // Pass 1: compute total bytes for `(n + 1)` pointer table + all NUL-terminated strings.
-    let ptrTableBytes = (n + 1u64) * 8u64
+    if (n > RT_API_CMD_ARGS_MAX || n > RT_API_U64_MAX - 1u64) {
+        return RT_E_ARGS
+    }
+    let ptrSlots = n + 1u64
+    if (ptrSlots > RT_API_U64_MAX / 8u64) {
+        return RT_E_ARGS
+    }
+    // Pass 1: compute total bytes for `(n + 1)` pointer table + all bounded strings.
+    let ptrTableBytes = ptrSlots * 8u64
+    if (argv > RT_API_U64_MAX - ptrTableBytes) {
+        return RT_E_ARGS
+    }
     var strTotal: UInt64 = 0u64
     var i: UInt64 = 0u64
     while (i < n) {
         let sPtr = rawReadU64(argv + i * 8u64)
-        let sLen = if (sPtr != 0u64) { rtApiCStrLen(sPtr) } else { 0u64 }
-        strTotal = strTotal + sLen + 1u64
+        let sLen = rtApiCStrLenBounded(sPtr, RT_API_CMD_ARG_MAX_BYTES)
+        if (sLen > RT_API_CMD_ARG_MAX_BYTES || sLen >= RT_API_U64_MAX) {
+            return RT_E_ARGS
+        }
+        let stringBytes = sLen + 1u64
+        if (strTotal > RT_API_CMD_TOTAL_MAX_BYTES - stringBytes) {
+            return RT_E_ARGS
+        }
+        strTotal = strTotal + stringBytes
         i = i + 1u64
     }
+    if (ptrTableBytes > RT_API_CMD_TOTAL_MAX_BYTES - strTotal) {
+        return RT_E_ARGS
+    }
     let rawTotal = ptrTableBytes + strTotal
+    if (rawTotal > RT_API_U64_MAX - 4095u64) {
+        return RT_E_ARGS
+    }
     let allocBytes = (rawTotal + 4095u64) & (!4095u64)
+    if (allocBytes == 0u64 || allocBytes > RT_API_CMD_TOTAL_MAX_BYTES) {
+        return RT_E_ARGS
+    }
     let buf = vmemCommitAnon(allocBytes)
     if (buf == 0u64) {
         return RT_E_FAILED
+    }
+    if (buf > RT_API_U64_MAX - allocBytes) {
+        let _ = vmemRelease(buf, allocBytes)
+        return RT_E_ARGS
     }
     rawMemZero(buf, ptrTableBytes)
     // Pass 2: deep-copy every string into contiguous off-heap buffer & populate pointer table.
@@ -186,7 +250,11 @@ public func rtApiCmdArgsSet(argc: Int32, argv: UInt64): Int32 {
     i = 0u64
     while (i < n) {
         let sPtr = rawReadU64(argv + i * 8u64)
-        let sLen = if (sPtr != 0u64) { rtApiCStrLen(sPtr) } else { 0u64 }
+        let sLen = rtApiCStrLenBounded(sPtr, RT_API_CMD_ARG_MAX_BYTES)
+        if (sLen > RT_API_CMD_ARG_MAX_BYTES || sLen >= RT_API_U64_MAX) {
+            let _ = vmemRelease(buf, allocBytes)
+            return RT_E_ARGS
+        }
         rawWriteU64(buf + i * 8u64, cursor)
         if (sLen > 0u64) {
             rawMemCopy(cursor, sPtr, sLen)
