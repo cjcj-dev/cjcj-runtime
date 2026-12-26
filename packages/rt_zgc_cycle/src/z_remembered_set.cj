@@ -50,6 +50,28 @@ func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
+func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    var old = value
+    unsafe { asm!("xchg [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    return old
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    return atomicExchangeU64(ptr, value)
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
 func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
     var old = expected
     unsafe { asm!("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
@@ -66,12 +88,12 @@ func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 
     return atomicCasValU64(ptr, expected, desired)
 }
 
+// Sets `mask` and returns the previous word. No locked access when it is already set.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-// Sets `mask` and returns the previous word. No locked access when it is already set.
 func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
     var old = zxLoadU64(ptr)
     while ((old & mask) != mask) {
@@ -209,10 +231,11 @@ public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: 
     var word = 0u64
     while (word < words) {
         let slot = unsafe { current + Int64(word) }
-        let value = zxLoadU64(slot)
-        if (value != 0u64) {
-            let _ = zxSetBits(unsafe { previous + Int64(word) }, value)
-            unsafe { slot.write(0u64) }
+        if (zxLoadU64(slot) != 0u64) {
+            let value = zxExchangeU64(slot, 0u64)
+            if (value != 0u64) {
+                let _ = zxSetBits(unsafe { previous + Int64(word) }, value)
+            }
         }
         word = word + 1u64
     }
@@ -220,9 +243,15 @@ public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: 
     if (tail != 0u64) {
         let live = (1u64 << tail) - 1u64
         let slot = unsafe { current + Int64(words) }
-        let value = zxLoadU64(slot) & live
-        if (value != 0u64) { let _ = zxSetBits(unsafe { previous + Int64(words) }, value) }
-        let _ = atomicFetchAndU64(slot, !live)
+        if (zxLoadU64(slot) != 0u64) {
+            let old = zxExchangeU64(slot, 0u64)
+            let value = old & live
+            if (value != 0u64) { let _ = zxSetBits(unsafe { previous + Int64(words) }, value) }
+            let padding = old & !live
+            if (padding != 0u64) {
+                let _ = atomicFetchOrU64(slot, padding)
+            }
+        }
     }
     return true
 }

@@ -2,6 +2,7 @@
 // Each test builds its own heap; run_tests.sh runs every test in a separate process.
 
 import rt_sys.{vmemCommitAnon, sysSchedYield}
+import rt_zgc.{zU64ToU64Ptr}
 import rt_zgc_cycle.*
 
 const KIB: UInt64 = 1024u64
@@ -209,6 +210,25 @@ func testRemset(): Unit {
     eq(zLd(y2 + 24u64), 42u64, "promoted target payload")
     check(!rs.isRemembered(a + 8u64), "field is forgotten once its target is old")
     finish(h, m)
+}
+
+func testRemsetCopyAndClear(): Unit {
+    let block = vmemCommitAnon(4096u64)
+    let current = zU64ToU64Ptr(block)
+    let previous = zU64ToU64Ptr(block + 128u64)
+    zSt(block, 0x5u64)
+    zSt(block + 8u64, 0x3u64)
+    zSt(block + 128u64, 0x8u64)
+    zSt(block + 136u64, 0x4u64)
+
+    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64), "copy-and-clear accepts bitmap")
+    eq(zLd(block), 0u64, "copy-and-clear clears full current word")
+    eq(zLd(block + 128u64), 0xDu64, "copy-and-clear ORs full word into previous")
+    eq(zLd(block + 8u64), 0x2u64, "copy-and-clear preserves tail padding")
+    eq(zLd(block + 136u64), 0x5u64, "copy-and-clear ORs valid tail bits")
+
+    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64), "copy-and-clear handles empty valid tail")
+    eq(zLd(block + 8u64), 0x2u64, "empty valid tail does not disturb padding")
 }
 
 // Root 0 holds a table; entry i heads a two-node chain with ids i and i + 1000000.
@@ -562,6 +582,7 @@ main(args: Array<String>): Int64 {
         case "pages" => testPages()
         case "minor" => testMinor()
         case "remset" => testRemset()
+        case "remset-copy-clear" => testRemsetCopyAndClear()
         case "major" => testMajor()
         case "inplace" => testInPlace()
         case "inplace-old" => testInPlaceOld()
@@ -569,7 +590,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|minor|remset|major|inplace|inplace-old|big|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
