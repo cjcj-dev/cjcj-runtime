@@ -12,7 +12,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+SDK_DIR="${CANGJIE_HOME:-${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}}"
 CJC="${SDK_DIR}/bin/cjc"
 CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
 OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
