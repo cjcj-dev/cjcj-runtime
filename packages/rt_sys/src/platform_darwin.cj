@@ -367,7 +367,10 @@ public struct DarwinPollEvent {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysPollCreate(): SysResult { return SysResult.make(Int64(unsafe { kqueue() })) }
+public func sysPollCreate(): SysResult {
+    let r = unsafe { kqueue() }
+    return if (r == -1i32) { sysDarwinErrno() } else { SysResult.make(Int64(r)) }
+}
 
 @When[os == "macOS"]
 @OverflowWrapping
@@ -376,8 +379,9 @@ public func sysPollCreate(): SysResult { return SysResult.make(Int64(unsafe { kq
 @NoWriteBarrierRec
 public func sysPollWait(kq: Int32, changes: CPointer<DarwinPollEvent>, changeCount: Int32,
     events: CPointer<DarwinPollEvent>, eventCount: Int32, timeout: CPointer<KernelTimespec>): SysResult {
-    return SysResult.make(Int64(unsafe { kevent(kq, CPointer<DarwinKevent>(changes), changeCount,
-        CPointer<DarwinKevent>(events), eventCount, timeout) }))
+    let r = unsafe { kevent(kq, CPointer<DarwinKevent>(changes), changeCount,
+        CPointer<DarwinKevent>(events), eventCount, timeout) }
+    return if (r == -1i32) { sysDarwinErrno() } else { SysResult.make(Int64(r)) }
 }
 
 @When[os == "macOS"]

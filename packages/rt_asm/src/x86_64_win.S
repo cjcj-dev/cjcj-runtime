@@ -21,6 +21,8 @@ cj_sys_syscall6:
 .Lcj_ctx_trampoline:
     xorl %ebp, %ebp
     movq %r13, %rcx
+    # Entry RSP is 0 mod 16. Reserve 32 bytes of Win64 shadow space, so the
+    # call site remains RSP = 0 mod 16; callq then pushes the return address.
     subq $32, %rsp
     callq *%r12
     ud2
@@ -28,7 +30,9 @@ cj_sys_syscall6:
     .globl cj_ctx_init
 cj_ctx_init:
     andq $-16, %rdx
-    subq $40, %rdx
+    # (stackTop & -16) is 0 mod 16; subtracting 32 keeps the fresh entry RSP
+    # at 0 mod 16. The trampoline's separate subq $32 reserves shadow space.
+    subq $32, %rdx
     movq $0, (%rdx)
     movq %rdx, 0x00(%rcx)
     movq $0, 0x08(%rcx)

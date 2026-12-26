@@ -72,6 +72,10 @@ public const WIN_PAGE_EXECUTE_READWRITE: UInt32 = 0x40u32
 public const WIN_INFINITE: UInt32 = 0xFFFF_FFFFu32
 @When[os == "Windows"]
 public const WIN_ERROR_TIMEOUT: Int32 = 1460i32
+@When[os == "Windows"]
+public const WIN_INVALID_HANDLE_VALUE: UInt64 = 0xffffffffffffffffu64
+@When[os == "Windows"]
+public const WIN_MAX_SIGNED_HANDLE: UInt64 = 0x7fffffffffffffffu64
 
 @When[os == "Windows"]
 @OverflowWrapping
@@ -374,8 +378,12 @@ public func sysTlsSet(key: UInt32, value: UInt64): Bool { return unsafe { TlsSet
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysPollCreate(): SysResult {
-    let handle = unsafe { CreateIoCompletionPort(0u64, 0u64, 0u64, 0u32) }
-    return if (handle == 0u64) { sysWindowsError() } else { SysResult.make(Int64(handle)) }
+    let handle = unsafe { CreateIoCompletionPort(WIN_INVALID_HANDLE_VALUE, 0u64, 0u64, 0u32) }
+    return if (handle == 0u64 || handle > WIN_MAX_SIGNED_HANDLE) {
+        sysWindowsError()
+    } else {
+        SysResult.make(Int64(handle))
+    }
 }
 
 @When[os == "Windows"]

@@ -137,8 +137,11 @@ _cj_safepoint_stub_entry:
     ldp x18, x19, [sp, #0xa0]; ldp x20, x21, [sp, #0xb0]; ldp x22, x23, [sp, #0xc0]
     ldp x24, x25, [sp, #0xd0]; ldp x26, x27, [sp, #0xe0]
     ldr x30, [sp, #0x100]; msr nzcv, x30
-    ldp x28, x29, [sp, #0xf0]
-    ldr x30, [sp, #0x08]
+    // Restore x28 from its dedicated slot, then restore the caller's original
+    // x29/x30 pair from the frame header; x29 at #0xf8 is only the temporary
+    // safepoint frame pointer and must never escape this trampoline.
+    ldr x28, [sp, #0xf0]
+    ldp x29, x30, [sp, #0x00]
     add sp, sp, #0x310
     ret
 

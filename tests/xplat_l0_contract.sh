@@ -36,6 +36,25 @@ done
 grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant R2G missing'
 grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
 
+# Blocking ABI/PAL regression guards.
+grep -Fq 'subq $32, %rdx' "$ASM_DIR/x86_64_win.S" || fail 'Win64 context entry alignment reserve missing'
+grep -Fq 'subq $32, %rsp' "$ASM_DIR/x86_64_win.S" || fail 'Win64 trampoline shadow-space reserve missing'
+grep -Fq 'Entry RSP is 0 mod 16' "$ASM_DIR/x86_64_win.S" || fail 'Win64 trampoline alignment proof comment missing'
+grep -Fq 'WIN_INVALID_HANDLE_VALUE: UInt64 = 0xffffffffffffffffu64' "$SYS_DIR/platform_windows.cj" || fail 'Win64 INVALID_HANDLE_VALUE sentinel missing'
+grep -Fq 'CreateIoCompletionPort(WIN_INVALID_HANDLE_VALUE' "$SYS_DIR/platform_windows.cj" || fail 'Win64 IOCP INVALID_HANDLE_VALUE use missing'
+grep -Fq 'handle > WIN_MAX_SIGNED_HANDLE' "$SYS_DIR/platform_windows.cj" || fail 'Win64 IOCP handle bound missing'
+grep -Fq 'let r = unsafe { kqueue() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kqueue result capture missing'
+grep -Fq 'return if (r == -1i32) { sysDarwinErrno() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin errno normalization missing'
+grep -Fq 'let r = unsafe { kevent(kq' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kevent result capture missing'
+darwin_x28_restore_line="$(grep -nF 'ldr x28, [sp, #0xf0]' "$ASM_DIR/aarch64_darwin.S" | cut -d: -f1)"
+darwin_fp_restore_line="$(grep -nF 'ldp x29, x30, [sp, #0x00]' "$ASM_DIR/aarch64_darwin.S" | cut -d: -f1)"
+[[ -n "$darwin_x28_restore_line" && -n "$darwin_fp_restore_line" &&
+    "$darwin_x28_restore_line" -lt "$darwin_fp_restore_line" ]] ||
+    fail 'Darwin caller x29/x30 restore order missing'
+if grep -Fq 'ldp x28, x29, [sp, #0xf0]' "$ASM_DIR/aarch64_darwin.S"; then
+    fail 'Darwin temporary safepoint x29 restore regression'
+fi
+
 declare -a MATRIX=(
     'linux-x86_64|x86_64-unknown-linux-gnu|x86_64.S'
     'linux-aarch64|aarch64-unknown-linux-gnu|aarch64.S'
