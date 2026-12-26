@@ -44,6 +44,7 @@ const FT_FN_DUMP_FRAME: UInt64 = 520u64
 const FT_FN_TRACE_OPEN: UInt64 = 528u64
 const FT_FN_TRACE_CLOSE: UInt64 = 536u64
 const FT_FN_NO_PENDING: UInt64 = 544u64
+const FT_FN_DISPATCH_UNCAUGHT: UInt64 = 552u64
 
 // `StackFrameStream`, continued. `RegSlotsMap` is {allRegistersSaved, addrMap[33], isRecorded[33]}.
 const SS_UPDATE_MAP: UInt64 = 33u64
@@ -346,12 +347,68 @@ public func ehDescribeLite(ip: UInt64, startPc: UInt64, desc: UInt64, element: U
 @NoStackGrow
 @NoWriteBarrierRec
 func ehLiteEnd(lite: UInt64): UInt64 {
+    let begin = rawReadU64(lite)
     let end = rawReadU64(lite + 8u64)
-    var cursor = rawReadU64(lite)
-    while (end - cursor >= LITE_BYTES) {
-        cursor = cursor + LITE_BYTES
+    var cursor = begin
+    if (begin != 0u64 && begin <= end) {
+        var len = end - begin
+        while (len >= LITE_BYTES && end >= LITE_BYTES && cursor <= end - LITE_BYTES) {
+            cursor = cursor + LITE_BYTES
+            len = len - LITE_BYTES
+        }
     }
     return cursor
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehLiteVectorEnd(lite: UInt64): UInt64 {
+    return ehLiteEnd(lite)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehTraceVectorEnd(trace: UInt64): UInt64 {
+    if (trace == 0u64) {
+        return 0u64
+    }
+    let begin = rawReadU64(trace)
+    let last = rawReadU64(trace + 8u64)
+    if (begin == 0u64 || begin > last) {
+        return begin
+    }
+    var cursor = begin
+    var len = last - begin
+    while (len >= STE_BYTES && last >= STE_BYTES && cursor <= last - STE_BYTES) {
+        cursor = cursor + STE_BYTES
+        len = len - STE_BYTES
+    }
+    return cursor
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehTraceVectorIsEmpty(trace: UInt64): Bool {
+    if (trace == 0u64) {
+        return true
+    }
+    let begin = rawReadU64(trace)
+    let last = rawReadU64(trace + 8u64)
+    return begin == 0u64 || begin >= last
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehShouldDispatchUncaught(hasHandler: UInt64): Bool {
+    return hasHandler != 0u64
 }
 
 // `StackInfo::GetStackTraceByLiteFrameInfos`
@@ -361,22 +418,30 @@ func ehLiteEnd(lite: UInt64): UInt64 {
 @NoWriteBarrierRec
 public func ehDescribeLiteFrames(lite: UInt64, elements: UInt64): UInt64 {
     let tbl = ehFrameTable()
-    let end = ehLiteEnd(lite)
-    let rest = rawReadU64(lite + 8u64) - end
-    if (rest != 0u64) {
-        let flag = if (rest == 8u64) { rawReadU64(end) } else { 0u64 }
-        if (flag != SOF_TOP_FOLDED && flag != SOF_BOTTOM_FOLDED) {
-            let _ = ehHook(tbl, FT_FN_BAD_LITE_SIZE, rest)
+    let begin = rawReadU64(lite)
+    let limit = rawReadU64(lite + 8u64)
+    if (begin != 0u64 && begin <= limit) {
+        let end = ehLiteEnd(lite)
+        let rest = limit - end
+        if (rest != 0u64) {
+            let flag = if (rest == 8u64) { rawReadU64(end) } else { 0u64 }
+            if (flag != SOF_TOP_FOLDED && flag != SOF_BOTTOM_FOLDED) {
+                let _ = ehHook(tbl, FT_FN_BAD_LITE_SIZE, rest)
+            }
         }
-    }
-    var frame = rawReadU64(lite)
-    while (frame != end) {
-        let element = ehHook(tbl, FT_FN_PUSH_ELEMENT, elements)
-        let _ = ehDescribeLite(rawReadU64(frame), rawReadU64(frame + 8u64), rawReadU64(frame + 16u64), element)
-        if (rawReadU64(element + STE_LINE) == LINE_HIDDEN) {
-            let _ = ehHook(tbl, FT_FN_POP_ELEMENT, elements)
+        var frame = begin
+        var len = limit - begin
+        if (limit >= LITE_BYTES) {
+            while (len >= LITE_BYTES && frame <= limit - LITE_BYTES) {
+                let element = ehHook(tbl, FT_FN_PUSH_ELEMENT, elements)
+                let _ = ehDescribeLite(rawReadU64(frame), rawReadU64(frame + 8u64), rawReadU64(frame + 16u64), element)
+                if (rawReadU64(element + STE_LINE) == LINE_HIDDEN) {
+                    let _ = ehHook(tbl, FT_FN_POP_ELEMENT, elements)
+                }
+                frame = frame + LITE_BYTES
+                len = len - LITE_BYTES
+            }
         }
-        frame = frame + LITE_BYTES
     }
     return 0u64
 }
@@ -535,7 +600,7 @@ public func ehThrowRequired(message: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func ehDumpTrace(tbl: UInt64, wrapper: UInt64, trace: UInt64): Unit {
+public func ehDumpTrace(tbl: UInt64, wrapper: UInt64, trace: UInt64): Unit {
     let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_CLASS_NAME, rawReadU64(wrapper + EW_EXCEPTION_REF))
     let message = rawReadU64(wrapper + EW_MESSAGE)
     if (message != 0u64 && rawReadU64(wrapper + EW_MESSAGE_LENGTH) != 0u64) {
@@ -543,20 +608,35 @@ func ehDumpTrace(tbl: UInt64, wrapper: UInt64, trace: UInt64): Unit {
     }
     let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_NEWLINE, 0u64)
     let lite = wrapper + EW_LITE_FRAMES
-    let end = ehLiteEnd(lite)
     var folded = 0u64
-    if (rawReadU64(lite + 8u64) - end == 8u64) {
-        folded = rawReadU64(end)
-        rawWriteU64(lite + 8u64, end)
+    let liteBegin = rawReadU64(lite)
+    let liteLimit = rawReadU64(lite + 8u64)
+    if (liteBegin != 0u64 && liteBegin <= liteLimit) {
+        let end = ehLiteEnd(lite)
+        let rest = liteLimit - end
+        if (rest == 8u64) {
+            folded = rawReadU64(end)
+            rawWriteU64(lite + 8u64, end)
+        }
     }
     if (folded == SOF_TOP_FOLDED) {
         let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_FOLDED, 0u64)
     }
-    var element = rawReadU64(trace)
-    let last = rawReadU64(trace + 8u64)
-    while (element != last) {
-        let _ = ehHook(tbl, FT_FN_DUMP_FRAME, element)
-        element = element + STE_BYTES
+    if (trace != 0u64) {
+        let begin = rawReadU64(trace)
+        let last = rawReadU64(trace + 8u64)
+        let end = ehTraceVectorEnd(trace)
+        if (begin != 0u64 && begin <= last) {
+            var element = begin
+            var len = end - begin
+            if (end >= STE_BYTES) {
+                while (len >= STE_BYTES && element <= end - STE_BYTES) {
+                    let _ = ehHook(tbl, FT_FN_DUMP_FRAME, element)
+                    element = element + STE_BYTES
+                    len = len - STE_BYTES
+                }
+            }
+        }
     }
     if (folded == SOF_BOTTOM_FOLDED) {
         let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_FOLDED, 0u64)
@@ -574,14 +654,21 @@ public func ehDumpException(unused: UInt64): UInt64 {
     let wrapper = ehHook(tbl, FT_FN_EXCEPTION_WRAPPER, 0u64)
     let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_HEADER, 0u64)
     let trace = ehHook(tbl, FT_FN_TRACE_OPEN, 0u64)
-    let _ = ehDescribeLiteFrames(wrapper + EW_LITE_FRAMES, trace)
-    if (rawReadU64(trace) == rawReadU64(trace + 8u64)) {
+    if (trace != 0u64) {
+        let _ = ehDescribeLiteFrames(wrapper + EW_LITE_FRAMES, trace)
+    }
+    if (ehTraceVectorIsEmpty(trace)) {
         let _ = ehHook2(tbl, FT_FN_DUMP_LINE, DUMP_NO_TRACE, 0u64)
     }
-    if (ehHook(tbl, FT_FN_DUMP_LOCK, 1u64) == 0u64) {
+    let hasHandler = ehHook(tbl, FT_FN_DUMP_LOCK, 1u64)
+    if (ehShouldDispatchUncaught(hasHandler)) {
+        let _ = ehHook2(tbl, FT_FN_DISPATCH_UNCAUGHT, wrapper, trace)
+    } else {
         ehDumpTrace(tbl, wrapper, trace)
     }
     let _ = ehHook(tbl, FT_FN_DUMP_LOCK, 0u64)
-    let _ = ehHook(tbl, FT_FN_TRACE_CLOSE, trace)
+    if (trace != 0u64) {
+        let _ = ehHook(tbl, FT_FN_TRACE_CLOSE, trace)
+    }
     return 0u64
 }

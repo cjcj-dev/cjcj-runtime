@@ -33,6 +33,41 @@ func checkEqI32(name: String, actual: Int32, expected: Int32): Unit {
     }
 }
 
+func testBoundedTraceDecodingAndDumpRecovery(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap bounded dump test page", r.isOk())
+    let page = r.valU64()
+    let lite = page
+    let trace = page + 128u64
+
+    // A zero begin and a truncated lite vector must terminate without a frame read.
+    rawWriteU64(lite, 0u64)
+    rawWriteU64(lite + 8u64, page + 2048u64)
+    check("null lite begin produces no end", ehLiteVectorEnd(lite) == 0u64)
+    rawWriteU64(lite, page + 2048u64)
+    rawWriteU64(lite + 8u64, page + 2056u64)
+    check("truncated liteFrameInfos stops at the begin", ehLiteVectorEnd(lite) == page + 2048u64)
+    rawWriteU64(lite + 8u64, page + 2048u64 + 48u64 + 8u64)
+    check("liteFrameInfos ignores a trailing partial triple", ehLiteVectorEnd(lite) == page + 2048u64 + 48u64)
+
+    // A short and an unaligned StackTraceElement vector must not walk to equality.
+    rawWriteU64(trace, page + 2304u64)
+    rawWriteU64(trace + 8u64, page + 2312u64)
+    check("truncated StackTraceElement vector stops at the begin", ehTraceVectorEnd(trace) == page + 2304u64)
+    rawWriteU64(trace + 8u64, page + 2385u64)
+    check("unaligned StackTraceElement vector keeps only complete frames",
+        ehTraceVectorEnd(trace) == page + 2384u64)
+    check("null trace handle is an empty vector", ehTraceVectorIsEmpty(0u64))
+    rawWriteU64(trace, page + 3000u64)
+    rawWriteU64(trace + 8u64, page + 2999u64)
+    check("malformed trace handle is empty", ehTraceVectorIsEmpty(trace))
+
+    // The registered-handler branch is selected only when the native lock reports a handler.
+    check("registered uncaught handler selects dispatch", ehShouldDispatchUncaught(1u64))
+    check("missing uncaught handler keeps dump path", !ehShouldDispatchUncaught(0u64))
+    let _ = sysMunmap(page, 4096u64)
+}
+
 func bufToString(buf: Array<UInt8>): String {
     var sb = StringBuilder()
     for (b in buf) {
@@ -367,6 +402,7 @@ main(): Int64 {
     testEhScanLsdaAndPersonalityStubs()
     testFrameClassifyAndUnwind()
     testRecordedStreamAndRebase()
+    testBoundedTraceDecodingAndDumpRecovery()
     println("[rt_eh_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1
