@@ -359,6 +359,8 @@ echo "  --- (h) L3b rt_sync test (futex Mutex/Future/Monitor/MultiConditionMonit
 run_bin "${BUILD_DIR}/rt_sync_test"
 
 echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoint page/SIGSEGV) ---"
+# Preserve the managed call chain for the live frame-unwind oracle; the runtime
+# archives remain optimized, while this test must retain its named frames.
 "${CJC}" "${ROOT_DIR}/packages/rt_eh/tests/rt_eh_test.cj" \
     --import-path "${BUILD_DIR}" \
     "${BUILD_DIR}/librt_eh.a" \
@@ -368,7 +370,7 @@ echo "  --- (i) L3c rt_eh test (live FP stack unwind, ExceptionWrapper, Safepoin
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
-    -latomic -o "${BUILD_DIR}/rt_eh_test" -O2
+    -latomic -o "${BUILD_DIR}/rt_eh_test" -O0
 run_bin "${BUILD_DIR}/rt_eh_test"
 
 echo "  --- (j) L5 rt_diag test (pure-Cangjie diagnostic state machine) ---"
