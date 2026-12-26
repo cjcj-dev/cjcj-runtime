@@ -6,7 +6,9 @@
 package rt_zgc_cycle
 
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
-import rt_mem.{atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause}
+import rt_mem.{
+    atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
+}
 import rt_obj.{
     initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
     TI64_INSTANCE_SIZE_OFFSET
@@ -329,4 +331,80 @@ public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
     }
     unsafe { initObjectHeaderRelease(UIntNative(addr), typeInfo, false) }
     return addr
+}
+
+// =============================================================================
+// Live native mutators (CJCJ_SELFHOST_ZGC_ALLOC): the requester side of a safepoint.
+//
+// `mutators` is a native array of Mutator*. Field offsets come from C++ offsetof because
+// std::mutex, and so the layout of Mutator, differs between targets. Request bits and state
+// loads are sequentially consistent: a requester that misses the unsafe state must have
+// its request seen by the mutator that leaves the safe region (safepoint.cpp:277-).
+// =============================================================================
+
+const Z_ORDER_SEQ_CST: Int32 = 5i32
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zU32Ptr(addr: UInt64): CPointer<UInt32> {
+    return CPointer<UInt32>(zU64ToBytePtr(addr))
+}
+
+// The entries that C++ calls for effect return UInt64: a Unit result is passed through a
+// hidden pointer, which would shift every argument of a C call.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorLiveSetSuspension(flagAddr: UInt64, flag: UInt64): UInt64 {
+    let _ = atomicFetchOrU32(zU32Ptr(flagAddr), UInt32(flag))
+    return 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorLiveClearSuspension(flagAddr: UInt64, flag: UInt64): UInt64 {
+    let _ = atomicFetchAndU32(zU32Ptr(flagAddr), !UInt32(flag))
+    return 0u64
+}
+
+// Posts one request to every mutator, before the caller arms the thread polls.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorLiveRequestAll(mutators: UInt64, count: UInt64, flagOffset: UInt64, flag: UInt64): UInt64 {
+    let bits = UInt32(flag)
+    var i: UInt64 = 0u64
+    while (i < count) {
+        let _ = atomicFetchOrU32(zU32Ptr(zLd(mutators + i * 8u64) + flagOffset), bits)
+        i = i + 1u64
+    }
+    return 0u64
+}
+
+// safepoint.cpp:230-270: keeps the mutators that still run at the front of the array, in
+// order, and returns how many there are.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMutatorLiveCompactRunning(mutators: UInt64, count: UInt64, stateOffset: UInt64, running: UInt64): UInt64 {
+    let runningState = UInt32(running)
+    var remaining: UInt64 = 0u64
+    var i: UInt64 = 0u64
+    while (i < count) {
+        let mutator = zLd(mutators + i * 8u64)
+        if (atomicLoadU32(zU32Ptr(mutator + stateOffset), Z_ORDER_SEQ_CST) == runningState) {
+            zSt(mutators + remaining * 8u64, mutator)
+            remaining = remaining + 1u64
+        }
+        i = i + 1u64
+    }
+    return remaining
 }

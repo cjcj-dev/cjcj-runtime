@@ -10,11 +10,11 @@ package rt_zgc_cycle
 import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
 import rt_mem.{
     IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease, atomicLoadAcquireU64,
-    atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64
+    atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
 }
 import rt_zgc.{
     ZColorState, ZPageTable, ZForwardingTable, ZGranuleMap, zPageListInit, zU64ToU64Ptr,
-    zU64ToBytePtr, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT, zMarkStripeSetCreate,
+    zU64ToBytePtr, zPageLiveAllocObjectAtomic, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT, zMarkStripeSetCreate,
     zMarkStripeSetDestroy, zMarkTlsCreate, zMarkTlsDestroy, ZMarkStripeSet,
     ZMarkThreadLocalStacks
 }
@@ -521,4 +521,154 @@ public func zHeapDestroy(h: UInt64): Unit {
     let _ = vmemRelease(zLd(h + ZH_DESC_POOL), zAlign(zLd(h + ZH_DESC_MAX) * Z_DESC_BYTES, 4096u64))
     let _ = vmemRelease(zLd(h + ZH_HEAP_BASE), vsize)
     let _ = vmemRelease(h, ZH_BLOCK_BYTES)
+}
+
+// =============================================================================
+// Live native allocator (CJCJ_SELFHOST_ZGC_ALLOC).
+//
+// Leaf entries for the C++ ZObjectAllocator, AllocBuffer and ZObjArrayAllocator.
+// They read native objects by address. They never block, reach a safepoint or call
+// back into C++, so page allocation and undo stay with the caller.
+// ZPage::CheckSelfhostLayout and AllocBuffer::CheckSelfhostLayout pin the offsets.
+// =============================================================================
+
+const ZNP_ALIGNMENT_SHIFT: UInt64 = 3u64
+const ZNP_START: UInt64 = 16u64
+const ZNP_SIZE: UInt64 = 24u64
+const ZNP_TOP: UInt64 = 32u64
+
+const ZNT_TOP: UInt64 = 0u64
+const ZNT_END: UInt64 = 8u64
+const ZNT_START: UInt64 = 16u64
+const ZNT_HARD_END: UInt64 = 24u64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zNativePageAlloc(page: UInt64, sizeBytes: UInt64, heapBase: UInt64): UInt64 {
+    let start = zLd(page + ZNP_START)
+    let shift = UInt64(unsafe { zU64ToBytePtr(page + ZNP_ALIGNMENT_SHIFT).read() })
+    return zPageLiveAllocObjectAtomic(zU64ToU64Ptr(page + ZNP_TOP), start, start + zLd(page + ZNP_SIZE), sizeBytes,
+        1u64 << (shift & 63u64), heapBase)
+}
+
+// zObjectAllocator.cpp:69-73. Stores the page it observed, null included, in `observed`:
+// the install below must compare against exactly that page. Returns 0 if a page is needed.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zObjectAllocatorLiveAlloc(slot: UInt64, observed: UInt64, sizeBytes: UInt64, heapBase: UInt64): UInt64 {
+    let page = zLdAcq(slot)
+    zSt(observed, page)
+    if (page == 0u64) {
+        return 0u64
+    }
+    return zNativePageAlloc(page, sizeBytes, heapBase)
+}
+
+// zObjectAllocator.cpp:82-105. `fresh` already holds the caller's object. Returns 0 when it
+// was installed, or the address allocated in a page that won the race; the caller then
+// undoes `fresh`. A retired (null) or full winner retries the install.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zObjectAllocatorLiveInstall(slot: UInt64, observed: UInt64, fresh: UInt64, sizeBytes: UInt64,
+    heapBase: UInt64): UInt64 {
+    let slotPtr = zU64ToU64Ptr(slot)
+    var expected = observed
+    while (true) {
+        let previous = atomicCasValU64(slotPtr, expected, fresh)
+        if (previous == expected) {
+            return 0u64
+        }
+        if (previous != 0u64) {
+            let addr = zNativePageAlloc(previous, sizeBytes, heapBase)
+            if (addr != 0u64) {
+                return addr
+            }
+        }
+        expected = previous
+    }
+    return 0u64
+}
+
+// ZObjectAllocator::fast_available: bytes left in the shared page, 0 without one.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zObjectAllocatorLiveRemaining(slot: UInt64): UInt64 {
+    let page = zLdAcq(slot)
+    if (page == 0u64) {
+        return 0u64
+    }
+    let end = zLd(page + ZNP_START) + zLd(page + ZNP_SIZE)
+    let top = zLdAcq(page + ZNP_TOP)
+    return if (end > top) { end - top } else { 0u64 }
+}
+
+// threadLocalAllocBuffer.inline.hpp:38-52. Owner-only bump without a data-dependent branch:
+// on a miss the mask is 0, so top is rewritten unchanged and the result is null.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zTlabLiveAllocate(tlab: UInt64, sizeBytes: UInt64): UInt64 {
+    let top = zLd(tlab + ZNT_TOP)
+    let fits: UInt64 = if (sizeBytes <= zLd(tlab + ZNT_END) - top) { 1u64 } else { 0u64 }
+    let mask = 0u64 - fits
+    zSt(tlab + ZNT_TOP, top + (sizeBytes & mask))
+    return top & mask
+}
+
+// The entries that C++ calls for effect return UInt64: a Unit result is passed through a
+// hidden pointer, which would shift every argument of a C call.
+// ThreadLocalAllocBuffer::fill. [start + readyBytes, start + sizeBytes) is not cleared yet.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zTlabLiveFill(tlab: UInt64, start: UInt64, sizeBytes: UInt64, readyBytes: UInt64): UInt64 {
+    zSt(tlab + ZNT_START, start)
+    zSt(tlab + ZNT_TOP, start)
+    zSt(tlab + ZNT_END, start + readyBytes)
+    zSt(tlab + ZNT_HARD_END, start + sizeBytes)
+    return 0u64
+}
+
+// Where `end` must move so that sizeBytes fit, clearing one step ahead but never leaving a
+// short last step. Returns 0 if the ready part already covers it. The caller clears
+// [end, result) before it publishes the result as `end`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zTlabLiveExtendedEnd(tlab: UInt64, sizeBytes: UInt64, step: UInt64): UInt64 {
+    let top = zLd(tlab + ZNT_TOP)
+    let spare = zLd(tlab + ZNT_HARD_END) - top - sizeBytes
+    let ahead = if (spare < step + step / 2u64) { spare } else { step }
+    let newEnd = top + sizeBytes + ahead
+    return if (newEnd <= zLd(tlab + ZNT_END)) { 0u64 } else { newEnd }
+}
+
+// ZObjArrayAllocator: one segment of a large array of {reference, plain word} pairs. The
+// array is still an invisible root, so plain stores are enough.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zObjArrayLiveFillPairs(start: UInt64, bytes: UInt64, refOffset: UInt64, color: UInt64): UInt64 {
+    let plainOffset = 8u64 - refOffset
+    var pair = start
+    let end = start + bytes
+    while (pair < end) {
+        zSt(pair + refOffset, color)
+        zSt(pair + plainOffset, 0u64)
+        pair = pair + 16u64
+    }
+    return 0u64
 }

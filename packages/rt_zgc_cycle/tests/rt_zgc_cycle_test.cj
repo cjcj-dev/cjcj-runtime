@@ -576,10 +576,82 @@ func testStress(capacity: UInt64, tight: Bool): Unit {
     zHeapDestroy(h)
 }
 
+// The native allocator and safepoint-requester entries, on hand-built native records.
+func testLive(): Unit {
+    let b = vmemCommitAnon(8192u64)
+    let base = 1u64 << 44u64
+    let slot = b
+    let seen = b + 8u64
+    func page(at: UInt64, start: UInt64, size: UInt64): UInt64 {
+        zSt8(at + 3u64, 3u64)
+        zSt(at + 16u64, start)
+        zSt(at + 24u64, size)
+        zSt(at + 32u64, start)
+        return at
+    }
+    let small = page(b + 256u64, 4096u64, 32u64)
+    let other = page(b + 512u64, 8192u64, 64u64)
+    eq(zObjectAllocatorLiveAlloc(slot, seen, 16u64, base), 0u64, "no shared page")
+    eq(zLd(seen), 0u64, "null page observed")
+    eq(zObjectAllocatorLiveRemaining(slot), 0u64, "nothing available without a page")
+    eq(zObjectAllocatorLiveInstall(slot, 0u64, small, 16u64, base), 0u64, "first install wins")
+    eq(zLd(slot), small, "page installed")
+    eq(zObjectAllocatorLiveAlloc(slot, seen, 12u64, base), base | 4096u64, "aligned bump")
+    eq(zObjectAllocatorLiveRemaining(slot), 16u64, "bytes left")
+    eq(zObjectAllocatorLiveInstall(slot, 0u64, other, 16u64, base), base | 4112u64, "loser allocates in the winner")
+    eq(zLd(slot), small, "loser does not replace the winner")
+    eq(zObjectAllocatorLiveAlloc(slot, seen, 8u64, base), 0u64, "page full")
+    eq(zLd(seen), small, "full page observed")
+    eq(zObjectAllocatorLiveInstall(slot, 0u64, other, 16u64, base), 0u64, "a full winner is replaced")
+    eq(zLd(slot), other, "replacement installed")
+
+    let tlab = b + 1024u64
+    eq(zTlabLiveAllocate(tlab, 8u64), 0u64, "empty tlab")
+    eq(zLd(tlab), 0u64, "a miss leaves top")
+    zTlabLiveFill(tlab, 0x10000u64, 0x8000u64, 0x40u64)
+    eq(zTlabLiveAllocate(tlab, 0x40u64), 0x10000u64, "exact fit")
+    eq(zTlabLiveAllocate(tlab, 8u64), 0u64, "past the ready part")
+    eq(zLd(tlab), 0x10040u64, "top unchanged")
+    eq(zTlabLiveExtendedEnd(tlab, 8u64, 0x2000u64), 0x12048u64, "one step ahead")
+    eq(zTlabLiveExtendedEnd(tlab, 0x7000u64, 0x2000u64), 0x18000u64, "no short last step")
+    zSt(tlab + 8u64, 0x18000u64)
+    eq(zTlabLiveExtendedEnd(tlab, 8u64, 0x2000u64), 0u64, "already ready")
+
+    let words = b + 1280u64
+    for (i in 0..5) {
+        zSt(words + UInt64(i) * 8u64, 7u64)
+    }
+    zObjArrayLiveFillPairs(words, 32u64, 8u64, 0x55u64)
+    eq(zLd(words), 0u64, "plain word cleared")
+    eq(zLd(words + 8u64), 0x55u64, "reference coloured")
+    eq(zLd(words + 24u64), 0x55u64, "second pair coloured")
+    eq(zLd(words + 32u64), 7u64, "segment end respected")
+
+    let list = b + 2048u64
+    for (i in 0..4) {
+        let mutator = b + 3072u64 + UInt64(i) * 64u64
+        zSt(list + UInt64(i) * 8u64, mutator)
+        zSt32(mutator + 20u64, if (i % 2 == 1) { 9u64 } else { 5u64 })
+        zSt32(mutator + 24u64, 4u64)
+    }
+    zMutatorLiveRequestAll(list, 4u64, 24u64, 2u64)
+    let first = b + 3072u64
+    eq(zLd(first + 24u64) & 0xffffu64, 6u64, "request keeps other bits")
+    eq(zLd(first + 192u64 + 24u64) & 0xffffu64, 6u64, "last mutator requested")
+    zMutatorLiveClearSuspension(first + 24u64, 2u64)
+    eq(zLd(first + 24u64) & 0xffffu64, 4u64, "clear keeps other bits")
+    zMutatorLiveSetSuspension(first + 24u64, 2u64)
+    eq(zLd(first + 24u64) & 0xffffu64, 6u64, "single request")
+    eq(zMutatorLiveCompactRunning(list, 4u64, 20u64, 9u64), 2u64, "running mutators")
+    eq(zLd(list), first + 64u64, "first running mutator")
+    eq(zLd(list + 8u64), first + 192u64, "second running mutator")
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
         case "pages" => testPages()
+        case "live" => testLive()
         case "minor" => testMinor()
         case "remset" => testRemset()
         case "remset-copy-clear" => testRemsetCopyAndClear()
@@ -590,7 +662,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
