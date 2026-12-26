@@ -13,8 +13,105 @@
 
 package rt_zgc_cycle
 
-import rt_mem.{atomicFetchOrU64, atomicFetchAndU64, atomicLoadU64, MEMORY_ORDER_ACQUIRE}
+import rt_mem.*
 import rt_zgc.{zU64ToU64Ptr}
+
+// -----------------------------------------------------------------------------
+// Package-local atomics. On x86_64 each one is a single inline instruction, so the
+// hot paths below stay leaf functions; other targets call the rt_mem primitives.
+// asm! without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
+// load and a plain store is a release store.
+// -----------------------------------------------------------------------------
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
+    var out = 0u64
+    unsafe { asm!("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    return out
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
+    return atomicLoadAcquireU64(ptr)
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
+    var old = expected
+    unsafe { asm!("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
+    return old
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
+    return atomicCasValU64(ptr, expected, desired)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+// Sets `mask` and returns the previous word. No locked access when it is already set.
+func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
+    var old = zxLoadU64(ptr)
+    while ((old & mask) != mask) {
+        let seen = zxCasU64(ptr, old, old | mask)
+        if (seen == old) { return old }
+        old = seen
+    }
+    return old
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCtz(value: UInt64): UInt64 {
+    var out = 0u64
+    unsafe { asm!("rep bsf {out}, {value}", out = out("reg") out, value = in("reg") value, options(nostack, nomem, pure)) }
+    return out
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCtz(value: UInt64): UInt64 {
+    // Isolate the lowest set bit, then binary-search its position.
+    let low = value & (0u64 - value)
+    var n = 0u64
+    if ((low & 0xffffffffu64) == 0u64) { n = n + 32u64 }
+    if ((low & 0x0000ffff0000ffffu64) == 0u64) { n = n + 16u64 }
+    if ((low & 0x00ff00ff00ff00ffu64) == 0u64) { n = n + 8u64 }
+    if ((low & 0x0f0f0f0f0f0f0f0fu64) == 0u64) { n = n + 4u64 }
+    if ((low & 0x3333333333333333u64) == 0u64) { n = n + 2u64 }
+    if ((low & 0x5555555555555555u64) == 0u64) { n = n + 1u64 }
+    return n
+}
 
 // Scalar bitmap ABI used by the native ZRememberedSet. The C++ object owns the
 // allocation and dirty flags; Cangjie owns the atomic bit operations and scans.
@@ -23,9 +120,8 @@ import rt_zgc.{zU64ToU64Ptr}
 @NoStackGrow
 @NoWriteBarrierRec
 public func zRememberedSetLiveTest(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
-    if (map.isNull() || index >= bits) { return false }
-    return (atomicLoadU64(unsafe { map + Int64(index >> 6u64) }, MEMORY_ORDER_ACQUIRE) &
-        (1u64 << (index & 63u64))) != 0u64
+    if (index >= bits) { return false }
+    return ((zxLoadU64(unsafe { map + Int64(index >> 6u64) }) >> (index & 63u64)) & 1u64) != 0u64
 }
 
 @OverflowWrapping
@@ -33,10 +129,9 @@ public func zRememberedSetLiveTest(map: CPointer<UInt64>, bits: UInt64, index: U
 @NoStackGrow
 @NoWriteBarrierRec
 public func zRememberedSetLiveSet(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
-    if (map.isNull() || index >= bits) { return false }
+    if (index >= bits) { return false }
     let mask = 1u64 << (index & 63u64)
-    let old = atomicFetchOrU64(unsafe { map + Int64(index >> 6u64) }, mask)
-    return (old & mask) == 0u64
+    return (zxSetBits(unsafe { map + Int64(index >> 6u64) }, mask) & mask) == 0u64
 }
 
 @OverflowWrapping
@@ -60,10 +155,27 @@ public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
     first: UInt64, last: UInt64): Bool {
     if (map.isNull() || first >= bits) { return false }
     let end = if (last < bits) { last } else { bits }
-    var index = first
-    while (index < end) {
-        let _ = zRememberedSetLiveClear(map, bits, index)
-        index = index + 1u64
+    if (first >= end) { return true }
+    let firstWord = first >> 6u64
+    let endWord = end >> 6u64
+    // Bits to keep in the partial words at either end; whole words between them are stored.
+    let keepLow = (1u64 << (first & 63u64)) - 1u64
+    let keepHigh = !((1u64 << (end & 63u64)) - 1u64)
+    if (firstWord == endWord) {
+        let _ = atomicFetchAndU64(unsafe { map + Int64(firstWord) }, keepLow | keepHigh)
+        return true
+    }
+    var word = firstWord
+    if (keepLow != 0u64) {
+        let _ = atomicFetchAndU64(unsafe { map + Int64(word) }, keepLow)
+        word = word + 1u64
+    }
+    while (word < endWord) {
+        unsafe { map.write(Int64(word), 0u64) }
+        word = word + 1u64
+    }
+    if ((end & 63u64) != 0u64) {
+        let _ = atomicFetchAndU64(unsafe { map + Int64(endWord) }, keepHigh)
     }
     return true
 }
@@ -74,12 +186,16 @@ public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
 @NoWriteBarrierRec
 public func zRememberedSetLiveNext(map: CPointer<UInt64>, bits: UInt64, from: UInt64): UInt64 {
     if (map.isNull() || from >= bits) { return bits }
-    var index = from
-    while (index < bits) {
-        if (zRememberedSetLiveTest(map, bits, index)) { return index }
-        index = index + 1u64
+    var word = from >> 6u64
+    let lastWord = (bits - 1u64) >> 6u64
+    var value = zxLoadU64(unsafe { map + Int64(word) }) & (0xffffffffffffffffu64 << (from & 63u64))
+    while (value == 0u64) {
+        if (word == lastWord) { return bits }
+        word = word + 1u64
+        value = zxLoadU64(unsafe { map + Int64(word) })
     }
-    return bits
+    let index = (word << 6u64) + zxCtz(value)
+    return if (index < bits) { index } else { bits }
 }
 
 @OverflowWrapping
@@ -89,12 +205,25 @@ public func zRememberedSetLiveNext(map: CPointer<UInt64>, bits: UInt64, from: UI
 public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: CPointer<UInt64>,
     bits: UInt64): Bool {
     if (current.isNull() || previous.isNull()) { return false }
-    var index = zRememberedSetLiveNext(current, bits, 0u64)
-    while (index < bits) {
-        let _ = zRememberedSetLiveSet(previous, bits, index)
-        index = zRememberedSetLiveNext(current, bits, index + 1u64)
+    let words = bits >> 6u64
+    var word = 0u64
+    while (word < words) {
+        let slot = unsafe { current + Int64(word) }
+        let value = zxLoadU64(slot)
+        if (value != 0u64) {
+            let _ = zxSetBits(unsafe { previous + Int64(word) }, value)
+            unsafe { slot.write(0u64) }
+        }
+        word = word + 1u64
     }
-    let _ = zRememberedSetLiveClearRange(current, bits, 0u64, bits)
+    let tail = bits & 63u64
+    if (tail != 0u64) {
+        let live = (1u64 << tail) - 1u64
+        let slot = unsafe { current + Int64(words) }
+        let value = zxLoadU64(slot) & live
+        if (value != 0u64) { let _ = zxSetBits(unsafe { previous + Int64(words) }, value) }
+        let _ = atomicFetchAndU64(slot, !live)
+    }
     return true
 }
 

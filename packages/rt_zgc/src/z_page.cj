@@ -21,6 +21,137 @@ package rt_zgc
 
 import rt_mem.*
 
+// -----------------------------------------------------------------------------
+// Package-local atomics. On x86_64 each one is a single inline instruction, so the
+// hot paths below stay leaf functions; other targets call the rt_mem primitives.
+// asm! without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
+// load and a plain store is a release store.
+// -----------------------------------------------------------------------------
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
+    var out = 0u64
+    unsafe { asm!("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    return out
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
+    return atomicLoadAcquireU64(ptr)
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
+    var old = expected
+    unsafe { asm!("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
+    return old
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
+    return atomicCasValU64(ptr, expected, desired)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+// Sets `mask` and returns the previous word. No locked access when it is already set.
+func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
+    var old = zxLoadU64(ptr)
+    while ((old & mask) != mask) {
+        let seen = zxCasU64(ptr, old, old | mask)
+        if (seen == old) { return old }
+        old = seen
+    }
+    return old
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU32(ptr: CPointer<UInt32>): UInt32 {
+    var out = 0u32
+    unsafe { asm!("mov {out:e}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    return out
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLoadU32(ptr: CPointer<UInt32>): UInt32 {
+    return atomicLoadAcquireU32(ptr)
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxStoreU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    unsafe { asm!("mov [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    return value
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxStoreU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    atomicStoreReleaseU64(ptr, value)
+    return value
+}
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxAddU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    unsafe { asm!("lock add [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    return value
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxAddU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
+    return atomicFetchAddU64(ptr, value)
+}
+
 // =============================================================================
 // Page Types, Ages & Generations (raw UInt8 tags: zero enum boxing/ABI drift)
 // =============================================================================
@@ -446,11 +577,11 @@ public func zPageLiveAllocObjectAtomic(topPtr: CPointer<UInt64>, start: UInt64, 
     if (topPtr.isNull() || alignment == 0u64) { return 0u64 }
     let aligned = zAlignUp(sizeBytes, alignment)
     if (aligned < sizeBytes) { return 0u64 }
-    var curTop = atomicLoadAcquireU64(topPtr)
+    var curTop = zxLoadU64(topPtr)
     while (true) {
         if (curTop < start || curTop > end || aligned > end - curTop) { return 0u64 }
         let newTop = curTop + aligned
-        let prev = atomicCasValU64(topPtr, curTop, newTop)
+        let prev = zxCasU64(topPtr, curTop, newTop)
         if (prev == curTop) { return curTop | heapBase }
         curTop = prev
     }
@@ -471,13 +602,13 @@ public func zLiveMapLiveGet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
     if (seqnumPtr.isNull() || segmentLivePtr.isNull() || index >= bitmapBits || segmentSize == 0u64) {
         return false
     }
-    if (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) != generationSeq) { return false }
+    if (zxLoadU32(seqnumPtr) != generationSeq) { return false }
     let segment = index >> (segmentShift & 63u64)
     if (segment >= 64u64) { return false }
-    let segmentWord = atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE)
+    let segmentWord = zxLoadU64(segmentLivePtr)
     if ((segmentWord & (1u64 << (segment & 63u64))) == 0u64 || bitmap.isNull()) { return false }
     let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
-    let word = atomicLoadU64(wordPtr, MEMORY_ORDER_RELAXED)
+    let word = zxLoadU64(wordPtr)
     return (word & (1u64 << (index & 63u64))) != 0u64
 }
 
@@ -489,35 +620,17 @@ public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
     seqnumPtr: CPointer<UInt32>, generationSeq: UInt32, segmentLivePtr: CPointer<UInt64>,
     segmentClaimPtr: CPointer<UInt64>, segmentSize: UInt64, segmentShift: UInt64,
     index: UInt64, finalizable: Bool, incLivePtr: CPointer<UInt8>): Bool {
-    if (bitmap.isNull() || seqnumPtr.isNull() || segmentLivePtr.isNull() ||
-        segmentClaimPtr.isNull() || incLivePtr.isNull() || index >= bitmapBits || segmentSize == 0u64) {
+    if (index >= bitmapBits) {
         return false
     }
-    if (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) != generationSeq) {
-        let observedSeq = atomicLoadU32(seqnumPtr, MEMORY_ORDER_RELAXED)
-        if (observedSeq != 0xFFFF_FFFFu32 &&
-            atomicCasValU32(seqnumPtr, observedSeq, 0xFFFF_FFFFu32) == observedSeq) {
-            var word = 0u64
-            var i = 0u64
-            let words = (bitmapBits + 63u64) >> 6u64
-            while (i < words) {
-                atomicStoreU64(zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + (i << 3u64)), word,
-                    MEMORY_ORDER_RELAXED)
-                i = i + 1u64
-            }
-            atomicStoreU64(segmentLivePtr, 0u64, MEMORY_ORDER_RELAXED)
-            atomicStoreU64(segmentClaimPtr, 0u64, MEMORY_ORDER_RELAXED)
-            atomicStoreReleaseU32(seqnumPtr, generationSeq)
-        } else {
-            while (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) == 0xFFFF_FFFFu32) { }
-        }
-    }
+    // The caller has already run the first-mark reset (seqnum claim, live counters,
+    // segment bits, bitmap storage), so the page seqnum equals generationSeq here.
     let segment = index >> (segmentShift & 63u64)
     if (segment >= 64u64) { return false }
     let segmentMask = 1u64 << (segment & 63u64)
-    let oldSegments = atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE)
+    let oldSegments = zxLoadU64(segmentLivePtr)
     if ((oldSegments & segmentMask) == 0u64) {
-        let claim = atomicFetchOrU64(segmentClaimPtr, segmentMask)
+        let claim = zxSetBits(segmentClaimPtr, segmentMask)
         if ((claim & segmentMask) == 0u64) {
             let first = segment * segmentSize
             let last = if (first + segmentSize < bitmapBits) { first + segmentSize } else { bitmapBits }
@@ -528,27 +641,27 @@ public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
                     MEMORY_ORDER_RELAXED)
                 i = i + 1u64
             }
-            atomicFetchOrU64(segmentLivePtr, segmentMask)
+            zxSetBits(segmentLivePtr, segmentMask)
         } else {
-            while ((atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE) & segmentMask) == 0u64) { }
+            while ((zxLoadU64(segmentLivePtr) & segmentMask) == 0u64) { }
         }
     }
     let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
     let liveMask = 1u64 << (index & 63u64)
     let pairMask = liveMask | (liveMask << 1u64)
     if (finalizable) {
-        let old = atomicFetchOrU64(wordPtr, liveMask)
+        let old = zxSetBits(wordPtr, liveMask)
         unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
         return (old & liveMask) == 0u64
     }
-    var old = atomicLoadU64(wordPtr, MEMORY_ORDER_RELAXED)
+    var old = zxLoadU64(wordPtr)
     while (true) {
         let next = old | pairMask
         if (next == old) {
             unsafe { incLivePtr.write(0, 0u8) }
             return false
         }
-        let observed = atomicCasValU64(wordPtr, old, next)
+        let observed = zxCasU64(wordPtr, old, next)
         if (observed == old) {
             unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
             return true
@@ -565,7 +678,7 @@ public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
 public func zLiveMapLiveInc(liveObjects: CPointer<UInt32>, liveBytes: CPointer<UInt64>,
     objects: UInt32, bytes: UInt64): Bool {
     if (!liveObjects.isNull()) { let _ = atomicFetchAddU32(liveObjects, objects) }
-    if (!liveBytes.isNull()) { let _ = atomicFetchAddU64(liveBytes, bytes) }
+    if (!liveBytes.isNull()) { let _ = zxAddU64(liveBytes, bytes) }
     return true
 }
 
@@ -576,9 +689,9 @@ public func zLiveMapLiveInc(liveObjects: CPointer<UInt32>, liveBytes: CPointer<U
 public func zThreadLocalAllocBufferLiveAllocate(topPtr: CPointer<UInt64>, end: UInt64,
     sizeBytes: UInt64): UInt64 {
     if (topPtr.isNull()) { return 0u64 }
-    let top = atomicLoadAcquireU64(topPtr)
+    let top = zxLoadU64(topPtr)
     if (top > end || sizeBytes > end - top) { return 0u64 }
-    atomicStoreU64(topPtr, top + sizeBytes, MEMORY_ORDER_RELAXED)
+    let _ = zxStoreU64(topPtr, top + sizeBytes)
     return top
 }
 

@@ -165,7 +165,7 @@ public func zForwardingLiveFind(entries: CPointer<UInt64>, capacity: UInt64, fro
     var probes: UInt64 = 0u64
     var raw = 0u64
     while (probes < capacity) {
-        raw = atomicLoadAcquireU64(unsafe { entries + Int64(pos) })
+        raw = zxLoadU64(unsafe { entries + Int64(pos) })
         if ((raw & 1u64) == 0u64 || (raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
             break
         }
@@ -194,11 +194,11 @@ public func zForwardingLiveInsert(entries: CPointer<UInt64>, capacity: UInt64, f
     atomicFenceRelease()
     while (probes < capacity) {
         let slot = unsafe { entries + Int64(pos) }
-        if (atomicCasValU64(slot, 0u64, install) == 0u64) {
+        if (zxCasU64(slot, 0u64, install) == 0u64) {
             unsafe { cursor.write(pos) }
             return toOffset
         }
-        let raw = atomicLoadAcquireU64(slot)
+        let raw = zxLoadU64(slot)
         if ((raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
             unsafe { cursor.write(pos) }
             return (raw >> Z_FWD_TO_OFFSET_SHIFT) & Z_FWD_TO_OFFSET_MASK

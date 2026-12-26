@@ -262,9 +262,7 @@ public func zMarkStackDestroy(stackPtr: CPointer<ZMarkStripeStack>): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackIsEmpty(stackPtr: CPointer<ZMarkStripeStack>): Bool {
-    if (stackPtr.isNull()) { return true }
-    let hdr = unsafe { stackPtr.read(0) }
-    return hdr.top == 0u64
+    return stackPtr.isNull() || unsafe { CPointer<UInt64>(stackPtr).read(0) } == 0u64
 }
 
 @OverflowWrapping
@@ -273,8 +271,8 @@ public func zMarkStackIsEmpty(stackPtr: CPointer<ZMarkStripeStack>): Bool {
 @NoWriteBarrierRec
 public func zMarkStackIsFull(stackPtr: CPointer<ZMarkStripeStack>): Bool {
     if (stackPtr.isNull()) { return true }
-    let hdr = unsafe { stackPtr.read(0) }
-    return hdr.top >= hdr.capacity
+    let words = CPointer<UInt64>(stackPtr)
+    return unsafe { words.read(0) >= words.read(1) }
 }
 
 @OverflowWrapping
@@ -282,9 +280,7 @@ public func zMarkStackIsFull(stackPtr: CPointer<ZMarkStripeStack>): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackSize(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
-    if (stackPtr.isNull()) { return 0u64 }
-    let hdr = unsafe { stackPtr.read(0) }
-    return hdr.top
+    return if (stackPtr.isNull()) { 0u64 } else { unsafe { CPointer<UInt64>(stackPtr).read(0) } }
 }
 
 @OverflowWrapping
@@ -292,9 +288,7 @@ public func zMarkStackSize(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackCapacity(stackPtr: CPointer<ZMarkStripeStack>): UInt64 {
-    if (stackPtr.isNull()) { return 0u64 }
-    let hdr = unsafe { stackPtr.read(0) }
-    return hdr.capacity
+    return if (stackPtr.isNull()) { 0u64 } else { unsafe { CPointer<UInt64>(stackPtr).read(1) } }
 }
 
 @OverflowWrapping
@@ -338,7 +332,15 @@ public func zMarkStackPop(stackPtr: CPointer<ZMarkStripeStack>): (Bool, ZMarkSta
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackPushRaw(stackPtr: CPointer<ZMarkStripeStack>, rawEntry: UInt64): Bool {
-    return zMarkStackPush(stackPtr, ZMarkStackEntry.fromRaw(rawEntry))
+    if (stackPtr.isNull()) { return false }
+    let words = CPointer<UInt64>(stackPtr)
+    let top = unsafe { words.read(0) }
+    if (top >= unsafe { words.read(1) }) { return false }
+    unsafe {
+        zMarkStackEntriesPtr(stackPtr).write(Int64(top), rawEntry)
+        words.write(0, top + 1u64)
+    }
+    return true
 }
 
 @OverflowWrapping
@@ -346,9 +348,14 @@ public func zMarkStackPushRaw(stackPtr: CPointer<ZMarkStripeStack>, rawEntry: UI
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkStackPopRaw(stackPtr: CPointer<ZMarkStripeStack>, outEntry: CPointer<UInt64>): Bool {
-    let (ok, entry) = zMarkStackPop(stackPtr)
-    if (ok && !outEntry.isNull()) { unsafe { outEntry.write(0, entry.raw()) } }
-    return ok
+    if (stackPtr.isNull()) { return false }
+    let words = CPointer<UInt64>(stackPtr)
+    let top = unsafe { words.read(0) }
+    if (top == 0u64) { return false }
+    let raw = unsafe { zMarkStackEntriesPtr(stackPtr).read(Int64(top - 1u64)) }
+    unsafe { words.write(0, top - 1u64) }
+    if (!outEntry.isNull()) { unsafe { outEntry.write(0, raw) } }
+    return true
 }
 
 // Scalar-address ABI shims for C++ callers. CPointer<ZMarkStripeStack> carries

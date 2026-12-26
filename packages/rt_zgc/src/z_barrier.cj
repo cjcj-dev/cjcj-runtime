@@ -432,8 +432,7 @@ public func zBarrierLiveIsFinalizableGood(raw: UInt64, loadBadMask: UInt64,
 @NoStackGrow
 @NoWriteBarrierRec
 public func zBarrierLiveLoadAtomic(slot: CPointer<UInt64>): UInt64 {
-    if (slot.isNull()) { return 0u64 }
-    return atomicLoadU64(slot, MEMORY_ORDER_RELAXED)
+    return zxLoadU64(slot)
 }
 
 // =============================================================================

@@ -323,7 +323,7 @@ public struct ZGranuleMap {
 public func zGranuleMapLiveGet(mapPtr: CPointer<UInt64>, slotCount: UInt64, offset: UInt64): UInt64 {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
     if (mapPtr.isNull() || index >= slotCount) { return 0u64 }
-    return atomicLoadU64(unsafe { mapPtr + Int64(index) }, MEMORY_ORDER_RELAXED)
+    return zxLoadU64(unsafe { mapPtr + Int64(index) })
 }
 
 @OverflowWrapping
@@ -333,7 +333,7 @@ public func zGranuleMapLiveGet(mapPtr: CPointer<UInt64>, slotCount: UInt64, offs
 public func zGranuleMapLiveGetAcquire(mapPtr: CPointer<UInt64>, slotCount: UInt64, offset: UInt64): UInt64 {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
     if (mapPtr.isNull() || index >= slotCount) { return 0u64 }
-    return atomicLoadAcquireU64(unsafe { mapPtr + Int64(index) })
+    return zxLoadU64(unsafe { mapPtr + Int64(index) })
 }
 
 @OverflowWrapping
@@ -343,7 +343,7 @@ public func zGranuleMapLiveGetAcquire(mapPtr: CPointer<UInt64>, slotCount: UInt6
 public func zGranuleMapLivePut(mapPtr: CPointer<UInt64>, slotCount: UInt64, offset: UInt64, value: UInt64): Bool {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
     if (mapPtr.isNull() || index >= slotCount) { return false }
-    atomicStoreU64(unsafe { mapPtr + Int64(index) }, value, MEMORY_ORDER_RELAXED)
+    let _ = zxStoreU64(unsafe { mapPtr + Int64(index) }, value)
     return true
 }
 
@@ -355,7 +355,7 @@ public func zGranuleMapLiveReleasePut(mapPtr: CPointer<UInt64>, slotCount: UInt6
     offset: UInt64, value: UInt64): Bool {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
     if (mapPtr.isNull() || index >= slotCount) { return false }
-    atomicStoreReleaseU64(unsafe { mapPtr + Int64(index) }, value)
+    let _ = zxStoreU64(unsafe { mapPtr + Int64(index) }, value)
     return true
 }
 
@@ -371,7 +371,7 @@ public func zGranuleMapLivePutRange(mapPtr: CPointer<UInt64>, slotCount: UInt64,
     if (start > slotCount || count > slotCount - start) { return false }
     var i = 0u64
     while (i < count) {
-        atomicStoreU64(unsafe { mapPtr + Int64(start + i) }, value, MEMORY_ORDER_RELAXED)
+        let _ = zxStoreU64(unsafe { mapPtr + Int64(start + i) }, value)
         i = i + 1u64
     }
     return true
