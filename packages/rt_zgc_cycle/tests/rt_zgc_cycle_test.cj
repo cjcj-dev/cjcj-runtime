@@ -710,6 +710,83 @@ func selRow(row: UInt64, page: UInt64, live: UInt64, entries: UInt64, age: UInt6
     zSt(row + 32u64, 2u64 * MIB)
 }
 
+func testLiveRoots(): Unit {
+    eq(zRootsLiveReferenceInactive(2u64, 0u64), 0u64, "active final reference")
+    eq(zRootsLiveReferenceInactive(2u64, 8u64), 1u64, "final reference with next set")
+    eq(zRootsLiveReferenceInactive(1u64, 0u64), 1u64, "cleared weak reference")
+    eq(zRootsLiveReferenceInactive(1u64, 8u64), 0u64, "weak reference with a referent")
+    eq(zRootsLiveReferenceSoftlyLive(0u64, 0u64), 1u64, "soft reference kept by policy")
+    eq(zRootsLiveReferenceSoftlyLive(0u64, 1u64), 0u64, "soft reference cleared by policy")
+    eq(zRootsLiveReferenceSoftlyLive(1u64, 0u64), 0u64, "weak reference ignores soft policy")
+    let mem = vmemCommitAnon(4096u64)
+    eq(zRootsLiveListAppend(mem, 0x100u64), 0u64, "first append links nothing")
+    eq(zRootsLiveListAppend(mem, 0x200u64), 0x100u64, "second append links the first")
+    eq(zRootsLiveListAppend(mem, 0x300u64), 0x200u64, "third append links the second")
+    eq(zLd(mem), 0x100u64, "list head")
+    eq(zLd(mem + 8u64), 0x300u64, "list tail")
+    eq(zRootsLiveListTake(mem), 0x100u64, "take returns the head")
+    eq(zRootsLiveListTake(mem), 0u64, "take empties the slot")
+    let pending = mem + 64u64
+    eq(zRootsLivePendingPublish(pending, pending + 8u64, 0x10u64, 0x20u64), 0u64, "publish on an empty list")
+    eq(zRootsLivePendingPublish(pending, pending + 8u64, 0x30u64, 0x40u64), 0x10u64, "publish prepends")
+    eq(zLd(pending), 0x30u64, "pending head is the newest list")
+    eq(zLd(pending + 8u64), 0x20u64, "pending tail is the oldest list")
+    let rows = mem + 1024u64
+    for (worker in 0..3) {
+        for (kind in 0..5) {
+            zSt(rows + UInt64(worker) * 320u64 + UInt64(kind) * 8u64, UInt64(worker * 10 + kind + 1))
+        }
+    }
+    eq(zRootsLiveCountersSum(rows, 320u64, 3u64, 0u64), 33u64, "first counter over workers")
+    eq(zRootsLiveCountersSum(rows, 320u64, 3u64, 3u64), 42u64, "last counter over workers")
+    eq(zRootsLiveCountersReset(rows, 320u64, 2u64), 2u64, "reset workers")
+    eq(zRootsLiveCountersSum(rows, 320u64, 3u64, 1u64), 22u64, "worker past the reset range")
+    eq(zLd(rows + 32u64), 5u64, "word after the counters is kept")
+    eq(zRootsLiveWorkerGate(1u64, 1u64, 0u64, 0u64), 0u64, "handler waits")
+    eq(zRootsLiveWorkerGate(1u64, 1u64, 1u64, 0u64), 1u64, "handler serves")
+    eq(zRootsLiveWorkerGate(1u64, 0u64, 1u64, 0u64), 1u64, "ready handler serves after stop")
+    eq(zRootsLiveWorkerGate(1u64, 0u64, 0u64, 0u64), 2u64, "handler unavailable after stop")
+    eq(zRootsLiveWorkerGate(0u64, 0u64, 0u64, 0u64), 0u64, "finalizer waits for the handler")
+    eq(zRootsLiveWorkerGate(0u64, 1u64, 0u64, 1u64), 1u64, "finalizer serves")
+    eq(zRootsLiveWorkerGate(0u64, 1u64, 0u64, 2u64), 3u64, "finalizer exits")
+    eq(zRootsLivePendingPresent(0x0F00u64, 0xFFFFu64), 0u64, "coloured null")
+    eq(zRootsLivePendingPresent(0x12_0F00u64, 0xFFFFu64), 1u64, "coloured object")
+    // A dirty record must come out as {bad mask, 1}, {}, {}.
+    let marks = mem + 512u64
+    for (i in 0..6) {
+        zSt(marks + UInt64(i) * 8u64, 99u64)
+    }
+    eq(zRootsLiveWatermarkReset(marks, 7u64), 0u64, "reset newest")
+    eq(zLd(marks), 7u64, "reset colour")
+    eq(zLd(marks + 8u64), 1u64, "reset watermark")
+    eq(zLd(marks + 24u64), 0u64, "reset clears the rest")
+    // Partial intervals append, a wider one replaces from the first it covers, zero covers all.
+    eq(zRootsLiveWatermarkSave(marks, 0u64, 11u64, 0u64), 0u64, "a finished stack replaces everything")
+    eq(zRootsLiveWatermarkSave(marks, 0u64, 12u64, 0x900u64), 1u64, "partial interval appends")
+    eq(zRootsLiveWatermarkSave(marks, 1u64, 13u64, 0x500u64), 2u64, "narrower interval appends")
+    eq(zRootsLiveWatermarkSave(marks, 2u64, 14u64, 0x100u64), 3u64, "no room")
+    eq(zRootsLiveWatermarkColor(marks, 2u64, 0x500u64), 13u64, "frame at the newest watermark")
+    eq(zRootsLiveWatermarkColor(marks, 2u64, 0x501u64), 12u64, "frame in the middle interval")
+    eq(zRootsLiveWatermarkColor(marks, 2u64, 0x901u64), 11u64, "frame in the oldest interval")
+    eq(zRootsLiveWatermarkShift(marks, 2u64, 0x1000u64), 2u64, "two positions shift")
+    eq(zLd(marks + 8u64), 0u64, "whole-stack marker is kept")
+    eq(zLd(marks + 40u64), 0x1500u64, "shifted watermark")
+    eq(zRootsLiveWatermarkShift(marks, 2u64, 0xFFFF_FFFF_FFFF_F000u64), 2u64, "negative shift")
+    eq(zRootsLiveWatermarkSave(marks, 2u64, 15u64, 0x900u64), 1u64, "equal interval replaces")
+    zSt(marks + 8u64, 0x10u64)
+    eq(zRootsLiveWatermarkColor(marks, 0u64, 0x11u64), 0xFFFF_FFFF_FFFF_FFFFu64, "no interval")
+    let masks = mem + 2048u64
+    for (i in 0..5) {
+        zSt(masks + UInt64(i) * 8u64, UInt64(i) + 21u64)
+    }
+    zSt(masks + 104u64, 77u64)
+    eq(zRootsLiveInstallMasks(masks + 64u64, masks), 25u64, "installed store bad mask")
+    for (i in 0..5) {
+        eq(zLd(masks + 64u64 + UInt64(i) * 8u64), UInt64(i) + 21u64, "installed mask ${i}")
+    }
+    eq(zLd(masks + 104u64), 77u64, "word after the masks is kept")
+}
+
 func testLiveControl(): Unit {
     eq(zCycleLiveMarkNStripes(0u64, 16u64), 1u64, "no workers")
     eq(zCycleLiveMarkNStripes(7u64, 16u64), 4u64, "seven workers")
@@ -786,10 +863,11 @@ main(args: Array<String>): Int64 {
         case "live-pagealloc" => testLivePageAllocator()
         case "live-select" => testLiveSelect()
         case "live-control" => testLiveControl()
+        case "live-roots" => testLiveRoots()
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
