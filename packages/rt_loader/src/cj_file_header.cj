@@ -13,7 +13,7 @@
 
 package rt_loader
 
-import rt_mem.{rawReadU8, rawReadU32, rawReadU64}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU32, rawWriteU64}
 
 // `CjFileMeta.h:37-38`
 public const CJ_METADATA_MAGIC: UInt32 = 0x12345678u32
@@ -377,4 +377,102 @@ public func cjHeaderSdkVersionCStr(hdr: UInt64): CPointer<UInt8> {
         return CPointer<UInt8>()
     }
     return unsafe { CPointer<UInt8>() + Int64(cstrAddr) }
+}
+
+// `CJFileMeta` (`CjFileMeta.h`): `{ U32 totalSize; T* basePtr }` per table, then flags, package info,
+// GC roots and type extensions. Offsets are locked by `static_assert` in `CjFile.cpp`.
+const CJ_META_OFF_STACK_MAP: UInt64 = 0u64
+const CJ_META_OFF_TYPE_INFO: UInt64 = 16u64
+const CJ_META_OFF_FUNC_DESC: UInt64 = 32u64
+const CJ_META_OFF_GLOBAL_INIT_FUNC: UInt64 = 48u64
+const CJ_META_OFF_GC_TIB: UInt64 = 64u64
+const CJ_META_OFF_EXTENSION_DATA: UInt64 = 80u64
+const CJ_META_OFF_INNER_TY_EXTENSION: UInt64 = 96u64
+const CJ_META_OFF_OUTER_TY_EXTENSION: UInt64 = 112u64
+const CJ_META_OFF_STATIC_GI: UInt64 = 128u64
+const CJ_META_OFF_GC_FLAGS: UInt64 = 144u64
+const CJ_META_OFF_PACKAGE_INFO: UInt64 = 152u64
+const CJ_META_OFF_GC_ROOTS_ADDR: UInt64 = 168u64
+const CJ_META_OFF_GC_ROOT_SIZE: UInt64 = 176u64
+const CJ_META_OFF_TYPE_EXT: UInt64 = 184u64
+const CJ_META_TABLE_OFF_BASE: UInt64 = 8u64
+const CJ_GC_ROOT_BYTES: UInt32 = 8u32
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func cjFileMetaPutTable(hdr: UInt64, idx: Int64, dst: UInt64): Unit {
+    rawWriteU32(dst, cjHeaderTableSize(hdr, idx))
+    rawWriteU64(dst + CJ_META_TABLE_OFF_BASE, cjHeaderTableBegin(hdr, idx))
+}
+
+// Fill the C++ `CJFileMeta` at `meta` from the V2 header at `hdr`. Returns 1.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjFileMetaLoad(hdr: UInt64, meta: UInt64): UInt64 {
+    cjFileMetaPutTable(hdr, CJ_TABLE_STACK_MAP, meta + CJ_META_OFF_STACK_MAP)
+    cjFileMetaPutTable(hdr, CJ_TABLE_TYPE_INFO, meta + CJ_META_OFF_TYPE_INFO)
+    cjFileMetaPutTable(hdr, CJ_TABLE_FUNC_DESC, meta + CJ_META_OFF_FUNC_DESC)
+    cjFileMetaPutTable(hdr, CJ_TABLE_GLOBAL_INIT_FUNC, meta + CJ_META_OFF_GLOBAL_INIT_FUNC)
+    cjFileMetaPutTable(hdr, CJ_TABLE_GC_TIB, meta + CJ_META_OFF_GC_TIB)
+    cjFileMetaPutTable(hdr, CJ_TABLE_EXTENSION_DATA, meta + CJ_META_OFF_EXTENSION_DATA)
+    cjFileMetaPutTable(hdr, CJ_TABLE_INNER_TYPE_EXTENSIONS, meta + CJ_META_OFF_INNER_TY_EXTENSION)
+    cjFileMetaPutTable(hdr, CJ_TABLE_OUTER_TYPE_EXTENSIONS, meta + CJ_META_OFF_OUTER_TY_EXTENSION)
+    cjFileMetaPutTable(hdr, CJ_TABLE_STATIC_GI, meta + CJ_META_OFF_STATIC_GI)
+    cjFileMetaPutTable(hdr, CJ_TABLE_PACKINFO, meta + CJ_META_OFF_PACKAGE_INFO)
+    cjFileMetaPutTable(hdr, CJ_TABLE_TYPE_EXT, meta + CJ_META_OFF_TYPE_EXT)
+    rawWriteU32(meta + CJ_META_OFF_GC_FLAGS, cjHeaderReadGcFlagsPacked(hdr))
+    rawWriteU64(meta + CJ_META_OFF_GC_ROOTS_ADDR, cjHeaderTableBegin(hdr, CJ_TABLE_GC_ROOT))
+    rawWriteU32(meta + CJ_META_OFF_GC_ROOT_SIZE, cjHeaderTableSize(hdr, CJ_TABLE_GC_ROOT) / CJ_GC_ROOT_BYTES)
+    return 1u64
+}
+
+// Write the `{ begin, end }` ranges the header occupies (header, SDK version, each non-empty table) to
+// `sections`, which has room for `CJ_TABLE_COUNT + 2` ranges. Returns the number written.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjFileRecordMetaSections(hdr: UInt64, sections: UInt64): UInt64 {
+    rawWriteU64(sections, hdr)
+    rawWriteU64(sections + 8u64, hdr + CJ_HDR_SIZE_V2)
+    var n = 1u64
+    let sdk = cjHeaderSdkVersion(hdr)
+    if (sdk.size() != 0u64) {
+        rawWriteU64(sections + n * CJ_TABLE_RANGE_BYTES, sdk.begin)
+        rawWriteU64(sections + n * CJ_TABLE_RANGE_BYTES + 8u64, sdk.end)
+        n = n + 1u64
+    }
+    var i: Int64 = 0
+    while (i < CJ_TABLE_COUNT) {
+        let t = cjHeaderTable(hdr, i)
+        if (t.size() != 0u64) {
+            rawWriteU64(sections + n * CJ_TABLE_RANGE_BYTES, t.begin)
+            rawWriteU64(sections + n * CJ_TABLE_RANGE_BYTES + 8u64, t.end)
+            n = n + 1u64
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// 1 when `addr` lies in one of the `count` ranges written by `cjFileRecordMetaSections`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjFileMetaSectionsContain(sections: UInt64, count: UInt64, addr: UInt64): UInt32 {
+    var i = 0u64
+    while (i < count) {
+        let p = sections + i * CJ_TABLE_RANGE_BYTES
+        if (rawReadU64(p) <= addr && addr < rawReadU64(p + 8u64)) {
+            return 1u32
+        }
+        i = i + 1u64
+    }
+    return 0u32
 }

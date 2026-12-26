@@ -5,7 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
-import rt_mem.{rawReadU8, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -591,6 +591,152 @@ func testObjectModelAccessors(): Unit {
     let _ = sysMunmap(p, 8192u64)
 }
 
+func testTypeInfoFastMap(): Unit {
+    let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("fast map mmap", !r.isErr())
+    if (r.isErr()) {
+        return
+    }
+    let p = r.valU64()
+    let map = p
+    let table = p + 0x40u64
+    let slots = p + 0x80u64
+    let args = p + 0x200u64
+    let gen = p + 0x240u64
+    checkEqU64("capacity floor", tiFastMapNormalizeCapacity(0u64), 8u64)
+    checkEqU64("capacity exact", tiFastMapNormalizeCapacity(16u64), 16u64)
+    checkEqU64("capacity round up", tiFastMapNormalizeCapacity(4097u64), 8192u64)
+    // Reference values of the C++ ComputeHash, computed independently.
+    rawWriteU64(args, 0x1000u64)
+    rawWriteU64(args + 8u64, 0x2000u64)
+    checkEqU64("hash arity 0", tiFastMapComputeHash(0x4000u64, 0u32, args), 0x4b896690574433d1u64)
+    checkEqU64("hash arity 2", tiFastMapComputeHash(0x4000u64, 2u32, args), 0x30040233afa42448u64)
+
+    rawWriteU64(map, table)
+    rawWriteU64(map + 8u64, 7u64)
+    rawWriteU64(table, 8u64)
+    rawWriteU64(table + 16u64, slots)
+    checkEqU64("empty table", tiFastMapGet(map, 0x4000u64, 1u32, args, gen), 0u64)
+    checkEqU64("generation observed", rawReadU64(gen), 7u64)
+    // Every entry shares one home slot, so each insert and lookup probes, with wrap-around.
+    var i = 0u64
+    while (i < 8u64) {
+        let e = p + 0x400u64 + i * 64u64
+        rawWriteU64(e, 0x100Eu64)
+        rawWriteU64(e + 8u64, 0x4000u64)
+        rawWriteU32(e + 16u64, 1u32)
+        rawWriteU64(e + 24u64, 0x1000u64 + i)
+        rawWriteU64(e + 48u64, 0x9000u64 + i)
+        check("insert", tiFastMapInsertIntoTable(table, e) == 1u32)
+        i = i + 1u64
+    }
+    checkEqU64("size", rawReadU64(table + 8u64), 8u64)
+    checkEqU64("first home slot", rawReadU64(slots + 48u64), p + 0x400u64)
+    checkEqU64("probe wraps", rawReadU64(slots), p + 0x480u64)
+    check("full table refuses", tiFastMapInsertIntoTable(table, p + 0x400u64) == 0u32)
+    checkEqU64("full table size kept", rawReadU64(table + 8u64), 8u64)
+    rawWriteU64(args, 0x1005u64)
+    checkEqU64("find after probing", tiFastMapFindInTable(table, 0x100Eu64, 0x4000u64, 1u32, args), p + 0x540u64)
+    checkEqU64("template mismatch", tiFastMapFindInTable(table, 0x100Eu64, 0x4008u64, 1u32, args), 0u64)
+    checkEqU64("arity mismatch", tiFastMapFindInTable(table, 0x100Eu64, 0x4000u64, 0u32, args), 0u64)
+    checkEqU64("hash mismatch", tiFastMapFindInTable(table, 0x1006u64, 0x4000u64, 1u32, args), 0u64)
+    rawWriteU64(args, 0x1009u64)
+    checkEqU64("argument mismatch", tiFastMapFindInTable(table, 0x100Eu64, 0x4000u64, 1u32, args), 0u64)
+
+    // Get computes the hash itself
+    rawWriteU64(table, 16u64)
+    rawWriteU64(table + 8u64, 0u64)
+    rawWriteU64(table + 16u64, p + 0x300u64)
+    let e = p + 0x700u64
+    rawWriteU64(args, 0x1000u64)
+    rawWriteU64(e, tiFastMapComputeHash(0x4000u64, 2u32, args))
+    rawWriteU64(e + 8u64, 0x4000u64)
+    rawWriteU32(e + 16u64, 2u32)
+    rawWriteU64(e + 24u64, 0x1000u64)
+    rawWriteU64(e + 32u64, 0x2000u64)
+    rawWriteU64(e + 48u64, 0xDE5Cu64)
+    check("insert hashed", tiFastMapInsertIntoTable(table, e) == 1u32)
+    checkEqU64("get hit", tiFastMapGet(map, 0x4000u64, 2u32, args, gen), 0xDE5Cu64)
+    rawWriteU64(gen, 0x55u64)
+    checkEqU64("get above inline arity", tiFastMapGet(map, 0x4000u64, 4u32, args, gen), 0u64)
+    checkEqU64("generation untouched above inline arity", rawReadU64(gen), 0x55u64)
+
+    // Residence ranges: unsorted, overlapping, duplicate, adjacent, empty and wrapping inputs
+    let src = p + 0x1000u64
+    let dst = p + 0x1200u64
+    let input: Array<UInt64> = [0x9000u64, 0x100u64, 0x1000u64, 0x100u64, 0x1080u64, 0x200u64, 0x1000u64, 0x100u64,
+        0x1280u64, 0x10u64, 0x5000u64, 0u64, 0xFFFF_FFFF_FFFF_FF00u64, 0x200u64]
+    var k = 0
+    while (k < input.size) {
+        rawWriteU64(src + UInt64(k) * 8u64, input[k])
+        k = k + 1
+    }
+    checkEqU64("range count", tiRangesBuild(src, 7u64, dst), 3u64)
+    checkEqU64("merged start", rawReadU64(dst), 0x1000u64)
+    checkEqU64("merged end", rawReadU64(dst + 8u64), 0x1280u64)
+    checkEqU64("adjacent start", rawReadU64(dst + 16u64), 0x1280u64)
+    checkEqU64("adjacent end", rawReadU64(dst + 24u64), 0x1290u64)
+    checkEqU64("last start", rawReadU64(dst + 32u64), 0x9000u64)
+    checkEqU64("last end", rawReadU64(dst + 40u64), 0x9100u64)
+    checkEqU64("no ranges", tiRangesBuild(src, 0u64, dst), 0u64)
+    let _ = sysMunmap(p, 8192u64)
+}
+
+func testCjFileMetaLoad(): Unit {
+    let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("file meta mmap", !r.isErr())
+    if (r.isErr()) {
+        return
+    }
+    let hdr = r.valU64()
+    let meta = hdr + 0x400u64
+    let sections = hdr + 0x600u64
+    let flags = hdr + 0x900u64
+    rawWriteU32(hdr, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + 4u64, CJ_METADATA_VERSION_V2)
+    var i = 0u64
+    while (i < UInt64(CJ_TABLE_COUNT)) {
+        rawWriteU64(hdr + 32u64 + i * 16u64, 0x10000u64 + i * 0x1000u64)
+        rawWriteU64(hdr + 40u64 + i * 16u64, 0x10000u64 + i * 0x1000u64 + (i + 1u64) * 8u64)
+        i = i + 1u64
+    }
+    // Empty table: begin == end
+    rawWriteU64(hdr + 40u64 + UInt64(CJ_TABLE_TYPE_FIELDS) * 16u64, 0x10000u64 + UInt64(CJ_TABLE_TYPE_FIELDS) * 0x1000u64)
+    rawWriteU64(hdr + 32u64 + UInt64(CJ_TABLE_GC_FLAGS) * 16u64, flags)
+    rawWriteU64(hdr + 40u64 + UInt64(CJ_TABLE_GC_FLAGS) * 16u64, flags + 4u64)
+    rawWriteU32(flags, 0x0100_0101u32)
+    let _ = cjFileMetaLoad(hdr, meta)
+    let tables = [CJ_TABLE_STACK_MAP, CJ_TABLE_TYPE_INFO, CJ_TABLE_FUNC_DESC, CJ_TABLE_GLOBAL_INIT_FUNC, CJ_TABLE_GC_TIB,
+        CJ_TABLE_EXTENSION_DATA, CJ_TABLE_INNER_TYPE_EXTENSIONS, CJ_TABLE_OUTER_TYPE_EXTENSIONS, CJ_TABLE_STATIC_GI]
+    var k = 0
+    while (k < tables.size) {
+        let t = UInt64(tables[k])
+        checkEqU64("meta size", rawReadU64(meta + UInt64(k) * 16u64), (t + 1u64) * 8u64)
+        checkEqU64("meta base", rawReadU64(meta + UInt64(k) * 16u64 + 8u64), 0x10000u64 + t * 0x1000u64)
+        k = k + 1
+    }
+    checkEqU64("meta gc flags", rawReadU64(meta + 144u64), 0x0100_0101u64)
+    checkEqU64("meta package info size", rawReadU64(meta + 152u64), 128u64)
+    checkEqU64("meta package info base", rawReadU64(meta + 160u64), 0x1F000u64)
+    checkEqU64("meta gc roots", rawReadU64(meta + 168u64), 0x16000u64)
+    checkEqU64("meta gc root count", rawReadU64(meta + 176u64), 7u64)
+    checkEqU64("meta type ext size", rawReadU64(meta + 184u64), 152u64)
+    checkEqU64("meta type ext base", rawReadU64(meta + 192u64), 0x22000u64)
+
+    checkEqU64("sections without sdk version", cjFileRecordMetaSections(hdr, sections), 19u64)
+    rawWriteU64(hdr + 16u64, 0x7000u64)
+    rawWriteU64(hdr + 24u64, 0x7008u64)
+    let n = cjFileRecordMetaSections(hdr, sections)
+    checkEqU64("sections", n, 20u64)
+    checkEqU64("section 0 end", rawReadU64(sections + 8u64), hdr + 336u64)
+    checkEqU64("section 1 sdk", rawReadU64(sections + 16u64), 0x7000u64)
+    check("contain first byte", cjFileMetaSectionsContain(sections, n, 0x10000u64) == 1u32)
+    check("contain end is exclusive", cjFileMetaSectionsContain(sections, n, 0x10008u64) == 0u32)
+    check("contain last section", cjFileMetaSectionsContain(sections, n, 0x22097u64) == 1u32)
+    check("contain empty table", cjFileMetaSectionsContain(sections, n, 0x19000u64) == 0u32)
+    let _ = sysMunmap(hdr, 8192u64)
+}
+
 func testTypeInfoSubtypeAndDispatchLeaves(): Unit {
     let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap subtype/dispatch metadata", r.isOk())
@@ -614,8 +760,6 @@ func testTypeInfoSubtypeAndDispatchLeaves(): Unit {
     rawWriteU64(child + TI_OFF_SUPER, base)
     rawWriteU64(child + TI_OFF_VEXT, vext)
     rawWriteU64(vext, ed)
-
-    // Fixed-interface ExtensionData: updated func table + concrete outer TI.
     rawWriteU8(ed + 4u64, 1u8)
     rawWriteU8(ed + 5u64, 7u8)
     rawWriteU8(ed + 6u64, 1u8)
@@ -647,6 +791,8 @@ main(): Int64 {
     testReflectMetadataDecoders()
     testObjectModelAccessors()
     testTypeInfoSubtypeAndDispatchLeaves()
+    testTypeInfoFastMap()
+    testCjFileMetaLoad()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
