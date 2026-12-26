@@ -1,6 +1,6 @@
 // Comprehensive Unit & Live-ELF Integration Test Suite for `rt_loader`
 // (`cj_file_header.cj`, `func_desc.cj`, `image_registry.cj`, `elf_image.cj`, `type_info.cj`,
-// `object_model.cj`) via Direct Pure-Cangjie ABI.
+// `object_model.cj`, `type_layout.cj`, `cj_file_access.cj`) via Direct Pure-Cangjie ABI.
 
 package rt_loader_test
 
@@ -908,6 +908,193 @@ func testExtensionMeta(): Unit {
     let _ = sysMunmap(p, 4096u64)
 }
 
+// Self-relative references may point backwards.
+@OverflowWrapping
+func setRef(field: UInt64, target: UInt64): Unit {
+    rawWriteU64(field, target - field)
+}
+
+@OverflowWrapping
+func ref(field: UInt64): UInt64 {
+    return rawReadU64(field) + field
+}
+
+func testTypeLayout(): Unit {
+    let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap type layout pages", r.isOk())
+    let p = r.valU64()
+    func newType(slot: UInt64, kind: UInt8, size: UInt32, align: UInt8): UInt64 {
+        let ti = p + slot * 96u64
+        rawWriteU8(ti + 8u64, kind)
+        rawWriteU32(ti + 12u64, size)
+        rawWriteU8(ti + 28u64, align)
+        rawWriteU64(ti + 32u64, p + 0x1000u64 + slot * 64u64)
+        rawWriteU64(ti + 56u64, p + 0x1800u64 + slot * 64u64)
+        return ti
+    }
+    let state = p + 0xF00u64
+    let args = p + 0xF20u64
+    let bits = p + 0xF80u64
+    func layout(ti: UInt64, fields: Array<UInt64>): UInt64 {
+        rawWriteU8(ti + 10u64, UInt8(fields.size))
+        rawWriteU64(state, 0x1_0000_0000u64)
+        rawWriteU32(state + 8u64, 0u32)
+        for (i in 0..fields.size) {
+            rawWriteU64(args + UInt64(i) * 8u64, fields[i])
+        }
+        let err = tiLayoutArgs(state, ti, UInt32(fields.size), args)
+        if (err == 0u64) {
+            tiLayoutFinish(state, ti, 160u32)
+        }
+        return err
+    }
+    func u32At(addr: UInt64): UInt64 { rawReadU64(addr) & 0xFFFF_FFFFu64 }
+    func offsetOf(ti: UInt64, i: UInt64): UInt64 { u32At(rawReadU64(ti + 32u64) + i * 4u64) }
+
+    let unit = newType(0u64, 1u8, 0u32, 1u8)
+    let u8t = newType(1u64, 4u8, 1u32, 1u8)
+    let u16t = newType(2u64, 5u8, 2u32, 2u8)
+    let i64t = newType(3u64, 12u8, 8u32, 8u8)
+    let cls = newType(4u64, 128u8, 40u32, 8u8)
+    let bad = newType(5u64, 255u8, 8u32, 8u8)
+    for ((name, ti, size) in [("unit", unit, 0u64), ("UInt8", u8t, 1u64), ("Int64", i64t, 8u64), ("class", cls, 8u64),
+        ("generic", bad, 0x8000_0000_0000_00FFu64)]) {
+        checkEqU64("size of ${name}", tiTypeSize(ti), size)
+    }
+
+    // struct { UInt8; Unit; class; UInt16 }
+    let st = newType(6u64, 22u8, 0u32, 1u8)
+    checkEqU64("struct layout", layout(st, [u8t, unit, cls, u16t]), 0u64)
+    for ((i, off) in [(0u64, 0u64), (2u64, 8u64), (3u64, 16u64)]) {
+        checkEqU64("struct field ${i} offset", offsetOf(st, i), off)
+    }
+    checkEqU64("struct field type", rawReadU64(rawReadU64(st + 56u64) + 16u64), cls)
+    checkEqU64("struct instance size", u32At(st + 12u64), 24u64)
+    check("struct align and reference flag", rawReadU8(st + 28u64) == 8u8 && rawReadU8(st + 9u64) == 1u8)
+    checkEqU64("struct size from fields", tiTypeSize(st), 24u64)
+
+    // struct { UInt8; UInt16 } has no reference
+    let plain = newType(7u64, 22u8, 0u32, 1u8)
+    checkEqU64("plain layout", layout(plain, [u8t, u16t]), 0u64)
+    check("plain struct", u32At(plain + 12u64) == 4u64 && rawReadU8(plain + 28u64) == 2u8 && rawReadU8(plain + 9u64) == 0u8)
+    checkEqU64("plain bitmap", tiGcTibBuild(plain, bits), 0u64)
+    check("plain bitmap is empty", rawReadU8(bits) == 0u8)
+
+    // VArray<struct, 3>
+    let varr = newType(8u64, 20u8, 72u32, 8u8)
+    rawWriteU8(varr + 10u64, 3u8)
+    rawWriteU64(varr + 64u64, st)
+    checkEqU64("VArray size", tiTypeSize(varr), 72u64)
+
+    // class { UInt8; VArray<struct, 3>; class; struct }: references in slots 2, 5, 8, 10 and 12
+    let obj = newType(9u64, 128u8, 0u32, 0u8)
+    checkEqU64("class layout", layout(obj, [u8t, varr, cls, st]), 0u64)
+    check("class offsets", offsetOf(obj, 1u64) == 8u64 && offsetOf(obj, 2u64) == 80u64 && offsetOf(obj, 3u64) == 88u64)
+    check("class size and align", u32At(obj + 12u64) == 112u64 && rawReadU8(obj + 28u64) == 8u8)
+    check("bitmap slots", tiGcTibSlots(obj) == 14u32)
+    rawWriteU64(bits, 0xFFFF_FFFFu64)
+    checkEqU64("class bitmap result", tiGcTibBuild(obj, bits), 0u64)
+    checkEqU64("class bitmap", rawReadU64(bits), 0xFFFF_1524u64)
+    rawWriteU32(obj + 12u64, 24u32)
+    checkEqU64("reference outside the bitmap", tiGcTibBuild(obj, bits), 0x8000_0000_0000_0100u64)
+
+    // Enums and sync classes
+    let en = newType(10u64, 23u8, 1u32, 1u8)
+    checkEqU64("enum without fields", tiTypeSize(en), 1u64)
+    rawWriteU8(obj + 9u64, 0x08u8)
+    checkEqU64("sync class layout", layout(obj, [cls]), 0u64)
+    checkEqU64("sync class size", u32At(obj + 12u64), 160u64)
+    checkEqU64("unexpected field kind", layout(plain, [u8t, bad]), 0x8000_0000_0000_00FFu64)
+
+    // Generic keys
+    rawWriteU32(args, 7u32)
+    rawWriteU32(args + 4u64, 9u32)
+    rawWriteU32(args + 8u64, 7u32)
+    rawWriteU32(args + 12u64, 10u32)
+    check("key hash without arguments", tiKeyHash(5u32, args, 0u32) == 36u32)
+    check("key hash", tiKeyHash(5u32, args, 2u32) == (36u32 * 31u32 + 7u32) * 31u32 + 9u32)
+    check("key ids", tiKeyIdsEqual(args, args + 8u64, 1u32) == 1u32 && tiKeyIdsEqual(args, args + 8u64, 2u32) == 0u32)
+
+    // Layout copy keeps name, kind, UUID, type arguments and method table
+    let dst = newType(11u64, 128u8, 0u32, 0u8)
+    rawWriteU32(dst + 24u64, 77u32)
+    rawWriteU64(obj + 16u64, 0x1234u64)
+    rawWriteU64(obj + 64u64, cls)
+    rawWriteU32(obj + 24u64, 88u32)
+    tiCopyLayoutExceptUuid(0u64, dst, obj)
+    for (off in [32u64, 56u64, 16u64, 64u64]) {
+        checkEqU64("layout copy at ${off}", rawReadU64(dst + off), rawReadU64(obj + off))
+    }
+    check("layout copy scalars", u32At(dst + 12u64) == 160u64 && rawReadU8(dst + 28u64) == 8u8 &&
+        rawReadU8(dst + 10u64) == 1u8 && rawReadU8(dst + 9u64) == 0x09u8 && u32At(dst + 24u64) == 77u64)
+
+    // Method and parameter copy
+    let mi = p + 0x1C00u64
+    let copy = p + 0x1D00u64
+    let pis = p + 0x1E00u64
+    let infos = p + 0x1F00u64
+    setRef(mi, p + 0x10u64)
+    rawWriteU32(mi + 8u64, 0x55u32)
+    rawWriteU8(mi + 12u64, 2u8)
+    rawWriteU64(mi + 24u64, i64t)
+    setRef(mi + 48u64, pis)
+    setRef(mi + 56u64, p + 0x20u64)
+    for (i in 0u64..2u64) {
+        setRef(pis + i * 32u64, p + 0x30u64 + i)
+        rawWriteU64(pis + i * 32u64 + 16u64, u8t + i)
+    }
+    tiMethodInfoCopy(copy, mi, cls)
+    tiParameterInfosCopy(copy, mi, infos)
+    check("method copy", ref(copy) == p + 0x10u64 && u32At(copy + 8u64) == 0x55u64 && rawReadU64(copy + 24u64) == i64t &&
+        rawReadU64(copy + 40u64) == cls && ref(copy + 48u64) == infos && ref(copy + 56u64) == p + 0x20u64)
+    for (i in 0u64..2u64) {
+        check("parameter copy ${i}", ref(infos + i * 32u64) == p + 0x30u64 + i && rawReadU64(infos + i * 32u64 + 16u64) == u8t + i)
+    }
+    let _ = sysMunmap(p, 8192u64)
+}
+
+func testCjFileAccess(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap CJFile page", r.isOk())
+    let self = r.valU64()
+    let meta = self + 448u64
+    for (i in 0u64..12u64) {
+        rawWriteU32(meta + i * 16u64, UInt32(100u64 + i))
+        rawWriteU64(meta + i * 16u64 + 8u64, 1000u64 + i)
+    }
+    // `packageInfoTbl` and `typeExtTbl` follow the 4-byte GC flags and are not 16-byte spaced
+    rawWriteU32(meta + 152u64, 209u32)
+    rawWriteU64(meta + 160u64, 2009u64)
+    rawWriteU32(meta + 184u64, 211u32)
+    rawWriteU64(meta + 192u64, 2011u64)
+    for ((name, base, size, wantBase, wantSize) in [
+        ("TypeInfo", cjFileTypeInfoBase(self), cjFileTypeInfoSize(self), 1001u64, 101u32),
+        ("ExtensionData", cjFileExtensionDataBase(self), cjFileExtensionDataSize(self), 1005u64, 105u32),
+        ("InnerTypeExtensions", cjFileInnerTypeExtensionsBase(self), cjFileInnerTypeExtensionsSize(self), 1006u64, 106u32),
+        ("OuterTypeExtensions", cjFileOuterTypeExtensionsBase(self), cjFileOuterTypeExtensionsSize(self), 1007u64, 107u32),
+        ("StaticGI", cjFileStaticGIBase(self), cjFileStaticGISize(self), 1008u64, 108u32),
+        ("PackageInfo", cjFilePackageInfoBase(self), cjFilePackageInfoSize(self), 2009u64, 209u32),
+        ("TypeExt", cjFileTypeExtBase(self), cjFileTypeExtSize(self), 2011u64, 211u32)]) {
+        checkEqU64("CJFile ${name} base", base, wantBase)
+        check("CJFile ${name} size", size == wantSize)
+    }
+    let table = self + 0x800u64
+    let out = self + 0x900u64
+    rawWriteU32(meta + 48u64, 24u32)
+    rawWriteU64(meta + 56u64, table)
+    rawWriteU64(table, 11u64)
+    rawWriteU64(table + 8u64, 12u64)
+    check("global init stops at null", cjFileGlobalInitCount(meta) == 3u32 && cjFileGlobalInitCopy(meta, out) == 2u32)
+    rawWriteU64(table + 16u64, 13u64)
+    check("global init copy", cjFileGlobalInitCopy(meta, out) == 3u32 && rawReadU64(out + 16u64) == 13u64)
+    for ((cur, flag, undef, off, want) in [(0u32, 0u32, 0u32, 1u32, 1u32), (0u32, 1u32, 0u32, 1u32, 2u32),
+        (2u32, 1u32, 0u32, 1u32, 2u32), (1u32, 1u32, 0u32, 1u32, 0xFFFF_FFFFu32), (2u32, 0u32, 2u32, 0u32, 0u32),
+        (1u32, 0u32, 2u32, 0u32, 0xFFFF_FFFFu32)]) {
+        check("merge config ${cur} ${flag} ${undef}", cjFileMergeConfig(cur, flag, undef, off) == want)
+    }
+    let _ = sysMunmap(self, 4096u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
@@ -916,6 +1103,8 @@ main(): Int64 {
     testTypeInfoFastMap()
     testCjFileMetaLoad()
     testExtensionMeta()
+    testTypeLayout()
+    testCjFileAccess()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
