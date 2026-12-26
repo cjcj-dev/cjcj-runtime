@@ -1,12 +1,13 @@
 // Comprehensive Unit & Live-Unwind Test Suite for `rt_eh`
-// (`stack_unwind.cj`, `exception_state.cj`, `signal_safepoint.cj`)
+// (`stack_unwind.cj`, `exception_state.cj`, `signal_safepoint.cj`,
+// `frame_unwind.cj`)
 // via Direct Pure-Cangjie ABI.
 
 package rt_eh_test
 
 import rt_eh.*
 import rt_loader.{loaderRegisterImage, loaderUnregisterImage}
-import rt_mem.{rawReadU64, rawWriteU8}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -229,11 +230,93 @@ func testEhScanLsdaAndPersonalityStubs(): Unit {
     let _ = sysMunmap(page, 4096u64)
 }
 
+// Frame classification and unwinding over a synthetic frame table and synthetic stack
+// memory. PCs that need a C++ service (managed-code lookup) are covered by the live tests.
+func testFrameClassifyAndUnwind(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap frame table page", r.isOk())
+    let page = r.valU64()
+    rawWriteU64(page, 0x1000u64) // N2C stub
+    rawWriteU64(page + 8u64, 0x1100u64) // full exclusive stub
+    // Stub ranges in table order, and the frame type each one means.
+    let types: Array<UInt32> = [9u32, 3u32, 3u32, 8u32, 6u32, 5u32, 14u32]
+    for (i in 0..7) {
+        let start = 0x2000u64 + UInt64(i) * 0x100u64
+        rawWriteU64(page + 16u64 + UInt64(i) * 16u64, start)
+        rawWriteU64(page + 24u64 + UInt64(i) * 16u64, start + 0x40u64)
+    }
+    rawWriteU64(page + 128u64, !23u64) // saved context 24 bytes below the frame address
+    let _ = ehBindFrameTable(page)
+
+    let context = page + 0x400u64
+    let caller = page + 0x480u64
+    let stream = page + 0x500u64
+    let fa = page + 0x700u64
+    let info = context + 8u64
+    let frame = info + 8u64
+    rawWriteU64(frame + 16u64, fa)
+    var stubsOk = true
+    for (i in 0..7) {
+        let start = 0x2000u64 + UInt64(i) * 0x100u64
+        rawWriteU8(stream + 32u64, 1u8)
+        rawWriteU64(frame + 24u64, start + 0x20u64)
+        let _ = ehStreamClassify(stream, context)
+        stubsOk = stubsOk && rawReadU32(info + 56u64) == types[i] && rawReadU8(stream + 32u64) == 0u8
+    }
+    check("each stub range yields its frame type and clears the reliable flag", stubsOk)
+    check("no N2C context counted for stub frames", rawReadU32(stream) == 0u32)
+
+    rawWriteU64(frame + 24u64, 0x2040u64)
+    check("stub range includes its end", ehFrameIsExclusive(frame) == 1u64)
+    rawWriteU64(frame + 24u64, 0x2000u64)
+    check("stub range excludes its start", ehFrameIsExclusive(frame) == 0u64)
+    rawWriteU64(frame + 24u64, 0x2440u64)
+    check("C2R range excludes its end", ehFrameIsC2R(frame) == 0u64)
+
+    rawWriteU64(fa, 0xAAA0u64)
+    rawWriteU64(fa + 8u64, 0xBBB0u64)
+    rawWriteU64(fa - 24u64, 0xCCC0u64) // saved pc
+    rawWriteU64(fa - 16u64, 0xDDD0u64) // saved frame address
+    rawWriteU32(fa - 8u64, 2u32) // RISKY
+    rawWriteU64(frame + 24u64, 0x1000u64)
+    rawWriteU32(stream + 16u64, 1u32) // the callee was managed
+    let _ = ehStreamClassify(stream, context)
+    check("N2C frame is typed and counted", rawReadU32(info + 56u64) == 2u32 && rawReadU32(stream) == 1u32)
+    check("risky saved context leaves the reliable flag clear", rawReadU8(stream + 32u64) == 0u8)
+    check("N2C unwind reports success", ehContextUnwind(context, caller) == 1u64)
+    check("risky N2C unwind takes the saved context",
+        rawReadU64(caller + 40u64) == 0xCCC0u64 && rawReadU64(caller + 32u64) == 0xDDD0u64)
+    check("N2C caller context is reliable", rawReadU32(caller + 88u64) == 1u32)
+
+    rawWriteU32(fa - 8u64, 1u32) // RELIABLE
+    let _ = ehStreamClassify(stream, context)
+    check("reliable saved context sets the reliable flag", rawReadU8(stream + 32u64) == 1u8)
+    let _ = ehContextUnwind(context, caller)
+    check("reliable N2C unwind follows the frame pointer",
+        rawReadU64(caller + 40u64) == 0xBBB0u64 && rawReadU64(caller + 32u64) == 0xAAA0u64)
+
+    let _ = ehContextEnterNative(context, 0x1234u64, fa)
+    check("native entry records pc, frame and RISKY",
+        rawReadU64(frame + 24u64) == 0x1234u64 && rawReadU64(frame + 16u64) == fa &&
+        rawReadU32(context + 88u64) == 2u32)
+    check("anchor frame matches by frame address", ehFrameIsAnchor(frame, fa) == 1u64)
+    check("other frame is not the anchor", ehFrameIsAnchor(frame, fa + 16u64) == 0u64)
+    let _ = ehContextEnterManaged(context)
+    check("managed entry clears the frame and is RELIABLE",
+        rawReadU64(frame + 24u64) == 0u64 && rawReadU64(frame + 16u64) == 0u64 &&
+        rawReadU32(context + 88u64) == 1u32)
+    check("empty frame is an anchor", ehFrameIsAnchor(frame, fa) == 1u64)
+
+    let _ = ehBindFrameTable(0u64)
+    let _ = sysMunmap(page, 4096u64)
+}
+
 main(): Int64 {
     testLiveStackUnwindAndDecode()
     testExceptionWrapperAndThreadIsolation()
     testSafepointPageAndSegvClassifier()
     testEhScanLsdaAndPersonalityStubs()
+    testFrameClassifyAndUnwind()
     println("[rt_eh_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1
