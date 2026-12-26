@@ -552,7 +552,7 @@ public func stackGuardRecover(
 
 // ---------------------------------------------------------------------------
 // 6. Lock-Free `ProcessorCarrierCache` (`recent` + `spare[3]`) and
-//    `ProcessorRunQueue` (`cjthreadNext` priority slot + `WorkStealDeque`)
+//    `ProcessorRunQueue` (`runnext` priority slot + `WorkStealDeque`)
 // ---------------------------------------------------------------------------
 
 const CACHE_RECENT_OFFSET: Int64 = 0
@@ -661,7 +661,7 @@ const PRUNQ_DEQUE_OFFSET: Int64 = 128
 
 @C
 public struct ProcessorRunQueue {
-    public var cjthreadNext: UInt64 = 0    // +0
+    public var cjthreadNext: UInt64 = 0    // +0, runnext single-slot cache
     public var localHandoffs: UInt64 = 0   // +8
     public var schedCnt: UInt64 = 0        // +16
     public var pad0_3: UInt64 = 0
@@ -753,14 +753,12 @@ public func processorEnqueueLocal(
 @NoWriteBarrierRec
 public func processorPopLocal(rq: CPointer<ProcessorRunQueue>): UInt64 {
     let nextPtr = prunqNextPtr(rq)
-    if (atomicLoadU64(nextPtr, MEMORY_ORDER_RELAXED) != 0) {
-        let hit = atomicExchangeU64(nextPtr, 0u64)
-        if (hit != 0) {
-            let hPtr = prunqHandoffsPtr(rq)
-            let prev = atomicLoadU64(hPtr, MEMORY_ORDER_RELAXED)
-            atomicStoreU64(hPtr, prev + 1, MEMORY_ORDER_RELAXED)
-            return hit
-        }
+    let hit = atomicExchangeU64(nextPtr, 0u64)
+    if (hit != 0) {
+        let hPtr = prunqHandoffsPtr(rq)
+        let prev = atomicLoadU64(hPtr, MEMORY_ORDER_RELAXED)
+        atomicStoreU64(hPtr, prev + 1, MEMORY_ORDER_RELAXED)
+        return hit
     }
     let pr = popBottom(prunqDequePtr(rq))
     if (pr.ok) {

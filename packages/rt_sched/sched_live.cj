@@ -408,11 +408,16 @@ const THR_OFF_EXIT_BLOCKED: UInt64 = 124u64       // UInt32
 const THR_OFF_CONTEXT: UInt64 = 128u64            // CJT_CTX_SIZE (72 or 192 bytes)
 const THR_TOTAL_ALLOC: UInt64 = 128u64 + 208u64   // 336 bytes
 
-// `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`):
+// `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`).
+// The runnext slot is part of the mixed Cangjie/C++ Processor ABI and must stay
+// at byte 16.  It is intentionally a single-slot LIFO cache: publishing a new
+// task displaces the previous task into the Chase-Lev deque.  The surrounding
+// queue storage remains cache-line separated without moving this ABI field.
 const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
 const PROC_OFF_STATE: UInt64 = 4u64               // UInt32 atomic
 const PROC_OFF_HANDOFFS: UInt64 = 8u64            // UInt64 atomic
-const PROC_OFF_CJT_NEXT: UInt64 = 16u64           // UInt64 atomic (CJThread*)
+const PROC_OFF_RUNNEXT: UInt64 = 16u64            // UInt64 atomic (CJThread*)
+const PROC_OFF_CJT_NEXT: UInt64 = PROC_OFF_RUNNEXT // legacy source alias
 const PROC_OFF_SCHEDULE: UInt64 = 24u64
 const PROC_OFF_THREAD: UInt64 = 32u64
 const PROC_OFF_SCHED_CNT: UInt64 = 40u64
@@ -2491,16 +2496,14 @@ func nextRunnable(procArg: UInt64): UInt64 {
                 return g
             }
         }
-        // 3. Local priority LIFO slot `cjthreadNext`
-        let nextSlot = memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED)
-        if (nextSlot != 0u64) {
-            let hit = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
-            if (hit != 0u64) {
-                let h = memLdU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), MEMORY_ORDER_RELAXED)
-                memStU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), h + 1u64, MEMORY_ORDER_RELAXED)
-                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
-                return hit
-            }
+        // 3. Local priority LIFO slot `runnext`.  The exchange is both the
+        // empty check and the consume, avoiding a redundant cache-line read.
+        let hit = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), 0u64)
+        if (hit != 0u64) {
+            let h = memLdU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), MEMORY_ORDER_RELAXED)
+            memStU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), h + 1u64, MEMORY_ORDER_RELAXED)
+            rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+            return hit
         }
         // 4. Local Chase-Lev WorkStealDeque
         let pr = popBottom(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))
