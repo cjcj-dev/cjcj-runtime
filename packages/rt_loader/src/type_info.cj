@@ -13,7 +13,7 @@
 
 package rt_loader
 
-import rt_mem.{rawReadU8, rawReadU64}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64}
 
 public const TYPE_INFO_BYTES: UInt64 = 96u64
 public const TYPE_TEMPLATE_BYTES: UInt64 = 64u64
@@ -38,6 +38,281 @@ public const TI_OFF_MTABLE_DESC: UInt64 = 80u64
 public const TI_OFF_REFLECT: UInt64 = 88u64
 
 public const TT_OFF_NAME: UInt64 = 0u64
+public const TT_OFF_VEXT: UInt64 = 48u64
+
+// `Flags.h` TypeKind values used by subtype and interface dispatch leaves.
+const TI_KIND_CLASS: Int8 = -128i8
+const TI_KIND_INTERFACE: Int8 = -127i8
+const TI_KIND_FUNC: Int8 = -125i8
+const TI_KIND_TEMP_ENUM: Int8 = -124i8
+const TI_KIND_WEAKREF_CLASS: Int8 = -123i8
+const TI_KIND_FOREIGN_PROXY: Int8 = -122i8
+const TI_KIND_EXPORTED_REF: Int8 = -121i8
+const TI_KIND_FINALREF_CLASS: Int8 = -120i8
+const TI_KIND_GENERIC_TI: Int8 = -1i8
+const TI_KIND_GENERIC_CUSTOM: Int8 = -2i8
+const TI_KIND_NOTHING: Int8 = 0i8
+
+// `ExtensionData` (`ExtensionData.h`) is packed to four-byte alignment.
+const ED_OFF_ARG_NUM: UInt64 = 0u64
+const ED_OFF_INTERFACE_TYPE_INFO_FLAG: UInt64 = 4u64
+const ED_OFF_FLAG: UInt64 = 5u64
+const ED_OFF_FUNC_TABLE_SIZE: UInt64 = 6u64
+const ED_OFF_INTERFACE_TYPE_INFO: UInt64 = 16u64
+const ED_OFF_FUNC_TABLE: UInt64 = 32u64
+
+const ED_FLAG_OUTER_TI_FAST_PATH: UInt8 = 1u8
+const ED_FLAG_FUNC_TABLE_UPDATED: UInt8 = 6u8
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiType(ti: UInt64): Int8 {
+    return Int8(rawReadU8(ti + TI_OFF_TYPE))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsClass(ti: UInt64): Bool {
+    let k = tiType(ti)
+    return k == TI_KIND_CLASS || k == TI_KIND_TEMP_ENUM || k == TI_KIND_WEAKREF_CLASS ||
+        k == TI_KIND_FOREIGN_PROXY || k == TI_KIND_EXPORTED_REF || k == TI_KIND_FINALREF_CLASS
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsGeneric(ti: UInt64): Bool {
+    return tiType(ti) == TI_KIND_GENERIC_TI || tiType(ti) == TI_KIND_GENERIC_CUSTOM
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiVExtensionDataStart(ti: UInt64): UInt64 {
+    let direct = rawReadU64(ti + TI_OFF_VEXT)
+    if (direct != 0u64 || rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM) == 0u8) {
+        return direct
+    }
+    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    if (source == 0u64) {
+        return 0u64
+    }
+    return rawReadU64(source + TT_OFF_VEXT)
+}
+
+// Returns the fixed interface TypeInfo stored in one ExtensionData record.
+// Generic extension records carry a callback instead; those are intentionally
+// left to the C++ fallback because invoking an arbitrary compiler callback is
+// outside the no-heap loader ABI.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func extensionInterfaceType(ed: UInt64): UInt64 {
+    if (ed == 0u64 || rawReadU8(ed + ED_OFF_INTERFACE_TYPE_INFO_FLAG) == 0u8) {
+        return 0u64
+    }
+    return rawReadU64(ed + ED_OFF_INTERFACE_TYPE_INFO)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
+    let entries = tiVExtensionDataStart(ti)
+    if (entries == 0u64) {
+        return 0u64
+    }
+    let countLo = UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM))
+    let countHi = UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM + 1u64))
+    let count = countLo | (countHi << 8u64)
+    var i = 0u64
+    // `vExtensionDataStart` points at a contiguous ExtensionData* array. The
+    // valid-inherit count is the ABI bound; there is no per-record next link.
+    while (i < count && i < 65536u64) {
+        let ed = rawReadU64(entries + i * 8u64)
+        if (ed == 0u64) {
+            return 0u64
+        }
+        if (extensionInterfaceType(ed) == itf) {
+            return ed
+        }
+        i += 1u64
+    }
+    return 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func findExtensionDataInHierarchy(ti: UInt64, itf: UInt64): UInt64 {
+    var cur = ti
+    var count = 0u64
+    while (cur != 0u64 && count < 65536u64) {
+        let ed = findDirectExtensionData(cur, itf)
+        if (ed != 0u64) {
+            return ed
+        }
+        cur = rawReadU64(cur + TI_OFF_SUPER)
+        count += 1u64
+    }
+    return 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func typeInfoNameSame(a: UInt64, b: UInt64): Bool {
+    if (a == b) {
+        return a != 0u64
+    }
+    if (a == 0u64 || b == 0u64) {
+        return false
+    }
+    var i = 0u64
+    while (i < 65536u64) {
+        let ca = rawReadU8(a + i)
+        if (ca != rawReadU8(b + i)) {
+            return false
+        }
+        if (ca == 0u8) {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+// Pure-Cangjie replacement for `TypeInfo::IsSubType`'s stable class/interface
+// fast path. The UUID and superclass fields are immutable after publication;
+// direct ExtensionData entries are likewise compiler-emitted and fixed-size.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
+    if (ti == 0u64 || target == 0u64) {
+        return 0u32
+    }
+    if (ti == target) {
+        return 1u32
+    }
+    if (tiType(ti) == TI_KIND_NOTHING) {
+        return 1u32
+    }
+    if (tiIsGeneric(ti) || tiIsGeneric(target)) {
+        return 0u32
+    }
+    let targetUuid = rawReadU32(target + TI_OFF_UUID)
+    let tiUuid = rawReadU32(ti + TI_OFF_UUID)
+    if (targetUuid != 0u32 && tiUuid != 0u32 && targetUuid == tiUuid) {
+        return 1u32
+    }
+    let targetKind = tiType(target)
+    if (targetKind == TI_KIND_INTERFACE) {
+        var cur = ti
+        var hops = 0u64
+        while (cur != 0u64 && hops < 65536u64) {
+            if (findDirectExtensionData(cur, target) != 0u64) {
+                return 1u32
+            }
+            cur = rawReadU64(cur + TI_OFF_SUPER)
+            hops += 1u64
+        }
+        return 0u32
+    }
+    if (!tiIsClass(ti) || !tiIsClass(target)) {
+        return 0u32
+    }
+    var curSuper = rawReadU64(ti + TI_OFF_SUPER)
+    if (curSuper != 0u64 && tiType(curSuper) == TI_KIND_FUNC) {
+        return 0u32
+    }
+    var hops = 0u64
+    while (curSuper != 0u64 && hops < 65536u64) {
+        if (curSuper == target) {
+            return 1u32
+        }
+        let curUuid = rawReadU32(curSuper + TI_OFF_UUID)
+        if (targetUuid != 0u32 && curUuid != 0u32 && curUuid == targetUuid) {
+            return 1u32
+        }
+        curSuper = rawReadU64(curSuper + TI_OFF_SUPER)
+        hops += 1u64
+    }
+    return 0u32
+}
+
+// Interface dispatch lookup over the fixed ExtensionData representation. The
+// C++ builder remains responsible for constructing and updating those records;
+// this leaf only reads their published function-table state.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderTypeInfoGetMTable(ti: UInt64, itf: UInt64): UInt64 {
+    let ed = findExtensionDataInHierarchy(ti, itf)
+    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_FUNC_TABLE_UPDATED) != ED_FLAG_FUNC_TABLE_UPDATED) {
+        return 0u64
+    }
+    return rawReadU64(ed + ED_OFF_FUNC_TABLE)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderTypeInfoGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt64 {
+    let ed = findExtensionDataInHierarchy(ti, itf)
+    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8 ||
+        (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_FUNC_TABLE_UPDATED) != ED_FLAG_FUNC_TABLE_UPDATED) {
+        return 0u64
+    }
+    let size = UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE)) |
+        (UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE + 1u64)) << 8u64)
+    if (index >= size || tiIsGeneric(ti)) {
+        return 0u64
+    }
+    return rawReadU64(rawReadU64(ed + ED_OFF_FUNC_TABLE) + size * 8u64 + index * 8u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderTypeInfoGetMTableAndOuterTI(
+    ti: UInt64, itf: UInt64, index: UInt64, outerTI: UInt64
+): UInt64 {
+    let table = loaderTypeInfoGetMTable(ti, itf)
+    if (outerTI != 0u64) {
+        // The caller passes a `TypeInfo**`; the direct pointer write is the
+        // native equivalent of `*outerTI = ...` with no managed allocation.
+        let outer = loaderTypeInfoGetMethodOuterTI(ti, itf, index)
+        unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(outerTI)).write(outer) }
+    }
+    return table
+}
 
 // Table kinds accepted by the name-lookup helpers.
 public const LOADER_KIND_TYPE_INFO: Int32 = 0i32

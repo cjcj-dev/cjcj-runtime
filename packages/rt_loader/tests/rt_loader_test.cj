@@ -5,7 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
-import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_mem.{rawReadU8, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -591,10 +591,62 @@ func testObjectModelAccessors(): Unit {
     let _ = sysMunmap(p, 8192u64)
 }
 
+func testTypeInfoSubtypeAndDispatchLeaves(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap subtype/dispatch metadata", r.isOk())
+    let p = r.valU64()
+    let child = p + 0x100u64
+    let base = p + 0x180u64
+    let itf = p + 0x200u64
+    let ed = p + 0x280u64
+    let funcs = p + 0x340u64
+    let vext = p + 0x400u64
+    let out = p + 0x480u64
+
+    rawWriteU8(child + TI_OFF_TYPE, 0x80u8)
+    rawWriteU8(base + TI_OFF_TYPE, 0x80u8)
+    rawWriteU8(itf + TI_OFF_TYPE, 0x81u8)
+    rawWriteU8(child + TI_OFF_VALID_INHERIT_NUM, 1u8)
+    rawWriteU8(child + TI_OFF_VALID_INHERIT_NUM + 1u64, 0u8)
+    rawWriteU32(child + TI_OFF_UUID, 0x101u32)
+    rawWriteU32(base + TI_OFF_UUID, 0x202u32)
+    rawWriteU32(itf + TI_OFF_UUID, 0x303u32)
+    rawWriteU64(child + TI_OFF_SUPER, base)
+    rawWriteU64(child + TI_OFF_VEXT, vext)
+    rawWriteU64(vext, ed)
+
+    // Fixed-interface ExtensionData: updated func table + concrete outer TI.
+    rawWriteU8(ed + 4u64, 1u8)
+    rawWriteU8(ed + 5u64, 7u8)
+    rawWriteU8(ed + 6u64, 1u8)
+    rawWriteU8(ed + 7u64, 0u8)
+    rawWriteU64(ed + 16u64, itf)
+    rawWriteU64(ed + 32u64, funcs)
+    rawWriteU64(funcs, 0xDEADu64)
+    rawWriteU64(funcs + 8u64, child)
+
+    checkEqU64("subtype vext ptr", rawReadU64(child + TI_OFF_VEXT), vext)
+    checkEqU64("subtype vext first ed", rawReadU64(vext), ed)
+    checkEqU64("subtype valid inherit count", UInt64(rawReadU8(child + TI_OFF_VALID_INHERIT_NUM)), 1u64)
+    checkEqU64("subtype ed fixed flag", UInt64(rawReadU8(ed + 4u64)), 1u64)
+    checkEqU64("subtype ed updated flag", UInt64(rawReadU8(ed + 5u64)), 7u64)
+    checkEqU64("subtype ed interface", rawReadU64(ed + 16u64), itf)
+    check("child subtype of base", loaderTypeInfoIsSubType(child, base) == 1u32)
+    check("base is not subtype of child", loaderTypeInfoIsSubType(base, child) == 0u32)
+    check("child implements interface", loaderTypeInfoIsSubType(child, itf) == 1u32)
+    checkEqU64("extension func table", loaderTypeInfoGetMTable(child, itf), funcs)
+    checkEqU64("extension outer TI", loaderTypeInfoGetMethodOuterTI(child, itf, 0u64), child)
+    rawWriteU64(out, 0u64)
+    checkEqU64("combined dispatch table", loaderTypeInfoGetMTableAndOuterTI(child, itf, 0u64, out), funcs)
+    checkEqU64("combined dispatch outer", rawReadU64(out), child)
+    let _ = sysMunmap(p, 4096u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
     testObjectModelAccessors()
+    testTypeInfoSubtypeAndDispatchLeaves()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
