@@ -221,13 +221,13 @@ func testRemsetCopyAndClear(): Unit {
     zSt(block + 128u64, 0x8u64)
     zSt(block + 136u64, 0x4u64)
 
-    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64), "copy-and-clear accepts bitmap")
+    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64) == 1u64, "copy-and-clear accepts bitmap")
     eq(zLd(block), 0u64, "copy-and-clear clears full current word")
     eq(zLd(block + 128u64), 0xDu64, "copy-and-clear ORs full word into previous")
     eq(zLd(block + 8u64), 0x2u64, "copy-and-clear preserves tail padding")
     eq(zLd(block + 136u64), 0x5u64, "copy-and-clear ORs valid tail bits")
 
-    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64), "copy-and-clear handles empty valid tail")
+    check(zRememberedSetLiveCopyAndClear(current, previous, 65u64) == 1u64, "copy-and-clear handles empty valid tail")
     eq(zLd(block + 8u64), 0x2u64, "empty valid tail does not disturb padding")
 }
 

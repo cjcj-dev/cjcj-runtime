@@ -699,10 +699,10 @@ public func zLiveMapLiveSet(map: CPointer<UInt64>, bitmap: CPointer<UInt64>, bit
 @NoStackGrow
 @NoWriteBarrierRec
 public func zLiveMapLiveInc(liveObjects: CPointer<UInt32>, liveBytes: CPointer<UInt64>,
-    objects: UInt32, bytes: UInt64): Bool {
+    objects: UInt32, bytes: UInt64): UInt64 {
     if (!liveObjects.isNull()) { let _ = zxAddU32(liveObjects, objects) }
     if (!liveBytes.isNull()) { let _ = zxAddU64(liveBytes, bytes) }
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -1147,4 +1147,83 @@ public struct ZAllocBuffer {
         refillWasteLimit = refillWasteLimit + Z_TLAB_REFILL_WASTE_INCREMENT
         stats.slowAllocations = stats.slowAllocations + 1u64
     }
+}
+
+// ============================================================================
+// Mark prefetch ring
+// ============================================================================
+
+// The mark bit of a freshly discovered object is nearly always a cache miss. A mark worker parks the
+// object here, prefetches its bitmap word and header, and marks the object parked 16 discoveries ago.
+// The ring is worker-local and is C++ MarkLiveCache storage; zMarkCache.hpp locks its size:
+//   word 0: byte-free cursor, a word index into the slots (0, 2, .. 30)
+//   word 1: page of the object returned last
+//   words 2..33: 16 slots of (object address, page); address 0 is an empty slot
+const Z_MARK_RING_SLOTS: Int64 = 2
+const Z_MARK_RING_CURSOR_MASK: UInt64 = 31u64
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxPrefetch(address: UInt64): UInt64 {
+    unsafe { asm!("prefetcht0 [{ptr}]", ptr = in("reg") address, options(nostack)) }
+    return address
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxPrefetch(address: UInt64): UInt64 {
+    return address
+}
+
+// Parks `address` and returns the oldest parked object (0 while the ring fills up); word 1 holds its page.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkPrefetchRingSwap(ring: CPointer<UInt64>, address: UInt64, page: UInt64, bitmapWord: UInt64): UInt64 {
+    let _ = zxPrefetch(bitmapWord)
+    let _ = zxPrefetch(address)
+    unsafe {
+        let cursor = ring.read(0) & Z_MARK_RING_CURSOR_MASK
+        let slot = ring + (Z_MARK_RING_SLOTS + Int64(cursor))
+        let oldest = slot.read(0)
+        ring.write(1, slot.read(1))
+        slot.write(0, address)
+        slot.write(1, page)
+        ring.write(0, (cursor + 2u64) & Z_MARK_RING_CURSOR_MASK)
+        return oldest
+    }
+}
+
+// Removes and returns the oldest parked object, 0 when the ring is empty; word 1 holds its page.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkPrefetchRingTake(ring: CPointer<UInt64>): UInt64 {
+    unsafe {
+        var cursor = ring.read(0) & Z_MARK_RING_CURSOR_MASK
+        var left = 16u64
+        while (left != 0u64) {
+            let slot = ring + (Z_MARK_RING_SLOTS + Int64(cursor))
+            let address = slot.read(0)
+            cursor = (cursor + 2u64) & Z_MARK_RING_CURSOR_MASK
+            if (address != 0u64) {
+                ring.write(1, slot.read(1))
+                slot.write(0, 0u64)
+                ring.write(0, cursor)
+                return address
+            }
+            left = left - 1u64
+        }
+    }
+    return 0u64
 }

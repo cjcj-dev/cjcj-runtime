@@ -259,11 +259,11 @@ public func zStoreBarrierBufferLivePending(raw: CPointer<UInt8>): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zStoreBarrierBufferLiveTryPush(raw: CPointer<UInt8>, slotPtr: UInt64, prev: UInt64): Bool {
-    if (raw.isNull()) { return false }
+public func zStoreBarrierBufferLiveTryPush(raw: CPointer<UInt8>, slotPtr: UInt64, prev: UInt64): UInt64 {
+    if (raw.isNull()) { return 0u64 }
     let currentPtr = CPointer<UInt64>(unsafe { raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET })
     let cur = unsafe { currentPtr.read() }
-    if (cur < Z_STORE_BARRIER_ENTRY_SIZE || cur > Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return false }
+    if (cur < Z_STORE_BARRIER_ENTRY_SIZE || cur > Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return 0u64 }
     let next = cur - Z_STORE_BARRIER_ENTRY_SIZE
     let entry = CPointer<UInt64>(unsafe { raw + Int64(next) })
     unsafe {
@@ -271,7 +271,7 @@ public func zStoreBarrierBufferLiveTryPush(raw: CPointer<UInt8>, slotPtr: UInt64
         entry.write(1, prev)
         currentPtr.write(0, next)
     }
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -279,47 +279,47 @@ public func zStoreBarrierBufferLiveTryPush(raw: CPointer<UInt8>, slotPtr: UInt64
 @NoStackGrow
 @NoWriteBarrierRec
 public func zStoreBarrierBufferLivePop(raw: CPointer<UInt8>, slotOut: CPointer<UInt64>,
-    prevOut: CPointer<UInt64>): Bool {
-    if (raw.isNull() || slotOut.isNull() || prevOut.isNull()) { return false }
+    prevOut: CPointer<UInt64>): UInt64 {
+    if (raw.isNull() || slotOut.isNull() || prevOut.isNull()) { return 0u64 }
     let currentPtr = CPointer<UInt64>(unsafe { raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET })
     let cur = unsafe { currentPtr.read() }
-    if (cur >= Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return false }
+    if (cur >= Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return 0u64 }
     let entry = CPointer<UInt64>(unsafe { raw + Int64(cur) })
     unsafe {
         slotOut.write(0, entry.read(0))
         prevOut.write(0, entry.read(1))
         currentPtr.write(0, cur + Z_STORE_BARRIER_ENTRY_SIZE)
     }
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zStoreBarrierBufferLiveClear(raw: CPointer<UInt8>): Bool {
+public func zStoreBarrierBufferLiveClear(raw: CPointer<UInt8>): UInt64 {
     if (!raw.isNull()) {
         unsafe { CPointer<UInt64>(raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET).write(0,
             Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) }
-        return true
+        return 1u64
     }
-    return false
+    return 0u64
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zStoreBarrierBufferLiveInstallColor(raw: CPointer<UInt8>, color: UInt64): Bool {
+public func zStoreBarrierBufferLiveInstallColor(raw: CPointer<UInt8>, color: UInt64): UInt64 {
     if (!raw.isNull()) {
         let meta = CPointer<UInt64>(unsafe { raw + 512 })
         unsafe {
             meta.write(0, color)
             meta.write(1, color)
         }
-        return true
+        return 1u64
     }
-    return false
+    return 0u64
 }
 
 // =============================================================================
@@ -389,24 +389,24 @@ public func zBarrierIsStoreGoodOrNullAnyFastPath(ptr: ZPointer, cfg: ZColorState
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zBarrierLiveIsLoadGoodOrNull(raw: UInt64, loadBadMask: UInt64): Bool {
-    return (raw & loadBadMask) == 0u64
+public func zBarrierLiveIsLoadGoodOrNull(raw: UInt64, loadBadMask: UInt64): UInt64 {
+    return if ((raw & loadBadMask) == 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zBarrierLiveIsMarkGood(raw: UInt64, markBadMask: UInt64): Bool {
-    return raw != 0u64 && (raw & markBadMask) == 0u64
+public func zBarrierLiveIsMarkGood(raw: UInt64, markBadMask: UInt64): UInt64 {
+    return if (raw != 0u64 && (raw & markBadMask) == 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zBarrierLiveIsStoreGood(raw: UInt64, storeBadMask: UInt64): Bool {
-    return raw != 0u64 && (raw & storeBadMask) == 0u64
+public func zBarrierLiveIsStoreGood(raw: UInt64, storeBadMask: UInt64): UInt64 {
+    return if (raw != 0u64 && (raw & storeBadMask) == 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
@@ -414,8 +414,8 @@ public func zBarrierLiveIsStoreGood(raw: UInt64, storeBadMask: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zBarrierLiveIsMarkYoungGood(raw: UInt64, loadBadMask: UInt64,
-    markedYoungMask: UInt64): Bool {
-    return raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedYoungMask) != 0u64
+    markedYoungMask: UInt64): UInt64 {
+    return if (raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedYoungMask) != 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
@@ -423,8 +423,8 @@ public func zBarrierLiveIsMarkYoungGood(raw: UInt64, loadBadMask: UInt64,
 @NoStackGrow
 @NoWriteBarrierRec
 public func zBarrierLiveIsFinalizableGood(raw: UInt64, loadBadMask: UInt64,
-    markedOldFinalizableMask: UInt64): Bool {
-    return raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedOldFinalizableMask) != 0u64
+    markedOldFinalizableMask: UInt64): UInt64 {
+    return if (raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedOldFinalizableMask) != 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping

@@ -384,16 +384,16 @@ public func zMarkStackDestroyAbi(stackRaw: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMarkStackIsEmptyAbi(stackRaw: UInt64): Bool {
-    return zMarkStackIsEmpty(zU64ToMarkStackPtr(stackRaw))
+public func zMarkStackIsEmptyAbi(stackRaw: UInt64): UInt64 {
+    return if (zMarkStackIsEmpty(zU64ToMarkStackPtr(stackRaw))) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMarkStackIsFullAbi(stackRaw: UInt64): Bool {
-    return zMarkStackIsFull(zU64ToMarkStackPtr(stackRaw))
+public func zMarkStackIsFullAbi(stackRaw: UInt64): UInt64 {
+    return if (zMarkStackIsFull(zU64ToMarkStackPtr(stackRaw))) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
@@ -416,16 +416,16 @@ public func zMarkStackCapacityAbi(stackRaw: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMarkStackPushAbi(stackRaw: UInt64, rawEntry: UInt64): Bool {
-    return zMarkStackPushRaw(zU64ToMarkStackPtr(stackRaw), rawEntry)
+public func zMarkStackPushAbi(stackRaw: UInt64, rawEntry: UInt64): UInt64 {
+    return if (zMarkStackPushRaw(zU64ToMarkStackPtr(stackRaw), rawEntry)) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMarkStackPopAbi(stackRaw: UInt64, outEntry: CPointer<UInt64>): Bool {
-    return zMarkStackPopRaw(zU64ToMarkStackPtr(stackRaw), outEntry)
+public func zMarkStackPopAbi(stackRaw: UInt64, outEntry: CPointer<UInt64>): UInt64 {
+    return if (zMarkStackPopRaw(zU64ToMarkStackPtr(stackRaw), outEntry)) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping

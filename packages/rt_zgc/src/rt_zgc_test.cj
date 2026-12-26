@@ -490,6 +490,27 @@ public class RtZgcTest {
         zRawFreeBytes(raw)
     }
 
+    @TestCase
+    public func testMarkPrefetchRing(): Unit {
+        let raw = zRawCallocBytes(34u64, 8u64)
+        let ring = CPointer<UInt64>(raw)
+        @Expect(zMarkPrefetchRingTake(ring), 0u64)
+        // The ring fills up first, then hands objects back in discovery order.
+        for (i in 1u64..=16u64) { @Expect(zMarkPrefetchRingSwap(ring, i * 8u64, i, i * 8u64), 0u64) }
+        @Expect(zMarkPrefetchRingSwap(ring, 136u64, 17u64, 136u64), 8u64)
+        @Expect(unsafe { ring.read(1) }, 1u64)
+        for (i in 2u64..=17u64) {
+            @Expect(zMarkPrefetchRingTake(ring), i * 8u64)
+            @Expect(unsafe { ring.read(1) }, i)
+        }
+        @Expect(zMarkPrefetchRingTake(ring), 0u64)
+        // A partly filled ring drains completely.
+        @Expect(zMarkPrefetchRingSwap(ring, 800u64, 5u64, 800u64), 0u64)
+        @Expect(zMarkPrefetchRingTake(ring), 800u64)
+        @Expect(zMarkPrefetchRingTake(ring), 0u64)
+        zRawFreeBytes(raw)
+    }
+
     // The live map entry points work on the C++ ZLiveMap words: 64 segments of 64 bits here.
     @TestCase
     public func testLiveMapLiveSetAndGet(): Unit {

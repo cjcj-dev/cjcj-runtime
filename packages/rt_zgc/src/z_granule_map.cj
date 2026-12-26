@@ -340,11 +340,11 @@ public func zGranuleMapLiveGetAcquire(mapPtr: CPointer<UInt64>, slotCount: UInt6
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zGranuleMapLivePut(mapPtr: CPointer<UInt64>, slotCount: UInt64, offset: UInt64, value: UInt64): Bool {
+public func zGranuleMapLivePut(mapPtr: CPointer<UInt64>, slotCount: UInt64, offset: UInt64, value: UInt64): UInt64 {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
-    if (mapPtr.isNull() || index >= slotCount) { return false }
+    if (mapPtr.isNull() || index >= slotCount) { return 0u64 }
     let _ = zxStoreU64(unsafe { mapPtr + Int64(index) }, value)
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -352,11 +352,11 @@ public func zGranuleMapLivePut(mapPtr: CPointer<UInt64>, slotCount: UInt64, offs
 @NoStackGrow
 @NoWriteBarrierRec
 public func zGranuleMapLiveReleasePut(mapPtr: CPointer<UInt64>, slotCount: UInt64,
-    offset: UInt64, value: UInt64): Bool {
+    offset: UInt64, value: UInt64): UInt64 {
     let index = offset >> Z_GRANULE_SIZE_SHIFT
-    if (mapPtr.isNull() || index >= slotCount) { return false }
+    if (mapPtr.isNull() || index >= slotCount) { return 0u64 }
     let _ = zxStoreU64(unsafe { mapPtr + Int64(index) }, value)
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -364,17 +364,17 @@ public func zGranuleMapLiveReleasePut(mapPtr: CPointer<UInt64>, slotCount: UInt6
 @NoStackGrow
 @NoWriteBarrierRec
 public func zGranuleMapLivePutRange(mapPtr: CPointer<UInt64>, slotCount: UInt64,
-    offset: UInt64, byteSize: UInt64, value: UInt64): Bool {
-    if (mapPtr.isNull() || (byteSize & Z_GRANULE_SIZE_MASK) != 0u64) { return false }
+    offset: UInt64, byteSize: UInt64, value: UInt64): UInt64 {
+    if (mapPtr.isNull() || (byteSize & Z_GRANULE_SIZE_MASK) != 0u64) { return 0u64 }
     let start = offset >> Z_GRANULE_SIZE_SHIFT
     let count = byteSize >> Z_GRANULE_SIZE_SHIFT
-    if (start > slotCount || count > slotCount - start) { return false }
+    if (start > slotCount || count > slotCount - start) { return 0u64 }
     var i = 0u64
     while (i < count) {
         let _ = zxStoreU64(unsafe { mapPtr + Int64(start + i) }, value)
         i = i + 1u64
     }
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -382,7 +382,7 @@ public func zGranuleMapLivePutRange(mapPtr: CPointer<UInt64>, slotCount: UInt64,
 @NoStackGrow
 @NoWriteBarrierRec
 public func zGranuleMapLiveReleasePutRange(mapPtr: CPointer<UInt64>, slotCount: UInt64,
-    offset: UInt64, byteSize: UInt64, value: UInt64): Bool {
+    offset: UInt64, byteSize: UInt64, value: UInt64): UInt64 {
     atomicFenceRelease()
     return zGranuleMapLivePutRange(mapPtr, slotCount, offset, byteSize, value)
 }

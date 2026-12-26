@@ -141,32 +141,32 @@ func zxCtz(value: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zRememberedSetLiveTest(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
-    if (index >= bits) { return false }
-    return ((zxLoadU64(unsafe { map + Int64(index >> 6u64) }) >> (index & 63u64)) & 1u64) != 0u64
+public func zRememberedSetLiveTest(map: CPointer<UInt64>, bits: UInt64, index: UInt64): UInt64 {
+    if (index >= bits) { return 0u64 }
+    return if (((zxLoadU64(unsafe { map + Int64(index >> 6u64) }) >> (index & 63u64)) & 1u64) != 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zRememberedSetLiveSet(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
-    if (index >= bits) { return false }
+public func zRememberedSetLiveSet(map: CPointer<UInt64>, bits: UInt64, index: UInt64): UInt64 {
+    if (index >= bits) { return 0u64 }
     let mask = 1u64 << (index & 63u64)
-    return (zxSetBits(unsafe { map + Int64(index >> 6u64) }, mask) & mask) == 0u64
+    return if ((zxSetBits(unsafe { map + Int64(index >> 6u64) }, mask) & mask) == 0u64) { 1u64 } else { 0u64 }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zRememberedSetLiveClear(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
+public func zRememberedSetLiveClear(map: CPointer<UInt64>, bits: UInt64, index: UInt64): UInt64 {
     if (!map.isNull() && index < bits) {
         let mask = 1u64 << (index & 63u64)
         let _ = atomicFetchAndU64(unsafe { map + Int64(index >> 6u64) }, !mask)
-        return true
+        return 1u64
     }
-    return false
+    return 0u64
 }
 
 @OverflowWrapping
@@ -174,10 +174,10 @@ public func zRememberedSetLiveClear(map: CPointer<UInt64>, bits: UInt64, index: 
 @NoStackGrow
 @NoWriteBarrierRec
 public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
-    first: UInt64, last: UInt64): Bool {
-    if (map.isNull() || first >= bits) { return false }
+    first: UInt64, last: UInt64): UInt64 {
+    if (map.isNull() || first >= bits) { return 0u64 }
     let end = if (last < bits) { last } else { bits }
-    if (first >= end) { return true }
+    if (first >= end) { return 1u64 }
     let firstWord = first >> 6u64
     let endWord = end >> 6u64
     // Bits to keep in the partial words at either end; whole words between them are stored.
@@ -185,7 +185,7 @@ public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
     let keepHigh = !((1u64 << (end & 63u64)) - 1u64)
     if (firstWord == endWord) {
         let _ = atomicFetchAndU64(unsafe { map + Int64(firstWord) }, keepLow | keepHigh)
-        return true
+        return 1u64
     }
     var word = firstWord
     if (keepLow != 0u64) {
@@ -199,7 +199,7 @@ public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
     if ((end & 63u64) != 0u64) {
         let _ = atomicFetchAndU64(unsafe { map + Int64(endWord) }, keepHigh)
     }
-    return true
+    return 1u64
 }
 
 @OverflowWrapping
@@ -225,8 +225,8 @@ public func zRememberedSetLiveNext(map: CPointer<UInt64>, bits: UInt64, from: UI
 @NoStackGrow
 @NoWriteBarrierRec
 public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: CPointer<UInt64>,
-    bits: UInt64): Bool {
-    if (current.isNull() || previous.isNull()) { return false }
+    bits: UInt64): UInt64 {
+    if (current.isNull() || previous.isNull()) { return 0u64 }
     let words = bits >> 6u64
     var word = 0u64
     while (word < words) {
@@ -253,7 +253,7 @@ public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: 
             }
         }
     }
-    return true
+    return 1u64
 }
 
 // Sets bit (off / 8) of a side bitmap; true if this call set it.
