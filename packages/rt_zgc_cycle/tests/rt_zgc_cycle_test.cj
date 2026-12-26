@@ -647,6 +647,57 @@ func testLive(): Unit {
     eq(zLd(list + 8u64), first + 192u64, "second running mutator")
 }
 
+// zRelocate entries served to the C++ runtime.
+func testLiveRelocate(): Unit {
+    let a = vmemCommitAnon(4096u64)
+    var i = 0u64
+    while (i < 32u64) {
+        zSt(a + i * 8u64, 0x1000u64 + i)
+        i += 1u64
+    }
+    eq(zRelocateLiveCopyObject(a, a + 1024u64, 101u64, 0u64), 101u64, "copy returns size")
+    eq(zLd(a + 1024u64), 0x1000u64, "copy first word")
+    eq(zLd(a + 1024u64 + 88u64), 0x100Bu64, "copy last full word")
+    eq(zLd8(a + 1024u64 + 96u64), 0x0Cu64, "copy tail byte")
+    eq(zLd8(a + 1024u64 + 101u64), 0u64, "copy stops at size")
+    let _ = zRelocateLiveCopyObject(a, a + 16u64, 96u64, 1u64)
+    eq(zLd(a + 16u64), 0x1000u64, "overlap up first word")
+    eq(zLd(a + 104u64), 0x100Bu64, "overlap up last word")
+    let _ = zRelocateLiveCopyObject(a + 16u64, a, 96u64, 1u64)
+    eq(zLd(a), 0x1000u64, "overlap down first word")
+    eq(zLd(a + 88u64), 0x100Bu64, "overlap down last word")
+    eq(zRelocateLiveToAge(0u64, 3u64), 1u64, "eden ages")
+    eq(zRelocateLiveToAge(3u64, 3u64), 15u64, "threshold promotes")
+    eq(zRelocateLiveToAge(15u64, 20u64), 15u64, "old stays old")
+    eq(zRelocateLiveDroppedAge(13u64), 14u64, "dropped page ages")
+    eq(zRelocateLiveDroppedAge(14u64), 14u64, "dropped page is not promoted")
+}
+
+// zPageAllocator entries served to the C++ runtime.
+func testLivePageAllocator(): Unit {
+    let cap = vmemCommitAnon(4096u64)
+    let max = cap + 8u64
+    let used = cap + 16u64
+    zSt(cap, 10u64)
+    zSt(max, 100u64)
+    eq(zPartitionLiveIncreaseCapacity(cap, max, 30u64), 30u64, "increase in full")
+    eq(zPartitionLiveIncreaseCapacity(cap, max, 100u64), 60u64, "increase is clamped to max")
+    eq(zPartitionLiveIncreaseCapacity(cap, max, 1u64), 0u64, "increase at max")
+    eq(zLd(cap), 100u64, "capacity after increases")
+    eq(zPartitionLiveDecreaseCapacity(cap, max, 20u64, 0u64), 80u64, "decrease")
+    eq(zLd(max), 100u64, "max kept")
+    eq(zPartitionLiveDecreaseCapacity(cap, max, 20u64, 1u64), 60u64, "decrease and lower max")
+    eq(zLd(max), 60u64, "max lowered")
+    eq(zPartitionLiveHarvestTarget(8u64, 100u64, 90u64, 100u64, 50u64), 0u64, "no soft limit")
+    eq(zPartitionLiveHarvestTarget(8u64, 50u64, 42u64, 100u64, 50u64), 0u64, "fits under soft limit")
+    eq(zPartitionLiveHarvestTarget(9u64, 50u64, 42u64, 100u64, 50u64), 9u64, "above soft limit")
+    eq(zPartitionLiveHarvestTarget(9u64, 50u64, 60u64, 100u64, 4u64), 4u64, "clamped to cached bytes")
+    eq(zPartitionLiveChargeUsed(used, 7u64), 7u64, "charge")
+    eq(zPartitionLiveReleaseUsed(used, 5u64), 7u64, "release returns previous")
+    eq(zLd(used), 2u64, "used after release")
+    eq(zPageAllocatorLivePartitionIndex(2u64, 1u64, 3u64), 0u64, "partition index wraps")
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
@@ -659,10 +710,12 @@ main(args: Array<String>): Int64 {
         case "inplace" => testInPlace()
         case "inplace-old" => testInPlaceOld()
         case "big" => testBigObjects()
+        case "live-relocate" => testLiveRelocate()
+        case "live-pagealloc" => testLivePageAllocator()
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")

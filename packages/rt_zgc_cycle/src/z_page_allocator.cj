@@ -15,9 +15,12 @@
 package rt_zgc_cycle
 
 import rt_sys.{vmemCommitReserved, vmemDiscardPages, vmemGuardPages}
-import rt_mem.{intrusiveListFirst, intrusiveListLast, intrusiveListNext}
+import rt_mem.{
+    intrusiveListFirst, intrusiveListLast, intrusiveListNext, atomicLoadU64, atomicStoreU64, atomicFetchAddU64,
+    atomicFetchSubU64, MEMORY_ORDER_ACQUIRE, MEMORY_ORDER_RELEASE
+}
 import rt_zgc.{
-    ZPage, ZOffset, zU64ToPagePtr, zPageInitListNode, zPageListInsertFirst, zPageListRemove,
+    ZPage, ZOffset, zU64ToPagePtr, zU64ToU64Ptr, zPageInitListNode, zPageListInsertFirst, zPageListRemove,
     zPageListSize, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_LARGE, Z_PAGE_SIZE_SMALL,
     Z_OBJECT_SIZE_LIMIT_SMALL, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT,
     Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT
@@ -418,4 +421,85 @@ public struct ZPageAllocator {
     public func used(): UInt64 {
         return zLd(h + ZH_USED)
     }
+}
+
+// --- live ZPageAllocator entries of the C++ runtime (CJCJ_SELFHOST_ZGC_CYCLE) --
+// The C++ allocator lock is held by every caller. Capacity words have lock-free readers, so they stay atomic.
+// Every parameter and result is one UInt64: a Unit result would take a hidden sret pointer.
+
+// zPageAllocator.cpp:648-659 increase_capacity; the caller cancels the uncommit cycle for a non-zero result.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPartitionLiveIncreaseCapacity(capacity: UInt64, maxCapacity: UInt64, size: UInt64): UInt64 {
+    let room = atomicLoadU64(zU64ToU64Ptr(maxCapacity), MEMORY_ORDER_ACQUIRE) -
+        atomicLoadU64(zU64ToU64Ptr(capacity), MEMORY_ORDER_ACQUIRE)
+    let increased = if (size < room) { size } else { room }
+    if (increased != 0u64) {
+        let _ = atomicFetchAddU64(zU64ToU64Ptr(capacity), increased)
+    }
+    return increased
+}
+
+// zPageAllocator.cpp:661-676 decrease_capacity. Returns the new capacity.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPartitionLiveDecreaseCapacity(capacity: UInt64, maxCapacity: UInt64, size: UInt64, setMax: UInt64): UInt64 {
+    let next = atomicFetchSubU64(zU64ToU64Ptr(capacity), size) - size
+    if (setMax != 0u64) {
+        atomicStoreU64(zU64ToU64Ptr(maxCapacity), next, MEMORY_ORDER_RELEASE)
+    }
+    return next
+}
+
+// Bytes to harvest from the mapped cache before committing more: only when the claim would exceed the soft limit.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPartitionLiveHarvestTarget(size: UInt64, soft: UInt64, committed: UInt64, maxCapacity: UInt64, cached: UInt64): UInt64 {
+    if (soft >= maxCapacity) {
+        return 0u64
+    }
+    let softRoom = if (soft < committed) { 0u64 } else { soft - committed }
+    if (size <= softRoom) {
+        return 0u64
+    }
+    return if (size < cached) { size } else { cached }
+}
+
+// zPageAllocator.cpp:678-683 increase_used. Returns the new value.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPartitionLiveChargeUsed(used: UInt64, size: UInt64): UInt64 {
+    let next = zLd(used) + size
+    zSt(used, next)
+    return next
+}
+
+// zPageAllocator.cpp:685-690 decrease_used. Returns the previous value, which the caller checks against size.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPartitionLiveReleaseUsed(used: UInt64, size: UInt64): UInt64 {
+    let before = zLd(used)
+    zSt(used, before - size)
+    return before
+}
+
+// Round-robin partition choice of claim_capacity: (next + visited) mod count. Callers keep next < count and
+// visited <= count, so one subtraction is enough; `%` would pull in the divide-by-zero throw path.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageAllocatorLivePartitionIndex(next: UInt64, visited: UInt64, count: UInt64): UInt64 {
+    let sum = next + visited
+    return if (sum >= count) { sum - count } else { sum }
 }

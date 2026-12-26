@@ -18,7 +18,7 @@
 package rt_zgc_cycle
 
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
-import rt_mem.{cpuPause}
+import rt_mem.{cpuPause, rawMemCopy}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
@@ -522,4 +522,63 @@ public struct ZRelocate {
     public func load(slot: UInt64): UInt64 {
         return zLoadBarrier(h, slot)
     }
+}
+
+// --- live ZRelocate entries of the C++ runtime (CJCJ_SELFHOST_ZGC_CYCLE) -------
+// Every parameter and result is one UInt64: a Unit result would take a hidden sret pointer.
+
+// zRelocate.cpp:369 (mutator path) and :635-639 (worker path): copy one object. `conjoint` is non-zero for an
+// in-place page whose target may overlap the source.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRelocateLiveCopyObject(from: UInt64, to: UInt64, size: UInt64, conjoint: UInt64): UInt64 {
+    if (conjoint != 0u64 && to > from && to < from + size) {
+        zCopyDownLive(from, to, size)
+        return size
+    }
+    rawMemCopy(to, from, size)
+    return size
+}
+
+// Descending copy for a target that overlaps the source from above.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zCopyDownLive(from: UInt64, to: UInt64, size: UInt64): Unit {
+    var i = size
+    while ((i & 7u64) != 0u64) {
+        i -= 1u64
+        zSt8(to + i, zLd8(from + i))
+    }
+    while (i != 0u64) {
+        i -= 8u64
+        zSt(to + i, zLd(from + i))
+    }
+}
+
+const Z_LIVE_AGE_SURVIVOR14: UInt64 = 14u64
+const Z_LIVE_AGE_OLD: UInt64 = 15u64
+
+// zRelocate.cpp:1309-1320 compute_to_age.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRelocateLiveToAge(fromAge: UInt64, tenuringThreshold: UInt64): UInt64 {
+    if (fromAge == Z_LIVE_AGE_OLD || fromAge >= tenuringThreshold) {
+        return Z_LIVE_AGE_OLD
+    }
+    return fromAge + 1u64
+}
+
+// Age of a page dropped from the relocation set: it ages but is never promoted.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRelocateLiveDroppedAge(fromAge: UInt64): UInt64 {
+    return if (fromAge < Z_LIVE_AGE_SURVIVOR14) { fromAge + 1u64 } else { Z_LIVE_AGE_SURVIVOR14 }
 }
