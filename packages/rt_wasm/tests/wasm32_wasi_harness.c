@@ -8,8 +8,40 @@
 //   2. Minimal temporary stubs for PR-1 (`__cj_root_top`) and PR-4 (`CPointer<T>`/`sizeOf<T>`
 //      and unreachable package-init symbols) until `--freestanding` + `@RuntimeFn` land in cjcj.
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+// Minimal host seam for the canonical selfhost runtime sources. The production
+// runtime supplies these from CjWasmSelfhostShim.c; this freestanding package
+// harness supplies only the non-GC hooks needed by the focused ABI tests.
+void cjw_selfhost_fail(uint32_t errCode, int32_t exitCode)
+{
+    fprintf(stderr, "selfhost failure %u\n", errCode);
+    _Exit(exitCode);
+}
+void cjw_selfhost_heap_ready(void) {}
+uint32_t cjw_selfhost_memory_grow(uint32_t pages)
+{
+    size_t old = __builtin_wasm_memory_grow(0, (size_t)pages);
+    return old == (size_t)-1 ? 0xFFFFFFFFu : (uint32_t)old;
+}
+uint32_t cjw_selfhost_memory_size(void) { return (uint32_t)__builtin_wasm_memory_size(0); }
+uint32_t cjw_selfhost_env(uint32_t which) { (void)which; return 0; }
+uint64_t cjw_selfhost_now_us(void) { return 0; }
+void cjw_selfhost_invoke_finalizer(uint32_t obj, uint32_t method) { (void)obj; (void)method; }
+void cjw_selfhost_gc_hook(int32_t phase) { (void)phase; }
+uint32_t cjw_selfhost_alloc_redzone(uint32_t size) { (void)size; return 0; }
+bool cjw_in_exclusive_scope(void) { return false; }
+void *cjw_context(void) { return NULL; }
+void cjw_trace_contexts(void (*chain)(uint32_t), void (*root)(uint32_t, uint32_t))
+{
+    (void)chain; (void)root;
+}
+void cjw_trace_suspended(void (*chain)(uint32_t), void (*root)(uint32_t, uint32_t))
+{
+    (void)chain; (void)root;
+}
 
 // ---- 1. Real Wasm32 Linear Memory Bridge (memory.grow / memory.size) --------
 static uint32_t wasm32_memory_grow_bridge(uint32_t pages) {
@@ -82,9 +114,6 @@ void     CJ_MCC_PackageInitComplete(uint32_t a) { (void)a; }
 void     CJ_MCC_PackageInitFail(uint32_t a, uint32_t b) { (void)a; (void)b; }
 void     CJ_MCC_PackageInitAbort(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     (void)a; (void)b; (void)c; (void)d;
-}
-uint32_t CJ_MCC_NewArray8(uint32_t a, int64_t b, int64_t c) {
-    (void)a; (void)b; (void)c; return 0;
 }
 uint32_t CJ_MCC_ReadStaticRef(uint32_t a) { (void)a; return 0; }
 void     CJ_MCC_WriteStaticRef(uint32_t a, uint32_t b) { (void)a; (void)b; }

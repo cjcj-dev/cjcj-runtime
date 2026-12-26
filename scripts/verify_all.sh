@@ -111,9 +111,11 @@ echo "  Verified 0 .c/.cpp files across ALL L0..L4 runtime packages!"
 
 echo "[7/9] Stage A (rt_wasm): compiling Wasm32 self-hosted allocator & Mark-Sweep GC..."
 "${CJC}" \
+    --freestanding \
     "${ROOT_DIR}/packages/rt_wasm/wasm_heap.cj" \
     "${ROOT_DIR}/packages/rt_wasm/wasm_roots.cj" \
     "${ROOT_DIR}/packages/rt_wasm/wasm_gc.cj" \
+    "${ROOT_DIR}/packages/rt_wasm/wasm_runtime.cj" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_wasm.a" -O2
 
 echo "[8/9] Layer 4 (rt_api): compiling ZRuntimeCallbacks & CJCJ_MCC_*/CJCJ_MRT_* API..."
@@ -288,13 +290,15 @@ echo "  --- (d) L3 rt_sched test ---"
 run_bin "${BUILD_DIR}/rt_sched_test"
 
 echo "  --- (e) Stage A rt_wasm test ---"
-"${CJC}" \
-    "${ROOT_DIR}/packages/rt_wasm/wasm_heap.cj" \
-    "${ROOT_DIR}/packages/rt_wasm/wasm_roots.cj" \
-    "${ROOT_DIR}/packages/rt_wasm/wasm_gc.cj" \
-    "${ROOT_DIR}/packages/rt_wasm/wasm_alloc_test.cj" \
-    -o "${BUILD_DIR}/rt_wasm_test" -O2
-run_bin "${BUILD_DIR}/rt_wasm_test"
+if [[ -n "${CANGJIE_RUNTIME_ROOT:-}" ]]; then
+    for name in wasm_heap wasm_roots wasm_gc wasm_runtime; do
+        cmp -s "${ROOT_DIR}/packages/rt_wasm/${name}.cj" \
+            "${CANGJIE_RUNTIME_ROOT}/runtime/src/wasm/selfhost/${name}.cj" \
+            || { echo "ERROR: rt_wasm parity drift in ${name}.cj" >&2; exit 1; }
+    done
+fi
+CJC_SDK_DIR="${SDK_DIR}" WASI_SDK_DIR="${WASI_SDK_DIR:-/tmp/wavec/sdk}" \
+    bash "${ROOT_DIR}/packages/rt_wasm/tests/run_wasm32_test.sh"
 
 echo "  --- (f) L4 rt_api end-to-end L0->L1->L2->L3->L4 integration test ---"
 "${CJC}" "${ROOT_DIR}/packages/rt_api/tests/rt_api_e2e_test.cj" \

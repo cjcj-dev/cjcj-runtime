@@ -59,11 +59,13 @@ echo "==========================================================================
 
 echo "[1/5] Cross-compiling standalone librt_wasm.a (--target=wasm32-wasi -O2)..."
 CANGJIE_HOME="${SDK_VIEW}" "${SDK_VIEW}/bin/cjc" \
+    --freestanding \
     --target=wasm32-wasi \
     --save-temps="${WORK_DIR}/temps_lib" \
     "${RT_WASM_DIR}/wasm_heap.cj" \
     "${RT_WASM_DIR}/wasm_roots.cj" \
     "${RT_WASM_DIR}/wasm_gc.cj" \
+    "${RT_WASM_DIR}/wasm_runtime.cj" \
     --output-type=staticlib -O2 \
     -o "${WORK_DIR}/librt_wasm.a"
 
@@ -77,11 +79,13 @@ echo "[2/5] Auditing llvm-nm -u undefined symbols in librt_wasm.a (wasm32-wasi).
 
 echo "[3/5] Cross-compiling rt_wasm + wasm_alloc_test.cj (--target=wasm32-wasi -O2)..."
 CANGJIE_HOME="${SDK_VIEW}" "${SDK_VIEW}/bin/cjc" \
+    --freestanding \
     --target=wasm32-wasi \
     --save-temps="${WORK_DIR}/temps_test" \
     "${RT_WASM_DIR}/wasm_heap.cj" \
     "${RT_WASM_DIR}/wasm_roots.cj" \
     "${RT_WASM_DIR}/wasm_gc.cj" \
+    "${RT_WASM_DIR}/wasm_runtime.cj" \
     "${RT_WASM_DIR}/wasm_alloc_test.cj" \
     --output-type=obj -O2 \
     -o "${WORK_DIR}/rt_wasm_test_legacy.o"

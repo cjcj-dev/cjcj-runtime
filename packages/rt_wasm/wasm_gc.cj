@@ -9,7 +9,6 @@
 package rt_wasm
 
 public const CJW_MAX_DERIVED_SLOTS: UInt32 = 65536u32
-public const CJW_MAX_FINALIZER_FUNCS: UInt32 = 256u32
 
 @C
 public struct CjwMarkEntry {
@@ -17,29 +16,49 @@ public struct CjwMarkEntry {
     public var bytes: UInt32 = 0u32
 }
 
+// ---- Collector Worklists & Finalizer State (CjWasmHeap.c:94-125) --------------
+// C layouts of CjwGcStats and CjwHeapVerifyStats in CjWasmHeap.h (size_t is 32 bits).
 @C
-public struct CjwHeapVerifyStats {
-    public var objects: UInt64 = 0u64
-    public var heapRefs: UInt64 = 0u64
-    public var nonHeapRefs: UInt64 = 0u64
-    public var untraceable: UInt64 = 0u64
-    public var unmarkedHeapWords: UInt64 = 0u64
+public struct CjwGcStatsAbi {
+    public var heapBytes: UInt32 = 0u32
+    public var liveBytes: UInt32 = 0u32
+    public var allocatedBytesTotal: UInt32 = 0u32
+    public var freedBytesTotal: UInt32 = 0u32
+    public var lastFreedBytes: UInt32 = 0u32
+    public var lastMarkedObjects: UInt32 = 0u32
+    public var lastMarkedBytes: UInt32 = 0u32
+    public var nonHeapRefsSeen: UInt32 = 0u32
+    public var gcTimeUs: UInt64 = 0u64
+    public var collections: UInt32 = 0u32
+    public var chunks: UInt32 = 0u32
+    public var derivedGCTibs: UInt32 = 0u32
 }
 
-// ---- Collector Worklists & Finalizer State (CjWasmHeap.c:94-125) --------------
-public var g_markStack: CPointer<CjwMarkEntry> = CPointer<CjwMarkEntry>()
+@C
+public struct CjwHeapVerifyStatsAbi {
+    public var objects: UInt32 = 0u32
+    public var heapRefs: UInt32 = 0u32
+    public var nonHeapRefs: UInt32 = 0u32
+    public var untraceable: UInt32 = 0u32
+    public var unmarkedHeapWords: UInt32 = 0u32
+}
+
+public var g_markStack: UInt32 = 0u32
 public var g_markSp: UInt32 = 0u32
 public var g_markCap: UInt32 = 0u32
 
-public var g_weakRefs: CPointer<UInt32> = CPointer<UInt32>()
+// TypeInfos at 1..g_staticTiLimit lie below the first chunk, inside linear memory.
+var g_staticTiLimit: UInt32 = 0u32
+
+public var g_weakRefs: UInt32 = 0u32
 public var g_nWeakRefs: UInt32 = 0u32
 public var g_capWeakRefs: UInt32 = 0u32
 
-public var g_finalizers: CPointer<UInt32> = CPointer<UInt32>()
+public var g_finalizers: UInt32 = 0u32
 public var g_nfinalizers: UInt32 = 0u32
 public var g_capFinalizers: UInt32 = 0u32
 
-public var g_pendingFinalizers: CPointer<UInt32> = CPointer<UInt32>()
+public var g_pendingFinalizers: UInt32 = 0u32
 public var g_pendingHead: UInt32 = 0u32
 public var g_npending: UInt32 = 0u32
 public var g_capPending: UInt32 = 0u32
@@ -47,78 +66,41 @@ public var g_draining: UInt8 = 0u8
 public var g_drainingObj: UInt32 = 0u32
 
 // Wasm indirect function table mirror for ~init() callbacks (index 0 = null, indices 1..N = valid CFunc)
-public var g_finFuncTable: CPointer<CFunc<(UInt32, UInt32) -> Unit>> = CPointer<CFunc<(UInt32, UInt32) -> Unit>>()
-public var g_finFuncCount: UInt32 = 0u32
 
 // Heap verifier state
 public var g_verify: UInt8 = 0u8
-public var g_vstats: CjwHeapVerifyStats = CjwHeapVerifyStats()
+public var g_gcTimeUs: UInt64 = 0u64
+public var g_vstats_objects: UInt64 = 0u64
+public var g_vstats_heapRefs: UInt64 = 0u64
+public var g_vstats_nonHeapRefs: UInt64 = 0u64
+public var g_vstats_untraceable: UInt64 = 0u64
+public var g_vstats_unmarkedHeapWords: UInt64 = 0u64
 
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func cjwGcStateReset(): Unit {
-    g_markStack = CPointer<CjwMarkEntry>()
+    g_markStack = 0u32
     g_markSp = 0u32
     g_markCap = 0u32
-    g_weakRefs = CPointer<UInt32>()
+    g_weakRefs = 0u32
     g_nWeakRefs = 0u32
     g_capWeakRefs = 0u32
-    g_finalizers = CPointer<UInt32>()
+    g_finalizers = 0u32
     g_nfinalizers = 0u32
     g_capFinalizers = 0u32
-    g_pendingFinalizers = CPointer<UInt32>()
+    g_pendingFinalizers = 0u32
     g_pendingHead = 0u32
     g_npending = 0u32
     g_capPending = 0u32
     g_draining = 0u8
     g_drainingObj = 0u32
-    unsafe {
-        g_finFuncTable = CPointer<CFunc<(UInt32, UInt32) -> Unit>>(calloc(UIntNative(CJW_MAX_FINALIZER_FUNCS), sizeOf<CFunc<(UInt32, UInt32) -> Unit>>()))
-    }
-    g_finFuncCount = 1u32 // index 0 reserved for NULL
     g_verify = 0u8
-    g_vstats = CjwHeapVerifyStats()
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwGcStateDestroy(): Unit {
-    unsafe {
-        if (!g_markStack.isNull()) { free(CPointer<Unit>(g_markStack)) }
-        if (!g_weakRefs.isNull()) { free(CPointer<Unit>(g_weakRefs)) }
-        if (!g_finalizers.isNull()) { free(CPointer<Unit>(g_finalizers)) }
-        if (!g_pendingFinalizers.isNull()) { free(CPointer<Unit>(g_pendingFinalizers)) }
-        if (!g_finFuncTable.isNull()) { free(CPointer<Unit>(g_finFuncTable)) }
-    }
-    g_markStack = CPointer<CjwMarkEntry>()
-    g_weakRefs = CPointer<UInt32>()
-    g_finalizers = CPointer<UInt32>()
-    g_pendingFinalizers = CPointer<UInt32>()
-    g_finFuncTable = CPointer<CFunc<(UInt32, UInt32) -> Unit>>()
-    g_markSp = 0u32; g_markCap = 0u32
-    g_nWeakRefs = 0u32; g_capWeakRefs = 0u32
-    g_nfinalizers = 0u32; g_capFinalizers = 0u32
-    g_pendingHead = 0u32; g_npending = 0u32; g_capPending = 0u32
-    g_draining = 0u8
-    g_drainingObj = 0u32
-    g_finFuncCount = 0u32
-}
-
-// Register a ~init() function into the Wasm indirect function table; returns its 1-based table index.
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwRegisterFinalizerFunc(fnPtr: CFunc<(UInt32, UInt32) -> Unit>): UInt32 {
-    if (g_finFuncCount >= CJW_MAX_FINALIZER_FUNCS) {
-        cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
-        return 0u32
-    }
-    let id = g_finFuncCount
-    g_finFuncCount += 1u32
-    unsafe { g_finFuncTable.write(Int64(id), fnPtr) }
-    return id
+    g_vstats_objects = 0u64
+    g_vstats_heapRefs = 0u64
+    g_vstats_nonHeapRefs = 0u64
+    g_vstats_untraceable = 0u64
+    g_vstats_unmarkedHeapWords = 0u64
 }
 
 // ---- Mark Validation & Mark Stack Push (CjWasmHeap.c:687-761) -----------------
@@ -126,19 +108,26 @@ public func cjwRegisterFinalizerFunc(fnPtr: CFunc<(UInt32, UInt32) -> Unit>): UI
 @NoStackGrow
 @OverflowWrapping
 func checkType(ti: UInt32): Bool {
-    if (ti == 0u32) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return false
-    }
-    if (UInt64(ti) + UInt64(CJW_TI_SUPER_OFFSET) + 4u64 > g_gcMemEnd) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return false
-    }
-    if (!findChunk(ti).isNull()) {
+    return ti - 1u32 < g_staticTiLimit || checkTypeSlow(ti)
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func checkTypeSlow(ti: UInt32): Bool {
+    if (ti == 0u32 || UInt64(ti) + UInt64(CJW_TI_SUPER_OFFSET) + 4u64 > g_gcMemEnd || !findChunk(ti).isNull()) {
         cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
         return false
     }
     return true
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func updateStaticTiLimit(): Unit {
+    let tail = CJW_TI_SUPER_OFFSET + 4u32
+    g_staticTiLimit = if (g_chunks != 0u32 && g_heapMinAddr >= tail) { g_heapMinAddr - tail } else { 0u32 }
 }
 
 @NoHeapAlloc
@@ -174,45 +163,53 @@ func checkHeaderAndIsLeaf(refAddr: UInt32, ti: UInt32): Bool {
 @OverflowWrapping
 public func markRefInChunk(c: CPointer<CjwChunk>, a: UInt32, g: UInt32): Unit {
     if (g_verify != 0u8) {
-        g_vstats.heapRefs += 1u64
+        g_vstats_heapRefs += 1u64
         return
     }
     unsafe {
         let bit = 1u64 << (g & 63u32)
-        let wordIdx = Int64(g >> 6)
-        let markBits = c.read(0).markBits
-        let old = markBits.read(wordIdx)
+        let word = CPointer<CPointer<UInt64>>(c).read(CHK_MARK_BITS) + Int64(g >> 6)
+        let old = word.read(0)
         if ((old & bit) != 0u64) { return }
-        markBits.write(wordIdx, old | bit)
+        word.write(0, old | bit)
 
-        let blkIdx = Int64(blockOf(c, a))
-        let blocks = c.read(0).blocks
-        var bv = blocks.read(blkIdx)
-        bv.markCount += 1u16
-        blocks.write(blkIdx, bv)
-
-        let bytes = objectBytesIn(c, a)
-        g_stats.lastMarkedObjects += 1u64
-        g_stats.lastMarkedBytes += UInt64(bytes)
-
-        let ti = cjwObjTi(a)
-        if (checkHeaderAndIsLeaf(a, ti)) { return }
-
-        if (g_markSp == g_markCap) {
-            let newCap = if (g_markCap != 0u32) { g_markCap * 2u32 } else { 1024u32 }
-            let buf = realloc(CPointer<Unit>(g_markStack), UIntNative(newCap) * sizeOf<CjwMarkEntry>())
-            if (buf.isNull()) {
-                cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
-                return
-            }
-            g_markStack = CPointer<CjwMarkEntry>(buf)
-            g_markCap = newCap
+        // 512 granules per block.
+        let blk = CPointer<CPointer<CjwBlock>>(c).read(CHK_BLOCKS) + Int64(g >> 9)
+        let half = CPointer<UInt16>(blk)
+        half.write(BLK16_MARK_COUNT, half.read(BLK16_MARK_COUNT) + 1u16)
+        let kind = CPointer<UInt8>(blk).read(BLK8_KIND)
+        var bytes: UInt32 = 0u32
+        if (kind == BK_SMALL) {
+            bytes = UInt32(g_hotClassBytes.read(Int64(CPointer<UInt8>(blk).read(BLK8_CLS))))
+        } else if (kind == BK_LARGE_HEAD) {
+            bytes = CPointer<UInt32>(blk).read(BLK_RUN) << CJW_BLOCK_SHIFT
         }
-        var entry = CjwMarkEntry()
-        entry.refAddr = a
-        entry.bytes = bytes
-        g_markStack.write(Int64(g_markSp), entry)
+        g_stats_lastMarkedObjects += 1u64
+        g_stats_lastMarkedBytes += UInt64(bytes)
+
+        if (checkHeaderAndIsLeaf(a, cjwObjTi(a))) { return }
+        if (g_markSp == g_markCap && !growMarkStack()) { return }
+        let entry = CPointer<UInt32>(p_markStack() + Int64(g_markSp))
+        entry.write(0, a)
+        entry.write(1, bytes)
         g_markSp += 1u32
+    }
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func growMarkStack(): Bool {
+    unsafe {
+        let newCap = if (g_markCap != 0u32) { g_markCap * 2u32 } else { 1024u32 }
+        let buf = realloc(CPointer<Unit>(p_markStack()), UIntNative(newCap) * sizeOf<CjwMarkEntry>())
+        if (buf.isNull()) {
+            cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+            return false
+        }
+        g_markStack = UInt32(buf.toUIntNative())
+        g_markCap = newCap
+        return true
     }
 }
 
@@ -223,15 +220,17 @@ public func markRef(refAddr: UInt32): Unit {
     if (refAddr == 0u32) { return }
     let c = findChunk(refAddr)
     if (c.isNull()) {
-        if (g_verify != 0u8) { g_vstats.nonHeapRefs += 1u64 } else { g_stats.nonHeapRefsSeen += 1u64 }
+        if (g_verify != 0u8) { g_vstats_nonHeapRefs += 1u64 } else { g_stats_nonHeapRefsSeen += 1u64 }
         return
     }
-    let g = granuleOf(c, refAddr)
-    if ((refAddr & (CJW_GRANULE - 1u32)) != 0u32 || !unsafe { testBit(c.read(0).allocBits, g) }) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return
+    unsafe {
+        let g = (refAddr - CPointer<UInt32>(c).read(CHK_BASE)) >> CJW_GRANULE_SHIFT
+        if ((refAddr & (CJW_GRANULE - 1u32)) != 0u32 || !testBit(CPointer<CPointer<UInt64>>(c).read(CHK_ALLOC_BITS), g)) {
+            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
+            return
+        }
+        markRefInChunk(c, refAddr, g)
     }
-    markRefInChunk(c, refAddr, g)
 }
 
 @NoHeapAlloc
@@ -239,7 +238,7 @@ public func markRef(refAddr: UInt32): Unit {
 @OverflowWrapping
 func untraceable(): Unit {
     if (g_verify != 0u8) {
-        g_vstats.untraceable += 1u64
+        g_vstats_untraceable += 1u64
         return
     }
     cjwFail(CJW_ERR_UNSUPPORTED, CJW_RC_UNSUPPORTED)
@@ -281,7 +280,7 @@ func ensureGCTibDepth(ti: UInt32, depth: Int32): UInt32 {
         return 0u32
     }
     let nBytes = ((size >> 2) + 7u32) >> 3
-    let tibAddr = wasmAllocStatic(4u32 + nBytes, 4u32)
+    let tibAddr = wasmAllocStatic(4u32 + nBytes)
     if (tibAddr == 0u32) { return 0u32 }
     wasmWriteU32(tibAddr, nBytes)
     let bitsAddr = tibAddr + 4u32
@@ -327,7 +326,7 @@ func ensureGCTibDepth(ti: UInt32, depth: Int32): UInt32 {
         f += 1u32
     }
     wasmWriteU32(ti + CJW_TI_GCTIB_OFFSET, tibAddr)
-    g_stats.derivedGCTibs += 1u32
+    g_stats_derivedGCTibs += 1u32
     return tibAddr
 }
 
@@ -360,7 +359,7 @@ func probeUnmarked(gctib: UInt32, baseAddr: UInt32, limit: UInt32): Unit {
         if (!tibMarks(gctib, slot)) {
             let v = wasmReadU32(baseAddr + slot * CJW_GCTIB_SLOT_BYTES)
             if (v != 0u32 && unsafe { cjw_heap_is_object(v) } != 0i32) {
-                g_vstats.unmarkedHeapWords += 1u64
+                g_vstats_unmarkedHeapWords += 1u64
             }
         }
         slot += 1u32
@@ -475,15 +474,15 @@ func traceObject(refAddr: UInt32, objBytes: UInt32): Unit {
         unsafe {
             if (g_nWeakRefs == g_capWeakRefs) {
                 let newCap = if (g_capWeakRefs != 0u32) { g_capWeakRefs * 2u32 } else { 64u32 }
-                let buf = realloc(CPointer<Unit>(g_weakRefs), UIntNative(newCap) * sizeOf<UInt32>())
+                let buf = realloc(CPointer<Unit>(p_weakRefs()), UIntNative(newCap) * sizeOf<UInt32>())
                 if (buf.isNull()) {
                     cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                     return
                 }
-                g_weakRefs = CPointer<UInt32>(buf)
+                g_weakRefs = UInt32(CPointer<UInt32>(buf).toUIntNative())
                 g_capWeakRefs = newCap
             }
-            g_weakRefs.write(Int64(g_nWeakRefs), refAddr)
+            p_weakRefs().write(Int64(g_nWeakRefs), refAddr)
             g_nWeakRefs += 1u32
         }
     }
@@ -512,8 +511,19 @@ func drainMarkStack(): Unit {
     unsafe {
         while (g_markSp > 0u32) {
             g_markSp -= 1u32
-            let entry = g_markStack.read(Int64(g_markSp))
-            traceObject(entry.refAddr, entry.bytes)
+            let entry = CPointer<UInt32>(p_markStack() + Int64(g_markSp))
+            let obj = entry.read(0)
+            let objBytes = entry.read(1)
+            let ti = cjwObjTi(obj)
+            let kind = cjwTiKind(ti)
+            // Only a type with reference fields, a WeakRef or a reference array is ever pushed, so
+            // every other kind needs just its GCTib.
+            let gctib = cjwTiGctib(ti)
+            if (gctib == 0u32 || kind == CJW_KIND_RAWARRAY || kind == CJW_KIND_WEAKREF || kind == CJW_KIND_VARRAY) {
+                traceObject(obj, objBytes)
+            } else {
+                visitGCTibEx(gctib, obj + CJW_OBJECT_HEADER_SIZE, objBytes - CJW_OBJECT_HEADER_SIZE, false)
+            }
         }
     }
 }
@@ -526,7 +536,7 @@ func clearWeakRefs(): Unit {
     unsafe {
         var i: UInt32 = 0u32
         while (i < g_nWeakRefs) {
-            let w = g_weakRefs.read(Int64(i))
+            let w = p_weakRefs().read(Int64(i))
             let slotAddr = w + CJW_OBJECT_HEADER_SIZE
             let referent = wasmReadU32(slotAddr)
             if (referent != 0u32) {
@@ -573,17 +583,17 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
     unsafe {
         var i: UInt32 = 0u32
         while (i < g_nfinalizers) {
-            if (g_finalizers.read(Int64(i)) == obj) { return }
+            if (p_finalizers().read(Int64(i)) == obj) { return }
             i += 1u32
         }
         if (g_nfinalizers == g_capFinalizers) {
             let cap = if (g_capFinalizers != 0u32) { g_capFinalizers * 2u32 } else { 64u32 }
-            let buf = realloc(CPointer<Unit>(g_finalizers), UIntNative(cap) * sizeOf<UInt32>())
+            let buf = realloc(CPointer<Unit>(p_finalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
-            g_finalizers = CPointer<UInt32>(buf)
+            g_finalizers = UInt32(CPointer<UInt32>(buf).toUIntNative())
             g_capFinalizers = cap
         }
         // Reserve pending queue capacity up front: collection must not allocate (CjWasmHeap.c:1261-1268)
@@ -591,15 +601,15 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
         if (need > g_capPending) {
             var cap = if (g_capPending != 0u32) { g_capPending * 2u32 } else { 64u32 }
             while (cap < need) { cap *= 2u32 }
-            let buf = realloc(CPointer<Unit>(g_pendingFinalizers), UIntNative(cap) * sizeOf<UInt32>())
+            let buf = realloc(CPointer<Unit>(p_pendingFinalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
-            g_pendingFinalizers = CPointer<UInt32>(buf)
+            g_pendingFinalizers = UInt32(CPointer<UInt32>(buf).toUIntNative())
             g_capPending = cap
         }
-        g_finalizers.write(Int64(g_nfinalizers), obj)
+        p_finalizers().write(Int64(g_nfinalizers), obj)
         g_nfinalizers += 1u32
     }
 }
@@ -613,15 +623,15 @@ func selectFinalizable(): Unit {
         var pending = g_npending
         var i: UInt32 = 0u32
         while (i < g_nfinalizers) {
-            let obj = g_finalizers.read(Int64(i))
+            let obj = p_finalizers().read(Int64(i))
             let c = findChunk(obj)
             if (c.isNull() || testBit(c.read(0).markBits, granuleOf(c, obj))) {
-                g_finalizers.write(Int64(kept), obj)
+                p_finalizers().write(Int64(kept), obj)
                 kept += 1u32
                 i += 1u32
                 continue
             }
-            g_pendingFinalizers.write(Int64(pending), obj)
+            p_pendingFinalizers().write(Int64(pending), obj)
             pending += 1u32
             markRef(obj)
             i += 1u32
@@ -631,39 +641,47 @@ func selectFinalizable(): Unit {
     }
 }
 
+@C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func cjw_finalizers_drain(): Unit {
     if (g_npending == 0u32 || g_inGc != 0u8 || g_draining != 0u8) { return }
+    if (unsafe { cjw_in_exclusive_scope() }) { return }
     if (g_pendingHead >= g_npending) {
         g_pendingHead = 0u32
         g_npending = 0u32
+        refreshFastBudget()
         return
     }
     g_draining = 1u8
+    refreshFastBudget()
     unsafe {
         while (g_pendingHead < g_npending) {
-            let obj = g_pendingFinalizers.read(Int64(g_pendingHead))
+            let obj = p_pendingFinalizers().read(Int64(g_pendingHead))
             g_pendingHead += 1u32
             // Pin active finalizer object across nested allocations/GC (mirrors frame.obj in CjWasmHeap.c:1320-1337)
             g_drainingObj = obj
-            let fnIdx = unsafe { cjw_finalizer_of(obj) }
-            if (fnIdx == 0u32 || fnIdx >= g_finFuncCount) {
+            let method = cjw_finalizer_of(obj)
+            if (method == 0u32) {
                 g_drainingObj = 0u32
                 g_draining = 0u8
                 cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
                 return
             }
-            let fnPtr = g_finFuncTable.read(Int64(fnIdx))
-            fnPtr(obj, cjwObjTi(obj))
+            cjw_selfhost_invoke_finalizer(obj, method)
             g_drainingObj = 0u32
-
+            // A finalizer can leave a new exclusive fiber suspended; keep the rest queued.
+            if (g_pendingHead < g_npending && cjw_in_exclusive_scope()) {
+                g_draining = 0u8
+                refreshFastBudget()
+                return
+            }
             if (g_pendingHead >= 64u32 && g_pendingHead * 2u32 >= g_npending) {
                 let rest = g_npending - g_pendingHead
                 let _ = memmove(
-                    CPointer<Unit>(g_pendingFinalizers),
-                    CPointer<Unit>(g_pendingFinalizers + Int64(g_pendingHead)),
+                    CPointer<Unit>(p_pendingFinalizers()),
+                    CPointer<Unit>(p_pendingFinalizers() + Int64(g_pendingHead)),
                     UIntNative(rest) * sizeOf<UInt32>()
                 )
                 g_pendingHead = 0u32
@@ -674,6 +692,7 @@ public func cjw_finalizers_drain(): Unit {
         g_npending = 0u32
     }
     g_draining = 0u8
+    refreshFastBudget()
 }
 
 // ---- Sweep & Bitmap Swap (CjWasmHeap.c:1092-1149) -----------------------------
@@ -684,7 +703,7 @@ func poisonDeadCells(c: CPointer<CjwChunk>, b: UInt32): Unit {
     unsafe {
         let cVal = c.read(0)
         let cls = Int64(cVal.blocks.read(Int64(b)).cls)
-        let cell = UInt32(g_classBytes.read(cls))
+        let cell = UInt32(p_classBytes().read(cls))
         let base = blockAddr(c, b)
         var i: UInt32 = 0u32
         while (i < CJW_BITMAP_WORDS) {
@@ -705,74 +724,114 @@ func poisonDeadCells(c: CPointer<CjwChunk>, b: UInt32): Unit {
 @OverflowWrapping
 func sweepHeap(): UInt64 {
     unsafe {
-        let _ = memset(CPointer<Unit>(g_cursors), 0i32, UIntNative(CJW_NCLASSES) * sizeOf<CjwAllocCursor>())
-        let _ = memset(CPointer<Unit>(g_partialBlocks), 0i32, UIntNative(CJW_NCLASSES) * sizeOf<CPointer<CjwBlock>>())
+        let tableBytes = UIntNative(CJW_NCLASSES) * sizeOf<CPointer<CjwBlock>>()
+        let _ = memset(CPointer<Unit>(p_partialBlocks()), 0i32, tableBytes)
+        let _ = memset(CPointer<Unit>(p_partialTails()), 0i32, tableBytes)
+        var cls: UInt32 = 0u32
+        while (cls < CJW_NCLASSES) {
+            let cur = p_cursors() + Int64(cls)
+            CPointer<UInt64>(cur).write(CUR64_FREE, 0u64)
+            CPointer<UInt32>(cur).write(CUR_BLOCK, 0u32)
+            cls += 1u32
+        }
 
-        var c = g_chunks
+        var c = p_chunks()
         while (!c.isNull()) {
-            var cVal = c.read(0)
-            let blocks = cVal.blocks
+            let bitmaps = CPointer<CPointer<UInt64>>(c)
+            let oldAlloc = bitmaps.read(CHK_ALLOC_BITS)
+            let blocks = CPointer<CPointer<CjwBlock>>(c).read(CHK_BLOCKS)
+            let nblocks = CPointer<UInt32>(c).read(CHK_NBLOCKS)
             var released: UInt32 = 0u32
+            var dirtyCount: UInt32 = 0u32 // small blocks just before b whose old bits are not cleared yet
             var b: UInt32 = 0u32
-            while (b < cVal.nblocks) {
-                let blkPtr = blocks + Int64(b)
-                var blk = blkPtr.read(0)
-                if (blk.kind == BK_SMALL) {
-                    if (g_poison != 0u8 && blk.used != blk.markCount) {
-                        poisonDeadCells(c, b)
-                    }
-                    blk.used = blk.markCount
-                    blk.markCount = 0u16
-                    if (blk.used == 0u16) {
-                        blk.kind = BK_FREE
-                        blkPtr.write(0, blk)
+            while (b < nblocks) {
+                let blk = blocks + Int64(b)
+                let kind = CPointer<UInt8>(blk).read(BLK8_KIND)
+                if (kind == BK_SMALL) {
+                    if (g_poison != 0u8) { poisonDeadCells(c, b) }
+                    dirtyCount += 1u32
+                    b += 1u32
+                    let half = CPointer<UInt16>(blk)
+                    let live = half.read(BLK16_MARK_COUNT)
+                    half.write(BLK16_USED, live)
+                    half.write(BLK16_MARK_COUNT, 0u16)
+                    if (live == 0u16) {
+                        CPointer<UInt8>(blk).write(BLK8_KIND, BK_FREE)
                         released += 1u32
-                        b += 1u32
                         continue
                     }
-                    blkPtr.write(0, blk)
-                    if (blk.used < g_classCells.read(Int64(blk.cls))) {
-                        linkPartial(blkPtr)
+                    let k = Int64(CPointer<UInt8>(blk).read(BLK8_CLS))
+                    if (live < p_classCells().read(k)) {
+                        // Append: the allocator then refills partial blocks in address order.
+                        CPointer<CPointer<CjwBlock>>(blk).write(BLK_NEXT, CPointer<CjwBlock>())
+                        let tail = p_partialTails().read(k)
+                        if (tail.isNull()) {
+                            p_partialBlocks().write(k, blk)
+                        } else {
+                            CPointer<CPointer<CjwBlock>>(tail).write(BLK_NEXT, blk)
+                        }
+                        p_partialTails().write(k, blk)
                     }
-                } else if (blk.kind == BK_LARGE_HEAD) {
-                    if (blk.markCount == 0u16) {
-                        let n = blk.run
+                    if (released != 0u32) {
+                        releaseRun(blk + (0 - Int64(released)), released)
+                        released = 0u32
+                    }
+                    continue
+                }
+                clearOldBits(oldAlloc, b, dirtyCount)
+                dirtyCount = 0u32
+                // The run length of a large object or of a maximal free run. Read it before
+                // releaseRun merges into that run.
+                let n = CPointer<UInt32>(blk).read(BLK_RUN)
+                if (kind == BK_LARGE_HEAD) {
+                    oldAlloc.write(Int64(b * CJW_BITMAP_WORDS), 0u64)
+                    if (CPointer<UInt16>(blk).read(BLK16_MARK_COUNT) == 0u16) {
                         if (g_poison != 0u8) {
                             wasmFillMem(blockAddr(c, b), CJW_POISON, n * CJW_BLOCK_BYTES)
                         }
                         var i: UInt32 = 0u32
                         while (i < n) {
-                            var lb = (blkPtr + Int64(i)).read(0)
-                            lb.kind = BK_FREE
-                            (blkPtr + Int64(i)).write(0, lb)
+                            CPointer<UInt8>(blk + Int64(i)).write(BLK8_KIND, BK_FREE)
                             i += 1u32
                         }
                         released += n
                         b += n
                         continue
                     }
-                    blk.markCount = 0u16
-                    blkPtr.write(0, blk)
+                    CPointer<UInt16>(blk).write(BLK16_MARK_COUNT, 0u16)
+                } else if (kind != BK_FREE || n == 0u32) {
+                    cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
+                    return 0u64
                 }
                 if (released != 0u32) {
-                    releaseRun(blkPtr + (0 - Int64(released)), released)
+                    releaseRun(blk + (0 - Int64(released)), released)
                     released = 0u32
                 }
-                b += 1u32
+                b += n
             }
+            clearOldBits(oldAlloc, nblocks, dirtyCount)
             if (released != 0u32) {
-                releaseRun(blocks + Int64(cVal.nblocks - released), released)
+                releaseRun(blocks + Int64(nblocks - released), released)
             }
-            // Swap allocBits <-> markBits and zero the new markBits (CjWasmHeap.c:1143-1146)
-            let oldAlloc = cVal.allocBits
-            cVal.allocBits = cVal.markBits
-            cVal.markBits = oldAlloc
-            c.write(0, cVal)
-            let _ = memset(CPointer<Unit>(oldAlloc), 0i32, UIntNative(cVal.nblocks * CJW_BITMAP_WORDS) * sizeOf<UInt64>())
-            c = cVal.next
+            // The mark bits become the allocation bits; the old bits are all zero again.
+            bitmaps.write(CHK_ALLOC_BITS, bitmaps.read(CHK_MARK_BITS))
+            bitmaps.write(CHK_MARK_BITS, oldAlloc)
+            c = c.read(0).next
         }
     }
-    return g_stats.liveBytes - g_stats.lastMarkedBytes
+    return g_stats_liveBytes - g_stats_lastMarkedBytes
+}
+
+// Zeroes the bitmap words of the count blocks before block end.
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func clearOldBits(bits: CPointer<UInt64>, end: UInt32, count: UInt32): Unit {
+    if (count == 0u32) { return }
+    unsafe {
+        let first = bits + Int64((end - count) * CJW_BITMAP_WORDS)
+        let _ = memset(CPointer<Unit>(first), 0i32, UIntNative(count * CJW_BITMAP_WORDS) * sizeOf<UInt64>())
+    }
 }
 
 // ---- Collection Policy & Entry Points (CjWasmHeap.c:1153-1463) ----------------
@@ -785,7 +844,7 @@ func updateThreshold(): Unit {
         g_autoThreshold = 0u32
         return
     }
-    var target = (g_stats.liveBytes * UInt64(g_gogc)) / 100u64
+    var target = (g_stats_liveBytes * UInt64(g_gogc)) / 100u64
     if (target < UInt64(CJW_GC_DEFAULT_AUTO_THRESHOLD)) {
         target = UInt64(CJW_GC_DEFAULT_AUTO_THRESHOLD)
     }
@@ -797,7 +856,18 @@ func updateThreshold(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_enable(): Unit {
+    ensureHeap()
+    unsafe {
+        g_gcEvery = UInt8(cjw_selfhost_env(0u32))
+        g_poison = UInt8(cjw_selfhost_env(1u32))
+        g_redzone = UInt8(cjw_selfhost_env(3u32))
+        if (g_collecting == 0u8) {
+            g_gogc = cjw_selfhost_env(2u32)
+            if (g_fixedThreshold == 0u8 && g_gogc == 0u32) { g_autoThreshold = 0u32 }
+        }
+    }
     g_collecting = 1u8
+    refreshFastBudget()
 }
 
 @C
@@ -813,8 +883,10 @@ public func cjw_gc_enabled(): Int32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_set_auto_threshold(bytes: UInt32): Unit {
+    ensureHeap()
     g_fixedThreshold = 1u8
     g_autoThreshold = bytes
+    refreshFastBudget()
 }
 
 @NoHeapAlloc
@@ -835,9 +907,13 @@ public func cjwCollectInternal(): UInt64 {
         return 0u64
     }
     g_inGc = 1u8
+    refreshFastBudget()
+    let startUs = unsafe { cjw_selfhost_now_us() }
     g_gcMemEnd = UInt64(wasmMemorySizePages()) * UInt64(CJW_WASM_PAGE)
-    g_stats.lastMarkedObjects = 0u64
-    g_stats.lastMarkedBytes = 0u64
+    updateStaticTiLimit()
+    unsafe { cjw_selfhost_gc_hook(0i32) }
+    g_stats_lastMarkedObjects = 0u64
+    g_stats_lastMarkedBytes = 0u64
     g_markSp = 0u32
     g_nWeakRefs = 0u32
 
@@ -857,15 +933,17 @@ public func cjwCollectInternal(): UInt64 {
 
     // Phase 5: Non-moving sweep, free-run coalescing, and allocBits/markBits swap
     let freed = sweepHeap()
-    g_stats.liveBytes -= freed
-    g_stats.freedBytesTotal += freed
-    g_stats.lastFreedBytes = freed
-    g_stats.collections += 1u32
+    g_stats_liveBytes -= freed
+    g_stats_freedBytesTotal += freed
+    g_stats_lastFreedBytes = freed
+    g_stats_collections += 1u32
     g_sinceGc = 0u64
-    g_growFirst = if (g_stats.liveBytes > g_stats.heapBytes / 2u64) { 1u8 } else { 0u8 }
+    g_growFirst = if (g_stats_liveBytes > g_stats_heapBytes / 2u64) { 1u8 } else { 0u8 }
     updateThreshold()
-
+    g_gcTimeUs += unsafe { cjw_selfhost_now_us() } - startUs
+    unsafe { cjw_selfhost_gc_hook(1i32) }
     g_inGc = 0u8
+    refreshFastBudget()
     return freed
 }
 
@@ -874,11 +952,35 @@ public func cjwCollectInternal(): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_gc_collect(): UInt64 {
+public func cjw_gc_collect(): UInt32 {
     let freed = cjwCollectInternal()
-    cjw_finalizers_drain()
-    return freed
+    unsafe { cjw_finalizers_drain() }
+    return UInt32(freed)
 }
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_collect(): Unit {
+    unsafe { let _ = cjw_gc_collect() }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_arena_bytes(): UInt32 {
+    flushFastBytes()
+    return UInt32(g_stats_liveBytes)
+}
+
+// The self-hosted heap has no per-thread buffers to return.
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_tlab_return(_: UInt32): Unit {}
 
 @C
 @NoHeapAlloc
@@ -891,19 +993,38 @@ public func cjw_gc_in_progress(): Int32 {
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_runtime_gc_count(): UInt32 { return g_stats.collections }
+public func cjw_runtime_gc_count(): UInt32 { return g_stats_collections }
 
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_runtime_live_bytes(): UInt32 { return UInt32(g_stats.liveBytes) }
+public func cjw_runtime_live_bytes(): UInt32 { return UInt32(g_stats_liveBytes) }
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_runtime_heap_bytes(): UInt32 { return UInt32(g_stats_heapBytes) }
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_gc_get_stats(out: CPointer<CjwGcStats>): Unit {
-    unsafe { out.write(0, g_stats) }
+public func cjw_gc_get_stats(out: CPointer<CjwGcStatsAbi>): Unit {
+    flushFastBytes()
+    var abi = CjwGcStatsAbi()
+    abi.heapBytes = UInt32(g_stats_heapBytes)
+    abi.liveBytes = UInt32(g_stats_liveBytes)
+    abi.allocatedBytesTotal = UInt32(g_stats_allocatedBytesTotal)
+    abi.freedBytesTotal = UInt32(g_stats_freedBytesTotal)
+    abi.lastFreedBytes = UInt32(g_stats_lastFreedBytes)
+    abi.lastMarkedObjects = UInt32(g_stats_lastMarkedObjects)
+    abi.lastMarkedBytes = UInt32(g_stats_lastMarkedBytes)
+    abi.nonHeapRefsSeen = UInt32(g_stats_nonHeapRefsSeen)
+    abi.gcTimeUs = g_gcTimeUs
+    abi.collections = g_stats_collections
+    abi.chunks = g_stats_chunks
+    abi.derivedGCTibs = g_stats_derivedGCTibs
+    unsafe { out.write(0, abi) }
 }
 
 // Heap Verifier (CjWasmHeap.c:1432-1463)
@@ -911,17 +1032,24 @@ public func cjw_gc_get_stats(out: CPointer<CjwGcStats>): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStats>): Unit {
+public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStatsAbi>): Unit {
+    ensureHeap()
     if (g_inGc != 0u8) {
         cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
         return
     }
     g_inGc = 1u8
+    refreshFastBudget()
     g_gcMemEnd = UInt64(wasmMemorySizePages()) * UInt64(CJW_WASM_PAGE)
+    updateStaticTiLimit()
     g_verify = 1u8
-    g_vstats = CjwHeapVerifyStats()
+    g_vstats_objects = 0u64
+    g_vstats_heapRefs = 0u64
+    g_vstats_nonHeapRefs = 0u64
+    g_vstats_untraceable = 0u64
+    g_vstats_unmarkedHeapWords = 0u64
     unsafe {
-        var c = g_chunks
+        var c = p_chunks()
         while (!c.isNull()) {
             let cVal = c.read(0)
             var b: UInt32 = 0u32
@@ -929,19 +1057,19 @@ public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStats>): Unit {
                 let blk = cVal.blocks.read(Int64(b))
                 let start = blockAddr(c, b)
                 if (blk.kind == BK_SMALL) {
-                    let cell = UInt32(g_classBytes.read(Int64(blk.cls)))
-                    let ncells = UInt32(g_classCells.read(Int64(blk.cls)))
+                    let cell = UInt32(p_classBytes().read(Int64(blk.cls)))
+                    let ncells = UInt32(p_classCells().read(Int64(blk.cls)))
                     var i: UInt32 = 0u32
                     while (i < ncells) {
                         let a = start + i * cell
                         if (testBit(cVal.allocBits, granuleOf(c, a))) {
-                            g_vstats.objects += 1u64
+                            g_vstats_objects += 1u64
                             traceObject(a, cell)
                         }
                         i += 1u32
                     }
                 } else if (blk.kind == BK_LARGE_HEAD && testBit(cVal.allocBits, granuleOf(c, start))) {
-                    g_vstats.objects += 1u64
+                    g_vstats_objects += 1u64
                     traceObject(start, blk.run * CJW_BLOCK_BYTES)
                 }
                 b += 1u32
@@ -951,5 +1079,33 @@ public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStats>): Unit {
     }
     g_verify = 0u8
     g_inGc = 0u8
-    unsafe { out.write(0, g_vstats) }
+    refreshFastBudget()
+    var abi = CjwHeapVerifyStatsAbi()
+    abi.objects = UInt32(g_vstats_objects)
+    abi.heapRefs = UInt32(g_vstats_heapRefs)
+    abi.nonHeapRefs = UInt32(g_vstats_nonHeapRefs)
+    abi.untraceable = UInt32(g_vstats_untraceable)
+    abi.unmarkedHeapWords = UInt32(g_vstats_unmarkedHeapWords)
+    unsafe { out.write(0, abi) }
 }
+
+// ---- Typed views of the address globals ----
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_markStack(): CPointer<CjwMarkEntry> { return CPointer<CjwMarkEntry>(wasmMemPtr(g_markStack)) }
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_weakRefs(): CPointer<UInt32> { return CPointer<UInt32>(wasmMemPtr(g_weakRefs)) }
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_finalizers(): CPointer<UInt32> { return CPointer<UInt32>(wasmMemPtr(g_finalizers)) }
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_pendingFinalizers(): CPointer<UInt32> { return CPointer<UInt32>(wasmMemPtr(g_pendingFinalizers)) }

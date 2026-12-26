@@ -25,8 +25,6 @@ public const CJW_FRAMERANGES_DATA_OFFSET: UInt32 = 4u32
 public const CJW_FRAMERANGE_SIZE: UInt32 = 8u32
 
 // ---- Global Shadow Root Top (__cj_root_top) -----------------------------------
-public var g_cjRootTop: UInt32 = 0u32
-public var g_inFlightException: UInt32 = 0u32
 
 // ---- Static Root Table Registry (CjWasmHeap.c:110-112, 640-661) ---------------
 @C
@@ -35,41 +33,31 @@ public struct CjwRootTable {
     public var count: UInt32 = 0u32
 }
 
-public var g_rootTables: CPointer<CjwRootTable> = CPointer<CjwRootTable>()
+public var g_rootTables: UInt32 = 0u32
 public var g_ntables: UInt32 = 0u32
 public var g_capTables: UInt32 = 0u32
 
 // ---- Runtime-Internal Root Slots (CjWasmHeap.c:113-114, 663-683) --------------
-public var g_internalRoots: CPointer<UInt32> = CPointer<UInt32>() // each entry is WasmPtr to a slot holding WasmPtr
+public var g_internalRoots: UInt32 = 0u32 // each entry is WasmPtr to a slot holding WasmPtr
 public var g_ninternal: UInt32 = 0u32
 public var g_capInternal: UInt32 = 0u32
 
-// ---- JSPI Suspended Chains (CjWasmJspi.c:101-110, 193-200) --------------------
-@C
-public struct CjwJspiSuspension {
-    public var next: CPointer<CjwJspiSuspension> = CPointer<CjwJspiSuspension>()
-    public var rootTop: UInt32 = 0u32
-    public var inFlightException: UInt32 = 0u32
-}
-
-public var g_suspendedList: CPointer<CjwJspiSuspension> = CPointer<CjwJspiSuspension>()
-
 // ---- Host Handle Table (CjWasmHandles.c:6-149) --------------------------------
-public const CJW_HANDLE_INDEX_BITS: UInt32 = 20u32
-public const CJW_HANDLE_MAX_GEN: UInt16 = 4095u16
-public const CJW_HANDLE_INVALID_IDX: UInt32 = 0xFFFFFFFFu32
-
 @C
 public struct CjwHandleSlot {
     public var object: UInt32 = 0u32
-    public var nextFree: UInt32 = 0u32
     public var kind: UInt64 = 0u64
+    public var nextFree: UInt32 = 0u32
     public var gen: UInt16 = 0u16
-    public var pad0: UInt16 = 0u16
-    public var pad1: UInt32 = 0u32
+    public var pad: UInt16 = 0u16
 }
 
-public var g_handles: CPointer<CjwHandleSlot> = CPointer<CjwHandleSlot>()
+public const CJW_HANDLE_INDEX_BITS: UInt32 = 20u32
+public const CJW_HANDLE_MAX_CAP: UInt32 = 1u32 << CJW_HANDLE_INDEX_BITS
+public const CJW_HANDLE_MAX_GEN: UInt16 = 4095u16
+public const CJW_HANDLE_INVALID_IDX: UInt32 = 0xFFFFFFFFu32
+public const CJW_EXPORT_KIND: UInt64 = 0x100000000u64
+public var g_handles: UInt32 = 0u32
 public var g_handleUsed: UInt32 = 0u32
 public var g_handleCap: UInt32 = 0u32
 public var g_handleFreeHead: UInt32 = CJW_HANDLE_INVALID_IDX
@@ -80,39 +68,191 @@ public var g_handlesDisposed: UInt8 = 0u8
 @NoStackGrow
 @OverflowWrapping
 public func cjwRootsReset(): Unit {
-    g_cjRootTop = 0u32
-    g_inFlightException = 0u32
-    g_rootTables = CPointer<CjwRootTable>()
+    g_rootTables = 0u32
     g_ntables = 0u32
     g_capTables = 0u32
-    g_internalRoots = CPointer<UInt32>()
+    g_internalRoots = 0u32
     g_ninternal = 0u32
     g_capInternal = 0u32
-    g_suspendedList = CPointer<CjwJspiSuspension>()
-    g_handles = CPointer<CjwHandleSlot>()
+    g_handles = 0u32
     g_handleUsed = 0u32
     g_handleCap = 0u32
     g_handleFreeHead = CJW_HANDLE_INVALID_IDX
     g_handlesDisposed = 0u8
 }
 
+func p_handles(): CPointer<CjwHandleSlot> { return CPointer<CjwHandleSlot>(wasmMemPtr(g_handles)) }
+
+func acquireHandle(obj: UInt32, kind: UInt64): UInt32 {
+    if (g_handlesDisposed != 0u8 || unsafe { cjw_heap_is_object(obj) } == 0i32) {
+        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
+        return CJW_HANDLE_INVALID_IDX
+    }
+    unsafe {
+        var index = g_handleFreeHead
+        if (index != CJW_HANDLE_INVALID_IDX) {
+            g_handleFreeHead = p_handles().read(Int64(index)).nextFree
+        } else {
+            if (g_handleUsed == g_handleCap) {
+                if (g_handleCap >= CJW_HANDLE_MAX_CAP) {
+                    cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+                    return CJW_HANDLE_INVALID_IDX
+                }
+                let newCap = if (g_handleCap == 0u32) {
+                    64u32
+                } else if (g_handleCap > CJW_HANDLE_MAX_CAP / 2u32) {
+                    CJW_HANDLE_MAX_CAP
+                } else {
+                    g_handleCap * 2u32
+                }
+                let buf = realloc(CPointer<Unit>(wasmMemPtr(g_handles)), UIntNative(newCap) * sizeOf<CjwHandleSlot>())
+                if (buf.isNull()) {
+                    cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+                    return CJW_HANDLE_INVALID_IDX
+                }
+                g_handles = UInt32(buf.toUIntNative())
+                g_handleCap = newCap
+            }
+            index = g_handleUsed
+            g_handleUsed += 1u32
+            var fresh = CjwHandleSlot()
+            fresh.gen = 1u16
+            p_handles().write(Int64(index), fresh)
+        }
+        var slot = p_handles().read(Int64(index))
+        slot.kind = kind
+        slot.object = obj
+        p_handles().write(Int64(index), slot)
+        return index
+    }
+}
+
+@C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjwRootsDestroy(): Unit {
+public func cjw_handle_acquire(obj: UInt32, kind: UInt32): UInt32 {
+    let index = acquireHandle(obj, UInt64(kind))
+    if (index == CJW_HANDLE_INVALID_IDX) { return 0u32 }
+    unsafe { return (UInt32(p_handles().read(Int64(index)).gen) << CJW_HANDLE_INDEX_BITS) | index }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_handle_deref(handle: UInt32, kind: UInt32): UInt32 {
+    let index = handle & ((1u32 << CJW_HANDLE_INDEX_BITS) - 1u32)
+    let gen = UInt16(handle >> CJW_HANDLE_INDEX_BITS)
+    if (index >= g_handleUsed) { cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY); return 0u32 }
     unsafe {
-        if (!g_rootTables.isNull()) { free(CPointer<Unit>(g_rootTables)) }
-        if (!g_internalRoots.isNull()) { free(CPointer<Unit>(g_internalRoots)) }
-        if (!g_handles.isNull()) { free(CPointer<Unit>(g_handles)) }
-        var s = g_suspendedList
-        while (!s.isNull()) {
-            let next = s.read(0).next
-            free(CPointer<Unit>(s))
-            s = next
+        let slot = p_handles().read(Int64(index))
+        if (slot.object == 0u32 || slot.gen != gen || slot.kind != UInt64(kind)) {
+            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
+            return 0u32
+        }
+        return slot.object
+    }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_handle_release(handle: UInt32, kind: UInt32): Unit {
+    let index = handle & ((1u32 << CJW_HANDLE_INDEX_BITS) - 1u32)
+    let gen = UInt16(handle >> CJW_HANDLE_INDEX_BITS)
+    if (index >= g_handleUsed) { cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY); return }
+    unsafe {
+        var slot = p_handles().read(Int64(index))
+        if (slot.object == 0u32 || slot.gen != gen || slot.kind != UInt64(kind)) {
+            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
+            return
+        }
+        slot.object = 0u32
+        if (slot.gen < CJW_HANDLE_MAX_GEN) {
+            slot.gen += 1u16
+            slot.nextFree = g_handleFreeHead
+            g_handleFreeHead = index
+        }
+        p_handles().write(Int64(index), slot)
+    }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func CJ_MCC_CreateExportHandle(obj: UInt32): UInt64 {
+    let index = acquireHandle(obj, CJW_EXPORT_KIND)
+    if (index == CJW_HANDLE_INVALID_IDX) { return 0xFFFFFFFFFFFFFFFFu64 }
+    unsafe { return (UInt64(p_handles().read(Int64(index)).gen) << 32) | UInt64(index) }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func CJ_MCC_GetExportedRef(handle: UInt64): UInt32 {
+    let index = UInt32(handle)
+    let gen = UInt32(handle >> 32)
+    if (index >= g_handleUsed) { return 0u32 }
+    unsafe {
+        let slot = p_handles().read(Int64(index))
+        return if (slot.object != 0u32 && UInt32(slot.gen) == gen && slot.kind == CJW_EXPORT_KIND) { slot.object } else { 0u32 }
+    }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func CJ_MCC_RemoveExportedRef(handle: UInt64): Unit {
+    let index = UInt32(handle)
+    if (index >= g_handleUsed) { return }
+    unsafe {
+        var slot = p_handles().read(Int64(index))
+        if (slot.object == 0u32 || UInt32(slot.gen) != UInt32(handle >> 32) || slot.kind != CJW_EXPORT_KIND) { return }
+        slot.object = 0u32
+        if (slot.gen < CJW_HANDLE_MAX_GEN) {
+            slot.gen += 1u16
+            slot.nextFree = g_handleFreeHead
+            g_handleFreeHead = index
+        }
+        p_handles().write(Int64(index), slot)
+    }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func CJ_MCC_CrossAccessBarrier(_: UInt64): Unit {}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_handles_dispose(): Unit {
+    g_handlesDisposed = 1u8
+    unsafe {
+        var i: UInt32 = 0u32
+        while (i < g_handleUsed) {
+            var slot = p_handles().read(Int64(i))
+            slot.object = 0u32
+            p_handles().write(Int64(i), slot)
+            i += 1u32
         }
     }
-    cjwRootsReset()
 }
+
+// Kept as an ABI-compatible callback hook for C runtime code compiled in
+// selfhost mode. markAllRoots walks the table directly to avoid a C callback.
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_trace_handles(_: CFunc<(UInt32, UInt32) -> Unit>): Unit {}
 
 // ---- Static Root Table Registration (CjWasmHeap.c:640-661) --------------------
 @C
@@ -120,6 +260,7 @@ public func cjwRootsDestroy(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_static_root_table_register(entries: UInt32, count: UInt32): Unit {
+    ensureHeap()
     if (count == 0u32) { return }
     if (entries == 0u32) {
         cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
@@ -137,24 +278,24 @@ public func cjw_static_root_table_register(entries: UInt32, count: UInt32): Unit
     unsafe {
         var t: UInt32 = 0u32
         while (t < g_ntables) {
-            let tbl = g_rootTables.read(Int64(t))
+            let tbl = p_rootTables().read(Int64(t))
             if (tbl.entries == entries && tbl.count == count) { return }
             t += 1u32
         }
         if (g_ntables == g_capTables) {
             let newCap = if (g_capTables != 0u32) { g_capTables * 2u32 } else { 16u32 }
-            let buf = realloc(CPointer<Unit>(g_rootTables), UIntNative(newCap) * sizeOf<CjwRootTable>())
+            let buf = realloc(CPointer<Unit>(p_rootTables()), UIntNative(newCap) * sizeOf<CjwRootTable>())
             if (buf.isNull()) {
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
-            g_rootTables = CPointer<CjwRootTable>(buf)
+            g_rootTables = UInt32(CPointer<CjwRootTable>(buf).toUIntNative())
             g_capTables = newCap
         }
         var entry = CjwRootTable()
         entry.entries = entries
         entry.count = count
-        g_rootTables.write(Int64(g_ntables), entry)
+        p_rootTables().write(Int64(g_ntables), entry)
         g_ntables += 1u32
     }
 }
@@ -165,18 +306,19 @@ public func cjw_static_root_table_register(entries: UInt32, count: UInt32): Unit
 @NoStackGrow
 @OverflowWrapping
 public func cjw_add_root(slotAddr: UInt32): Unit {
+    ensureHeap()
     unsafe {
         if (g_ninternal == g_capInternal) {
             let newCap = if (g_capInternal != 0u32) { g_capInternal * 2u32 } else { 16u32 }
-            let buf = realloc(CPointer<Unit>(g_internalRoots), UIntNative(newCap) * sizeOf<UInt32>())
+            let buf = realloc(CPointer<Unit>(p_internalRoots()), UIntNative(newCap) * sizeOf<UInt32>())
             if (buf.isNull()) {
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
-            g_internalRoots = CPointer<UInt32>(buf)
+            g_internalRoots = UInt32(CPointer<UInt32>(buf).toUIntNative())
             g_capInternal = newCap
         }
-        g_internalRoots.write(Int64(g_ninternal), slotAddr)
+        p_internalRoots().write(Int64(g_ninternal), slotAddr)
         g_ninternal += 1u32
     }
 }
@@ -189,178 +331,15 @@ public func cjw_remove_root(slotAddr: UInt32): Unit {
     unsafe {
         var i = g_ninternal
         while (i > 0u32) {
-            if (g_internalRoots.read(Int64(i - 1u32)) == slotAddr) {
+            if (p_internalRoots().read(Int64(i - 1u32)) == slotAddr) {
                 g_ninternal -= 1u32
-                g_internalRoots.write(Int64(i - 1u32), g_internalRoots.read(Int64(g_ninternal)))
+                p_internalRoots().write(Int64(i - 1u32), p_internalRoots().read(Int64(g_ninternal)))
                 return
             }
             i -= 1u32
         }
     }
     cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-}
-
-// ---- Shadow Root Frame Push/Pop Helpers (matches cj-wasm-roots IR lowering) ---
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwFramePush(frameAddr: UInt32, rangesAddr: UInt32, nslots: UInt32): Unit {
-    wasmWriteU32(frameAddr + CJW_FRAME_PREV_OFFSET, g_cjRootTop)
-    wasmWriteU32(frameAddr + CJW_FRAME_RANGES_OFFSET, rangesAddr)
-    wasmWriteU32(frameAddr + CJW_FRAME_NSLOTS_OFFSET, nslots)
-    g_cjRootTop = frameAddr
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwFrameSetSlot(frameAddr: UInt32, slotIdx: UInt32, valAddr: UInt32): Unit {
-    wasmWriteU32(frameAddr + CJW_FRAME_SLOTS_OFFSET + slotIdx * 4u32, valAddr)
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwFramePop(frameAddr: UInt32): Unit {
-    g_cjRootTop = wasmReadU32(frameAddr + CJW_FRAME_PREV_OFFSET)
-}
-
-// ---- JSPI Suspended Stack Chain (CjWasmJspi.c:117-200) ------------------------
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwJspiEnterSuspend(): CPointer<CjwJspiSuspension> {
-    unsafe {
-        let rec = CPointer<CjwJspiSuspension>(calloc(1, sizeOf<CjwJspiSuspension>()))
-        if (rec.isNull()) {
-            cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
-            return CPointer<CjwJspiSuspension>()
-        }
-        var s = CjwJspiSuspension()
-        s.next = g_suspendedList
-        s.rootTop = g_cjRootTop
-        s.inFlightException = g_inFlightException
-        rec.write(0, s)
-        g_suspendedList = rec
-        g_cjRootTop = 0u32
-        g_inFlightException = 0u32
-        return rec
-    }
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjwJspiExitSuspend(rec: CPointer<CjwJspiSuspension>): Unit {
-    unsafe {
-        var prev = CPointer<CjwJspiSuspension>()
-        var cur = g_suspendedList
-        while (!cur.isNull() && cur.toUIntNative() != rec.toUIntNative()) {
-            prev = cur
-            cur = cur.read(0).next
-        }
-        if (cur.isNull()) {
-            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-            return
-        }
-        let s = cur.read(0)
-        if (prev.isNull()) {
-            g_suspendedList = s.next
-        } else {
-            var pv = prev.read(0)
-            pv.next = s.next
-            prev.write(0, pv)
-        }
-        g_cjRootTop = s.rootTop
-        if (g_inFlightException == 0u32) {
-            g_inFlightException = s.inFlightException
-        }
-        free(CPointer<Unit>(rec))
-    }
-}
-
-// ---- Export / Host Handles (CjWasmHandles.c:41-149) ---------------------------
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjw_handle_acquire(obj: UInt32, kind: UInt32): UInt32 {
-    if (g_handlesDisposed != 0u8 || unsafe { cjw_heap_is_object(obj) } == 0i32) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return 0u32
-    }
-    unsafe {
-        var index = g_handleFreeHead
-        if (index != CJW_HANDLE_INVALID_IDX) {
-            g_handleFreeHead = g_handles.read(Int64(index)).nextFree
-        } else {
-            if (g_handleUsed == g_handleCap) {
-                let newCap = if (g_handleCap != 0u32) { g_handleCap * 2u32 } else { 64u32 }
-                let buf = realloc(CPointer<Unit>(g_handles), UIntNative(newCap) * sizeOf<CjwHandleSlot>())
-                if (buf.isNull()) {
-                    cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
-                    return 0u32
-                }
-                g_handles = CPointer<CjwHandleSlot>(buf)
-                g_handleCap = newCap
-            }
-            index = g_handleUsed
-            g_handleUsed += 1u32
-            var fresh = CjwHandleSlot()
-            fresh.gen = 1u16
-            g_handles.write(Int64(index), fresh)
-        }
-        var slot = g_handles.read(Int64(index))
-        slot.kind = UInt64(kind)
-        slot.object = obj
-        g_handles.write(Int64(index), slot)
-        return (UInt32(slot.gen) << CJW_HANDLE_INDEX_BITS) | index
-    }
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjw_handle_deref(handle: UInt32, kind: UInt32): UInt32 {
-    let index = handle & ((1u32 << CJW_HANDLE_INDEX_BITS) - 1u32)
-    let gen = UInt16(handle >> CJW_HANDLE_INDEX_BITS)
-    if (index >= g_handleUsed) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return 0u32
-    }
-    unsafe {
-        let slot = g_handles.read(Int64(index))
-        if (slot.object == 0u32 || slot.gen != gen || slot.kind != UInt64(kind)) {
-            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-            return 0u32
-        }
-        return slot.object
-    }
-}
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjw_handle_release(handle: UInt32, kind: UInt32): Unit {
-    let index = handle & ((1u32 << CJW_HANDLE_INDEX_BITS) - 1u32)
-    let gen = UInt16(handle >> CJW_HANDLE_INDEX_BITS)
-    if (index >= g_handleUsed) {
-        cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-        return
-    }
-    unsafe {
-        var slot = g_handles.read(Int64(index))
-        if (slot.object == 0u32 || slot.gen != gen || slot.kind != UInt64(kind)) {
-            cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
-            return
-        }
-        slot.object = 0u32
-        if (slot.gen < CJW_HANDLE_MAX_GEN) {
-            slot.gen += 1u16
-            slot.nextFree = g_handleFreeHead
-            g_handleFreeHead = index
-        }
-        g_handles.write(Int64(index), slot)
-    }
 }
 
 // ---- Shadow-Frame Conservative Word Resolution (CjWasmHeap.c:1000-1055) -------
@@ -383,11 +362,11 @@ public func markFrameWord(a: UInt32): Unit {
         var start = blockAddr(c, b)
         if (blk.kind == BK_SMALL) {
             let cls = Int64(blk.cls)
-            let cell = UInt32(g_classBytes.read(cls))
-            let magic = g_classDivMagic.read(cls)
+            let cell = UInt32(p_classBytes().read(cls))
+            let magic = p_classDivMagic().read(cls)
             // Exact reciprocal multiply matching CjWasmHeap.c:1011
             let k = ((a - start) * magic) >> 24
-            if (k >= UInt32(g_classCells.read(cls))) { return }
+            if (k >= UInt32(p_classCells().read(cls))) { return }
             start += k * cell
         } else if (blk.kind != BK_LARGE_HEAD) {
             return
@@ -472,38 +451,37 @@ public func markChain(top: UInt32): Unit {
     }
 }
 
+// Shadow stacks, in-flight exceptions, suspended fibers and handles belong to the C runtime,
+// which calls back cjw_selfhost_mark_chain / cjw_selfhost_mark_root.
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func traceRuntimeRoots(): Unit {
+    unsafe {
+        let _ = cjw_context() // links the current context before the walk
+        cjw_trace_contexts(cjw_selfhost_mark_chain, cjw_selfhost_mark_root)
+        cjw_trace_suspended(cjw_selfhost_mark_chain, cjw_selfhost_mark_root)
+        var hi: UInt32 = 0u32
+        while (hi < g_handleUsed) {
+            let obj = p_handles().read(Int64(hi)).object
+            if (obj != 0u32) { markRef(obj) }
+            hi += 1u32
+        }
+    }
+}
+
 // Walks all root sources: active shadow stack, JSPI suspended stacks, host handles,
 // static root tables, runtime-internal roots, and pending finalizer queue (CjWasmHeap.c:1062-1080).
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func markAllRoots(): Unit {
-    markChain(g_cjRootTop)
-    if (g_inFlightException != 0u32) {
-        markRef(g_inFlightException)
-    }
+    traceRuntimeRoots()
     unsafe {
-        // JSPI suspended stacks
-        var s = g_suspendedList
-        while (!s.isNull()) {
-            let sv = s.read(0)
-            markChain(sv.rootTop)
-            if (sv.inFlightException != 0u32) {
-                markRef(sv.inFlightException)
-            }
-            s = sv.next
-        }
-        // Host / export handles
-        var hi: UInt32 = 0u32
-        while (hi < g_handleUsed) {
-            let obj = g_handles.read(Int64(hi)).object
-            if (obj != 0u32) { markRef(obj) }
-            hi += 1u32
-        }
         // Static root tables
         var t: UInt32 = 0u32
         while (t < g_ntables) {
-            let tbl = g_rootTables.read(Int64(t))
+            let tbl = p_rootTables().read(Int64(t))
             var i: UInt32 = 0u32
             while (i < tbl.count) {
                 let slotAddr = wasmReadU32(tbl.entries + i * 4u32)
@@ -515,7 +493,7 @@ public func markAllRoots(): Unit {
         // Runtime-internal root slots
         var r: UInt32 = 0u32
         while (r < g_ninternal) {
-            let slotAddr = g_internalRoots.read(Int64(r))
+            let slotAddr = p_internalRoots().read(Int64(r))
             markRef(wasmReadU32(slotAddr))
             r += 1u32
         }
@@ -525,8 +503,35 @@ public func markAllRoots(): Unit {
         }
         var p = g_pendingHead
         while (p < g_npending) {
-            markRef(g_pendingFinalizers.read(Int64(p)))
+            markRef(p_pendingFinalizers().read(Int64(p)))
             p += 1u32
         }
     }
 }
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_selfhost_mark_chain(top: UInt32): Unit {
+    markChain(top)
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_selfhost_mark_root(value: UInt32, _: UInt32): Unit {
+    markRef(value)
+}
+
+// ---- Typed views of the address globals ----
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_rootTables(): CPointer<CjwRootTable> { return CPointer<CjwRootTable>(wasmMemPtr(g_rootTables)) }
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func p_internalRoots(): CPointer<UInt32> { return CPointer<UInt32>(wasmMemPtr(g_internalRoots)) }
