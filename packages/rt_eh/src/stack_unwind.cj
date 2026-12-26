@@ -11,7 +11,7 @@ package rt_eh
 
 import rt_asm.{asmReadFp}
 import rt_mem.{rawReadU64, rawWriteU64}
-import rt_obj.{EhScanResult, TypeInfoRaw, scanEhTable}
+import rt_obj.{EhScanResult, TypeInfoRaw, scanEhTable, rtStackMapDecodeLineNum}
 import rt_loader.{
     loaderFindFuncDesc,
     loaderFindFuncStart,
@@ -25,6 +25,22 @@ import rt_loader.{
 // Maximum frame size accepted when walking the FP chain (guards against jumping off-stack).
 public const UNWIND_MAX_FRAME_STRIDE: UInt64 = 16777216u64 // 16 MiB
 public const UNWIND_MAX_RAW_STEPS: Int64 = 256
+
+// Pure-Cangjie bridge for StackMetadataHelper::GetLineNumber. Keeping this in
+// rt_eh makes the ON UnwindStack build depend on one scalar ABI entrypoint
+// instead of retaining a C++ metadata decoder translation unit.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public unsafe func ehDecodeLineNumber(
+    stackMapPtr: CPointer<UInt8>,
+    startPC: UIntNative,
+    framePC: UIntNative,
+    hasStackPointerMap: Bool
+): UInt32 {
+    return rtStackMapDecodeLineNum(stackMapPtr, startPC, framePC, hasStackPointerMap)
+}
 
 // Walks the native frame-pointer chain starting from `startFp` (`0` => use caller's `asmReadFp()`).
 // Writes up to `maxFrames` managed return-PCs (frames whose `pc - 1` maps to a registered
