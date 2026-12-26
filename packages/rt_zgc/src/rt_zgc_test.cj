@@ -464,7 +464,9 @@ public class RtZgcTest {
         while (k < capacity) {
             let from = 0x3FFF8u64 + k
             let to = 0x1FFFFFFFFF00u64 + k
-            @Expect(zForwardingLiveFind(entries, capacity, from, cursor), 0u64)
+            let miss = zForwardingLiveFind(entries, capacity, from)
+            @Expect(miss & 1u64, 0u64)
+            unsafe { cursor.write(miss >> 1u64) }
             @Expect(zForwardingLiveInsert(entries, capacity, from, to, cursor), to)
             k = k + 1u64
         }
@@ -472,17 +474,55 @@ public class RtZgcTest {
         while (k < capacity) {
             let from = 0x3FFF8u64 + k
             let to = 0x1FFFFFFFFF00u64 + k
-            let entry = zForwardingLiveFind(entries, capacity, from, cursor)
+            let entry = zForwardingLiveFind(entries, capacity, from)
             @Expect(entry, 1u64 | (to << 1u64) | (from << 46u64))
             // A losing insert gets the first winner back and leaves the entry alone.
             @Expect(zForwardingLiveInsert(entries, capacity, from, 0x40u64, cursor), to)
-            @Expect(zForwardingLiveFind(entries, capacity, from, cursor), entry)
+            @Expect(zForwardingLiveFind(entries, capacity, from), entry)
             k = k + 1u64
         }
 
         // A full table terminates: find misses, insert reports UInt64.Max.
-        @Expect(zForwardingLiveFind(entries, capacity, 5u64, cursor), 0u64)
+        let full = zForwardingLiveFind(entries, capacity, 5u64)
+        @Expect(full & 1u64, 0u64)
+        unsafe { cursor.write(full >> 1u64) }
         @Expect(zForwardingLiveInsert(entries, capacity, 5u64, 0x40u64, cursor), 0xffffffffffffffffu64)
+        zRawFreeBytes(raw)
+    }
+
+    // The live map entry points work on the C++ ZLiveMap words: 64 segments of 64 bits here.
+    @TestCase
+    public func testLiveMapLiveSetAndGet(): Unit {
+        let bits = 4096u64
+        let raw = zRawCallocBytes(5u64 + 64u64, 8u64)
+        let map = CPointer<UInt64>(raw)
+        let bitmap = unsafe { map + 5 }
+        unsafe {
+            map.write(0, 64u64 | (6u64 << 32u64))
+            map.write(1, 7u64)
+            // Stale bits of an earlier cycle in segments 1 and 2.
+            bitmap.write(1, 0xffffffffffffffffu64)
+            bitmap.write(2, 0xffffffffffffffffu64)
+        }
+        @Expect(zLiveMapLiveGet(map, bitmap, bits, 70u64, 7u32), 0u64)
+        // The first mark of a segment clears its stale bits and leaves the other segments alone.
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 70u64, false), Z_LIVEMAP_SET_MARKED | Z_LIVEMAP_SET_INC_LIVE)
+        @Expect(unsafe { bitmap.read(1) }, 3u64 << 6u64)
+        @Expect(unsafe { bitmap.read(2) }, 0xffffffffffffffffu64)
+        @Expect(unsafe { map.read(3) }, 2u64)
+        @Expect(unsafe { map.read(4) }, 2u64)
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 70u64, false), 0u64)
+        // Finalizable first, then strong: only the first one counts the object as live.
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 80u64, true), Z_LIVEMAP_SET_MARKED | Z_LIVEMAP_SET_INC_LIVE)
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 80u64, true), 0u64)
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 80u64, false), Z_LIVEMAP_SET_MARKED)
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, 80u64, true), 0u64)
+        @Expect(zLiveMapLiveGet(map, bitmap, bits, 70u64, 7u32), 1u64)
+        @Expect(zLiveMapLiveGet(map, bitmap, bits, 72u64, 7u32), 0u64)
+        @Expect(zLiveMapLiveGet(map, bitmap, bits, 70u64, 8u32), 0u64)
+        // Segment 2 still holds only stale bits.
+        @Expect(zLiveMapLiveGet(map, bitmap, bits, 130u64, 7u32), 0u64)
+        @Expect(zLiveMapLiveSet(map, bitmap, bits, bits, false), 0u64)
         zRawFreeBytes(raw)
     }
 
@@ -498,10 +538,11 @@ public class RtZgcTest {
                 let cursor = CPointer<UInt64>(cursorRaw)
                 let winners = Array<UInt64>(Int64(objects)) { i =>
                     let from = UInt64(i)
-                    let entry = zForwardingLiveFind(entries, capacity, from, cursor)
-                    if (entry != 0u64) {
+                    let entry = zForwardingLiveFind(entries, capacity, from)
+                    if ((entry & 1u64) != 0u64) {
                         (entry >> 1u64) & 0x1FFFFFFFFFFFu64
                     } else {
+                        unsafe { cursor.write(entry >> 1u64) }
                         let to = (from + 1u64) * 64u64 + UInt64(t) * 0x100000u64
                         zForwardingLiveInsert(entries, capacity, from, to, cursor)
                     }

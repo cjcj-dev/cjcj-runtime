@@ -152,6 +152,27 @@ func zxAddU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
     return atomicFetchAddU64(ptr, value)
 }
 
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxAddU32(ptr: CPointer<UInt32>, value: UInt32): UInt32 {
+    unsafe { asm!("lock add [{ptr}], {value:e}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    return value
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxAddU32(ptr: CPointer<UInt32>, value: UInt32): UInt32 {
+    return atomicFetchAddU32(ptr, value)
+}
+
 // =============================================================================
 // Page Types, Ages & Generations (raw UInt8 tags: zero enum boxing/ABI drift)
 // =============================================================================
@@ -592,83 +613,85 @@ public func zPageLiveAllocObjectAtomic(topPtr: CPointer<UInt64>, start: UInt64, 
 // ZLiveMap scalar boundary and TLAB bookkeeping
 // =============================================================================
 
+// `map` is the runtime's C++ ZLiveMap (Heap/z/zLiveMap.hpp), read as 64-bit words. The offsets are
+// locked there by ZLiveMapLayoutProbe:
+//   word 0: segment size (low 32 bits), segment shift (high 32 bits)
+//   byte 8: seqnum (UInt32)
+//   word 3: segment live bits
+//   word 4: segment claim bits
+const Z_LIVEMAP_SEGMENT_LIVE_WORD: Int64 = 3
+const Z_LIVEMAP_SEGMENT_CLAIM_WORD: Int64 = 4
+
+// Result bits of zLiveMapLiveSet.
+public const Z_LIVEMAP_SET_MARKED: UInt64 = 1u64
+public const Z_LIVEMAP_SET_INC_LIVE: UInt64 = 2u64
+
+// Returns 1 if the object is marked, else 0. Not a Bool: cjc leaves the upper bits of a Bool return
+// undefined, and C++ tests the whole byte, so a neighbour's mark bit would read as this object's.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zLiveMapLiveGet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
-    seqnumPtr: CPointer<UInt32>, generationSeq: UInt32, segmentLivePtr: CPointer<UInt64>,
-    segmentSize: UInt64, segmentShift: UInt64, index: UInt64): Bool {
-    if (seqnumPtr.isNull() || segmentLivePtr.isNull() || index >= bitmapBits || segmentSize == 0u64) {
-        return false
-    }
-    if (zxLoadU32(seqnumPtr) != generationSeq) { return false }
-    let segment = index >> (segmentShift & 63u64)
-    if (segment >= 64u64) { return false }
-    let segmentWord = zxLoadU64(segmentLivePtr)
-    if ((segmentWord & (1u64 << (segment & 63u64))) == 0u64 || bitmap.isNull()) { return false }
-    let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
-    let word = zxLoadU64(wordPtr)
-    return (word & (1u64 << (index & 63u64))) != 0u64
+public func zLiveMapLiveGet(map: CPointer<UInt64>, bitmap: CPointer<UInt64>, bitmapBits: UInt64,
+    index: UInt64, generationSeq: UInt32): UInt64 {
+    if (index >= bitmapBits || bitmap.isNull()) { return 0u64 }
+    if (zxLoadU32(CPointer<UInt32>(unsafe { map + 1 })) != generationSeq) { return 0u64 }
+    let segment = index >> ((zxLoadU64(map) >> 32u64) & 63u64)
+    if (segment >= 64u64) { return 0u64 }
+    let segmentWord = zxLoadU64(unsafe { map + Z_LIVEMAP_SEGMENT_LIVE_WORD })
+    if (((segmentWord >> (segment & 63u64)) & 1u64) == 0u64) { return 0u64 }
+    let word = zxLoadU64(unsafe { bitmap + Int64(index >> 6u64) })
+    return (word >> (index & 63u64)) & 1u64
 }
 
+// First mark in a segment: the claim winner clears the segment's bits and publishes it as live, every
+// other thread waits for that. Makes no calls, so zLiveMapLiveSet stays a leaf without a stack frame.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
-    seqnumPtr: CPointer<UInt32>, generationSeq: UInt32, segmentLivePtr: CPointer<UInt64>,
-    segmentClaimPtr: CPointer<UInt64>, segmentSize: UInt64, segmentShift: UInt64,
-    index: UInt64, finalizable: Bool, incLivePtr: CPointer<UInt8>): Bool {
-    if (index >= bitmapBits) {
-        return false
+@Frozen
+func zLiveMapResetSegment(map: CPointer<UInt64>, bitmap: CPointer<UInt64>, bitmapBits: UInt64,
+    segment: UInt64, segmentMask: UInt64): UInt64 {
+    let livePtr = unsafe { map + Z_LIVEMAP_SEGMENT_LIVE_WORD }
+    let claim = zxSetBits(unsafe { map + Z_LIVEMAP_SEGMENT_CLAIM_WORD }, segmentMask)
+    if ((claim & segmentMask) != 0u64) {
+        while ((zxLoadU64(livePtr) & segmentMask) == 0u64) { }
+        return 0u64
     }
-    // The caller has already run the first-mark reset (seqnum claim, live counters,
-    // segment bits, bitmap storage), so the page seqnum equals generationSeq here.
-    let segment = index >> (segmentShift & 63u64)
-    if (segment >= 64u64) { return false }
+    let segmentSize = zxLoadU64(map) & 0xffffffffu64
+    let first = segment * segmentSize
+    let last = if (first + segmentSize < bitmapBits) { first + segmentSize } else { bitmapBits }
+    var i = first >> 6u64
+    let end = (last + 63u64) >> 6u64
+    while (i < end) {
+        zxStoreU64(unsafe { bitmap + Int64(i) }, 0u64)
+        i = i + 1u64
+    }
+    return zxSetBits(livePtr, segmentMask)
+}
+
+// Marks the object at `index`. The caller has already run the first-mark reset (seqnum claim, live
+// counters, segment bits, bitmap storage), so the page seqnum is current here. Returns
+// Z_LIVEMAP_SET_* bits: the operands fit in registers and nothing is written through a pointer.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLiveMapLiveSet(map: CPointer<UInt64>, bitmap: CPointer<UInt64>, bitmapBits: UInt64,
+    index: UInt64, finalizable: Bool): UInt64 {
+    if (index >= bitmapBits) { return 0u64 }
+    let segment = index >> ((zxLoadU64(map) >> 32u64) & 63u64)
+    if (segment >= 64u64) { return 0u64 }
     let segmentMask = 1u64 << (segment & 63u64)
-    let oldSegments = zxLoadU64(segmentLivePtr)
-    if ((oldSegments & segmentMask) == 0u64) {
-        let claim = zxSetBits(segmentClaimPtr, segmentMask)
-        if ((claim & segmentMask) == 0u64) {
-            let first = segment * segmentSize
-            let last = if (first + segmentSize < bitmapBits) { first + segmentSize } else { bitmapBits }
-            var i = first >> 6u64
-            let end = (last + 63u64) >> 6u64
-            while (i < end) {
-                atomicStoreU64(zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + (i << 3u64)), 0u64,
-                    MEMORY_ORDER_RELAXED)
-                i = i + 1u64
-            }
-            zxSetBits(segmentLivePtr, segmentMask)
-        } else {
-            while ((zxLoadU64(segmentLivePtr) & segmentMask) == 0u64) { }
-        }
+    if ((zxLoadU64(unsafe { map + Z_LIVEMAP_SEGMENT_LIVE_WORD }) & segmentMask) == 0u64) {
+        zLiveMapResetSegment(map, bitmap, bitmapBits, segment, segmentMask)
     }
-    let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
     let liveMask = 1u64 << (index & 63u64)
-    let pairMask = liveMask | (liveMask << 1u64)
-    if (finalizable) {
-        let old = zxSetBits(wordPtr, liveMask)
-        unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
-        return (old & liveMask) == 0u64
-    }
-    var old = zxLoadU64(wordPtr)
-    while (true) {
-        let next = old | pairMask
-        if (next == old) {
-            unsafe { incLivePtr.write(0, 0u8) }
-            return false
-        }
-        let observed = zxCasU64(wordPtr, old, next)
-        if (observed == old) {
-            unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
-            return true
-        }
-        old = observed
-    }
-    return false
+    let mask = if (finalizable) { liveMask } else { liveMask | (liveMask << 1u64) }
+    let old = zxSetBits(unsafe { bitmap + Int64(index >> 6u64) }, mask)
+    if ((old & mask) == mask) { return 0u64 }
+    return if ((old & liveMask) == 0u64) { Z_LIVEMAP_SET_MARKED | Z_LIVEMAP_SET_INC_LIVE } else { Z_LIVEMAP_SET_MARKED }
 }
 
 @OverflowWrapping
@@ -677,7 +700,7 @@ public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
 @NoWriteBarrierRec
 public func zLiveMapLiveInc(liveObjects: CPointer<UInt32>, liveBytes: CPointer<UInt64>,
     objects: UInt32, bytes: UInt64): Bool {
-    if (!liveObjects.isNull()) { let _ = atomicFetchAddU32(liveObjects, objects) }
+    if (!liveObjects.isNull()) { let _ = zxAddU32(liveObjects, objects) }
     if (!liveBytes.isNull()) { let _ = zxAddU64(liveBytes, bytes) }
     return true
 }

@@ -153,28 +153,29 @@ public func zForwardingNEntries(objectCountUpperBound: UInt64): UInt64 {
 // attached array of `capacity` packed words; `cursor` carries the probe position from a find to
 // the insert that follows it. GC workers call these without a Cangjie stack.
 
-// HotSpot zForwarding.inline.hpp:230-245 (find). Returns the packed entry, or 0 if absent.
+// HotSpot zForwarding.inline.hpp:230-245 (find). Returns the packed entry on a hit. A populated entry
+// always has bit 0 set, so a miss returns `cursor << 1`: bit 0 is clear and the rest is the probe
+// position for the insert that follows.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zForwardingLiveFind(entries: CPointer<UInt64>, capacity: UInt64, fromIndex: UInt64,
-    cursor: CPointer<UInt64>): UInt64 {
+public func zForwardingLiveFind(entries: CPointer<UInt64>, capacity: UInt64, fromIndex: UInt64): UInt64 {
     let mask = capacity - 1u64
     var pos = UInt64(zHashUInt32(UInt32(fromIndex & 0xffffffffu64))) & mask
-    var probes: UInt64 = 0u64
-    var raw = 0u64
-    while (probes < capacity) {
-        raw = zxLoadU64(unsafe { entries + Int64(pos) })
-        if ((raw & 1u64) == 0u64 || (raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
-            break
-        }
-        raw = 0u64
+    // The table is at most half full, so the home slot nearly always decides.
+    let home = zxLoadU64(unsafe { entries + Int64(pos) })
+    if ((home & 1u64) == 0u64) { return pos << 1u64 }
+    if ((home >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) { return home }
+    var left = mask
+    while (left != 0u64) {
         pos = (pos + 1u64) & mask
-        probes = probes + 1u64
+        let raw = zxLoadU64(unsafe { entries + Int64(pos) })
+        if ((raw & 1u64) == 0u64) { return pos << 1u64 }
+        if ((raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) { return raw }
+        left = left - 1u64
     }
-    unsafe { cursor.write(pos) }
-    return raw
+    return pos << 1u64
 }
 
 // HotSpot zForwarding.inline.hpp:267-293 (insert). Returns the winning to-offset, or UInt64.Max
