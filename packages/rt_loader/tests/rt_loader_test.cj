@@ -5,7 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
-import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_mem.{rawReadU8, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -786,6 +786,128 @@ func testTypeInfoSubtypeAndDispatchLeaves(): Unit {
     let _ = sysMunmap(p, 4096u64)
 }
 
+func checkTypeName(name: String, tt: UInt64, argSize: UInt32, args: UInt64, out: UInt64, expected: String): Unit {
+    let bytes = expected.toArray()
+    checkEqU64("${name} measured length", tiNameBuild(tt, argSize, args, 0u64), UInt64(bytes.size))
+    rawWriteU8(out + UInt64(bytes.size), 0x7Fu8)
+    checkEqU64("${name} written length", tiNameBuild(tt, argSize, args, out), UInt64(bytes.size))
+    var same = true
+    for (i in 0..bytes.size) {
+        same = same && rawReadU8(out + UInt64(i)) == bytes[i]
+    }
+    check("${name} text", same)
+    check("${name} writes nothing past the end", rawReadU8(out + UInt64(bytes.size)) == 0x7Fu8)
+}
+
+func testExtensionMeta(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap extension meta page", r.isOk())
+    let p = r.valU64()
+
+    // Type names of generic instantiations
+    let tt = p
+    let args = p + 0x40u64
+    let tiA = p + 0x100u64
+    let tiB = p + 0x180u64
+    let out = p + 0x800u64
+    rawWriteU64(tt, putCStr(p + 0x600u64, "std:Map"))
+    rawWriteU64(tiA, putCStr(p + 0x610u64, "Int64"))
+    rawWriteU64(tiB, putCStr(p + 0x620u64, "p:B"))
+    rawWriteU64(args, tiA)
+    rawWriteU64(args + 8u64, tiB)
+    rawWriteU64(args + 16u64, tiA)
+    rawWriteU8(tt + 8u64, 128u8)
+    checkTypeName("class name", tt, 2u32, args, out, "std:Map<Int64,p:B>")
+    checkTypeName("one argument name", tt, 1u32, args, out, "std:Map<Int64>")
+    rawWriteU8(tt + 8u64, 19u8)
+    checkTypeName("CFunc name", tt, 3u32, args, out, "(p:B,Int64)->Int64")
+    checkTypeName("CFunc name without parameters", tt, 1u32, args, out, "()->Int64")
+    rawWriteU8(tt + 8u64, 20u8)
+    checkTypeName("VArray name", tt, 1050u32, args, out, "std:Map<Int64,1050>")
+    checkTypeName("empty VArray name", tt, 0u32, args, out, "std:Map<Int64,0>")
+    checkTypeName("longest VArray name", tt, 4294967295u32, args, out, "std:Map<Int64,4294967295>")
+
+    // Extension type arguments
+    let slot = p + 0x80u64
+    rawWriteU64(tiA + 48u64, args)
+    rawWriteU8(tiA + 29u64, 3u8)
+    rawWriteU8(tiA + 8u64, 128u8)
+    check("class extension argument count", extGenericArgs(tiA, slot) == 3u32)
+    checkEqU64("class extension arguments", rawReadU64(slot), args)
+    for (kind in [18u8, 130u8]) {
+        rawWriteU8(tiA + 8u64, kind)
+        check("component extension argument count ${kind}", extGenericArgs(tiA, slot) == 1u32)
+        checkEqU64("component extension arguments ${kind}", rawReadU64(slot), tiA + 64u64)
+    }
+
+    // Package name relations
+    let a = p + 0x700u64
+    let b = p + 0x740u64
+    let roots = [("std.a:X", "std.b:Y", true), ("std:X", "std.b:Y", true), ("std.b:Y", "std:X", true),
+        ("stda:X", "std:X", false), ("std", "std", false), ("", "std:X", false), ("a:X", "b:X", false)]
+    for ((lhs, rhs, expected) in roots) {
+        check("same root ${lhs} ${rhs}", (extSameRootPackage(putCStr(a, lhs), putCStr(b, rhs)) != 0u32) == expected)
+    }
+    let subs = [("std", "std.a", true), ("std", "std", false), ("std", "stda", false), ("std.a", "std", false)]
+    for ((parent, child, expected) in subs) {
+        check("sub package ${parent} ${child}",
+            (pkgIsSubPackage(putCStr(a, parent), putCStr(b, child)) != 0u32) == expected)
+    }
+
+    // Table walking
+    rawWriteU32(slot, 0xFFFF_FFF0u32)
+    checkEqU64("backward relative reference", extRelativeRef(slot), slot - 16u64)
+    rawWriteU32(slot, 0x20u32)
+    checkEqU64("forward relative reference", extRelativeRef(slot), slot + 0x20u64)
+    for ((size, step) in [(16u32, 16u64), (17u32, 32u64), (40u32, 48u64)]) {
+        rawWriteU32(slot + 12u64, size)
+        checkEqU64("next TypeExt after size ${size}", typeExtNext(slot), slot + step)
+    }
+
+    // Version stability: `stable` is 1.2.3
+    let self = p + 0x200u64
+    let ver = p + 0x300u64
+    rawWriteU64(self + 72u64, 1u64)
+    rawWriteU64(self + 80u64, 2u64)
+    rawWriteU64(self + 88u64, 3u64)
+    let versions = [(1u64, 2u64, 2u64, true), (1u64, 1u64, 9u64, true), (1u64, 2u64, 3u64, false),
+        (1u64, 3u64, 0u64, false), (2u64, 0u64, 0u64, false), (0u64, 1u64, 0u64, true)]
+    for ((major, minor, patch, expected) in versions) {
+        rawWriteU64(ver, major)
+        rawWriteU64(ver + 8u64, minor)
+        rawWriteU64(ver + 16u64, patch)
+        check("unstable ${major}.${minor}.${patch}", (semverIsUnstable(self, ver) != 0u32) == expected)
+    }
+
+    // Enums: `en` is the enum type, `info` its EnumInfo, `ctor` the only constructor's type
+    let en = p + 0x400u64
+    let info = p + 0x480u64
+    let ctor = p + 0x500u64
+    let ctors = p + 0x580u64
+    let fields = p + 0x5A0u64
+    rawWriteU8(en + 8u64, 23u8)
+    omTypeSetEnumDebugInfo(en, info)
+    checkEqU64("SetEnumDebugInfo", rawReadU64(en + 88u64), info)
+    putRef(info, ctors)
+    rawWriteU32(info + 12u64, 1u32)
+    rawWriteU64(ctors + 8u64, ctor)
+    rawWriteU32(info + 8u64, 0x2000u32)
+    check("zero-sized enum", omTypeIsZeroSizedEnum(en) == 1u32)
+    check("KIND0 enum is not option-like", omTypeIsOptionLikeRefEnum(en) == 0u32)
+    rawWriteU32(ctor + 12u64, 8u32)
+    check("enum with a sized constructor", omTypeIsZeroSizedEnum(en) == 0u32)
+    rawWriteU32(info + 8u64, 0x8000u32)
+    rawWriteU64(en + 56u64, fields)
+    rawWriteU64(fields, tiB)
+    rawWriteU8(tiB + 8u64, 128u8)
+    check("option-like reference enum", omTypeIsOptionLikeRefEnum(en) == 1u32)
+    check("KIND2 enum is not zero-sized", omTypeIsZeroSizedEnum(en) == 0u32)
+    rawWriteU8(tiB + 8u64, 2u8)
+    check("option-like value enum", omTypeIsOptionLikeRefEnum(en) == 0u32)
+    check("non-enum", omTypeIsOptionLikeRefEnum(tiB) == 0u32 && omTypeIsZeroSizedEnum(tiB) == 0u32)
+    let _ = sysMunmap(p, 4096u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
@@ -793,6 +915,7 @@ main(): Int64 {
     testTypeInfoSubtypeAndDispatchLeaves()
     testTypeInfoFastMap()
     testCjFileMetaLoad()
+    testExtensionMeta()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
