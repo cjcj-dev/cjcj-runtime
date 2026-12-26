@@ -40,6 +40,13 @@ public const TI_OFF_REFLECT: UInt64 = 88u64
 public const TT_OFF_NAME: UInt64 = 0u64
 public const TT_OFF_VEXT: UInt64 = 48u64
 
+// GenericTypeInfo is a compact runtime-only descriptor, not a TypeInfo.  Its
+// layout is needed when subtype is queried on an open generic interface.
+const GTI_OFF_TYPE: UInt64 = 8u64
+const GTI_OFF_CONSTRAINT_NUM: UInt64 = 12u64
+const GTI_OFF_ARGS_OR_CONSTRAINTS: UInt64 = 16u64
+const GTI_OFF_SOURCE_GENERIC: UInt64 = 24u64
+
 // `Flags.h` TypeKind values used by subtype and interface dispatch leaves.
 const TI_KIND_CLASS: Int8 = -128i8
 const TI_KIND_INTERFACE: Int8 = -127i8
@@ -52,13 +59,16 @@ const TI_KIND_FINALREF_CLASS: Int8 = -120i8
 const TI_KIND_GENERIC_TI: Int8 = -1i8
 const TI_KIND_GENERIC_CUSTOM: Int8 = -2i8
 const TI_KIND_NOTHING: Int8 = 0i8
+const TI_KIND_TUPLE: Int8 = 21i8
 
 // `ExtensionData` (`ExtensionData.h`) is packed to four-byte alignment.
 const ED_OFF_ARG_NUM: UInt64 = 0u64
 const ED_OFF_INTERFACE_TYPE_INFO_FLAG: UInt64 = 4u64
 const ED_OFF_FLAG: UInt64 = 5u64
 const ED_OFF_FUNC_TABLE_SIZE: UInt64 = 6u64
+const ED_OFF_TARGET: UInt64 = 8u64
 const ED_OFF_INTERFACE_TYPE_INFO: UInt64 = 16u64
+const ED_OFF_WHERE_COND_FN: UInt64 = 24u64
 const ED_OFF_FUNC_TABLE: UInt64 = 32u64
 
 const ED_FLAG_OUTER_TI_FAST_PATH: UInt8 = 1u8
@@ -89,6 +99,33 @@ func tiIsClass(ti: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
+func tiIsInterface(ti: UInt64): Bool {
+    return ti != 0u64 && tiType(ti) == TI_KIND_INTERFACE
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsTuple(ti: UInt64): Bool {
+    return ti != 0u64 && tiType(ti) == TI_KIND_TUPLE
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsFunc(ti: UInt64): Bool {
+    return ti != 0u64 && tiType(ti) == TI_KIND_FUNC
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
 func tiIsGeneric(ti: UInt64): Bool {
     return tiType(ti) == TI_KIND_GENERIC_TI || tiType(ti) == TI_KIND_GENERIC_CUSTOM
 }
@@ -99,6 +136,10 @@ func tiIsGeneric(ti: UInt64): Bool {
 @NoWriteBarrierRec
 @Frozen
 func tiVExtensionDataStart(ti: UInt64): UInt64 {
+    if (tiIsGeneric(ti)) {
+        let source = rawReadU64(ti + GTI_OFF_SOURCE_GENERIC)
+        return if (source == 0u64) { 0u64 } else { rawReadU64(source + TT_OFF_VEXT) }
+    }
     let direct = rawReadU64(ti + TI_OFF_VEXT)
     if (direct != 0u64 || rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM) == 0u8) {
         return direct
@@ -136,15 +177,19 @@ func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
     if (entries == 0u64) {
         return 0u64
     }
-    let countLo = UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM))
-    let countHi = UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM + 1u64))
-    let count = countLo | (countHi << 8u64)
+    let generic = tiIsGeneric(ti)
+    let count = tiValidInheritNum(ti)
+    let genericTarget = if (generic) { rawReadU64(ti + GTI_OFF_SOURCE_GENERIC) } else { 0u64 }
     var i = 0u64
     // `vExtensionDataStart` points at a contiguous ExtensionData* array. The
     // valid-inherit count is the ABI bound; there is no per-record next link.
-    while (i < count && i < 65536u64) {
+    while ((generic && i < 65536u64) || (!generic && i < count && i < 65536u64)) {
         let ed = rawReadU64(entries + i * 8u64)
         if (ed == 0u64) {
+            return 0u64
+        }
+        if (generic && (rawReadU32(ed + ED_OFF_ARG_NUM) == 0u32 ||
+            rawReadU64(ed + ED_OFF_TARGET) != genericTarget)) {
             return 0u64
         }
         if (extensionInterfaceType(ed) == itf) {
@@ -161,6 +206,9 @@ func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func findExtensionDataInHierarchy(ti: UInt64, itf: UInt64): UInt64 {
+    if (tiIsGeneric(ti)) {
+        return findDirectExtensionData(ti, itf)
+    }
     var cur = ti
     var count = 0u64
     while (cur != 0u64 && count < 65536u64) {
@@ -200,6 +248,100 @@ func typeInfoNameSame(a: UInt64, b: UInt64): Bool {
     return false
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsAny(ti: UInt64): Bool {
+    // TypeInfoManager registers Any under this stable runtime name.
+    if (ti == 0u64 || rawReadU64(ti + TI_OFF_NAME) == 0u64) {
+        return false
+    }
+    let name = rawReadU64(ti + TI_OFF_NAME)
+    return rawReadU8(name) == 115u8 && rawReadU8(name + 1u64) == 116u8 &&
+        rawReadU8(name + 2u64) == 100u8 && rawReadU8(name + 3u64) == 46u8 &&
+        rawReadU8(name + 4u64) == 99u8 && rawReadU8(name + 5u64) == 111u8 &&
+        rawReadU8(name + 6u64) == 114u8 && rawReadU8(name + 7u64) == 101u8 &&
+        rawReadU8(name + 8u64) == 58u8 && rawReadU8(name + 9u64) == 65u8 &&
+        rawReadU8(name + 10u64) == 110u8 && rawReadU8(name + 11u64) == 121u8 &&
+        rawReadU8(name + 12u64) == 0u8
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiIsObject(ti: UInt64): Bool {
+    if (ti == 0u64 || rawReadU64(ti + TI_OFF_NAME) == 0u64) {
+        return false
+    }
+    let name = rawReadU64(ti + TI_OFF_NAME)
+    return rawReadU8(name) == 115u8 && rawReadU8(name + 1u64) == 116u8 &&
+        rawReadU8(name + 2u64) == 100u8 && rawReadU8(name + 3u64) == 46u8 &&
+        rawReadU8(name + 4u64) == 99u8 && rawReadU8(name + 5u64) == 111u8 &&
+        rawReadU8(name + 6u64) == 114u8 && rawReadU8(name + 7u64) == 101u8 &&
+        rawReadU8(name + 8u64) == 58u8 && rawReadU8(name + 9u64) == 79u8 &&
+        rawReadU8(name + 10u64) == 98u8 && rawReadU8(name + 11u64) == 106u8 &&
+        rawReadU8(name + 12u64) == 101u8 && rawReadU8(name + 13u64) == 99u8 &&
+        rawReadU8(name + 14u64) == 116u8 && rawReadU8(name + 15u64) == 0u8
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiField(ti: UInt64, index: UInt64): UInt64 {
+    return rawReadU64(rawReadU64(ti + TI_OFF_FIELDS) + index * 8u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiTypeArg(ti: UInt64, index: UInt64): UInt64 {
+    return rawReadU64(rawReadU64(ti + TI_OFF_TYPE_ARGS) + index * 8u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiTypeArgCount(ti: UInt64): UInt64 {
+    return UInt64(rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func tiValidInheritNum(ti: UInt64): UInt64 {
+    // TypeInfo tags publication state in bit 15 of validInheritNum.
+    let raw = UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM)) |
+        (UInt64(rawReadU8(ti + TI_OFF_VALID_INHERIT_NUM + 1u64)) << 8u64)
+    return raw & 0x7fffu64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func isVariantSubtype(source: UInt64, target: UInt64): Bool {
+    if (source == 0u64 || target == 0u64) {
+        return false
+    }
+    if (tiIsInterface(target) && !tiIsClass(source) && !tiIsInterface(source)) {
+        return false
+    }
+    return loaderTypeInfoIsSubType(source, target) == 1u32
+}
+
 // Pure-Cangjie replacement for `TypeInfo::IsSubType`'s stable class/interface
 // fast path. The UUID and superclass fields are immutable after publication;
 // direct ExtensionData entries are likewise compiler-emitted and fixed-size.
@@ -218,7 +360,43 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
     if (tiType(ti) == TI_KIND_NOTHING) {
         return 1u32
     }
+    if (tiIsAny(target)) {
+        return 1u32
+    }
     if (tiIsGeneric(ti) || tiIsGeneric(target)) {
+        if (!tiIsGeneric(ti)) {
+            return 0u32
+        }
+        if (tiType(ti) == TI_KIND_GENERIC_CUSTOM) {
+            let constraints = rawReadU64(ti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+            let count = rawReadU32(ti + GTI_OFF_CONSTRAINT_NUM)
+            var i = 0u64
+            while (i < UInt64(count) && i < 65536u64) {
+                let constraint = rawReadU64(constraints + i * 8u64)
+                if (constraint != 0u64 && loaderTypeInfoIsSubType(constraint, target) == 1u32) {
+                    return 1u32
+                }
+                i += 1u64
+            }
+            return 0u32
+        }
+        let sourceGeneric = rawReadU64(ti + GTI_OFF_SOURCE_GENERIC)
+        let entries = if (sourceGeneric == 0u64) { 0u64 } else { rawReadU64(sourceGeneric + TT_OFF_VEXT) }
+        var i = 0u64
+        while (entries != 0u64 && i < 65536u64) {
+            let ed = rawReadU64(entries + i * 8u64)
+            if (ed == 0u64 || rawReadU32(ed + ED_OFF_ARG_NUM) == 0u32 ||
+                rawReadU64(ed + ED_OFF_TARGET) != sourceGeneric) {
+                break
+            }
+            if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) == 0u64) {
+                let interfaceType = extensionInterfaceType(ed)
+                if (interfaceType != 0u64 && loaderTypeInfoIsSubType(interfaceType, target) == 1u32) {
+                    return 1u32
+                }
+            }
+            i += 1u64
+        }
         return 0u32
     }
     let targetUuid = rawReadU32(target + TI_OFF_UUID)
@@ -227,6 +405,47 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
         return 1u32
     }
     let targetKind = tiType(target)
+    if (tiIsTuple(ti) && tiIsTuple(target)) {
+        let sourceCount = UInt64(rawReadU8(ti + TI_OFF_FIELD_NUM)) |
+            (UInt64(rawReadU8(ti + TI_OFF_FIELD_NUM + 1u64)) << 8u64)
+        let targetCount = UInt64(rawReadU8(target + TI_OFF_FIELD_NUM)) |
+            (UInt64(rawReadU8(target + TI_OFF_FIELD_NUM + 1u64)) << 8u64)
+        if (sourceCount != targetCount) {
+            return 0u32
+        }
+        var i = 0u64
+        while (i < sourceCount) {
+            if (!isVariantSubtype(tiField(ti, i), tiField(target, i))) {
+                return 0u32
+            }
+            i += 1u64
+        }
+        return 1u32
+    }
+    if (targetKind == TI_KIND_FUNC) {
+        let sourceFunc = if (tiIsFunc(ti)) { ti } else { rawReadU64(ti + TI_OFF_SUPER) }
+        if (sourceFunc == 0u64 || !tiIsFunc(sourceFunc)) {
+            return 0u32
+        }
+        let sourceSignature = tiTypeArg(sourceFunc, 0u64)
+        let targetSignature = tiTypeArg(target, 0u64)
+        if (sourceSignature == 0u64 || targetSignature == 0u64) {
+            return 0u32
+        }
+        let sourceCount = tiTypeArgCount(sourceSignature)
+        if (sourceCount != tiTypeArgCount(targetSignature) || sourceCount == 0u64 ||
+            !isVariantSubtype(tiTypeArg(sourceSignature, 0u64), tiTypeArg(targetSignature, 0u64))) {
+            return 0u32
+        }
+        var i = 1u64
+        while (i < sourceCount) {
+            if (!isVariantSubtype(tiTypeArg(targetSignature, i), tiTypeArg(sourceSignature, i))) {
+                return 0u32
+            }
+            i += 1u64
+        }
+        return 1u32
+    }
     if (targetKind == TI_KIND_INTERFACE) {
         var cur = ti
         var hops = 0u64
@@ -241,6 +460,9 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
     }
     if (!tiIsClass(ti) || !tiIsClass(target)) {
         return 0u32
+    }
+    if (tiIsObject(target)) {
+        return if (tiType(ti) == TI_KIND_TEMP_ENUM) { 0u32 } else { 1u32 }
     }
     var curSuper = rawReadU64(ti + TI_OFF_SUPER)
     if (curSuper != 0u64 && tiType(curSuper) == TI_KIND_FUNC) {
@@ -283,6 +505,19 @@ public func loaderTypeInfoGetMTable(ti: UInt64, itf: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 public func loaderTypeInfoGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt64 {
+    if (ti == 0u64 || itf == 0u64) {
+        return 0u64
+    }
+    if (ti == itf) {
+        return ti
+    }
+    if (!tiIsGeneric(ti) && !tiIsGeneric(itf)) {
+        let tiUuid = rawReadU32(ti + TI_OFF_UUID)
+        let itfUuid = rawReadU32(itf + TI_OFF_UUID)
+        if (tiUuid != 0u32 && tiUuid == itfUuid) {
+            return ti
+        }
+    }
     let ed = findExtensionDataInHierarchy(ti, itf)
     if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8 ||
         (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_FUNC_TABLE_UPDATED) != ED_FLAG_FUNC_TABLE_UPDATED) {
@@ -290,7 +525,7 @@ public func loaderTypeInfoGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt6
     }
     let size = UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE)) |
         (UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE + 1u64)) << 8u64)
-    if (index >= size || tiIsGeneric(ti)) {
+    if (index >= size || tiIsGeneric(ti) || tiTypeArgCount(ti) != 0u64) {
         return 0u64
     }
     return rawReadU64(rawReadU64(ed + ED_OFF_FUNC_TABLE) + size * 8u64 + index * 8u64)
