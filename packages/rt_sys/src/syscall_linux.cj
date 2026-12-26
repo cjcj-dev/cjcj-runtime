@@ -57,13 +57,21 @@ public const SYS_NR_NANOSLEEP: Int64 = 35
 @When[arch == "x86_64"]
 public const SYS_NR_GETPID: Int64 = 39
 @When[arch == "x86_64"]
+public const SYS_NR_KILL: Int64 = 62
+@When[arch == "x86_64"]
+public const SYS_NR_SYSINFO: Int64 = 99
+@When[arch == "x86_64"]
 public const SYS_NR_GETTID: Int64 = 186
 @When[arch == "x86_64"]
 public const SYS_NR_FUTEX: Int64 = 202
 @When[arch == "x86_64"]
+public const SYS_NR_SCHED_GETAFFINITY: Int64 = 204
+@When[arch == "x86_64"]
 public const SYS_NR_CLOCK_GETTIME: Int64 = 228
 @When[arch == "x86_64"]
 public const SYS_NR_EPOLL_CTL: Int64 = 233
+@When[arch == "x86_64"]
+public const SYS_NR_TGKILL: Int64 = 234
 @When[arch == "x86_64"]
 public const SYS_NR_EPOLL_PWAIT: Int64 = 281
 @When[arch == "x86_64"]
@@ -98,11 +106,19 @@ public const SYS_NR_NANOSLEEP: Int64 = 101
 @When[arch == "aarch64"]
 public const SYS_NR_CLOCK_GETTIME: Int64 = 113
 @When[arch == "aarch64"]
+public const SYS_NR_SCHED_GETAFFINITY: Int64 = 123
+@When[arch == "aarch64"]
 public const SYS_NR_SCHED_YIELD: Int64 = 124
+@When[arch == "aarch64"]
+public const SYS_NR_KILL: Int64 = 129
+@When[arch == "aarch64"]
+public const SYS_NR_TGKILL: Int64 = 131
 @When[arch == "aarch64"]
 public const SYS_NR_GETPID: Int64 = 172
 @When[arch == "aarch64"]
 public const SYS_NR_GETTID: Int64 = 178
+@When[arch == "aarch64"]
+public const SYS_NR_SYSINFO: Int64 = 179
 @When[arch == "aarch64"]
 public const SYS_NR_MUNMAP: Int64 = 215
 @When[arch == "aarch64"]

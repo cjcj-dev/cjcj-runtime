@@ -1,21 +1,35 @@
-// Layer 0a AArch64 stack/CFI stubs. Leaf CPU, syscall, TLS and atomic
-// primitives are implemented with Cangjie inline assembly in rt_asm.cj.
+// Layer 0a Irreducible AArch64 Bare-Metal Assembly Substrate (<300 LOC)
+// Target ABI: AAPCS64 LP64 (Linux / macOS; x28 = ThreadLocalData*, x18 preserved on Apple)
+// Replaces ~3,363 LOC across runtime/src/arch/aarch64_linux/*.S, CJThread/*.S & Copy_aarch64.S.
 
     .bss
     .p2align 3
-    .globl  g_cj_safepoint_handler
 g_cj_safepoint_handler:
     .quad   0
-    .p2align 6
-    .globl  cj_rt_root_slots_bss
-cj_rt_root_slots_bss:
-    .zero   64
-    .globl  g_cj_sync_hooks
-    .comm   g_cj_sync_hooks, 8, 8
 
     .text
     .p2align 2
 
+// 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
+// AAPCS64: x0=nr, x1=a0, x2=a1, x3=a2, x4=a3, x5=a4, x6=a5 -> kernel x8=nr, x0..x5=a0..a5
+    .globl  cj_sys_syscall6
+    .type   cj_sys_syscall6, %function
+cj_sys_syscall6:
+    .cfi_startproc
+    mov     x8, x0
+    mov     x0, x1
+    mov     x1, x2
+    mov     x2, x3
+    mov     x3, x4
+    mov     x4, x5
+    mov     x5, x6
+    svc     #0
+    ret
+    .cfi_endproc
+    .size   cj_sys_syscall6, .-cj_sys_syscall6
+
+// 2. Cooperative M:N CJThread context init & symmetric context switch (192B CjContextA64)
+// Offsets (arm64/context_offset.h:13-39): x18..x28@0..80, fp@88, lr@96, pc@104, sp@112, d8..15@120..176, fpcr@184
 .Lcj_ctx_trampoline:
     mov     x29, xzr
     mov     x30, xzr
@@ -85,6 +99,7 @@ cj_ctx_swap:
     .cfi_endproc
     .size   cj_ctx_swap, .-cj_ctx_swap
 
+// 3. Stack-pivot trampoline (cjthread0 mcall, StackGrow & @SystemStack)
     .globl  cj_stack_pivot_call
     .globl  cj_call_on_system_stack
     .set    cj_call_on_system_stack, cj_stack_pivot_call
@@ -111,6 +126,15 @@ cj_stack_pivot_call:
     ret
     .cfi_endproc
     .size   cj_stack_pivot_call, .-cj_stack_pivot_call
+
+// 4. Safepoint & ZGC barrier slow-path full-register preservation stub (784B frame)
+    .globl  cj_set_safepoint_handler
+    .type   cj_set_safepoint_handler, %function
+cj_set_safepoint_handler:
+    adrp    x1, g_cj_safepoint_handler
+    str     x0, [x1, :lo12:g_cj_safepoint_handler]
+    ret
+    .size   cj_set_safepoint_handler, .-cj_set_safepoint_handler
 
     .globl  cj_safepoint_poll_trampoline
     .globl  cj_safepoint_stub_entry
@@ -157,5 +181,110 @@ cj_safepoint_stub_entry:
     ret
     .cfi_endproc
     .size   cj_safepoint_poll_trampoline, .-cj_safepoint_poll_trampoline
+
+// 5. Hardware TLS, SP probe, pause & monotonic cycle counter
+    .globl  cj_read_sp
+cj_read_sp:          mov x0, sp; ret
+    .globl  cj_read_fp
+cj_read_fp:          mov x0, x29; ret
+    .globl  cj_tls_base
+cj_tls_base:         mrs x0, tpidr_el0; ret
+    .globl  cj_get_managed_tls
+cj_get_managed_tls:  mov x0, x28; ret
+    .globl  cj_cpu_pause
+cj_cpu_pause:        yield; ret
+    .globl  cj_cpu_ticks
+cj_cpu_ticks:        mrs x0, cntvct_el0; ret
+
+// 5b. Lock-free global singleton root slots (8 x 8B in .bss, zero-initialized)
+    .globl  cj_rt_root_slot
+cj_rt_root_slot:
+    and     x0, x0, #7
+    adrp    x1, cj_rt_root_slots_bss
+    add     x1, x1, :lo12:cj_rt_root_slots_bss
+    add     x0, x1, x0, lsl #3
+    ret
+    .bss
+    .p2align 6
+cj_rt_root_slots_bss:
+    .zero   64
+    .text
+
+// 6. Stage-A/B Hardware Lock-Free Atomics (ARMv8.0-A LDXR/STXR + LDAR/STLR)
+    .globl  cj_atomic_load_u32
+cj_atomic_load_u32: ldar w0, [x0]; ret
+    .globl  cj_atomic_store_u32
+cj_atomic_store_u32: stlr w1, [x0]; ret
+    .globl  cj_atomic_cas_u32
+cj_atomic_cas_u32:
+1:  ldaxr w3, [x0]; cmp w3, w1; b.ne 2f; stlxr w4, w2, [x0]; cbnz w4, 1b; mov w0, w3; ret
+2:  clrex; mov w0, w3; ret
+    .globl  cj_atomic_xchg_u32
+cj_atomic_xchg_u32:
+1:  ldaxr w3, [x0]; stlxr w4, w1, [x0]; cbnz w4, 1b; mov w0, w3; ret
+    .globl  cj_atomic_fetch_add_u32
+cj_atomic_fetch_add_u32:
+1:  ldaxr w3, [x0]; add w5, w3, w1; stlxr w4, w5, [x0]; cbnz w4, 1b; mov w0, w3; ret
+    .globl  cj_atomic_fetch_or_u32
+cj_atomic_fetch_or_u32:
+1:  ldaxr w3, [x0]; orr w5, w3, w1; stlxr w4, w5, [x0]; cbnz w4, 1b; mov w0, w3; ret
+    .globl  cj_atomic_fetch_and_u32
+cj_atomic_fetch_and_u32:
+1:  ldaxr w3, [x0]; and w5, w3, w1; stlxr w4, w5, [x0]; cbnz w4, 1b; mov w0, w3; ret
+    .globl  cj_atomic_load_u64
+cj_atomic_load_u64: ldar x0, [x0]; ret
+    .globl  cj_atomic_store_u64
+cj_atomic_store_u64: stlr x1, [x0]; ret
+    .globl  cj_atomic_cas_u64
+cj_atomic_cas_u64:
+1:  ldaxr x3, [x0]; cmp x3, x1; b.ne 2f; stlxr w4, x2, [x0]; cbnz w4, 1b; mov x0, x3; ret
+2:  clrex; mov x0, x3; ret
+    .globl  cj_atomic_xchg_u64
+cj_atomic_xchg_u64:
+1:  ldaxr x3, [x0]; stlxr w4, x1, [x0]; cbnz w4, 1b; mov x0, x3; ret
+    .globl  cj_atomic_fetch_add_u64
+cj_atomic_fetch_add_u64:
+1:  ldaxr x3, [x0]; add x5, x3, x1; stlxr w4, x5, [x0]; cbnz w4, 1b; mov x0, x3; ret
+    .globl  cj_atomic_fetch_or_u64
+cj_atomic_fetch_or_u64:
+1:  ldaxr x3, [x0]; orr x5, x3, x1; stlxr w4, x5, [x0]; cbnz w4, 1b; mov x0, x3; ret
+    .globl  cj_atomic_fetch_and_u64
+cj_atomic_fetch_and_u64:
+1:  ldaxr x3, [x0]; and x5, x3, x1; stlxr w4, x5, [x0]; cbnz w4, 1b; mov x0, x3; ret
+    .globl  cj_atomic_fence_acq
+cj_atomic_fence_acq: dmb ishld; ret
+    .globl  cj_atomic_fence_rel
+    .globl  cj_atomic_fence_seqcst
+cj_atomic_fence_rel:
+cj_atomic_fence_seqcst: dmb ish; ret
+
+// 7. Indirect C++ subsystem hook tables (`rt_sync`, `rt_api`)
+    .globl  cj_sync_set_hooks
+cj_sync_set_hooks: adrp x9, g_cj_sync_hooks; str x0, [x9, :lo12:g_cj_sync_hooks]; ret
+    .globl  cj_sync_hook_call
+cj_sync_hook_call:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
+    adrp x9, g_cj_sync_hooks; ldr x9, [x9, :lo12:g_cj_sync_hooks]; cbz x9, 1f
+    ldr x9, [x9, x0, lsl #3]; mov x0, x1; mov x1, x2; mov x2, x3; blr x9; b 2f
+1:  mov x0, #0
+2:  ldp x29, x30, [sp], #16; ret
+    .cfi_endproc
+    .globl  cj_api_set_hooks
+cj_api_set_hooks: adrp x9, g_cj_api_hooks; str x0, [x9, :lo12:g_cj_api_hooks]; ret
+    .globl  cj_api_hook_call
+cj_api_hook_call:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
+    adrp x9, g_cj_api_hooks; ldr x9, [x9, :lo12:g_cj_api_hooks]; cbz x9, 1f
+    ldr x9, [x9, x0, lsl #3]; cbz x9, 1f
+    mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; blr x9; b 2f
+1:  mov x0, #0
+2:  ldp x29, x30, [sp], #16; ret
+    .cfi_endproc
+    .local  g_cj_sync_hooks
+    .comm   g_cj_sync_hooks, 8, 8
+    .local  g_cj_api_hooks
+    .comm   g_cj_api_hooks, 8, 8
 
     .section .note.GNU-stack,"",@progbits

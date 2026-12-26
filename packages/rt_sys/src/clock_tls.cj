@@ -150,3 +150,49 @@ public func sysManagedThreadLocalPtr(): UInt64 {
 public func sysCpuTicks(): UInt64 {
     return asmCpuTicks()
 }
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysKill(pid: Int32, sig: Int32): SysResult {
+    return sysSyscall2(SYS_NR_KILL, Int64(pid), Int64(sig))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysTgkill(tgid: Int32, tid: Int32, sig: Int32): SysResult {
+    return sysSyscall3(SYS_NR_TGKILL, Int64(tgid), Int64(tid), Int64(sig))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysSchedGetAffinity(pid: Int32, cpusetSize: UInt64, maskPtr: CPointer<UInt8>): SysResult {
+    return sysSyscall3(SYS_NR_SCHED_GETAFFINITY, Int64(pid), Int64(cpusetSize), Int64(maskPtr.toUIntNative()))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysSysinfo(infoPtr: CPointer<UInt8>): SysResult {
+    return sysSyscall1(SYS_NR_SYSINFO, Int64(infoPtr.toUIntNative()))
+}
+
+// Raw 3-arg Linux futex matching `Base/SysCall.cpp:Futex(uaddr, op, val)`.
+// Returns syscall result (>= 0) or -1 on error.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysFutexRaw(uaddr: UInt64, op: Int32, val: Int32): Int32 {
+    let res = sysSyscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(op), Int64(val), 0, 0, 0)
+    if (res.isErr()) {
+        return -1i32
+    }
+    return res.valI32()
+}

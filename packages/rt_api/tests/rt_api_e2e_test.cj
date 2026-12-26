@@ -311,11 +311,156 @@ func testShutdownAndReinit(): Unit {
     }
 }
 
+func writeCStr(buf: UInt64, s: String): UInt64 {
+    let bytes = s.toArray()
+    var i: Int64 = 0
+    while (i < bytes.size) {
+        unsafe { (CPointer<UInt8>() + Int64(buf + UInt64(i))).write(bytes[i]) }
+        i = i + 1
+    }
+    unsafe { (CPointer<UInt8>() + Int64(buf + UInt64(bytes.size))).write(0u8) }
+    return buf
+}
+
+func readCStr(ptr: UInt64): String {
+    if (ptr == 0u64) { return "" }
+    let len = Int64(rtApiCStrLen(ptr))
+    let arr = Array<UInt8>(len, repeat: 0u8)
+    var i: Int64 = 0
+    while (i < len) {
+        arr[i] = unsafe { (CPointer<UInt8>() + Int64(ptr + UInt64(i))).read() }
+        i = i + 1
+    }
+    return String.fromUtf8(arr)
+}
+
+func testCoreBaseOsAndLiveApi(): Unit {
+    let page = rtApiMapPages(8192u64)
+    check(page != 0u64, "T8.os: rtApiMapPages allocates 8 KiB")
+
+    // OS syscalls & time
+    check(rtApiOsGetPid() > 0i32, "T8.os: rtApiOsGetPid > 0")
+    check(rtApiOsGetTid() > 0i32, "T8.os: rtApiOsGetTid > 0")
+    let procs = rtApiOsInitProcessorCount()
+    check(procs >= 1u32 && rtApiOsInitialProcessorCount() == procs, "T8.os: processor count >= 1")
+    check(rtApiOsGetTotalRamBytes() >= 64u64 * 1024u64 * 1024u64, "T8.os: total RAM >= 64 MiB")
+    let loadN = rtApiOsGetLoadAverage(page, 3i32)
+    check(loadN == 3i32, "T8.os: load average returns 3 samples")
+
+    let t0 = rtApiTimeMonoNanos()
+    let _ = rtApiTimeSleepNano(2000000u64) // 2ms
+    let t1 = rtApiTimeMonoNanos()
+    check(t1 > t0, "T8.time: monotonic clock advances across rtApiTimeSleepNano")
+    check(rtApiTimeMonoMicros() > 0u64 && rtApiTimeMonoMillis() > 0u64, "T8.time: micros/millis > 0")
+
+    // MemUtils bounds-checked set/copy
+    check(rtApiMemSet(page + 128u64, 64u64, 0x5Ai32, 32u64), "T8.mem: rtApiMemSet ok")
+    check(!rtApiMemSet(page + 128u64, 16u64, 0x5Ai32, 32u64), "T8.mem: rtApiMemSet rejects overflow")
+    check(rtApiMemCopy(page + 256u64, 64u64, page + 128u64, 32u64), "T8.mem: rtApiMemCopy ok")
+    check(!rtApiMemCopy(page + 256u64, 16u64, page + 128u64, 32u64), "T8.mem: rtApiMemCopy rejects overflow")
+    check(unsafe { (CPointer<UInt8>() + Int64(page + 256u64 + 31u64)).read() } == 0x5Au8, "T8.mem: copied byte matches")
+
+    // Path::GetBaseName POSIX semantics
+    let pBuf = page + 512u64
+    let oBuf = page + 768u64
+    let _ = writeCStr(pBuf, "/usr/local/lib/libcangjie-runtime.so///")
+    let bLen = rtApiOsPathBaseName(pBuf, oBuf, 256u64)
+    check(bLen == 21 && readCStr(oBuf) == "libcangjie-runtime.so", "T8.path: basename strips dir & trailing slashes")
+    let _ = writeCStr(pBuf, "///")
+    let _ = rtApiOsPathBaseName(pBuf, oBuf, 256u64)
+    check(readCStr(oBuf) == "/", "T8.path: basename of '///' is '/'")
+
+    // CString env & string parsers
+    let _ = writeCStr(pBuf, " 128 MB ")
+    check(rtApiParseSizeFromEnv(pBuf) == 128u64 * 1024u64, "T8.env: ParseSizeFromEnv(' 128 MB ') == 131072 KB")
+    let _ = writeCStr(pBuf, " 250 ms ")
+    check(rtApiParseTimeFromEnv(pBuf) == 250000000u64, "T8.env: ParseTimeFromEnv(' 250 ms ') == 250e6 ns")
+    let _ = writeCStr(pBuf, "2s")
+    check(rtApiParseTimeFromEnv(pBuf) == 2000000000u64, "T8.env: ParseTimeFromEnv('2s') == 2e9 ns")
+    let _ = writeCStr(pBuf, " -42 ")
+    check(rtApiParseNumFromEnv(pBuf) == -42i32, "T8.env: ParseNumFromEnv(' -42 ') == -42")
+    let _ = writeCStr(pBuf, "99")
+    check(rtApiParsePosNumFromEnv(pBuf) == 99u64, "T8.env: ParsePosNumFromEnv('99') == 99")
+    let _ = writeCStr(pBuf, "TRUE")
+    check(rtApiParseFlagFromEnv(pBuf), "T8.env: ParseFlagFromEnv('TRUE') == true")
+    let _ = writeCStr(pBuf, "false")
+    check(!rtApiParseFlagFromEnv(pBuf), "T8.env: ParseFlagFromEnv('false') == false")
+
+    // Log level, command injection, pretty formatters & log file state
+    let _ = writeCStr(pBuf, " d ")
+    check(rtApiParseLogLevel(pBuf) == RTLOG_LEVEL_DEBUG, "T8.log: ParseLogLevel(' d ') == DEBUG")
+    let _ = writeCStr(pBuf, "bad")
+    check(rtApiParseLogLevel(pBuf) == -1i32, "T8.log: ParseLogLevel('bad') == -1")
+    let _ = writeCStr(pBuf, "/tmp/safe.log")
+    check(!rtApiHasCommandInjection(pBuf), "T8.log: safe path has no injection")
+    let _ = writeCStr(pBuf, "/tmp/bad;rm")
+    check(rtApiHasCommandInjection(pBuf), "T8.log: semicolon detected as injection")
+
+    let _ = rtApiFormatPrettyU64(12345678u64, oBuf, 64u64)
+    check(readCStr(oBuf) == "12,345,678", "T8.log: Pretty(12345678) == '12,345,678'")
+    let _ = writeCStr(pBuf, "B")
+    let _ = rtApiFormatPrettyOrderInfo(4096u64, pBuf, oBuf, 64u64)
+    check(readCStr(oBuf) == "4KiB", "T8.log: PrettyOrderInfo(4096, 'B') == '4KiB'")
+    let _ = writeCStr(pBuf, "s")
+    let _ = rtApiFormatPrettyOrderMathNano(5000000u64, pBuf, oBuf, 64u64)
+    check(readCStr(oBuf) == "5ms", "T8.log: PrettyOrderMathNano(5e6, 's') == '5ms'")
+
+    let _ = rtApiLogFileSetEnabled(LOG_TYPE_CJTHREAD_IDX, true)
+    check(rtApiLogFileIsEnabled(LOG_TYPE_CJTHREAD_IDX), "T8.log: LogFile enable state round-trip")
+    let _ = rtApiLogFileSetEnabled(LOG_TYPE_CJTHREAD_IDX, false)
+    check(!rtApiLogFileIsEnabled(LOG_TYPE_CJTHREAD_IDX), "T8.log: LogFile disable state round-trip")
+
+    // Command-line args deep copy & retrieval
+    let s0 = writeCStr(page + 1024u64, "prog")
+    let s1 = writeCStr(page + 1088u64, "--flag=val")
+    let argvArr = page + 1280u64
+    rawWriteU64(argvArr, s0)
+    rawWriteU64(argvArr + 8u64, s1)
+    check(rtApiCmdArgsSet(2i32, argvArr) == RT_E_OK, "T8.args: rtApiCmdArgsSet stores 2 args")
+    check(rtApiCmdArgsCount() == 2i32, "T8.args: rtApiCmdArgsCount == 2")
+    let storedArgv = rtApiCmdArgsGet()
+    check(storedArgv != 0u64, "T8.args: rtApiCmdArgsGet non-null")
+    // Overwrite source memory to prove deep copy!
+    let _ = writeCStr(page + 1024u64, "XXXX")
+    check(readCStr(rawReadU64(storedArgv)) == "prog", "T8.args: argv[0] deep-copied")
+    check(readCStr(rawReadU64(storedArgv + 8u64)) == "--flag=val", "T8.args: argv[1] deep-copied")
+    check(rawReadU64(storedArgv + 16u64) == 0u64, "T8.args: argv[2] NULL terminator")
+    let _ = rtApiCmdArgsFree()
+    check(rtApiCmdArgsGet() == 0u64 && rtApiCmdArgsCount() == 0i32, "T8.args: freed cleanly")
+
+    // Task handle pool alloc -> concurrent complete -> timed wait -> release
+    let slot = rtApiTaskSlotAlloc(0x1111u64, 0x2222u64)
+    check(slot != 0u64 && rtApiTaskSlotGetFn(slot) == 0x1111u64 && rtApiTaskSlotGetArg(slot) == 0x2222u64,
+        "T8.task: task slot allocated with fn & arg")
+    let outRetPtr = page + 1536u64
+    rawWriteU64(outRetPtr, 0u64)
+    check(rtApiLiveGetTaskRetWithTimeout(slot, outRetPtr, 2000000) == RT_E_TIMEOUT,
+        "T8.task: GetTaskRetWithTimeout times out before completion")
+    let fComp = spawn {
+        let _ = rtApiTimeSleepNano(3000000u64)
+        let _ = rtApiTaskSlotComplete(slot, 0xDEAD_BEEFu64)
+        return 0
+    }
+    check(rtApiLiveGetTaskRetWithTimeout(slot, outRetPtr, 500000000) == RT_E_OK,
+        "T8.task: GetTaskRetWithTimeout wakes on concurrent completion")
+    check(rawReadU64(outRetPtr) == 0xDEAD_BEEFu64, "T8.task: result pointer matches 0xDEAD_BEEF")
+    let _ = fComp.get()
+    let _ = rtApiLiveReleaseHandle(slot)
+    check(rtApiLiveGetTaskRet(slot, outRetPtr) == RT_E_ARGS, "T8.task: released handle rejected")
+
+    // GCThreshold live state
+    let _ = rtApiLiveSetGCThreshold(64u64)
+    check(rtApiLiveGetGCThresholdBytes() == 64u64 * 1024u64, "T8.gc: SetGCThreshold stores KB*1024")
+
+    check(rtApiUnmapPages(page, 8192u64), "T8.os: rtApiUnmapPages unmaps cleanly")
+}
+
 main(): Int64 {
     testBootAndCallbacks()
     testAllocationHeadersAndTypeInfo()
     testSchedulerAndSafeRegions()
     testShutdownAndReinit()
+    testCoreBaseOsAndLiveApi()
 
     println("[rt_api_e2e_test] passed=${g_pass} failed=${g_fail}")
     if (g_fail != 0) {

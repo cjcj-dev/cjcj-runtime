@@ -566,6 +566,7 @@ public func asmCpuTicks(): UInt64 {
 public const RT_ROOT_SLOT_LOADER: UInt64 = 0u64
 public const RT_ROOT_SLOT_SYNC_POOL: UInt64 = 1u64
 public const RT_ROOT_SLOT_EH_TABLE: UInt64 = 2u64
+public const RT_ROOT_SLOT_CORE_API: UInt64 = 5u64
 
 @When[arch == "x86_64" && os != "macOS"]
 @OverflowWrapping
