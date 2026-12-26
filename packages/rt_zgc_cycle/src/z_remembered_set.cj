@@ -13,8 +13,90 @@
 
 package rt_zgc_cycle
 
-import rt_mem.{atomicFetchOrU64, atomicFetchAndU64}
+import rt_mem.{atomicFetchOrU64, atomicFetchAndU64, atomicLoadU64, MEMORY_ORDER_ACQUIRE}
 import rt_zgc.{zU64ToU64Ptr}
+
+// Scalar bitmap ABI used by the native ZRememberedSet. The C++ object owns the
+// allocation and dirty flags; Cangjie owns the atomic bit operations and scans.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveTest(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
+    if (map.isNull() || index >= bits) { return false }
+    return (atomicLoadU64(unsafe { map + Int64(index >> 6u64) }, MEMORY_ORDER_ACQUIRE) &
+        (1u64 << (index & 63u64))) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveSet(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
+    if (map.isNull() || index >= bits) { return false }
+    let mask = 1u64 << (index & 63u64)
+    let old = atomicFetchOrU64(unsafe { map + Int64(index >> 6u64) }, mask)
+    return (old & mask) == 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveClear(map: CPointer<UInt64>, bits: UInt64, index: UInt64): Bool {
+    if (!map.isNull() && index < bits) {
+        let mask = 1u64 << (index & 63u64)
+        let _ = atomicFetchAndU64(unsafe { map + Int64(index >> 6u64) }, !mask)
+        return true
+    }
+    return false
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveClearRange(map: CPointer<UInt64>, bits: UInt64,
+    first: UInt64, last: UInt64): Bool {
+    if (map.isNull() || first >= bits) { return false }
+    let end = if (last < bits) { last } else { bits }
+    var index = first
+    while (index < end) {
+        let _ = zRememberedSetLiveClear(map, bits, index)
+        index = index + 1u64
+    }
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveNext(map: CPointer<UInt64>, bits: UInt64, from: UInt64): UInt64 {
+    if (map.isNull() || from >= bits) { return bits }
+    var index = from
+    while (index < bits) {
+        if (zRememberedSetLiveTest(map, bits, index)) { return index }
+        index = index + 1u64
+    }
+    return bits
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: CPointer<UInt64>,
+    bits: UInt64): Bool {
+    if (current.isNull() || previous.isNull()) { return false }
+    var index = zRememberedSetLiveNext(current, bits, 0u64)
+    while (index < bits) {
+        let _ = zRememberedSetLiveSet(previous, bits, index)
+        index = zRememberedSetLiveNext(current, bits, index + 1u64)
+    }
+    let _ = zRememberedSetLiveClearRange(current, bits, 0u64, bits)
+    return true
+}
 
 // Sets bit (off / 8) of a side bitmap; true if this call set it.
 @OverflowWrapping

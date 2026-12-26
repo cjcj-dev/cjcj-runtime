@@ -228,6 +228,100 @@ public func zStoreBarrierBufferClear(bufPtr: CPointer<ZStoreBarrierBuffer>): Uni
     unsafe { curPtr.write(0, Z_STORE_BARRIER_BUFFER_BYTES) }
 }
 
+// Native C++ StoreBarrierBuffer layout. The entry array is still at offset 0,
+// but `current` follows std::mutex and basePointers at offset 824. Keep this
+// boundary scalar so the compact pure-Cangjie test layout cannot alias a live
+// C++ object incorrectly.
+public const Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET: Int64 = 824
+public const Z_NATIVE_STORE_BARRIER_BUFFER_BYTES: UInt64 = 512u64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLiveCurrent(raw: CPointer<UInt8>): UInt64 {
+    if (raw.isNull()) { return Z_NATIVE_STORE_BARRIER_BUFFER_BYTES }
+    return unsafe { CPointer<UInt64>(raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET).read() }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLivePending(raw: CPointer<UInt8>): UInt64 {
+    let cur = zStoreBarrierBufferLiveCurrent(raw)
+    return if (cur >= Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { 0u64 } else {
+        (Z_NATIVE_STORE_BARRIER_BUFFER_BYTES - cur) >> 4u64
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLiveTryPush(raw: CPointer<UInt8>, slotPtr: UInt64, prev: UInt64): Bool {
+    if (raw.isNull()) { return false }
+    let currentPtr = CPointer<UInt64>(unsafe { raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET })
+    let cur = unsafe { currentPtr.read() }
+    if (cur < Z_STORE_BARRIER_ENTRY_SIZE || cur > Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return false }
+    let next = cur - Z_STORE_BARRIER_ENTRY_SIZE
+    let entry = CPointer<UInt64>(unsafe { raw + Int64(next) })
+    unsafe {
+        entry.write(0, slotPtr)
+        entry.write(1, prev)
+        currentPtr.write(0, next)
+    }
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLivePop(raw: CPointer<UInt8>, slotOut: CPointer<UInt64>,
+    prevOut: CPointer<UInt64>): Bool {
+    if (raw.isNull() || slotOut.isNull() || prevOut.isNull()) { return false }
+    let currentPtr = CPointer<UInt64>(unsafe { raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET })
+    let cur = unsafe { currentPtr.read() }
+    if (cur >= Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) { return false }
+    let entry = CPointer<UInt64>(unsafe { raw + Int64(cur) })
+    unsafe {
+        slotOut.write(0, entry.read(0))
+        prevOut.write(0, entry.read(1))
+        currentPtr.write(0, cur + Z_STORE_BARRIER_ENTRY_SIZE)
+    }
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLiveClear(raw: CPointer<UInt8>): Bool {
+    if (!raw.isNull()) {
+        unsafe { CPointer<UInt64>(raw + Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET).write(0,
+            Z_NATIVE_STORE_BARRIER_BUFFER_BYTES) }
+        return true
+    }
+    return false
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zStoreBarrierBufferLiveInstallColor(raw: CPointer<UInt8>, color: UInt64): Bool {
+    if (!raw.isNull()) {
+        let meta = CPointer<UInt64>(unsafe { raw + 512 })
+        unsafe {
+            meta.write(0, color)
+            meta.write(1, color)
+        }
+        return true
+    }
+    return false
+}
+
 // =============================================================================
 // ZBarrier Fast-Path Predicates (zBarrier.inline.hpp:59-104, 201-235)
 // =============================================================================

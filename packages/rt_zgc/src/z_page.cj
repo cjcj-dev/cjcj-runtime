@@ -458,6 +458,148 @@ public func zPageLiveAllocObjectAtomic(topPtr: CPointer<UInt64>, start: UInt64, 
 }
 
 // =============================================================================
+// ZLiveMap scalar boundary and TLAB bookkeeping
+// =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLiveMapLiveGet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
+    seqnumPtr: CPointer<UInt32>, generationSeq: UInt32, segmentLivePtr: CPointer<UInt64>,
+    segmentSize: UInt64, segmentShift: UInt64, index: UInt64): Bool {
+    if (seqnumPtr.isNull() || segmentLivePtr.isNull() || index >= bitmapBits || segmentSize == 0u64) {
+        return false
+    }
+    if (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) != generationSeq) { return false }
+    let segment = index >> (segmentShift & 63u64)
+    if (segment >= 64u64) { return false }
+    let segmentWord = atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE)
+    if ((segmentWord & (1u64 << (segment & 63u64))) == 0u64 || bitmap.isNull()) { return false }
+    let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
+    let word = atomicLoadU64(wordPtr, MEMORY_ORDER_RELAXED)
+    return (word & (1u64 << (index & 63u64))) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLiveMapLiveSet(bitmap: CPointer<UInt64>, bitmapBits: UInt64,
+    seqnumPtr: CPointer<UInt32>, generationSeq: UInt32, segmentLivePtr: CPointer<UInt64>,
+    segmentClaimPtr: CPointer<UInt64>, segmentSize: UInt64, segmentShift: UInt64,
+    index: UInt64, finalizable: Bool, incLivePtr: CPointer<UInt8>): Bool {
+    if (bitmap.isNull() || seqnumPtr.isNull() || segmentLivePtr.isNull() ||
+        segmentClaimPtr.isNull() || incLivePtr.isNull() || index >= bitmapBits || segmentSize == 0u64) {
+        return false
+    }
+    if (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) != generationSeq) {
+        let observedSeq = atomicLoadU32(seqnumPtr, MEMORY_ORDER_RELAXED)
+        if (observedSeq != 0xFFFF_FFFFu32 &&
+            atomicCasValU32(seqnumPtr, observedSeq, 0xFFFF_FFFFu32) == observedSeq) {
+            var word = 0u64
+            var i = 0u64
+            let words = (bitmapBits + 63u64) >> 6u64
+            while (i < words) {
+                atomicStoreU64(zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + (i << 3u64)), word,
+                    MEMORY_ORDER_RELAXED)
+                i = i + 1u64
+            }
+            atomicStoreU64(segmentLivePtr, 0u64, MEMORY_ORDER_RELAXED)
+            atomicStoreU64(segmentClaimPtr, 0u64, MEMORY_ORDER_RELAXED)
+            atomicStoreReleaseU32(seqnumPtr, generationSeq)
+        } else {
+            while (atomicLoadU32(seqnumPtr, MEMORY_ORDER_ACQUIRE) == 0xFFFF_FFFFu32) { }
+        }
+    }
+    let segment = index >> (segmentShift & 63u64)
+    if (segment >= 64u64) { return false }
+    let segmentMask = 1u64 << (segment & 63u64)
+    let oldSegments = atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE)
+    if ((oldSegments & segmentMask) == 0u64) {
+        let claim = atomicFetchOrU64(segmentClaimPtr, segmentMask)
+        if ((claim & segmentMask) == 0u64) {
+            let first = segment * segmentSize
+            let last = if (first + segmentSize < bitmapBits) { first + segmentSize } else { bitmapBits }
+            var i = first >> 6u64
+            let end = (last + 63u64) >> 6u64
+            while (i < end) {
+                atomicStoreU64(zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + (i << 3u64)), 0u64,
+                    MEMORY_ORDER_RELAXED)
+                i = i + 1u64
+            }
+            atomicFetchOrU64(segmentLivePtr, segmentMask)
+        } else {
+            while ((atomicLoadU64(segmentLivePtr, MEMORY_ORDER_ACQUIRE) & segmentMask) == 0u64) { }
+        }
+    }
+    let wordPtr = zU64ToU64Ptr(UInt64(bitmap.toUIntNative()) + ((index >> 6u64) << 3u64))
+    let liveMask = 1u64 << (index & 63u64)
+    let pairMask = liveMask | (liveMask << 1u64)
+    if (finalizable) {
+        let old = atomicFetchOrU64(wordPtr, liveMask)
+        unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
+        return (old & liveMask) == 0u64
+    }
+    var old = atomicLoadU64(wordPtr, MEMORY_ORDER_RELAXED)
+    while (true) {
+        let next = old | pairMask
+        if (next == old) {
+            unsafe { incLivePtr.write(0, 0u8) }
+            return false
+        }
+        let observed = atomicCasValU64(wordPtr, old, next)
+        if (observed == old) {
+            unsafe { incLivePtr.write(0, if ((old & liveMask) == 0u64) { 1u8 } else { 0u8 }) }
+            return true
+        }
+        old = observed
+    }
+    return false
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLiveMapLiveInc(liveObjects: CPointer<UInt32>, liveBytes: CPointer<UInt64>,
+    objects: UInt32, bytes: UInt64): Bool {
+    if (!liveObjects.isNull()) { let _ = atomicFetchAddU32(liveObjects, objects) }
+    if (!liveBytes.isNull()) { let _ = atomicFetchAddU64(liveBytes, bytes) }
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zThreadLocalAllocBufferLiveAllocate(topPtr: CPointer<UInt64>, end: UInt64,
+    sizeBytes: UInt64): UInt64 {
+    if (topPtr.isNull()) { return 0u64 }
+    let top = atomicLoadAcquireU64(topPtr)
+    if (top > end || sizeBytes > end - top) { return 0u64 }
+    atomicStoreU64(topPtr, top + sizeBytes, MEMORY_ORDER_RELAXED)
+    return top
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zThreadLocalAllocBufferLiveUsed(top: UInt64, start: UInt64): UInt64 {
+    return if (top >= start) { top - start } else { 0u64 }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zThreadLocalAllocBufferLiveInitialWaste(desired: UInt64, minimum: UInt64): UInt64 {
+    let cap = if (desired > minimum) { desired } else { minimum }
+    return (cap / 12u64) & (!7u64)
+}
+
+// =============================================================================
 // ZPageList: ZGC-Aligned Intrusive Page List (`ZList<ZPage>` over `rt_mem.IntrusiveList`)
 // Used by ZPageCache & relocation sets with zero heap allocation (zList.hpp:35-125).
 // =============================================================================
