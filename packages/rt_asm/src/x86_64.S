@@ -5,6 +5,7 @@
 g_cj_safepoint_handler: .quad 0
 g_cj_sync_hooks:        .quad 0
 g_cj_sched_hooks:       .quad 0
+g_cj_api_hooks:         .quad 0
     .p2align 6
 cj_rt_root_slots_bss:   .zero 64
 
@@ -274,6 +275,19 @@ cj_call_fn3:
     movq %rsp, %rbp; .cfi_def_cfa_register %rbp; andq $-16, %rsp
     movq %rdi, %rax; testq %rax, %rax; je 1f
     movq %rsi, %rdi; movq %rdx, %rsi; movq %rcx, %rdx; callq *%rax
+1:  movq %rbp, %rsp; popq %rbp; .cfi_def_cfa %rsp, 8; retq
+    .cfi_endproc
+
+    .globl  cj_api_set_hooks
+cj_api_set_hooks:       movq %rdi, g_cj_api_hooks(%rip); retq
+    .globl  cj_api_hook_call
+cj_api_hook_call:
+    .cfi_startproc
+    pushq %rbp; .cfi_def_cfa_offset 16; .cfi_offset %rbp, -16
+    movq %rsp, %rbp; .cfi_def_cfa_register %rbp; andq $-16, %rsp
+    movq g_cj_api_hooks(%rip), %rax; testq %rax, %rax; je 1f
+    movq (%rax,%rdi,8), %rax; testq %rax, %rax; je 1f
+    movq %rsi, %rdi; movq %rdx, %rsi; movq %rcx, %rdx; movq %r8, %rcx; callq *%rax
 1:  movq %rbp, %rsp; popq %rbp; .cfi_def_cfa %rsp, 8; retq
     .cfi_endproc
 

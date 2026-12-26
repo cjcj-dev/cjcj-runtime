@@ -331,6 +331,7 @@ public const RT_ROOT_SLOT_SYNC_POOL: UInt64 = 1u64
 public const RT_ROOT_SLOT_EH_TABLE: UInt64 = 2u64
 public const RT_ROOT_SLOT_SCHED_MGR: UInt64 = 3u64
 public const RT_ROOT_SLOT_SIGNAL: UInt64 = 4u64
+public const RT_ROOT_SLOT_CORE_API: UInt64 = 5u64
 
 @OverflowWrapping
 @NoHeapAlloc
