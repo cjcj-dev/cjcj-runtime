@@ -78,6 +78,15 @@ func schedCalloc(bytes: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedCallocAligned(bytes: UInt64, alignment: UInt64): (UInt64, UInt64) {
+    if (bytes == 0u64 || alignment == 0u64) { return (0u64, 0u64) }
+    let base = schedCalloc(bytes + alignment - 1u64)
+    if (base == 0u64) { return (0u64, 0u64) }
+    let aligned = (base + alignment - 1u64) & !(alignment - 1u64)
+    return (aligned, base)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schedFree(addr: UInt64): Unit {
     if (addr != 0u64) {
         let zero = CPointer<UInt8>()
@@ -409,10 +418,10 @@ const THR_OFF_CONTEXT: UInt64 = 128u64            // CJT_CTX_SIZE (72 or 192 byt
 const THR_TOTAL_ALLOC: UInt64 = 128u64 + 208u64   // 336 bytes
 
 // `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`).
-// The runnext slot is part of the mixed Cangjie/C++ Processor ABI and must stay
-// at byte 16.  It is intentionally a single-slot LIFO cache: publishing a new
-// task displaces the previous task into the Chase-Lev deque.  The surrounding
-// queue storage remains cache-line separated without moving this ABI field.
+// The pure-Cangjie scheduler owns this processor record.  Its single-slot LIFO
+// handoff is deliberately kept separate from the C++ reference Processor ABI;
+// the reference layout is checked by static_assert in the legacy C++ header.
+// Publishing a new task displaces the previous task into the Chase-Lev deque.
 const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
 const PROC_OFF_STATE: UInt64 = 4u64               // UInt32 atomic
 const PROC_OFF_HANDOFFS: UInt64 = 8u64            // UInt64 atomic
@@ -475,6 +484,7 @@ const SCH_OFF_ALLTHR_NEXT: UInt64 = 184u64
 const SCH_OFF_PROC_NUM: UInt64 = 192u64           // UInt32
 const SCH_OFF_PROC_FREE_NUM: UInt64 = 196u64      // UInt32 atomic
 const SCH_OFF_PROC_GROUP: UInt64 = 200u64         // Processor* array
+const SCH_OFF_PROC_GROUP_BASE: UInt64 = 256u64    // original aligned allocation base
 // Netpoll:
 const SCH_OFF_NP_LOCK: UInt64 = 208u64            // UInt32 spinlock
 const SCH_OFF_NP_CLOSING_LOCK: UInt64 = 212u64    // UInt32 spinlock
@@ -485,7 +495,7 @@ const SCH_OFF_NOWAIT_FLAG: UInt64 = 232u64        // UInt32
 const SCH_OFF_NOWAIT_NPINIT: UInt64 = 236u64      // UInt32
 const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 240u64
 const SCH_OFF_NOWAIT_START: UInt64 = 248u64
-const SCH_TOTAL_ALLOC: UInt64 = 264u64
+const SCH_TOTAL_ALLOC: UInt64 = 272u64
 
 // Internal `SchedManagerState` (referenced via `g_schedMgrPtr`):
 const MGR_OFF_INIT: UInt64 = 0u64                 // UInt32
@@ -1309,13 +1319,15 @@ func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func procEnqueue(proc: UInt64, cjt: UInt64, isResched: Bool): Int32 {
     var task = cjt
+    var displaced = false
     if (!isResched) {
         task = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), cjt)
         if (task == 0u64) { return 0i32 }
+        displaced = true
     }
     let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
     if (pushBottom(dq, task)) {
-        return 0i32
+        return if (displaced) { 1i32 } else { 0i32 }
     }
     // Spill 1/4 of local deque + overflow task to global queue
     let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
@@ -1333,7 +1345,9 @@ func procEnqueue(proc: UInt64, cjt: UInt64, isResched: Bool): Int32 {
     }
     rawWriteU64(spillBase + cnt * 8u64, task)
     cnt = cnt + 1u64
-    return schGlobalQueuePushList(sch, spillBase, UInt32(cnt))
+    let err = schGlobalQueuePushList(sch, spillBase, UInt32(cnt))
+    if (err != 0i32) { return -err }
+    return 1i32
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1343,7 +1357,8 @@ public func schedLiveProcessorLocalWrite(cjt: UInt64, isResched: Bool): Int32 {
         let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
         return schGlobalQueuePushOne(sch, cjt)
     }
-    return procEnqueue(proc, cjt, isResched)
+    let rc = procEnqueue(proc, cjt, isResched)
+    return if (rc < 0i32) { -rc } else { 0i32 }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1945,19 +1960,14 @@ public func schedLiveCJThreadNewCore(
     }
     // Enqueue onto local processor if on same schedule, else global queue
     let localProc = curProcessor()
-    var localQueued = false
     if (localProc != 0u64 && rawReadU64(localProc + PROC_OFF_SCHEDULE) == sch) {
         let _ = procEnqueue(localProc, cjt, false)
-        localQueued = true
     } else {
         let _ = schGlobalQueuePushOne(sch, cjt)
     }
-    // A task published to this processor's runnext/deque is visible to the
-    // current dispatcher without starting an idle searcher.  Waking here
-    // creates a futex storm during 1:1 CJThread handoff.
-    if (!localQueued) {
-        wakeAfterEnqueue(sch)
-    }
+    // Match C++ CJThreadNew: every publication reaches WakeAfterEnqueue.  The
+    // helper suppresses only when a real searcher is already reserved.
+    wakeAfterEnqueue(sch)
     return cjt
 }
 
@@ -2079,19 +2089,16 @@ public func schedLiveCJThreadReadyForBroadcast(cjt: UInt64, deferWakeSch: UInt64
         return false
     }
     let local = curProcessor()
-    var localQueued = false
     if (local != 0u64 && rawReadU64(local + PROC_OFF_SCHEDULE) == sch) {
-        let _ = procEnqueue(local, cjt, false)
-        localQueued = true
+        let enq = procEnqueue(local, cjt, false)
+        if (enq < 0i32) { return false }
     } else {
         let _ = schGlobalQueuePushOne(sch, cjt)
     }
-    if (sch == deferWakeSch && deferWakeSch != 0u64 && !localQueued) {
+    if (sch == deferWakeSch && deferWakeSch != 0u64) {
         return true
     }
-    if (!localQueued) {
-        wakeAfterEnqueue(sch)
-    }
+    wakeAfterEnqueue(sch)
     return false
 }
 
@@ -2428,9 +2435,17 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
         return 0u64
     }
+    // Match C++ TryReserveSearcher: one searching carrier is sufficient to
+    // drain published work, and admitting more searchers creates a wake/futex
+    // storm under 1:1 mutex and future handoff workloads.
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 0u32, 1u32) != 0u32) {
+        return 0u64
+    }
     let proc = procAlloc(sch, hintProc)
-    if (proc == 0u64) { return 0u64 }
-    let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+    if (proc == 0u64) {
+        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+        return 0u64
+    }
     if (!threadAllocBindProcessor(proc, true)) {
         let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
     }
@@ -2894,13 +2909,14 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     }
 
     // Init processor group
-    let pGroup = schedCalloc(UInt64(pnum) * PROC_TOTAL_SIZE)
+    let (pGroup, pGroupBase) = schedCallocAligned(UInt64(pnum) * PROC_TOTAL_SIZE, 128u64)
     if (pGroup == 0u64) {
         schedFree(sch)
         return 0u64
     }
     rawWriteU32(sch + SCH_OFF_PROC_NUM, pnum)
     rawWriteU64(sch + SCH_OFF_PROC_GROUP, pGroup)
+    rawWriteU64(sch + SCH_OFF_PROC_GROUP_BASE, pGroupBase)
     var i: UInt32 = 0u32
     while (i < pnum) {
         let p = pGroup + UInt64(i) * PROC_TOTAL_SIZE
@@ -3135,8 +3151,10 @@ public func schedLiveScheduleNonDefaultFree(sch: UInt64): UInt64 {
         timerExitProc(procAt(sch, i))
         i = i + 1u64
     }
+    let pGroupBase = rawReadU64(sch + SCH_OFF_PROC_GROUP_BASE)
     let pGroup = rawReadU64(sch + SCH_OFF_PROC_GROUP)
-    if (pGroup != 0u64) { schedFree(pGroup) }
+    if (pGroupBase != 0u64) { schedFree(pGroupBase) }
+    else if (pGroup != 0u64) { schedFree(pGroup) }
     let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
     if (thr0 != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_EXCLUSIVE) {
         let cjt0 = rawReadU64(thr0 + THR_OFF_CJTHREAD0)
@@ -3189,7 +3207,8 @@ func schedTrampSyscallExit0(cjt: UInt64): UInt64 {
     } else {
         rawWriteU64(thr + THR_OFF_PROCESSOR, proc)
         rawWriteU64(proc + PROC_OFF_THREAD, thr)
-        let _ = procEnqueue(proc, cjt, false)
+        let enq = procEnqueue(proc, cjt, false)
+        if (enq >= 0i32) { wakeAfterEnqueue(sch) }
     }
     processorScheduleLoop()
     return 0u64
@@ -4179,8 +4198,10 @@ public func schedLiveScheduleExitMode(sch: UInt64): UInt64 {
     // External teardown has no current CJThread and can release the complete
     // processor group and bootstrap objects here.
     if (!currentBelongs) {
+        let pGroupBase = rawReadU64(sch + SCH_OFF_PROC_GROUP_BASE)
         let pGroup = rawReadU64(sch + SCH_OFF_PROC_GROUP)
-        if (pGroup != 0u64) { schedFree(pGroup) }
+        if (pGroupBase != 0u64) { schedFree(pGroupBase) }
+        else if (pGroup != 0u64) { schedFree(pGroup) }
         if (currentThr != 0u64 && currentThr == bootstrapThr) {
             let cjt0 = rawReadU64(currentThr + THR_OFF_CJTHREAD0)
             if (cjt0 != 0u64) {

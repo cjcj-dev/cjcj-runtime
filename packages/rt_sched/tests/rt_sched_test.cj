@@ -1215,6 +1215,30 @@ func testLiveStackGrowOffsetAndQuiescentExit(): Unit {
     println("[PASS] testLiveStackGrowOffsetAndQuiescentExit")
 }
 
+// Liveness regression for local spawn publication: the producer never yields
+// after spawn, so an idle processor must be woken to run the child.
+func testSpawnAndSpinLiveness(): Unit {
+    unsafe {
+        let done = LibC.malloc<UInt32>(count: 1)
+        done.write(0u32)
+        let child = spawn {
+            unsafe { atomicStoreU32(done, 1u32, MEMORY_ORDER_RELEASE) }
+        }
+        let deadline = schedLiveCurrentNanotimeGet() + 500_000_000u64
+        while (atomicLoadU32(done, MEMORY_ORDER_ACQUIRE) == 0u32 &&
+            schedLiveCurrentNanotimeGet() < deadline) {
+        }
+        expectEqU64(
+            "spawnAndSpin.childCompleted",
+            UInt64(atomicLoadU32(done, MEMORY_ORDER_ACQUIRE)),
+            1u64
+        )
+        child.get()
+        LibC.free(done)
+    }
+    println("[PASS] testSpawnAndSpinLiveness")
+}
+
 main(): Int64 {
     testAbiOffsetsAndSizes()
     testWorkDequeSingleThreadAndGrow()
@@ -1227,6 +1251,7 @@ main(): Int64 {
     testProcessorCarrierCacheAndRunQueue()
     testLiveEngineNetpollSemaWaitqueueAndClock()
     testLiveStackGrowOffsetAndQuiescentExit()
-    println("=== ALL 11 RT_SCHED TEST SUITES PASSED ===")
+    testSpawnAndSpinLiveness()
+    println("=== ALL 12 RT_SCHED TEST SUITES PASSED ===")
     return 0
 }
