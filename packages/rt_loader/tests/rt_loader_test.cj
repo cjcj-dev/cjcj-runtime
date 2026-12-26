@@ -1,6 +1,6 @@
 // Comprehensive Unit & Live-ELF Integration Test Suite for `rt_loader`
-// (`cj_file_header.cj`, `func_desc.cj`, `image_registry.cj`, `elf_image.cj`, `type_info.cj`)
-// via Direct Pure-Cangjie ABI.
+// (`cj_file_header.cj`, `func_desc.cj`, `image_registry.cj`, `elf_image.cj`, `type_info.cj`,
+// `object_model.cj`) via Direct Pure-Cangjie ABI.
 
 package rt_loader_test
 
@@ -413,9 +413,188 @@ func testLiveSelfImageAndOracle(): Unit {
     check("double unload returns false", !loaderUnregisterImage(symHdr))
 }
 
+// Writes `text` plus a terminating NUL at `addr`.
+func putCStr(addr: UInt64, text: String): UInt64 {
+    let bytes = text.toArray()
+    var i = 0
+    while (i < bytes.size) {
+        rawWriteU8(addr + UInt64(i), bytes[i])
+        i = i + 1
+    }
+    rawWriteU8(addr + UInt64(bytes.size), 0u8)
+    return addr
+}
+
+func putRef(slot: UInt64, target: UInt64): Unit {
+    rawWriteU64(slot, target - slot)
+}
+
+func testObjectModelAccessors(): Unit {
+    let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap object model page", r.isOk())
+    let p = r.valU64()
+
+    // PackageInfo: pkg -> related; pkg has 2 TypeInfo, 2 TypeTemplate (first null), 1 method, 2 fields
+    let pkg = p
+    let rel = p + 0x100u64
+    let ti0 = p + 0x200u64
+    let ti1 = p + 0x280u64
+    let ti2 = p + 0x300u64
+    let tt1 = p + 0x380u64
+    rawWriteU64(pkg, rel)
+    rawWriteU32(pkg + 8u64, 2u32)
+    rawWriteU32(pkg + 12u64, 2u32)
+    rawWriteU32(pkg + 16u64, 1u32)
+    rawWriteU32(pkg + 20u64, 2u32)
+    rawWriteU64(pkg + 72u64, ti0)
+    rawWriteU64(pkg + 80u64, ti1)
+    rawWriteU64(pkg + 96u64, tt1)
+    putRef(pkg + 104u64, p + 0xF00u64)
+    putRef(pkg + 112u64, p + 0xF10u64)
+    putRef(pkg + 120u64, p + 0xF20u64)
+    rawWriteU32(rel + 8u64, 1u32)
+    rawWriteU64(rel + 72u64, ti2)
+    rawWriteU64(ti0, putCStr(p + 0x1000u64, "pkg:Ab"))
+    rawWriteU64(ti1, putCStr(p + 0x1010u64, "pkg:A"))
+    rawWriteU64(ti2, putCStr(p + 0x1020u64, "rel:C"))
+    rawWriteU64(tt1, putCStr(p + 0x1030u64, "pkg:T"))
+    let key = p + 0x1100u64
+    checkEqU64("pkg name exact, not prefix", omPackageGetTypeInfoByName(pkg, putCStr(key, "pkg:A")), ti1)
+    checkEqU64("pkg name first", omPackageGetTypeInfoByName(pkg, putCStr(key, "pkg:Ab")), ti0)
+    checkEqU64("pkg name via related", omPackageGetTypeInfoByName(pkg, putCStr(key, "rel:C")), ti2)
+    checkEqU64("pkg name missing", omPackageGetTypeInfoByName(pkg, putCStr(key, "pkg:")), 0u64)
+    checkEqU64("template skips null slot", omPackageGetTypeTemplateByName(pkg, putCStr(key, "pkg:T")), tt1)
+    checkEqU64("template missing", omPackageGetTypeTemplateByName(pkg, putCStr(key, "pkg:A")), 0u64)
+    checkEqU64("pkg index", omPackageGetTypeInfo(pkg, 1u32), ti1)
+    checkEqU64("global method", omPackageGetGlobalMethodInfo(pkg, 0u32), p + 0xF00u64)
+    checkEqU64("global field 1", omPackageGetGlobalFieldInfo(pkg, 1u32), p + 0xF20u64)
+
+    // ReflectInfo: 2 instance fields, 1 static field, 1 instance method, 2 static methods
+    let ri = p + 0x400u64
+    rawWriteU32(ri + 8u64, 0x5000_0004u32)
+    rawWriteU32(ri + 12u64, 0x0001_0002u32)
+    rawWriteU32(ri + 16u64, 1u32)
+    rawWriteU32(ri + 20u64, 2u32)
+    var i = 0u64
+    while (i < 6u64) {
+        putRef(ri + 40u64 + i * 8u64, p + 0xE00u64 + i)
+        i = i + 1u64
+    }
+    checkEqU64("ri instance field 1", omReflectGetInstanceFieldInfo(ri, 1u32), p + 0xE01u64)
+    checkEqU64("ri static field 0", omReflectGetStaticFieldInfo(ri, 0u32), p + 0xE02u64)
+    checkEqU64("ri instance method 0", omReflectGetInstanceMethodInfo(ri, 0u32), p + 0xE03u64)
+    checkEqU64("ri static method 1", omReflectGetStaticMethodInfo(ri, 1u32), p + 0xE05u64)
+    let _ = omReflectSetInstanceMethodInfo(ri, 0u32, p + 0xD00u64)
+    let _ = omReflectSetStaticMethodInfo(ri, 1u32, p + 0xD10u64)
+    checkEqU64("ri set instance method", omReflectGetInstanceMethodInfo(ri, 0u32), p + 0xD00u64)
+    checkEqU64("ri set static method", omReflectGetStaticMethodInfo(ri, 1u32), p + 0xD10u64)
+    checkEqU64("ri neighbour untouched", omReflectGetStaticMethodInfo(ri, 0u32), p + 0xE04u64)
+    check("ri reflect version bits 28|30", omReflectGetReflectVersion(ri) == 5u32)
+    let names = p + 0x500u64
+    let _ = omReflectSetFieldNames(ri, names)
+    putRef(names + 8u64, p + 0x1010u64)
+    checkEqU64("ri field name 1", omReflectGetFieldName(ri, 1u32), p + 0x1010u64)
+
+    // EnumInfo: 1 instance method, 1 static method
+    let ei = p + 0x600u64
+    rawWriteU32(ei + 8u64, 0x2020_0000u32)
+    rawWriteU32(ei + 16u64, 1u32)
+    rawWriteU32(ei + 20u64, 1u32)
+    let _ = omEnumSetInstanceMethodInfo(ei, 0u32, p + 0xC00u64)
+    let _ = omEnumSetStaticMethodInfo(ei, 0u32, p + 0xC10u64)
+    checkEqU64("ei instance slot", rawReadU64(ei + 40u64), p + 0xC00u64 - (ei + 40u64))
+    checkEqU64("ei instance method", omEnumGetInstanceMethodInfo(ei, 0u32), p + 0xC00u64)
+    checkEqU64("ei static method", omEnumGetStaticMethodInfo(ei, 0u32), p + 0xC10u64)
+    check("ei reflect version bit 29", omEnumGetReflectVersion(ei) == 2u32)
+    let dbg = p + 0x700u64
+    let _ = omEnumDebugSetEnumCtors(dbg, p + 0xB00u64)
+    checkEqU64("enum debug ctors", rawReadU64(dbg), 0x400u64)
+
+    // TypeInfo over the ReflectInfo (kind CLASS = -128)
+    rawWriteU8(ti0 + 8u64, 0x80u8)
+    rawWriteU64(ti0 + 40u64, 0x1234u64)
+    rawWriteU64(ti0 + 88u64, ri)
+    check("ti reflection off: modifier", omTypeGetModifier(ti0) == 0x8000_0000u32)
+    check("ti reflection off: count", omTypeGetNumOfInstanceFieldInfos(ti0) == 0u32)
+    check("ti reflection off: version", omTypeGetReflectionVersion(ti0) == 0u32)
+    let _ = omTypeSetFlagHasRefField(ti0)
+    check("ti ref flag alone does not enable reflection", omTypeReflectIsEnable(ti0) == 0u32)
+    rawWriteU8(ti0 + 9u64, 0x40u8)
+    let _ = omTypeSetFlagHasRefField(ti0)
+    check("ti flag keeps reflection bit", omTypeReflectIsEnable(ti0) == 1u32)
+    checkEqU64("ti flag byte", (rawReadU64(ti0 + 8u64) >> 8) & 0xFFu64, 0x41u64)
+    check("ti modifier", omTypeGetModifier(ti0) == 0x5000_0004u32)
+    check("ti version", omTypeGetReflectionVersion(ti0) == 5u32)
+    check("ti instance fields", omTypeGetNumOfInstanceFieldInfos(ti0) == 2u32)
+    check("ti static fields", omTypeGetNumOfStaticFieldInfos(ti0) == 1u32)
+    check("ti instance methods", omTypeGetNumOfInstanceMethodInfos(ti0) == 1u32)
+    check("ti static methods", omTypeGetNumOfStaticMethodInfos(ti0) == 2u32)
+    checkEqU64("ti reflect info", omTypeGetReflectInfo(ti0), ri)
+    checkEqU64("ti instance field", omTypeGetInstanceFieldInfo(ti0, 0u32), p + 0xE00u64)
+    checkEqU64("ti static field", omTypeGetStaticFieldInfo(ti0, 0u32), p + 0xE02u64)
+    checkEqU64("ti instance method", omTypeGetInstanceMethodInfo(ti0, 0u32), p + 0xD00u64)
+    checkEqU64("ti static method", omTypeGetStaticMethodInfo(ti0, 0u32), p + 0xE04u64)
+    check("class is not enum ctor", omTypeIsEnumCtor(ti0) == 0u32)
+    checkEqU64("non-generic finalizer", omTypeGetFinalizeMethod(ti0), 0x1234u64)
+
+    // Generic instantiation: field tables and finalizer come from the template
+    rawWriteU8(ti1 + 8u64, 0x80u8)
+    rawWriteU8(ti1 + 9u64, 0x40u8)
+    rawWriteU8(ti1 + 29u64, 1u8)
+    rawWriteU64(ti1 + 40u64, tt1)
+    rawWriteU64(tt1 + 32u64, 0x5678u64)
+    rawWriteU64(tt1 + 40u64, ri)
+    checkEqU64("generic finalizer", omTypeGetFinalizeMethod(ti1), 0x5678u64)
+    check("generic with non-reflective template", omTypeGetNumOfInstanceFieldInfos(ti1) == 0u32)
+    check("template reflection off", omTemplateReflectIsEnable(tt1) == 0u32)
+    rawWriteU8(tt1 + 9u64, 0x40u8)
+    check("template reflection on", omTemplateReflectIsEnable(tt1) == 1u32)
+    check("generic instance fields", omTypeGetNumOfInstanceFieldInfos(ti1) == 2u32)
+    checkEqU64("generic static field", omTypeGetStaticFieldInfo(ti1, 0u32), p + 0xE02u64)
+    rawWriteU8(ti2 + 8u64, 0xFFu8)
+    check("open generic modifier", omTypeGetModifier(ti2) == 0x8000_0000u32)
+
+    // Enum kinds: ENUM = 23, TEMP_ENUM = -124
+    rawWriteU8(ti2 + 8u64, 23u8)
+    check("enum ctor without metadata", omTypeIsEnumCtor(ti2) == 1u32)
+    rawWriteU64(ti2 + 88u64, ei)
+    rawWriteU8(ti2 + 9u64, 0x40u8)
+    check("enum ctor modifier bit", omTypeIsEnumCtor(ti2) == 1u32)
+    checkEqU64("enum static method", omTypeGetStaticMethodInfo(ti2, 0u32), p + 0xC10u64)
+    rawWriteU32(ei + 8u64, 0x2000_0000u32)
+    check("enum without ctor bit", omTypeIsEnumCtor(ti2) == 0u32)
+    rawWriteU8(tt1 + 8u64, 0x84u8)
+    rawWriteU64(tt1 + 40u64, 0u64)
+    check("template enum ctor", omTemplateIsEnumCtor(tt1) == 1u32)
+
+    // MethodInfo / ParameterInfo / InstanceFieldInfo
+    let mi = p + 0x800u64
+    rawWriteU32(mi + 8u64, 0x0010_0000u32)
+    rawWriteU32(mi + 12u64, 0x0002_0003u32)
+    rawWriteU64(mi + 16u64, 0xABCDu64)
+    checkEqU64("mi entry point", omMethodGetEntryPoint(mi), 0xABCDu64)
+    check("mi sret3", omMethodHasSRet(mi) == 1u32)
+    rawWriteU32(mi + 8u64, 0x0021_0000u32)
+    check("mi no sret", omMethodHasSRet(mi) == 0u32)
+    let _ = omMethodSetMethodName(mi, p + 0x1000u64)
+    let _ = omMethodSetActualParameterInfos(mi, p + 0x900u64)
+    let _ = omMethodSetGenericParameterInfos(mi, p + 0x980u64)
+    checkEqU64("mi name", rawReadU64(mi), 0x800u64)
+    checkEqU64("mi actual params", rawReadU64(mi + 48u64), 0xD0u64)
+    checkEqU64("mi generic params", rawReadU64(mi + 56u64), 0x148u64)
+    rawWriteU64(p + 0x988u64, 0x77u64)
+    checkEqU64("mi generic param 1", omMethodGetGenericParameterInfo(mi, 1u32), 0x77u64)
+    checkEqU64("mi generic param out of range", omMethodGetGenericParameterInfo(mi, 2u32), 0u64)
+    let _ = omParameterSetName(p + 0xA00u64, p + 0x1000u64)
+    checkEqU64("parameter name", rawReadU64(p + 0xA00u64), 0x600u64)
+    check("instance field modifier", omInstanceFieldGetModifier(ri + 8u64) == 0x5000_0004u32)
+    let _ = sysMunmap(p, 8192u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
+    testObjectModelAccessors()
     testLiveSelfImageAndOracle()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
