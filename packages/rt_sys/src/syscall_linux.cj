@@ -125,6 +125,7 @@ public const SYS_NR_RT_SIGACTION: Int64 = 134
 public const SYS_NR_RT_SIGPROCMASK: Int64 = 135
 @When[arch == "aarch64"]
 public const SYS_NR_PRCTL: Int64 = 167
+@When[arch == "aarch64"]
 public const SYS_NR_GETPID: Int64 = 172
 @When[arch == "aarch64"]
 public const SYS_NR_GETTID: Int64 = 178

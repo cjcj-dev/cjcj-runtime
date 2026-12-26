@@ -5,7 +5,7 @@
 # C++ source files and zero legacy `CJW_*`/`CJCJ_SELFHOST_CJC` variables.
 #
 # Builds:
-#   (a) All 11 native freestanding packages (`rt_asm..rt_api`) ->
+#   (a) All 12 native freestanding packages (`rt_asm..rt_diag`) ->
 #       `<build>/lib/libcjcj-runtime-selfhost.a` + `<build>/modules/rt_*.cjo`
 #   (b) Pure-Cangjie Wasm32 `rt_wasm` ->
 #       `<build>/lib/librt_wasm.a` + `<build>/modules/wasm32/rt_wasm.cjo`
@@ -21,7 +21,7 @@
 #   --install-prefix <dir>  Optional `cmake --install` destination
 #   --arch <x86_64|aarch64> Native target architecture (default: host arch)
 #   --wasm-target <triple>  Wasm32 target triple (default: wasm32-wasi)
-#   --no-native             Skip native 11-package + libcangjie-runtime.{so,a} build
+#   --no-native             Skip native 12-package + libcangjie-runtime.{so,a} build
 #   --no-wasm               Skip Wasm32 rt_wasm build
 #   --no-verify             Skip post-build ABI / symbol / zero-C++ audit
 set -euo pipefail
@@ -120,7 +120,7 @@ if [[ "${DO_VERIFY}" == "1" ]]; then
     [[ -x "${LLVM_NM}" ]] || LLVM_NM="nm"
 
     if [[ "${BUILD_NATIVE}" == "ON" ]]; then
-        NATIVE_PKGS=(rt_asm rt_sys rt_mem rt_obj rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api)
+        NATIVE_PKGS=(rt_asm rt_sys rt_mem rt_obj rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api rt_diag)
         for pkg in "${NATIVE_PKGS[@]}"; do
             cjo="${BUILD_DIR}/modules/${pkg}.cjo"
             if [[ ! -s "${cjo}" ]]; then

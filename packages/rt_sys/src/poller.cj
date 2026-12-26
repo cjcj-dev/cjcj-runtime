@@ -170,18 +170,3 @@ public func sysPrctl(option: Int32, a2: UInt64, a3: UInt64, a4: UInt64, a5: UInt
     return sysSyscall5(SYS_NR_PRCTL, Int64(option), Int64(a2), Int64(a3), Int64(a4), Int64(a5))
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysTgkill(tgid: Int32, tid: Int32, sig: Int32): SysResult {
-    return sysSyscall3(SYS_NR_TGKILL, Int64(tgid), Int64(tid), Int64(sig))
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysKill(pid: Int32, sig: Int32): SysResult {
-    return sysSyscall2(SYS_NR_KILL, Int64(pid), Int64(sig))
-}

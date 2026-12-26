@@ -9,18 +9,18 @@
 #
 # Builds cleanly using ONLY standard `CANGJIE_HOME` (v0.0.8+ `--freestanding` cjc)
 # with ZERO C++ source files and ZERO legacy `CJW_*`/`CJCJ_SELFHOST_CJC` variables:
-#   1. All 11 native freestanding packages (`rt_asm..rt_api`) ->
+#   1. All 12 native freestanding packages (`rt_asm..rt_diag`) ->
 #      `libcjcj-runtime-selfhost.a` + `modules/rt_*.cjo`
 #   2. Pure-Cangjie Wasm32 runtime package (`rt_wasm`) ->
 #      `librt_wasm.a` + `modules/wasm32/rt_wasm.cjo`
-#   3. Standalone pure-Cangjie `libcangjie-runtime.{so,a}` linking all 11 pure-Cangjie
+#   3. Standalone pure-Cangjie `libcangjie-runtime.{so,a}` linking all 12 pure-Cangjie
 #      packages + thin `.S` asm (`rt_asm/{x86_64,aarch64}.S` + `src/cjcj_abi_bridge.S`)
 #      + `src/local_export.map` (zero C++ files, ready for full pure-Cangjie cutover).
 
 cmake_minimum_required(VERSION 3.16)
 project(cjcj_runtime LANGUAGES C ASM)
 
-option(CJCJ_BUILD_NATIVE "Build all 11 native freestanding packages + standalone libcangjie-runtime.{so,a}" ON)
+option(CJCJ_BUILD_NATIVE "Build all 12 native freestanding packages + standalone libcangjie-runtime.{so,a}" ON)
 option(CJCJ_BUILD_WASM "Build pure-Cangjie Wasm32 rt_wasm archive (librt_wasm.a)" ON)
 set(CJCJ_WASM_TARGET "wasm32-wasi" CACHE STRING "Target triple for rt_wasm (e.g. wasm32-wasi or wasm32-js)")
 set(CJCJ_TARGET_ARCH "" CACHE STRING "Optional native target architecture override (x86_64 or aarch64)")
@@ -72,7 +72,7 @@ if (EXISTS "${CANGJIE_HOME}/third_party/llvm/bin")
 endif()
 
 # ---------------------------------------------------------------------------
-# 1. Native 11-package freestanding build + standalone libcangjie-runtime.{so,a}
+# 1. Native 12-package freestanding build + standalone libcangjie-runtime.{so,a}
 # ---------------------------------------------------------------------------
 if (CJCJ_BUILD_NATIVE)
     if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -96,13 +96,13 @@ if (CJCJ_BUILD_NATIVE)
         message(FATAL_ERROR "Unsupported native target architecture '${_raw_target_arch}' (expected x86_64 or aarch64)")
     endif()
 
-    foreach(_pkg rt_asm rt_sys rt_mem rt_obj rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api)
+    foreach(_pkg rt_asm rt_sys rt_mem rt_obj rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api rt_diag)
         if (NOT IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/packages/${_pkg}")
             message(FATAL_ERROR "Missing required package directory: packages/${_pkg}")
         endif()
     endforeach()
 
-    # Enforce zero C++ files across all 11 native pure-Cangjie packages.
+    # Enforce zero C++ files across all 12 native pure-Cangjie packages.
     file(GLOB_RECURSE _unexpected_cpp
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sys/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sys/*.cpp"
@@ -114,7 +114,8 @@ if (CJCJ_BUILD_NATIVE)
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_zgc_cycle/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_zgc_cycle/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sync/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sync/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_eh/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_eh/*.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_api/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_api/*.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_api/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_api/*.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_diag/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_diag/*.cpp")
     if (_unexpected_cpp)
         message(FATAL_ERROR "Native pure-Cangjie packages must contain 0 .c/.cpp files, found: ${_unexpected_cpp}")
     endif()
@@ -545,6 +546,7 @@ if (CJCJ_BUILD_NATIVE)
     file(GLOB _rt_sync_srcs "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sync/src/*.cj")
     file(GLOB _rt_eh_srcs "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_eh/src/*.cj")
     file(GLOB _rt_api_srcs "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_api/src/*.cj")
+    file(GLOB _rt_diag_srcs "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_diag/src/*.cj")
     set(_rt_obj_srcs
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_obj/object_header.cj"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_obj/stackmap.cj"
@@ -561,7 +563,11 @@ if (CJCJ_BUILD_NATIVE)
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/atomic_prim.cj"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/work_deque.cj"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/handshake.cj"
-        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/cjthread.cj")
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/cjthread.cj"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/sched_live.cj"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/netpoll_live.cj"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/timer_live.cj"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/signal_live.cj")
 
     add_custom_command(
         OUTPUT "${_out}/librt_asm.a" "${_out}/rt_asm.cjo" "${_mod_out}/rt_asm.cjo"
@@ -640,11 +646,18 @@ if (CJCJ_BUILD_NATIVE)
         WORKING_DIRECTORY "${_out}" DEPENDS ${_rt_api_srcs} "${_out}/rt_sched.cjo" "${_out}/rt_zgc.cjo" "${_out}/rt_obj.cjo" "${_out}/rt_mem.cjo" "${_out}/rt_sys.cjo" "${_out}/rt_asm.cjo"
         COMMENT "cjc --freestanding --target=${_cjcj_target_triple} -O2: rt_api" VERBATIM)
 
+    add_custom_command(
+        OUTPUT "${_out}/librt_diag.a" "${_out}/rt_diag.cjo" "${_mod_out}/rt_diag.cjo"
+        COMMAND ${_cjc} -p "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_diag/src" --import-path "${_out}" --output-type=staticlib -o "${_out}/librt_diag.a"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_out}/rt_diag.cjo" "${_mod_out}/rt_diag.cjo"
+        WORKING_DIRECTORY "${_out}" DEPENDS ${_rt_diag_srcs} "${_out}/rt_mem.cjo" "${_out}/rt_sys.cjo" "${_out}/rt_asm.cjo"
+        COMMENT "cjc --freestanding --target=${_cjcj_target_triple} -O2: rt_diag" VERBATIM)
+
     set(_all_native_cjos
         "${_mod_out}/rt_asm.cjo" "${_mod_out}/rt_sys.cjo" "${_mod_out}/rt_mem.cjo"
         "${_mod_out}/rt_obj.cjo" "${_mod_out}/rt_loader.cjo" "${_mod_out}/rt_zgc.cjo"
         "${_mod_out}/rt_sched.cjo" "${_mod_out}/rt_zgc_cycle.cjo" "${_mod_out}/rt_sync.cjo"
-        "${_mod_out}/rt_eh.cjo" "${_mod_out}/rt_api.cjo")
+        "${_mod_out}/rt_eh.cjo" "${_mod_out}/rt_api.cjo" "${_mod_out}/rt_diag.cjo")
 
     set(_merged_o "${_out}/cjcj_selfhost_merged.o")
     add_custom_command(
@@ -654,7 +667,7 @@ if (CJCJ_BUILD_NATIVE)
             "${_out}/librt_api.a" "${_out}/librt_eh.a" "${_out}/librt_sync.a"
             "${_out}/librt_zgc_cycle.a" "${_out}/librt_sched.a" "${_out}/librt_zgc.a"
             "${_out}/librt_loader.a" "${_out}/librt_obj.a" "${_out}/librt_mem.a"
-            "${_out}/librt_sys.a" "${_out}/librt_asm.a"
+            "${_out}/librt_sys.a" "${_out}/librt_asm.a" "${_out}/librt_diag.a"
             --end-group
             "${_rt_asm_o}" "${_bridge_o}"
             -o "${_merged_o}"
@@ -663,9 +676,9 @@ if (CJCJ_BUILD_NATIVE)
         DEPENDS "${_out}/librt_api.a" "${_out}/librt_eh.a" "${_out}/librt_sync.a"
                 "${_out}/librt_zgc_cycle.a" "${_out}/librt_sched.a" "${_out}/librt_zgc.a"
                 "${_out}/librt_loader.a" "${_out}/librt_obj.a" "${_out}/librt_mem.a"
-                "${_out}/librt_sys.a" "${_out}/librt_asm.a"
+                "${_out}/librt_sys.a" "${_out}/librt_asm.a" "${_out}/librt_diag.a"
                 "${_rt_asm_o}" "${_bridge_o}" "${_keep_file}" ${_all_native_cjos}
-        COMMENT "Linking 11-package pure-Cangjie runtime object (${_cjcj_target_arch}: cjcj_selfhost_merged.o)"
+        COMMENT "Linking 12-package pure-Cangjie runtime object (${_cjcj_target_arch}: cjcj_selfhost_merged.o)"
         VERBATIM)
 
     # (a) Selfhost archive (`libcjcj-runtime-selfhost.a`) + `modules/rt_*.cjo`
@@ -722,7 +735,8 @@ if (CJCJ_BUILD_WASM)
     set(_rt_wasm_srcs
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_heap.cj"
         "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_roots.cj"
-        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_gc.cj")
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_gc.cj"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_runtime.cj")
     foreach(_src IN LISTS _rt_wasm_srcs)
         if (NOT EXISTS "${_src}")
             message(FATAL_ERROR "Missing rt_wasm source: ${_src}")

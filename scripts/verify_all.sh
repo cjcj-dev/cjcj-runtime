@@ -85,6 +85,7 @@ echo "[5/9] Layer 2 (rt_zgc): compiling generational ZGC (wired onto rt_mem)..."
 echo "[6/9] Layer 3 (rt_sched, rt_loader, rt_sync, rt_eh): compiling pure-Cangjie runtime packages..."
 c_files=$(find "${ROOT_DIR}/packages/rt_asm" "${ROOT_DIR}/packages/rt_sys" "${ROOT_DIR}/packages/rt_mem" \
     "${ROOT_DIR}/packages/rt_obj" "${ROOT_DIR}/packages/rt_loader" "${ROOT_DIR}/packages/rt_zgc" \
+    "${ROOT_DIR}/packages/rt_zgc_cycle" \
     "${ROOT_DIR}/packages/rt_sched" "${ROOT_DIR}/packages/rt_sync" "${ROOT_DIR}/packages/rt_eh" \
     "${ROOT_DIR}/packages/rt_api" "${ROOT_DIR}/packages/rt_diag" -name '*.c' -o -name '*.cpp' | wc -l)
 if [[ "${c_files}" -ne 0 ]]; then
@@ -106,6 +107,9 @@ echo "  Verified 0 .c/.cpp files across ALL L0..L4 runtime packages!"
     "${ROOT_DIR}/packages/rt_sched/signal_live.cj" \
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_sched.a" -O2
+"${CJC}" -p "${ROOT_DIR}/packages/rt_zgc_cycle/src" \
+    --import-path "${BUILD_DIR}" \
+    --output-type=staticlib -o "${BUILD_DIR}/librt_zgc_cycle.a" -O2
 "${CJC}" -p "${ROOT_DIR}/packages/rt_sync/src" \
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_sync.a" -O2
@@ -132,7 +136,7 @@ echo "[8a/9] Layer 5 (rt_diag): compiling pure-Cangjie heap dump and CPU profile
     --import-path "${BUILD_DIR}" \
     --output-type=staticlib -o "${BUILD_DIR}/librt_diag.a" -O2
 
-echo "[8b/9] Zero-Allocation Disassembly Audit across all 11 native runtime archives..."
+echo "[8b/9] Zero-Allocation Disassembly Audit across all 12 native runtime archives..."
 python3 - "${OBJDUMP}" "${BUILD_DIR}" <<'PYEOF'
 import re, subprocess, sys
 
@@ -146,6 +150,7 @@ checks = [
     ("librt_obj.a",    "_CN6rt_obj",    True),
     ("librt_loader.a", "_CN9rt_loader", True),
     ("librt_zgc.a",    "_CN6rt_zgc",    True),
+    ("librt_zgc_cycle.a", "_CN12rt_zgc_cycle", True),
     ("librt_sched.a",  "_CN8rt_sched",  True),
     ("librt_sync.a",   "_CN7rt_sync",   True),
     ("librt_eh.a",     "_CN5rt_eh",     True),
@@ -287,6 +292,9 @@ echo "  --- (c) L2 rt_zgc test ---"
     "${BUILD_DIR}/rt_asm_x86_64.o" \
     -o "${BUILD_DIR}/rt_zgc_test" -O2
 run_bin "${BUILD_DIR}/rt_zgc_test"
+
+echo "  --- (c2) L2b rt_zgc_cycle full registered suite ---"
+CJCJ_SDK_DIR="${SDK_DIR}" bash "${ROOT_DIR}/packages/rt_zgc_cycle/tests/run_tests.sh"
 
 echo "  --- (d) L3 rt_sched test ---"
 "${CJC}" "${ROOT_DIR}/packages/rt_sched/tests/rt_sched_test.cj" \
