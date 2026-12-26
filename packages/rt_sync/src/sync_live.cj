@@ -6,7 +6,8 @@
 // cjthread migrates between OS threads, and blocking an OS thread removes a
 // processor from the scheduler. The functions here keep the lock, wait and
 // notify algorithms in Cangjie and reach the scheduler and the moving GC only
-// through the hook table installed with `cj_sync_set_hooks`.
+// through `rt_sched`, `sync_store.cj` and the hook table installed with
+// `cj_sync_set_hooks`.
 //
 // Address rule: a managed address is stale after any hook that can park. Those
 // hooks return the re-resolved address, or the caller resolves it again from a
@@ -17,7 +18,6 @@
 // a C `void` function return `UInt64` 0 instead.
 package rt_sync
 
-import rt_asm.{ asmSyncHookCall }
 import rt_mem.{
     atomicLoadAcquireU32,
     atomicLoadAcquireU64,
@@ -26,7 +26,6 @@ import rt_mem.{
     atomicStoreReleaseU64,
     atomicCasValU32,
     atomicCasValU64,
-    atomicFetchAddU32,
     atomicFetchAddU64,
     atomicFetchSubU64,
     atomicFenceSeqCst,
@@ -53,7 +52,11 @@ import rt_sched.{
     schedLiveTryResched
 }
 
-// Hook indexes. `Sync.cpp` builds `g_syncHooks` in the same order.
+@FastNative
+foreign func cj_sync_hook_call(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64
+
+// Hook indexes. `Sync.cpp` and `SyncGcGlue.cpp` build `g_syncHooks` in the same
+// order.
 const HOOK_THREAD_ID: UInt64 = 0u64
 const HOOK_CAN_SPIN: UInt64 = 1u64
 const HOOK_MUTEX_WAIT: UInt64 = 2u64
@@ -96,8 +99,6 @@ const LN_DEDICATED: UInt64 = 16u64
 const LN_WAIT_NATIVE: UInt64 = 24u64
 const LQ_INIT: UInt64 = 8u64
 const LQ_WAIT_NATIVE: UInt64 = 16u64
-// NativeMutexWait layout (`Sync.h`): Sema (88B) @ 0, WeakHandle (8B) @ 88, atomic<int> busy @ 96.
-const LNM_BUSY_OFF: UInt64 = 96u64
 
 const LIVE_NO_OWNER: UInt64 = 0xFFFFFFFFFFFFFFFFu64
 const LIVE_SPINNING: UInt64 = 1u64
@@ -116,7 +117,7 @@ const LIVE_FUTURE_TRIES: Int64 = 33
 @NoStackGrow
 @NoWriteBarrierRec
 func liveHook(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
-    return asmSyncHookCall(op, arg0, arg1, arg2)
+    return unsafe { cj_sync_hook_call(op, arg0, arg1, arg2) }
 }
 
 @C
@@ -176,10 +177,10 @@ func liveMicros(): UInt64 {
 @NoWriteBarrierRec
 func liveSemAcquireAndResolve(node: UInt64, toHead: UInt64): UInt64 {
     if (schedLiveIsActive()) {
-        let _ = atomicFetchAddU32(syncAddrToU32Ptr(node + LNM_BUSY_OFF), 1u32)
+        let _ = liveNodeBusyAdd(node, 1u64)
         let _ = schedLiveSemaAcquire(node, toHead != 0u64)
-        let mutex = liveHook(HOOK_PINNED_MUTEX, node, 0u64, 0u64)
-        let _ = liveHook(HOOK_UNPIN_MUTEX, node, 0u64, 0u64)
+        let mutex = nodeLoadOwner(node)
+        let _ = liveNodeBusyAdd(node, LIVE_NO_OWNER)
         return mutex
     }
     return liveHook(HOOK_SEM_ACQUIRE, node, toHead, 0u64)
@@ -348,7 +349,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         // The node must exist before the waiter count is visible to an unlocker.
         var node = 0u64
         if (locked || starving) {
-            node = liveHook(HOOK_MUTEX_WAIT, mutex, 0u64, 0u64)
+            node = liveMutexWaitNode(mutex)
         }
         if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, next) != cur) {
             continue
@@ -535,7 +536,7 @@ public func syncLiveFutureIsComplete(future: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveFutureNodeIsComplete(node: UInt64): Bool {
-    let future = liveHook(HOOK_WAIT_SET_OWNER, node, 0u64, 0u64)
+    let future = liveNodeOwner(node)
     if (future == 0u64) {
         return true
     }
@@ -562,11 +563,11 @@ func liveFutureQueueLock(future: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func liveFutureQueueRelease(node: UInt64): Unit {
-    let future = liveHook(HOOK_WAIT_SET_OWNER, node, 0u64, 0u64)
+    let future = liveNodeOwner(node)
     if (future != 0u64) {
         liveFutureQueueLock(future)
     }
-    let last = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, LIVE_NO_OWNER, 0u64) == 1u64
+    let last = liveNodeBusyAdd(node, LIVE_NO_OWNER) == 1u64
     if (future != 0u64) {
         if (last) {
             rawWriteU64(future + LF_WAIT_NATIVE, 0u64)
@@ -574,7 +575,7 @@ func liveFutureQueueRelease(node: UInt64): Unit {
         atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), if (last) { 0u32 } else { 1u32 })
     }
     if (last) {
-        let _ = liveHook(HOOK_WAIT_SET_RETURN, node, 0u64, 0u64)
+        liveNodeReturn(node)
     }
 }
 
@@ -592,11 +593,11 @@ public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
         liveFutureQueueLock(future)
         node = rawReadU64(future + LF_WAIT_NATIVE)
         if (node == 0u64 && !syncLiveFutureIsComplete(future)) {
-            node = liveHook(HOOK_WAIT_SET_BORROW, future, 0u64, 0u64)
+            node = liveNodeBorrow(future)
             rawWriteU64(future + LF_WAIT_NATIVE, node)
         }
         if (node != 0u64) {
-            let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 1u64, 0u64)
+            let _ = liveNodeBusyAdd(node, 1u64)
         }
         // Pairs with the sequentially consistent completion store in NotifyAll.
         atomicStoreU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), if (node != 0u64) { 1u32 } else { 0u32 },
@@ -626,7 +627,7 @@ public func syncLiveFutureNotifyAll(future: UInt64): UInt64 {
     liveFutureQueueLock(future)
     let node = rawReadU64(future + LF_WAIT_NATIVE)
     if (node != 0u64) {
-        let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 1u64, 0u64)
+        let _ = liveNodeBusyAdd(node, 1u64)
     }
     atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), if (node != 0u64) { 1u32 } else { 0u32 })
     if (node != 0u64) {
@@ -655,7 +656,7 @@ public func syncLiveWaitQueueForMonitorInit(monitor: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveWaitQueueInit(queue: UInt64): Int32 {
-    let node = liveHook(HOOK_WAIT_SET_ALLOC, queue, 0u64, 0u64)
+    let node = liveNodeAlloc(queue)
     rawWriteU64(queue + LQ_WAIT_NATIVE, node)
     if (node == 0u64) {
         rawWriteU8(queue + LQ_INIT, 0u8)
@@ -674,14 +675,14 @@ public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): 
     if (timeoutNs <= 0) {
         return false
     }
-    let pin = liveHook(HOOK_PIN_MUTEX, mutex, 0u64, 0u64)
+    let pin = livePinMutex(mutex)
     let owner = liveLoad64(mutex + LM_OWNER)
     let depth = rawReadU64(mutex + LM_COUNT)
-    let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 1u64, 0u64)
+    let _ = liveNodeBusyAdd(node, 1u64)
     let notified = liveMonitorPark(node, timeoutNs, mutex)
-    let _ = liveMutexLock(liveHook(HOOK_PINNED_MUTEX, pin, 0u64, 0u64), depth, owner)
-    let _ = liveHook(HOOK_WAIT_SET_BUSY_ADD, node, LIVE_NO_OWNER, 0u64)
-    let _ = liveHook(HOOK_UNPIN_MUTEX, pin, 0u64, 0u64)
+    let _ = liveMutexLock(livePinnedMutex(pin), depth, owner)
+    let _ = liveNodeBusyAdd(node, LIVE_NO_OWNER)
+    liveUnpinMutex(pin)
     return notified
 }
 
@@ -696,7 +697,7 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
     let borrowed = rawReadU8(monitor + LN_DEDICATED) == 0u8
     var node = liveLoad64(monitor + LN_WAIT_NATIVE)
     if (node == 0u64) {
-        node = liveHook(if (borrowed) { HOOK_WAIT_SET_BORROW } else { HOOK_WAIT_SET_ALLOC }, monitor, 0u64, 0u64)
+        node = if (borrowed) { liveNodeBorrow(monitor) } else { liveNodeAlloc(monitor) }
         if (node == 0u64) {
             let _ = liveHook(HOOK_REPORT, REPORT_MONITOR_QUEUE, 0u64, 0u64)
             return false
@@ -706,13 +707,13 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
     let notified = syncLiveMonitorPark(mutex, node, timeoutNs)
     // The mutex is held again, so no new waiter can join a node that reads idle.
-    if (borrowed && liveHook(HOOK_WAIT_SET_BUSY_ADD, node, 0u64, 0u64) == 0u64) {
-        let moved = liveHook(HOOK_WAIT_SET_OWNER, node, 0u64, 0u64)
+    if (borrowed && liveNodeBusyAdd(node, 0u64) == 0u64) {
+        let moved = liveNodeOwner(node)
         if (moved != 0u64) {
             rawWriteU8(moved + LN_DEDICATED, 1u8)
             liveStore64(moved + LN_WAIT_NATIVE, 0u64)
         }
-        let _ = liveHook(HOOK_WAIT_SET_RETURN, node, 0u64, 0u64)
+        liveNodeReturn(node)
     }
     return notified
 }
