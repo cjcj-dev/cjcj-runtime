@@ -119,6 +119,15 @@ foreign func cj_stack_pivot_call(
     arg1: UInt64
 ): UInt64
 
+foreign func cj_sync_set_hooks(table: UInt64): Unit
+
+foreign func cj_sync_hook_call(
+    index: UInt64,
+    arg0: UInt64,
+    arg1: UInt64,
+    arg2: UInt64
+): UInt64
+
 @FastNative
 foreign func cj_set_safepoint_handler(
     handler: CFunc<(CPointer<CjSafepointFrameX64>, UInt64) -> Unit>
@@ -350,6 +359,23 @@ public func asmSchedHookCall(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3:
 public func asmCallFn3(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
     return unsafe { cj_call_fn3(fnAddr, a0, a1, a2) }
 }
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmSetSyncHookTable(table: UInt64): Unit {
+    unsafe { cj_sync_set_hooks(table) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmSyncHookCall(index: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
+    return unsafe { cj_sync_hook_call(index, a0, a1, a2) }
+}
+
 public const RT_ROOT_SLOT_EH_FRAMES: UInt64 = 7u64
 
 @OverflowWrapping
