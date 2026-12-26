@@ -333,6 +333,9 @@ echo "  --- (f) L4 rt_api end-to-end L0->L1->L2->L3->L4 integration test ---"
 run_bin "${BUILD_DIR}/rt_api_e2e_test"
 
 echo "  --- (g) L1c rt_loader test (ELF64/CJFileHeaderV2/MFuncDesc/TypeInfo) ---"
+# This test mutates synthetic metadata through raw address helpers. Keep the
+# ABI oracle unoptimized; the stage2 compiler otherwise treats those
+# address-based reads as invariant and folds valid conformance cases.
 "${CJC}" "${ROOT_DIR}/packages/rt_loader/tests/rt_loader_test.cj" \
     --import-path "${BUILD_DIR}" \
     "${BUILD_DIR}/librt_loader.a" \
@@ -340,7 +343,7 @@ echo "  --- (g) L1c rt_loader test (ELF64/CJFileHeaderV2/MFuncDesc/TypeInfo) ---
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
-    -o "${BUILD_DIR}/rt_loader_test" -O2
+    -o "${BUILD_DIR}/rt_loader_test" -O0
 run_bin "${BUILD_DIR}/rt_loader_test"
 
 echo "  --- (h) L3b rt_sync test (futex Mutex/Future/Monitor/MultiConditionMonitor) ---"
