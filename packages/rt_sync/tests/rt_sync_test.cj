@@ -5,6 +5,10 @@
 package rt_sync_test
 
 import std.collection.ArrayList
+import rt_asm.{
+    asmSetSyncHookTable,
+    asmSyncHookCall
+}
 import rt_sync.*
 import rt_mem.{
     rawReadU64,
@@ -29,6 +33,8 @@ import rt_sys.{
 
 var g_passed: Int64 = 0
 var g_failed: Int64 = 0
+type SyncHook3Fn = CFunc<(UInt64, UInt64, UInt64) -> UInt64>
+var g_syncHookProbeAddr: UInt64 = 0u64
 
 func check(name: String, cond: Bool): Unit {
     if (cond) {
@@ -46,6 +52,47 @@ func checkEqU64(name: String, actual: UInt64, expected: UInt64): Unit {
         g_failed = g_failed + 1
         eprintln("[FAIL] rt_sync_test: ${name}: expected ${expected}, got ${actual}")
     }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func testSyncHook3(arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
+    let probe = g_syncHookProbeAddr
+    if (probe != 0u64) {
+        rawWriteU64(probe, arg0)
+        rawWriteU64(probe + 8u64, arg1)
+        rawWriteU64(probe + 16u64, arg2)
+    }
+    return arg0 ^ (arg1 << 1) ^ (arg2 << 2)
+}
+
+func testAsmSyncHookCallArgumentPassing(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap sync hook probe page", r.isOk())
+    if (!r.isOk()) {
+        return
+    }
+    let page = r.valU64()
+    let table = page + 64u64
+    g_syncHookProbeAddr = page
+    unsafe {
+        CPointer<SyncHook3Fn>(CPointer<UInt8>() + Int64(table)).write(testSyncHook3)
+    }
+    asmSetSyncHookTable(table)
+
+    let actual = asmSyncHookCall(0u64, 0x1111u64, 0x2222u64, 0x3333u64)
+    let expected = 0x1111u64 ^ (0x2222u64 << 1) ^ (0x3333u64 << 2)
+    checkEqU64("asmSyncHookCall returns test hook result", actual, expected)
+    checkEqU64("asmSyncHookCall passes arg0 exactly", rawReadU64(page), 0x1111u64)
+    checkEqU64("asmSyncHookCall passes arg1 exactly", rawReadU64(page + 8u64), 0x2222u64)
+    checkEqU64("asmSyncHookCall passes arg2 exactly", rawReadU64(page + 16u64), 0x3333u64)
+
+    asmSetSyncHookTable(0u64)
+    g_syncHookProbeAddr = 0u64
+    let _ = sysMunmap(page, 4096u64)
 }
 
 func testMutexReentrantAndContended(): Unit {
@@ -747,6 +794,7 @@ func testMovingGcRelocationWithProtNoneTrap(): Unit {
 }
 
 main(): Int64 {
+    testAsmSyncHookCallArgumentPassing()
     testMutexReentrantAndContended()
     testFutureTimeoutAndNotifyAll()
     testMonitorAndMultiCondition()

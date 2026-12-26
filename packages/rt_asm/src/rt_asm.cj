@@ -226,14 +226,15 @@ public func asmSyscall6(
 @NoStackGrow
 @NoWriteBarrierRec
 public func asmSyncHookCall(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
+    var fnPtr = 0u64
     var result = 0u64
     unsafe {
-        asm!("mov rax, qword ptr [rip + g_cj_sync_hooks]\ntest rax, rax\nje .Lsync_hook_none\nmov rax, qword ptr [rax + {op} * 8]\ncall rax\njmp .Lsync_hook_done\n.Lsync_hook_none:\nxor rax, rax\n.Lsync_hook_done:",
-            result = out("rax") result,
-            op = in("rdi") op,
-            arg0 = in("rsi") arg0,
-            arg1 = in("rdx") arg1,
-            arg2 = in("rcx") arg2,
+        asm!("mov rax, qword ptr [rip + g_cj_sync_hooks]\ntest rax, rax\nje .Lsync_hook_none\nmov rax, qword ptr [rax + {op} * 8]\ntest rax, rax\nje .Lsync_hook_none\ncall rax\njmp .Lsync_hook_done\n.Lsync_hook_none:\nxor rax, rax\n.Lsync_hook_done:",
+            fnPtr = inout("rax") fnPtr => result,
+            op = inout("rcx") op => _,
+            arg0 = inout("rdi") arg0 => _,
+            arg1 = inout("rsi") arg1 => _,
+            arg2 = inout("rdx") arg2 => _,
             clobber_abi("C"))
     }
     return result
@@ -245,17 +246,48 @@ public func asmSyncHookCall(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64
 @NoStackGrow
 @NoWriteBarrierRec
 public func asmSyncHookCall(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64 {
-    var result = arg0
+    var fnPtr = 0u64
+    var result = 0u64
     unsafe {
-        asm!("mov x0, x4\nadrp x9, g_cj_sync_hooks\nldr x9, [x9, :lo12:g_cj_sync_hooks]\ncbz x9, 1f\nldr x9, [x9, x0, lsl #3]\nmov x0, x1\nmov x1, x2\nmov x2, x3\nblr x9\nb 2f\n1: mov x0, #0\n2:",
-            result = out("x0") result,
-            op = in("x4") op,
-            arg0 = in("x1") arg0,
-            arg1 = in("x2") arg1,
-            arg2 = in("x3") arg2,
+        asm!("adrp x9, g_cj_sync_hooks\nldr x9, [x9, :lo12:g_cj_sync_hooks]\ncbz x9, 1f\nldr x9, [x9, x3, lsl #3]\ncbz x9, 1f\nblr x9\nb 2f\n1: mov x0, #0\n2:",
+            arg0 = inout("x0") arg0 => result,
+            arg1 = inout("x1") arg1 => _,
+            arg2 = inout("x2") arg2 => _,
+            op = inout("x3") op => _,
+            fnPtr = inout("x9") fnPtr => _,
             clobber_abi("C"))
     }
     return result
+}
+
+// Install the off-heap callback table used by the live sync layer.  Keeping
+// this as inline assembly avoids reintroducing a C wrapper or an exported leaf
+// symbol solely for one global pointer store.
+@When[arch == "x86_64" && (os == "Linux" || env == "ohos")]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmSetSyncHookTable(table: UInt64): Unit {
+    unsafe {
+        asm!("mov qword ptr [rip + g_cj_sync_hooks], {table}",
+            table = in("rdi") table,
+            options(nostack))
+    }
+}
+
+@When[arch == "aarch64" && (os == "Linux" || env == "ohos")]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmSetSyncHookTable(table: UInt64): Unit {
+    unsafe {
+        asm!("adrp x9, g_cj_sync_hooks\nadd x9, x9, :lo12:g_cj_sync_hooks\nstr {table}, [x9]",
+            table = in("x0") table,
+            out("x9") _,
+            options(nostack))
+    }
 }
 
 @OverflowWrapping
@@ -321,6 +353,7 @@ public func asmSetSafepointHandler(
     unsafe {
         asm!("adrp x9, g_cj_safepoint_handler\nadd x9, x9, :lo12:g_cj_safepoint_handler\nstr {handler}, [x9]",
             handler = in("x0") handler,
+            out("x9") _,
             options(nostack))
     }
 }
@@ -336,6 +369,7 @@ public func asmSetSafepointHandler(
     unsafe {
         asm!("adrp x9, _g_cj_safepoint_handler@PAGE\nadd x9, x9, _g_cj_safepoint_handler@PAGEOFF\nstr {handler}, [x9]",
             handler = in("x0") handler,
+            out("x9") _,
             options(nostack))
     }
 }
@@ -356,7 +390,7 @@ public func asmTriggerSafepointPoll(): Unit {
 @Frozen
 public func asmReadSp(): UInt64 {
     var out = 0u64
-    unsafe { asm!("mov {out}, rsp", out = out("rax") out, options(nomem, nostack, preserves_flags)) }
+    unsafe { asm!("lea {out}, [rsp + 8]", out = out("rax") out, options(nomem, nostack, preserves_flags)) }
     return out
 }
 
@@ -546,7 +580,7 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
         asm!("and {slot}, 7\nlea {out}, [rip + cj_rt_root_slots_bss]\nlea {out}, [{out} + {slot} * 8]",
             slot = inout("rcx") slot,
             out = out("rax") out,
-            options(nomem, nostack, preserves_flags))
+            options(nomem, nostack))
     }
     return CPointer<UInt64>(unsafe { CPointer<UInt8>() + Int64(out) })
 }
@@ -564,7 +598,7 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
         asm!("and {slot}, 7\nlea {out}, [rip + _cj_rt_root_slots_bss]\nlea {out}, [{out} + {slot} * 8]",
             slot = inout("rcx") slot,
             out = out("rax") out,
-            options(nomem, nostack, preserves_flags))
+            options(nomem, nostack))
     }
     return CPointer<UInt64>(unsafe { CPointer<UInt8>() + Int64(out) })
 }
@@ -580,6 +614,7 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
     unsafe {
         asm!("and {slot}, {slot}, #7\nadrp x1, cj_rt_root_slots_bss\nadd x1, x1, :lo12:cj_rt_root_slots_bss\nadd {slot}, x1, {slot}, lsl #3",
             slot = inout("x0") slot,
+            out("x1") _,
             options(nomem, nostack, preserves_flags))
     }
     return CPointer<UInt64>(unsafe { CPointer<UInt8>() + Int64(slot) })
@@ -596,6 +631,7 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
     unsafe {
         asm!("and {slot}, {slot}, #7\nadrp x1, _cj_rt_root_slots_bss@PAGE\nadd x1, x1, _cj_rt_root_slots_bss@PAGEOFF\nadd {slot}, x1, {slot}, lsl #3",
             slot = inout("x0") slot,
+            out("x1") _,
             options(nomem, nostack, preserves_flags))
     }
     return CPointer<UInt64>(unsafe { CPointer<UInt8>() + Int64(slot) })
@@ -979,11 +1015,11 @@ public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
-    var mask = !val
+    var tmp = val
     var old = 0u32
     var next = 0u32
     var status = 0u32
-    unsafe { asm!(".Land32darwin: ldaxr {old:w}, [{ptr}]\nand {next:w}, {old:w}, {mask:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, .Land32darwin", mask = inout("w1") mask, old = out("w2") old, next = out("w3") next, status = out("w4") status, ptr = in("x0") ptr, options(nostack)) }
+    unsafe { asm!(".Land32darwin: ldaxr {old:w}, [{ptr}]\nand {next:w}, {old:w}, {tmp:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, .Land32darwin", tmp = inout("w1") tmp, old = out("w2") old, next = out("w3") next, status = out("w4") status, ptr = in("x0") ptr, options(nostack)) }
     return old
 }
 
@@ -1170,11 +1206,11 @@ public func asmAtomicFetchAndU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAndU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
-    var mask = !val
+    var tmp = val
     var old = 0u64
     var next = 0u64
     var status = 0u32
-    unsafe { asm!(".Land64darwin: ldaxr {old}, [{ptr}]\nand {next}, {old}, {mask}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, .Land64darwin", mask = inout("x1") mask, old = out("x2") old, next = out("x3") next, status = out("w4") status, ptr = in("x0") ptr, options(nostack)) }
+    unsafe { asm!(".Land64darwin: ldaxr {old}, [{ptr}]\nand {next}, {old}, {tmp}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, .Land64darwin", tmp = inout("x1") tmp, old = out("x2") old, next = out("x3") next, status = out("w4") status, ptr = in("x0") ptr, options(nostack)) }
     return old
 }
 

@@ -66,6 +66,19 @@ grep -Fq 'qword ptr fs:[0]' "$ASM_DIR/rt_asm.cj" || fail 'Linux FS TLS inline as
 grep -Fq 'qword ptr gs:[0x30]' "$ASM_DIR/rt_asm.cj" || fail 'Win64 GS TLS inline asm missing'
 grep -Fq 'lock cmpxchg [{ptr}], {desired}' "$ASM_DIR/rt_asm.cj" || fail 'x86 CAS inline asm missing'
 grep -Fq 'options(nostack), clobber_abi("C"))' "$ASM_DIR/rt_asm.cj" || fail 'syscall clobber ABI missing'
+grep -Fq 'arg0 = inout("rdi") arg0 => _' "$ASM_DIR/rt_asm.cj" || fail 'x86 sync hook arg0 ABI binding missing'
+grep -Fq 'arg1 = inout("rsi") arg1 => _' "$ASM_DIR/rt_asm.cj" || fail 'x86 sync hook arg1 ABI binding missing'
+grep -Fq 'arg2 = inout("rdx") arg2 => _' "$ASM_DIR/rt_asm.cj" || fail 'x86 sync hook arg2 ABI binding missing'
+grep -Fq 'arg0 = inout("x0") arg0 => result' "$ASM_DIR/rt_asm.cj" || fail 'AArch64 sync hook arg0 ABI binding missing'
+grep -Fq 'fnPtr = inout("x9") fnPtr => _' "$ASM_DIR/rt_asm.cj" || fail 'AArch64 sync hook fnPtr clobber binding missing'
+grep -Fq 'out("x9") _' "$ASM_DIR/rt_asm.cj" || fail 'AArch64 scratch register constraint missing'
+grep -Fq 'lea {out}, [rsp + 8]' "$ASM_DIR/rt_asm.cj" || fail 'x86 readSp caller-SP contract missing'
+if grep -Fq 'var mask = !val' "$ASM_DIR/rt_asm.cj"; then
+    fail 'Darwin fetch_and still complements val'
+fi
+TEST_DIR="$ROOT_DIR/packages/rt_sync/tests"
+grep -Fq 'func testAsmSyncHookCallArgumentPassing' "$TEST_DIR/rt_sync_test.cj" || fail 'sync hook argument-passing live test missing'
+grep -Fq 'asmSyncHookCall(0u64, 0x1111u64, 0x2222u64, 0x3333u64)' "$TEST_DIR/rt_sync_test.cj" || fail 'sync hook exact-argument test call missing'
 
 leaf_symbols=(
     'cj_sys_syscall6' 'cj_set_safepoint_handler' 'cj_read_sp' 'cj_read_fp'
