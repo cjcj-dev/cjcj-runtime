@@ -191,6 +191,10 @@ public var g_schedMgrPtr: UInt64 = 0u64
 public var g_schedStackSlabLock: UInt32 = 0u32
 public var g_schedAllocSlabPtr: UInt64 = 0u64
 public var g_schedExitEpoch: UInt32 = 0u32
+// C++ `schdThread.threadExit`: 1 = carriers return from their entry context
+// (ScheduleStopOutside), 0 = carriers park until the process exits (ScheduleStop).
+public var g_schedThreadExit: UInt32 = 1u32
+public var g_schedParkWord: UInt32 = 0u32
 public var g_schmonSleepWord: UInt32 = 0u32
 public var g_schmonThreadId: UInt64 = 0u64
 
@@ -376,10 +380,12 @@ const CJT_OFF_ROOT_LOCK: UInt64 = CJT_BASE + 184u64  // UInt32 spinlock
 const CJT_OFF_PREEMPT_OFF: UInt64 = CJT_BASE + 188u64
 const CJT_OFF_RESULT: UInt64 = CJT_BASE + 192u64     // Int32
 const CJT_OFF_FLAGS: UInt64 = CJT_BASE + 196u64      // bit0=isThread0, bit1=awaitingFirstDispatch, bit2=isLua
-const CJT_OFF_LOCAL_PTR: UInt64 = CJT_BASE + 200u64  // inline/aux pointer or reserved
+const CJT_OFF_CREATOR_LN: UInt64 = CJT_BASE + 200u64
 const CJT_OFF_CREATOR_PC: UInt64 = CJT_BASE + 208u64
 const CJT_OFF_CREATOR_FD: UInt64 = CJT_BASE + 216u64
-const CJT_OFF_CREATOR_LN: UInt64 = CJT_BASE + 224u64
+// ABI-fixed: the socket code linked into programs stores its error code through
+// the C++ `CJThread::coErrno` (cjthread.h asserts the offset). Keep it unshared.
+const CJT_OFF_CO_ERRNO: UInt64 = CJT_BASE + 228u64   // Int32
 const CJT_OFF_CREATOR_FLG: UInt64 = CJT_BASE + 232u64
 // ABI-FIXED `id`: CJT_BASE + 240 == 336 (0x150) on x86_64, 456 (0x1c8) on aarch64!
 const CJT_OFF_ID: UInt64 = CJT_BASE + 240u64
@@ -1626,6 +1632,7 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
     rawWriteU64(cjt + CJT_OFF_POLL_OWNER, 0u64)
     rawWriteU32(cjt + CJT_OFF_PREEMPT_OFF, 0u32)
     rawWriteU32(cjt + CJT_OFF_RESULT, 0u32)
+    rawWriteU32(cjt + CJT_OFF_CO_ERRNO, 0u32)
     rawWriteU32(cjt + CJT_OFF_FLAGS, CJT_FLAG_AWAITING_FIRST)
     rawWriteU8(cjt + CJT_OFF_NAME, 0u8)
     dlInit(cjt + CJT_OFF_SCHD_PREV)
@@ -2250,16 +2257,25 @@ func procFreeBack(sch: UInt64, proc: UInt64): Unit {
 func procThreadExit(): Unit {
     let thr = curThread()
     if (thr == 0u64) { return }
+    let sch = tlsGetSchedule()
+    // ScheduleStop runs on a cjthread that still has to finalize the runtime. If
+    // the bootstrap carrier returned here, `main` would call exit() and destroy
+    // static state underneath it, so carriers of the default schedule park.
+    let park = sch != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT &&
+        memLdU32(unsafe { CPointer<UInt32>(inout g_schedThreadExit) }, MEMORY_ORDER_ACQUIRE) == 0u32
+    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
+        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
+        if (sch != 0u64) {
+            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+        }
+    }
+    // Releasing the processor lets the stopper continue: no schedule access after it.
     let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
     if (proc != 0u64) {
         procRelease(proc)
     }
-    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
-        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-        let sch = tlsGetSchedule()
-        if (sch != 0u64) {
-            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-        }
+    while (park) {
+        let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schedParkWord).toUIntNative() }), 0u32, 10_000_000_000u64)
     }
     unsafe { CJThreadContextSet(u64ToUnitPtr(thr + THR_OFF_CONTEXT)) }
 }
@@ -3075,11 +3091,22 @@ func scheduleProcessorsExit(sch: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveScheduleStop(sch: UInt64): Int32 {
+func scheduleStopMode(sch: UInt64, threadExit: UInt32): Int32 {
     if (sch == 0u64) { return ERRNO_SCHD_INVALID }
-    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
     let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
     if (schType == SCHD_TYPE_DEFAULT) {
+        memStU32(unsafe { CPointer<UInt32>(inout g_schedThreadExit) }, threadExit, MEMORY_ORDER_RELEASE)
+        // Stop the GC threads before EXITING is visible (C++ ScheduleExitMode):
+        // carriers leave as soon as they see it, and a finalizer may still wait
+        // on a lock held by a parked cjthread.
+        let mgr = g_schedMgrPtr
+        if (mgr != 0u64) {
+            let stopGcFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_STOP) * 8u64)
+            if (stopGcFn != 0u64) {
+                let _ = asmCallFn3(stopGcFn, 0u64, 0u64, 0u64)
+            }
+        }
+        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
         // Wake and join schmon
         let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
         let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), 0x7FFF_FFFFi32)
@@ -3088,14 +3115,8 @@ public func schedLiveScheduleStop(sch: UInt64): Int32 {
             g_schmonThreadId = 0u64
         }
         scheduleProcessorsExit(sch)
-        let mgr = g_schedMgrPtr
-        if (mgr != 0u64) {
-            let stopGcFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_STOP) * 8u64)
-            if (stopGcFn != 0u64) {
-                let _ = asmCallFn3(stopGcFn, 0u64, 0u64, 0u64)
-            }
-        }
     } else {
+        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
         let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
         if (thr0 != 0u64) {
             futexSemPost(thr0 + THR_OFF_SEM)
@@ -3111,8 +3132,13 @@ public func schedLiveScheduleStop(sch: UInt64): Int32 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStop(sch: UInt64): Int32 {
+    return scheduleStopMode(sch, 0u32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleStopOutside(sch: UInt64): Int32 {
-    return schedLiveScheduleStop(sch)
+    return scheduleStopMode(sch, 1u32)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
