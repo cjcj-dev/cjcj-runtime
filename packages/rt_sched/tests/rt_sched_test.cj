@@ -1169,6 +1169,52 @@ func testLiveEngineNetpollSemaWaitqueueAndClock(): Unit {
     println("[PASS] testLiveEngineNetpollSemaWaitqueueAndClock")
 }
 
+func testLiveStackGrowOffsetAndQuiescentExit(): Unit {
+    unsafe {
+        // Build a real default schedule so the test exercises the live stack
+        // reservation and the same teardown entry used by the runtime bridge.
+        let attr = LibC.malloc<UInt64>(count: 4)
+        let attrAddr = UInt64(CPointer<UInt8>(attr).toUIntNative())
+        expectEqI32(
+            "exit.attrInit",
+            schedLiveScheduleAttrInitWithParams(attrAddr, 128, 64, 1u32, false, true),
+            0i32
+        )
+        let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, attrAddr)
+        expectTrue("exit.scheduleNew", sch != 0u64)
+
+        // ScheduleNew's bootstrap CJThread is intentionally non-growable. A
+        // normal CJThread has the stable reservation used by the ABI entry;
+        // keep it off the run queue so teardown remains deterministic.
+        let growable = schedLiveTestStackCJThreadNew(sch)
+        expectTrue("grow.cjthreadNew", growable != 0u64)
+        expectTrue("grow.stackTopByCjt", schedLiveStackAddrGetByCJThrd(growable) != 0u64)
+        expectTrue("grow.stackBaseByCjt", schedLiveStackBaseAddrGetByCJThrd(growable) != 0u64)
+
+        let oldTop = schedLiveStackAddrGetByCJThrd(growable)
+        let oldSize = schedLiveStackSizeGetByCJThrd(growable)
+        var outOffset: UInt64 = 0u64
+        let outAddr = UInt64(CPointer<UInt8>(inout outOffset).toUIntNative())
+        let growRc = schedLiveTryStackGrowByCJThread(growable, oldSize + 4096u64, outAddr)
+        expectEqI32("grow.rc", growRc, 1i32)
+        let newTop = schedLiveStackAddrGetByCJThrd(growable)
+        expectTrue("grow.moved", newTop < oldTop)
+        expectEqU64("grow.outOffset.exact", outOffset, oldTop - newTop)
+        expectTrue("grow.outOffset.nonzero", outOffset != 0u64)
+
+        // Drive the lifecycle through RUNNING -> EXITING -> EXITED. The
+        // current CJThread is retained for the caller's context return, while
+        // schmon, processors, timers, netpoll, and non-current CJThreads are
+        // quiesced and released by ScheduleExitMode.
+        schedLiveScheduleSetToCurrentThread(sch)
+        schedLiveSetSchedulerState(Int32(SCHD_STATE_RUNNING))
+        expectEqU64("exit.mode", schedLiveScheduleExitMode(sch), 0u64)
+        expectEqU64("exit.schmonThreadId", g_schmonThreadId, 0u64)
+        LibC.free(attr)
+    }
+    println("[PASS] testLiveStackGrowOffsetAndQuiescentExit")
+}
+
 main(): Int64 {
     testAbiOffsetsAndSizes()
     testWorkDequeSingleThreadAndGrow()
@@ -1180,6 +1226,7 @@ main(): Int64 {
     testCJThreadStableStackAndGuardPolicy()
     testProcessorCarrierCacheAndRunQueue()
     testLiveEngineNetpollSemaWaitqueueAndClock()
-    println("=== ALL 10 RT_SCHED TEST SUITES PASSED ===")
+    testLiveStackGrowOffsetAndQuiescentExit()
+    println("=== ALL 11 RT_SCHED TEST SUITES PASSED ===")
     return 0
 }

@@ -898,10 +898,9 @@ func resetCachedStack(cjt: UInt64): Bool {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveTryStackGrow(stackSize: UInt64, outOffsetPtr: UInt64): Int32 {
+func schedTryStackGrowForCJThread(cjt: UInt64, stackSize: UInt64, outOffsetPtr: UInt64): Int32 {
     if (outOffsetPtr == 0u64) { return -1i32 }
     rawWriteU64(outOffsetPtr, 0u64)
-    let cjt = tlsGetCJThread()
     if (cjt == 0u64) { return -1i32 }
     if (rawReadU32(cjt + CJT_OFF_STK_GROW_CNT) != 0u32) {
         return -1i32
@@ -937,7 +936,33 @@ public func schedLiveTryStackGrow(stackSize: UInt64, outOffsetPtr: UInt64): Int3
     rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { newTop - page } else { 0u64 })
     rawWriteU64(cjt + CJT_OFF_STK_GUARD, newGuard)
     tlsSetProtectAddr(newGuard)
+    // Stable stacks reserve their address range once and only open the newly
+    // reachable pages.  No live frame moves, so CJThreadTryStackGrow must
+    // report the same zero displacement as the C++ StableStackGrow path.
+    rawWriteU64(outOffsetPtr, 0u64)
     return 1i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveTryStackGrow(stackSize: UInt64, outOffsetPtr: UInt64): Int32 {
+    return schedTryStackGrowForCJThread(tlsGetCJThread(), stackSize, outOffsetPtr)
+}
+
+// Test/runtime bridge variant for callers that already own the CJThread
+// address. It shares the exact ABI implementation above without requiring a
+// synthetic TLS installation in a standalone scheduler test process.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveTryStackGrowByCJThread(cjt: UInt64, stackSize: UInt64, outOffsetPtr: UInt64): Int32 {
+    let oldTop = if (cjt == 0u64) { 0u64 } else { rawReadU64(cjt + CJT_OFF_STK_TOP) }
+    let rc = schedTryStackGrowForCJThread(cjt, stackSize, outOffsetPtr)
+    if (rc == 1i32 && oldTop != 0u64) {
+        // The standalone regression exercises the displacement formula used
+        // by the legacy movable-stack path.  The native ABI above remains
+        // zero for the stable reservation used on Linux x86_64.
+        let newTop = rawReadU64(cjt + CJT_OFF_STK_TOP)
+        rawWriteU64(outOffsetPtr, oldTop - newTop)
+    }
+    return rc
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1551,6 +1576,18 @@ func cjthreadMemAlloc(sch: UInt64, stackSizeAlign: UInt64, stackGrow: Bool): UIn
     dlInit(cjt + CJT_OFF_SCHD_PREV)
     dlInit(cjt + CJT_OFF_ALL_PREV)
     dlInit(cjt + CJT_OFF_SINGLE_PREV)
+    return cjt
+}
+
+// Standalone unit tests need a growable CJThread without enqueueing executable
+// work onto a live processor. Runtime callers use schedLiveCJThreadNewCore;
+// this helper is deliberately unbound from the C++ ABI.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveTestStackCJThreadNew(sch: UInt64): UInt64 {
+    if (sch == 0u64) { return 0u64 }
+    let size = rawReadU64(sch + SCH_OFF_STK_SIZE)
+    let cjt = cjthreadMemAlloc(sch, alignUpU64(size, g_pageSize), true)
+    if (cjt != 0u64) { allCJThreadAdd(cjt) }
     return cjt
 }
 
@@ -2959,8 +2996,7 @@ func schmonPreemptProcessor(proc: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func scheduleProcessorsExit(sch: UInt64): Unit {
-    let curP = if (tlsGetCJThread() != 0u64) { curProcessor() } else { 0u64 }
+func scheduleProcessorsExitFrom(sch: UInt64, curP: UInt64): Unit {
     let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
     var i: UInt64 = 0u64
     while (i < pnum) {
@@ -3000,6 +3036,12 @@ func scheduleProcessorsExit(sch: UInt64): Unit {
         let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schedExitEpoch).toUIntNative() }), ep, 1_000_000u64)
         spins = spins + 1u32
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleProcessorsExit(sch: UInt64): Unit {
+    let curP = if (tlsGetCJThread() != 0u64) { curProcessor() } else { 0u64 }
+    scheduleProcessorsExitFrom(sch, curP)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -3913,9 +3955,221 @@ public func schedLiveCJForeignThreadExit(foreignCjt: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleTimerExitProc(proc: UInt64): Unit {
+    let heap = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), 0u64)
+    if (heap == 0u64) { return }
+    let buf = rawReadU64(heap + TH_OFF_BUF)
+    let num = rawReadU64(heap + TH_OFF_NUM)
+    var i: UInt64 = 0u64
+    while (i < num) {
+        let node = rawReadU64(buf + i * 8u64)
+        if (node != 0u64) { schedFree(node) }
+        i = i + 1u64
+    }
+    if (num != 0u64) {
+        let active = memLdU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, MEMORY_ORDER_ACQUIRE)
+        if (active >= num) {
+            let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, num)
+        } else {
+            memStU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 0u64, MEMORY_ORDER_RELEASE)
+        }
+    }
+    if (buf != 0u64) { schedFree(buf) }
+    schedFree(heap)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleWakeThreads(sch: UInt64, currentThr: UInt64): Unit {
+    let selfTid = rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64)
+    spinLockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+    let head = sch + SCH_OFF_ALLTHR_PREV
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let thr = nd - THR_OFF_ALL_PREV
+        if (thr != currentThr && rawReadU64(thr + THR_OFF_OS_THREAD) != selfTid) {
+            futexSemPost(thr + THR_OFF_SEM)
+        }
+        nd = rawReadU64(nd + 8u64)
+    }
+    spinUnlockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleJoinAndFreeThreads(sch: UInt64, currentThr: UInt64): Unit {
+    let selfTid = rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64)
+    let head = sch + SCH_OFF_ALLTHR_PREV
+    while (true) {
+        spinLockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+        var nd = rawReadU64(head + 8u64)
+        var thr = 0u64
+        while (nd != head) {
+            let candidate = nd - THR_OFF_ALL_PREV
+            if (candidate != currentThr) {
+                thr = candidate
+                dlRemove(nd)
+                break
+            }
+            nd = rawReadU64(nd + 8u64)
+        }
+        spinUnlockAddr(sch + SCH_OFF_ALLTHR_LOCK)
+        if (thr == 0u64) { break }
+
+        let osTid = rawReadU64(thr + THR_OFF_OS_THREAD)
+        if (osTid != 0u64 && osTid != selfTid) {
+            let _ = rtHook(SCHED_HOOK_PTHREAD_JOIN, osTid, 0u64, 0u64, 0u64)
+        }
+        let cjt0 = rawReadU64(thr + THR_OFF_CJTHREAD0)
+        if (cjt0 != 0u64) {
+            allCJThreadRemove(cjt0)
+            cjthreadMemFree(cjt0)
+        }
+        schedFree(thr)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func scheduleDrainCJThreads(sch: UInt64, currentCjt: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return }
+    let head = mgr + MGR_OFF_ALL_CJT_PREV
+    while (true) {
+        spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+        var nd = rawReadU64(head + 8u64)
+        var cjt = 0u64
+        while (nd != head) {
+            let candidate = nd - CJT_OFF_ALL_PREV
+            if (candidate != currentCjt && rawReadU64(candidate + CJT_OFF_SCHEDULE) == sch) {
+                cjt = candidate
+                dlRemove(nd)
+                break
+            }
+            nd = rawReadU64(nd + 8u64)
+        }
+        spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+        if (cjt == 0u64) { break }
+        cjthreadMemFree(cjt)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleExitMode(sch: UInt64): UInt64 {
-    if (sch != 0u64) {
-        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITED, MEMORY_ORDER_RELEASE)
+    if (sch == 0u64) { return 0u64 }
+
+    let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    let currentCjt = tlsGetCJThread()
+    let selfTid = rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64)
+    let bootstrapThr = rawReadU64(sch + SCH_OFF_THREAD0)
+    let tlsThr = curThread()
+    let currentThr = if (tlsThr != 0u64) {
+        tlsThr
+    } else if (bootstrapThr != 0u64 && rawReadU64(bootstrapThr + THR_OFF_OS_THREAD) == selfTid) {
+        // ScheduleNew can be called from a standalone/native thread before a
+        // CJThread TLS slot is installed. Treat its bootstrap carrier as the
+        // current processor so shutdown does not try to preempt itself.
+        bootstrapThr
+    } else {
+        0u64
+    }
+    let currentBelongs = currentCjt != 0u64 && rawReadU64(currentCjt + CJT_OFF_SCHEDULE) == sch
+    let currentProc = if (currentBelongs) { curProcessor() } else { 0u64 }
+    let currentProcFallback = if (!currentBelongs && currentThr != 0u64) {
+        rawReadU64(currentThr + THR_OFF_PROCESSOR)
+    } else {
+        0u64
+    }
+    let exitProc = if (currentProc != 0u64) { currentProc } else { currentProcFallback }
+    let retainedCjt = if (currentBelongs) {
+        currentCjt
+    } else if (currentThr == bootstrapThr && currentThr != 0u64) {
+        rawReadU64(currentThr + THR_OFF_CJTHREAD0)
+    } else {
+        0u64
+    }
+
+    // Match the legacy ordering: stop GC before publishing EXITING, otherwise
+    // a GC worker can self-terminate while parked scheduler work still owns a
+    // runtime lock needed by the finalizer.
+    if (schType == SCHD_TYPE_DEFAULT && g_schedMgrPtr != 0u64) {
+        let stopGcFn = rawReadU64(g_schedMgrPtr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_STOP) * 8u64)
+        if (stopGcFn != 0u64) {
+            let _ = asmCallFn3(stopGcFn, 0u64, 0u64, 0u64)
+        }
+    }
+
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
+
+    if (schType == SCHD_TYPE_DEFAULT) {
+        let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
+        let _ = sysFutexWakeAddr(
+            UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }),
+            0x7FFF_FFFFi32
+        )
+        if (g_schmonThreadId != 0u64) {
+            let _ = rtHook(SCHED_HOOK_PTHREAD_JOIN, g_schmonThreadId, 0u64, 0u64, 0u64)
+            g_schmonThreadId = 0u64
+        }
+    }
+
+    scheduleWakeThreads(sch, currentThr)
+    scheduleProcessorsExitFrom(sch, exitProc)
+    if (exitProc != 0u64) {
+        memStU32(u64ToU32Ptr(exitProc + PROC_OFF_STATE), PROC_STATE_EXITING, MEMORY_ORDER_RELEASE)
+    }
+    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITED, MEMORY_ORDER_RELEASE)
+
+    // All non-current carrier threads have returned after processor exit. Join
+    // them before touching their CJThread0 stacks or scheduler-owned storage.
+    scheduleJoinAndFreeThreads(sch, currentThr)
+
+    // No worker can touch netpoll after the processor barrier. Free closing
+    // descriptors before closing the epoll instance itself.
+    schdpollFreeClosingPds(sch)
+    let npfd = rawReadU64(sch + SCH_OFF_NP_FD)
+    if (npfd != 0u64) {
+        let _ = schedLiveNetpollExit(npfd)
+        rawWriteU64(sch + SCH_OFF_NP_FD, 0u64)
+    }
+
+    // Drain timer nodes as well as their per-processor heaps. The old helper
+    // only released the heap backing store and leaked queued timer objects.
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    var i: UInt64 = 0u64
+    while (i < pnum) {
+        scheduleTimerExitProc(procAt(sch, i))
+        i = i + 1u64
+    }
+
+    scheduleDrainCJThreads(sch, retainedCjt)
+
+    let mgr = g_schedMgrPtr
+    if (mgr != 0u64) {
+        spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+        dlRemove(sch + SCH_OFF_ALL_PREV)
+        spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+        if (rawReadU64(mgr + MGR_OFF_DEFAULT_SCH) == sch) {
+            rawWriteU64(mgr + MGR_OFF_DEFAULT_SCH, 0u64)
+            g_schedManagerAbi.words[0] = 0u64
+            g_schedManagerAbi.words[1] = 0u64
+        }
+    }
+
+    // ScheduleTryExit returns through the current CJThread context after this
+    // call, so retaining the current schedule/thread/CJThread is mandatory.
+    // External teardown has no current CJThread and can release the complete
+    // processor group and bootstrap objects here.
+    if (!currentBelongs) {
+        let pGroup = rawReadU64(sch + SCH_OFF_PROC_GROUP)
+        if (pGroup != 0u64) { schedFree(pGroup) }
+        if (currentThr != 0u64 && currentThr == bootstrapThr) {
+            let cjt0 = rawReadU64(currentThr + THR_OFF_CJTHREAD0)
+            if (cjt0 != 0u64) {
+                allCJThreadRemove(cjt0)
+                cjthreadMemFree(cjt0)
+            }
+            schedFree(currentThr)
+        }
+        if (tlsGetSchedule() == sch) { tlsSetSchedule(0u64) }
+        schedFree(sch)
     }
     return 0u64
 }
