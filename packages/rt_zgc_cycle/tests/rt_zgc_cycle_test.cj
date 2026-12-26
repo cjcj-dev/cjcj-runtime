@@ -674,6 +674,78 @@ func testLiveRelocate(): Unit {
 }
 
 // zPageAllocator entries served to the C++ runtime.
+func testLiveSelect(): Unit {
+    let mem = vmemCommitAnon(65536u64)
+    let ctx = mem
+    let rows = mem + 1024u64
+    let sorted = mem + 2048u64
+    zSt(ctx, rows)
+    zSt(ctx + 8u64, sorted)
+    zSt(ctx + 16u64, mem + 4096u64)
+    zSt(ctx + 24u64, 4u64)
+    zSt(ctx + 32u64, 2u64 * MIB - 256u64 * KIB)
+    zSt(ctx + 40u64, 95000u64)
+    // page, live, entries, age. The fullest page must sort last and stay out of the relocation set.
+    selRow(rows, 11u64, 1700u64 * KIB, 64u64, 0u64)
+    selRow(rows + 40u64, 12u64, 200u64 * KIB, 8u64, 1u64)
+    selRow(rows + 80u64, 13u64, 100u64 * KIB, 4u64, 0u64)
+    selRow(rows + 120u64, 14u64, 200u64 * KIB, 16u64, 1u64)
+    eq(zCycleLiveSelect(ctx), 3u64, "selected pages")
+    eq(zLd(sorted), 13u64, "sparsest page first")
+    eq(zLd(sorted + 40u64), 12u64, "equal pages keep their order (first)")
+    eq(zLd(sorted + 80u64), 14u64, "equal pages keep their order (second)")
+    eq(zLd(sorted + 120u64), 11u64, "fullest page last")
+    eq(zLd(ctx + 48u64), 28u64, "forwarding entries of the selected pages")
+    eq(zLd(ctx + 56u64), 100u64 * KIB, "relocated bytes, age 0")
+    eq(zLd(ctx + 64u64), 400u64 * KIB, "relocated bytes, age 1")
+    eq(zLd(ctx + 184u64), 1u64, "selected pages, age 0")
+    eq(zLd(ctx + 192u64), 2u64, "selected pages, age 1")
+}
+
+func selRow(row: UInt64, page: UInt64, live: UInt64, entries: UInt64, age: UInt64): Unit {
+    zSt(row, page)
+    zSt(row + 8u64, live)
+    zSt(row + 16u64, entries)
+    zSt(row + 24u64, age)
+    zSt(row + 32u64, 2u64 * MIB)
+}
+
+func testLiveControl(): Unit {
+    eq(zCycleLiveMarkNStripes(0u64, 16u64), 1u64, "no workers")
+    eq(zCycleLiveMarkNStripes(7u64, 16u64), 4u64, "seven workers")
+    eq(zCycleLiveMarkNStripes(100u64, 16u64), 16u64, "stripe capacity")
+    eq(zCycleLiveMarkStripeIndex(5u64, 3u64, 3u64), 3u64, "full round")
+    eq(zCycleLiveMarkStripeIndex(6u64, 4u64, 3u64), 0u64, "first spillover worker")
+    eq(zCycleLiveMarkStripeIndex(6u64, 5u64, 3u64), 2u64, "second spillover worker")
+    eq(zCycleLiveMarkStripeIndex(3u64, 2u64, 15u64), 10u64, "fewer workers than stripes")
+    let granule = 2u64 * MIB
+    eq(zCycleLiveHeurMediumPageSize(64u64 * MIB, granule), granule, "small heap medium page")
+    eq(zCycleLiveHeurMediumPageSize(300u64 * MIB, granule), 8u64 * MIB, "medium page rounds down")
+    eq(zCycleLiveHeurMediumPageSize(8192u64 * MIB, granule), 32u64 * MIB, "medium page cap")
+    eq(zCycleLiveHeurEffectiveMedium(100u64 * MIB, 4u64 * MIB, 32u64 * MIB), 4u64 * MIB, "effective minimum")
+    eq(zCycleLiveHeurEffectiveMedium(600u64 * MIB, 4u64 * MIB, 32u64 * MIB), 16u64 * MIB, "effective medium page")
+    eq(zCycleLiveHeurInitialSoftMax(1024u64 * MIB, granule), 64u64 * MIB, "soft max floor")
+    eq(zCycleLiveHeurInitialSoftMax(33u64 * MIB, granule), 32u64 * MIB, "soft max within the heap")
+    eq(zCycleLiveHeurInitialSoftMax(65536u64 * MIB, granule), 512u64 * MIB, "soft max cap")
+    eq(zCycleLiveHeurShardCount(48u64 * MIB, 32u64, 32u64), 1u64, "one shard")
+    eq(zCycleLiveHeurShardCount(64u64 * MIB, 32u64, 32u64), 4u64, "four shards")
+    eq(zCycleLiveHeurShardCount(4096u64 * MIB, 192u64, 192u64), 16u64, "shard cap")
+    eq(zCycleLiveHeurShardCount(4096u64 * MIB, 32u64, 3u64), 3u64, "slot cap")
+    eq(zCycleLiveHeurTenuringLimit(10u64, 25u64, 15u64), 3u64, "tenuring limit")
+    eq(zCycleLiveHeurTenuringLimit(0u64, 25u64, 15u64), 15u64, "tenuring limit cap")
+    eq(zCycleLiveHeurTenuringLimit(10u64, 0u64, 15u64), 0u64, "no tenuring budget")
+    let io = vmemCommitAnon(4096u64)
+    let words = [500u64, 90u64, 20u64, 10u64, 600u64, 700u64, 550u64, 1000u64, 450u64, 300u64, 80u64, 4u64, 9u64, 2u64, 7u64]
+    for (i in 0..15) {
+        zSt(io + UInt64(i) * 8u64, words[i])
+    }
+    eq(zCycleLiveStatHeapDerive(io), 60u64, "reclaimed result")
+    let want = [400u64, 450u64, 300u64, 290u64, 20u64, 120u64, 60u64, 9u64, 2u64]
+    for (i in 0..9) {
+        eq(zLd(io + 120u64 + UInt64(i) * 8u64), want[i], "derived word ${i}")
+    }
+}
+
 func testLivePageAllocator(): Unit {
     let cap = vmemCommitAnon(4096u64)
     let max = cap + 8u64
@@ -712,10 +784,12 @@ main(args: Array<String>): Int64 {
         case "big" => testBigObjects()
         case "live-relocate" => testLiveRelocate()
         case "live-pagealloc" => testLivePageAllocator()
+        case "live-select" => testLiveSelect()
+        case "live-control" => testLiveControl()
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
