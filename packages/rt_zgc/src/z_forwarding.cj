@@ -149,6 +149,66 @@ public func zForwardingNEntries(objectCountUpperBound: UInt64): UInt64 {
     return cap
 }
 
+// Entries of the runtime's C++ ZForwarding (Heap/z/zForwarding.inline.hpp). `entries` is its
+// attached array of `capacity` packed words; `cursor` carries the probe position from a find to
+// the insert that follows it. GC workers call these without a Cangjie stack.
+
+// HotSpot zForwarding.inline.hpp:230-245 (find). Returns the packed entry, or 0 if absent.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zForwardingLiveFind(entries: CPointer<UInt64>, capacity: UInt64, fromIndex: UInt64,
+    cursor: CPointer<UInt64>): UInt64 {
+    let mask = capacity - 1u64
+    var pos = UInt64(zHashUInt32(UInt32(fromIndex & 0xffffffffu64))) & mask
+    var probes: UInt64 = 0u64
+    var raw = 0u64
+    while (probes < capacity) {
+        raw = atomicLoadAcquireU64(unsafe { entries + Int64(pos) })
+        if ((raw & 1u64) == 0u64 || (raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
+            break
+        }
+        raw = 0u64
+        pos = (pos + 1u64) & mask
+        probes = probes + 1u64
+    }
+    unsafe { cursor.write(pos) }
+    return raw
+}
+
+// HotSpot zForwarding.inline.hpp:267-293 (insert). Returns the winning to-offset, or UInt64.Max
+// if every slot holds another object.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zForwardingLiveInsert(entries: CPointer<UInt64>, capacity: UInt64, fromIndex: UInt64,
+    toOffset: UInt64, cursor: CPointer<UInt64>): UInt64 {
+    let mask = capacity - 1u64
+    let install = 1u64 | ((toOffset & Z_FWD_TO_OFFSET_MASK) << Z_FWD_TO_OFFSET_SHIFT) |
+        ((fromIndex & Z_FWD_FROM_INDEX_MASK) << Z_FWD_FROM_INDEX_SHIFT)
+    var pos = unsafe { cursor.read() }
+    var probes: UInt64 = 0u64
+    // The object copy must be visible before the entry that publishes it (:271-273).
+    atomicFenceRelease()
+    while (probes < capacity) {
+        let slot = unsafe { entries + Int64(pos) }
+        if (atomicCasValU64(slot, 0u64, install) == 0u64) {
+            unsafe { cursor.write(pos) }
+            return toOffset
+        }
+        let raw = atomicLoadAcquireU64(slot)
+        if ((raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
+            unsafe { cursor.write(pos) }
+            return (raw >> Z_FWD_TO_OFFSET_SHIFT) & Z_FWD_TO_OFFSET_MASK
+        }
+        pos = (pos + 1u64) & mask
+        probes = probes + 1u64
+    }
+    return 0xffffffffffffffffu64
+}
+
 @C
 public struct ZForwarding {
     public var startOffset: UInt64 = 0u64

@@ -451,6 +451,75 @@ public class RtZgcTest {
         fwd.destroy()
     }
 
+    // The entry points the C++ runtime calls on its own attached entry array.
+    @TestCase
+    public func testForwardingLiveFindAndInsert(): Unit {
+        let capacity = 8u64
+        let raw = zRawCallocBytes(capacity + 1u64, 8u64)
+        let entries = CPointer<UInt64>(raw)
+        let cursor = unsafe { entries + Int64(capacity) }
+
+        // Large to-offsets and the top from-index must survive packing.
+        var k: UInt64 = 0u64
+        while (k < capacity) {
+            let from = 0x3FFF8u64 + k
+            let to = 0x1FFFFFFFFF00u64 + k
+            @Expect(zForwardingLiveFind(entries, capacity, from, cursor), 0u64)
+            @Expect(zForwardingLiveInsert(entries, capacity, from, to, cursor), to)
+            k = k + 1u64
+        }
+        k = 0u64
+        while (k < capacity) {
+            let from = 0x3FFF8u64 + k
+            let to = 0x1FFFFFFFFF00u64 + k
+            let entry = zForwardingLiveFind(entries, capacity, from, cursor)
+            @Expect(entry, 1u64 | (to << 1u64) | (from << 46u64))
+            // A losing insert gets the first winner back and leaves the entry alone.
+            @Expect(zForwardingLiveInsert(entries, capacity, from, 0x40u64, cursor), to)
+            @Expect(zForwardingLiveFind(entries, capacity, from, cursor), entry)
+            k = k + 1u64
+        }
+
+        // A full table terminates: find misses, insert reports UInt64.Max.
+        @Expect(zForwardingLiveFind(entries, capacity, 5u64, cursor), 0u64)
+        @Expect(zForwardingLiveInsert(entries, capacity, 5u64, 0x40u64, cursor), 0xffffffffffffffffu64)
+        zRawFreeBytes(raw)
+    }
+
+    @TestCase
+    public func testForwardingLiveInsertRace(): Unit {
+        let objects = 512u64
+        let capacity = zForwardingNEntries(objects)
+        let raw = zRawCallocBytes(capacity, 8u64)
+        let entries = CPointer<UInt64>(raw)
+        let futures = Array<Future<Array<UInt64>>>(4) { t =>
+            spawn {
+                let cursorRaw = zRawCallocBytes(1u64, 8u64)
+                let cursor = CPointer<UInt64>(cursorRaw)
+                let winners = Array<UInt64>(Int64(objects)) { i =>
+                    let from = UInt64(i)
+                    let entry = zForwardingLiveFind(entries, capacity, from, cursor)
+                    if (entry != 0u64) {
+                        (entry >> 1u64) & 0x1FFFFFFFFFFFu64
+                    } else {
+                        let to = (from + 1u64) * 64u64 + UInt64(t) * 0x100000u64
+                        zForwardingLiveInsert(entries, capacity, from, to, cursor)
+                    }
+                }
+                zRawFreeBytes(cursorRaw)
+                winners
+            }
+        }
+        let results = Array<Array<UInt64>>(4) { t => futures[t].get() }
+        for (i in 0..Int64(objects)) {
+            @Expect(results[0][i] & 0xFFFFFu64, (UInt64(i) + 1u64) * 64u64)
+            for (t in 1..4) {
+                @Expect(results[t][i], results[0][i])
+            }
+        }
+        zRawFreeBytes(raw)
+    }
+
     // =========================================================================
     // 5. Load & Store Barrier Fast Paths, Self-Healing & Store Buffer (z_barrier.cj)
     // =========================================================================
