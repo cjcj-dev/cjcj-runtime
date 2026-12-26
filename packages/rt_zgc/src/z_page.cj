@@ -434,6 +434,29 @@ public func zPageAllocObjectAtomic(pagePtr: CPointer<ZPage>, sizeBytes: UInt64, 
     return 0u64
 }
 
+// Scalar boundary for the native ZPage layout. The C++ caller supplies the
+// already-resolved top field and immutable geometry, so no Cangjie ZPage
+// struct is reinterpreted as the native C++ object.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zPageLiveAllocObjectAtomic(topPtr: CPointer<UInt64>, start: UInt64, end: UInt64,
+    sizeBytes: UInt64, alignment: UInt64, heapBase: UInt64): UInt64 {
+    if (topPtr.isNull() || alignment == 0u64) { return 0u64 }
+    let aligned = zAlignUp(sizeBytes, alignment)
+    if (aligned < sizeBytes) { return 0u64 }
+    var curTop = atomicLoadAcquireU64(topPtr)
+    while (true) {
+        if (curTop < start || curTop > end || aligned > end - curTop) { return 0u64 }
+        let newTop = curTop + aligned
+        let prev = atomicCasValU64(topPtr, curTop, newTop)
+        if (prev == curTop) { return curTop | heapBase }
+        curTop = prev
+    }
+    return 0u64
+}
+
 // =============================================================================
 // ZPageList: ZGC-Aligned Intrusive Page List (`ZList<ZPage>` over `rt_mem.IntrusiveList`)
 // Used by ZPageCache & relocation sets with zero heap allocation (zList.hpp:35-125).

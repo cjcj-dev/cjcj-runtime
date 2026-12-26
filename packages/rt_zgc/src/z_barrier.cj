@@ -288,6 +288,60 @@ public func zBarrierIsStoreGoodOrNullAnyFastPath(ptr: ZPointer, cfg: ZColorState
     return ptr.isNullAny() || !cfg.isStoreBad(ptr)
 }
 
+// Raw-mask forms used by the C++ barrier inline fast paths. They avoid passing
+// the value-type ZColorState across the ABI and preserve the C++ global color
+// state as the single source of truth.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveIsLoadGoodOrNull(raw: UInt64, loadBadMask: UInt64): Bool {
+    return (raw & loadBadMask) == 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveIsMarkGood(raw: UInt64, markBadMask: UInt64): Bool {
+    return raw != 0u64 && (raw & markBadMask) == 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveIsStoreGood(raw: UInt64, storeBadMask: UInt64): Bool {
+    return raw != 0u64 && (raw & storeBadMask) == 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveIsMarkYoungGood(raw: UInt64, loadBadMask: UInt64,
+    markedYoungMask: UInt64): Bool {
+    return raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedYoungMask) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveIsFinalizableGood(raw: UInt64, loadBadMask: UInt64,
+    markedOldFinalizableMask: UInt64): Bool {
+    return raw != 0u64 && (raw & loadBadMask) == 0u64 && (raw & markedOldFinalizableMask) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierLiveLoadAtomic(slot: CPointer<UInt64>): UInt64 {
+    if (slot.isNull()) { return 0u64 }
+    return atomicLoadU64(slot, MEMORY_ORDER_RELAXED)
+}
+
 // =============================================================================
 // ZBarrier::remap_generation (zBarrier.inline.hpp:255-274; HotSpot :110-130)
 // Determines whether a load-bad pointer belongs to young or old relocation.

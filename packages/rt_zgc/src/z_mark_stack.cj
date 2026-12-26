@@ -252,7 +252,8 @@ public func zMarkStackCreate(firstStack: Bool): CPointer<ZMarkStripeStack> {
 @NoWriteBarrierRec
 public func zMarkStackDestroy(stackPtr: CPointer<ZMarkStripeStack>): Unit {
     if (!stackPtr.isNull()) {
-        zRawFreeBytes(CPointer<UInt8>(stackPtr))
+        // Keep the C ABI pointer value intact across the typed-pointer boundary.
+        zRawFreeBytes(zU64ToBytePtr(zMarkStackPtrToU64(stackPtr)))
     }
 }
 
@@ -328,6 +329,114 @@ public func zMarkStackPop(stackPtr: CPointer<ZMarkStripeStack>): (Bool, ZMarkSta
     let rawVal = unsafe { entries.read(Int64(hdr.top)) }
     unsafe { stackPtr.write(0, hdr) }
     return (true, ZMarkStackEntry.fromRaw(rawVal))
+}
+
+// Scalar ABI forms for the C++ MarkStripeStack hot path. Tuple returns are
+// convenient inside Cangjie but are not a stable C++ call boundary.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackPushRaw(stackPtr: CPointer<ZMarkStripeStack>, rawEntry: UInt64): Bool {
+    return zMarkStackPush(stackPtr, ZMarkStackEntry.fromRaw(rawEntry))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackPopRaw(stackPtr: CPointer<ZMarkStripeStack>, outEntry: CPointer<UInt64>): Bool {
+    let (ok, entry) = zMarkStackPop(stackPtr)
+    if (ok && !outEntry.isNull()) { unsafe { outEntry.write(0, entry.raw()) } }
+    return ok
+}
+
+// Scalar-address ABI shims for C++ callers. CPointer<ZMarkStripeStack> carries
+// a two-word Cangjie ABI representation; expose only the raw address across the
+// native boundary so C++ cannot accidentally pass or consume the metadata word.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackCreateAbi(firstStack: Bool): UInt64 {
+    return zMarkStackPtrToU64(zMarkStackCreate(firstStack))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackDestroyAbi(stackRaw: UInt64): UInt64 {
+    if (stackRaw != 0u64) {
+        unsafe { free(zU64ToBytePtr(stackRaw)) }
+    }
+    return stackRaw
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackIsEmptyAbi(stackRaw: UInt64): Bool {
+    return zMarkStackIsEmpty(zU64ToMarkStackPtr(stackRaw))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackIsFullAbi(stackRaw: UInt64): Bool {
+    return zMarkStackIsFull(zU64ToMarkStackPtr(stackRaw))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackSizeAbi(stackRaw: UInt64): UInt64 {
+    return zMarkStackSize(zU64ToMarkStackPtr(stackRaw))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackCapacityAbi(stackRaw: UInt64): UInt64 {
+    return zMarkStackCapacity(zU64ToMarkStackPtr(stackRaw))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackPushAbi(stackRaw: UInt64, rawEntry: UInt64): Bool {
+    return zMarkStackPushRaw(zU64ToMarkStackPtr(stackRaw), rawEntry)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackPopAbi(stackRaw: UInt64, outEntry: CPointer<UInt64>): Bool {
+    return zMarkStackPopRaw(zU64ToMarkStackPtr(stackRaw), outEntry)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackEntryObjectRaw(objectAddress: UInt64, mark: Bool, incLive: Bool,
+    follow: Bool, finalizable: Bool): UInt64 {
+    return ZMarkStackEntry.forObject(objectAddress, mark, incLive, follow, finalizable).raw()
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMarkStackEntryPartialRaw(arrayOffset: UInt64, arrayLength: UInt64,
+    finalizable: Bool, layout: UInt8): UInt64 {
+    return ZMarkStackEntry.forPartialArray(arrayOffset, arrayLength, finalizable, layout).raw()
 }
 
 // =============================================================================
