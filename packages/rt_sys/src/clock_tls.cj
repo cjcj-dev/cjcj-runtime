@@ -33,6 +33,7 @@ public const TGC_OFFSET_STORE_GOOD_MASK: UInt64 = 24u64
 public const TGC_OFFSET_STORE_BAD_MASK: UInt64 = 32u64
 public const TGC_OFFSET_STORE_BARRIER_BUFFER: UInt64 = 40u64
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -43,6 +44,7 @@ public func sysClockGettime(clockId: Int32, tsPtr: CPointer<KernelTimespec>): Sy
 
 // Reads `CLOCK_MONOTONIC` into a caller-provided stack/off-heap `KernelTimespec` slot
 // and returns monotonic nanoseconds since boot (zero heap allocation).
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -56,6 +58,7 @@ public func sysClockMonotonicNanos(scratchTs: CPointer<KernelTimespec>): UInt64 
     return UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec)
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -68,6 +71,7 @@ public func sysNanosleep(reqPtr: CPointer<KernelTimespec>, remPtr: CPointer<Kern
     )
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -77,6 +81,7 @@ public func sysSchedYield(): Unit {
     let _ = sysSyscall0(SYS_NR_SCHED_YIELD)
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -86,6 +91,7 @@ public func sysGetPid(): Int32 {
     return sysSyscall0(SYS_NR_GETPID).valI32()
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

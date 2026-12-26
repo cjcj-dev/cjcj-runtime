@@ -188,6 +188,7 @@ public struct SysResult {
 // 4. Arity-Specialized Zero-Libc Syscall Helpers
 // =============================================================================
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -197,6 +198,7 @@ public func sysSyscall0(nr: Int64): SysResult {
     return SysResult.make(asmSyscall6(nr, 0, 0, 0, 0, 0, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -206,6 +208,7 @@ public func sysSyscall1(nr: Int64, a0: Int64): SysResult {
     return SysResult.make(asmSyscall6(nr, a0, 0, 0, 0, 0, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -215,6 +218,7 @@ public func sysSyscall2(nr: Int64, a0: Int64, a1: Int64): SysResult {
     return SysResult.make(asmSyscall6(nr, a0, a1, 0, 0, 0, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -224,6 +228,7 @@ public func sysSyscall3(nr: Int64, a0: Int64, a1: Int64, a2: Int64): SysResult {
     return SysResult.make(asmSyscall6(nr, a0, a1, a2, 0, 0, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -233,6 +238,7 @@ public func sysSyscall4(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64): 
     return SysResult.make(asmSyscall6(nr, a0, a1, a2, a3, 0, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -242,6 +248,7 @@ public func sysSyscall5(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64, a
     return SysResult.make(asmSyscall6(nr, a0, a1, a2, a3, a4, 0))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

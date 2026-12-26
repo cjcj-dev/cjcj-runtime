@@ -16,12 +16,19 @@ public const VMEM_PROT_EXEC: Int32 = 0x4i32
 public const VMEM_PROT_RW: Int32 = 0x3i32
 
 // Linux mapping flags (`<bits/mman-linux.h>`)
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_SHARED: Int32 = 0x01i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_PRIVATE: Int32 = 0x02i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_FIXED: Int32 = 0x10i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_ANONYMOUS: Int32 = 0x20i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_NORESERVE: Int32 = 0x4000i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_HUGETLB: Int32 = 0x40000i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MAP_FIXED_NOREPLACE: Int32 = 0x100000i32
 
 // Darwin / Windows PAL reference flags (used by Darwin/Win64 target backends)
@@ -33,12 +40,19 @@ public const WIN_MEM_REPLACE_PLACEHOLDER: UInt32 = 0x00004000u32
 public const WIN_MEM_RESERVE_PLACEHOLDER: UInt32 = 0x00040000u32
 
 // `madvise(2)` advice constants (`zPhysicalMemoryBacking_linux.cpp:98-103`)
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_NORMAL: Int32 = 0i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_DONTNEED: Int32 = 4i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_FREE: Int32 = 8i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_HUGEPAGE: Int32 = 14i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_NOHUGEPAGE: Int32 = 15i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_POPULATE_WRITE: Int32 = 23i32
+@When[os == "Linux" || env == "ohos"]
 public const VMEM_MADV_COLLAPSE: Int32 = 25i32
 
 // `memfd_create(2)` & `fallocate(2)` flags (`zPhysicalMemoryBacking_linux.cpp:50-71`)
@@ -54,6 +68,7 @@ public const SYS_DEFAULT_PAGE_SIZE: UInt64 = 4096u64
 // Raw Syscall Wrappers (Zero libc, Zero C2NStub)
 // =============================================================================
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -77,6 +92,7 @@ public func sysMmap(
     )
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -85,6 +101,7 @@ public func sysMunmap(addr: UInt64, length: UInt64): SysResult {
     return sysSyscall2(SYS_NR_MUNMAP, Int64(addr), Int64(length))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -93,6 +110,7 @@ public func sysMprotect(addr: UInt64, length: UInt64, prot: Int32): SysResult {
     return sysSyscall3(SYS_NR_MPROTECT, Int64(addr), Int64(length), Int64(prot))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -101,6 +119,7 @@ public func sysMadvise(addr: UInt64, length: UInt64, advice: Int32): SysResult {
     return sysSyscall3(SYS_NR_MADVISE, Int64(addr), Int64(length), Int64(advice))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -109,6 +128,7 @@ public func sysMemfdCreate(nameCStr: CPointer<UInt8>, flags: UInt32): SysResult 
     return sysSyscall2(SYS_NR_MEMFD_CREATE, Int64(nameCStr.toUIntNative()), Int64(flags))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -117,6 +137,7 @@ public func sysFallocate(fd: Int32, mode: Int32, offset: UInt64, length: UInt64)
     return sysSyscall4(SYS_NR_FALLOCATE, Int64(fd), Int64(mode), Int64(offset), Int64(length))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -125,6 +146,7 @@ public func sysClose(fd: Int32): SysResult {
     return sysSyscall1(SYS_NR_CLOSE, Int64(fd))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -133,6 +155,7 @@ public func sysRead(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult {
     return sysSyscall3(SYS_NR_READ, Int64(fd), Int64(buf.toUIntNative()), Int64(count))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -147,6 +170,7 @@ public func sysWrite(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult 
 
 // Reserves address space without committing physical pages (`PROT_NONE | MAP_NORESERVE`).
 // Returns 0 on failure.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -165,6 +189,7 @@ public func vmemReserve(addrHint: UInt64, sizeBytes: UInt64): UInt64 {
 
 // Allocates and commits anonymous read-write pages directly from the OS kernel.
 // Returns 0 on failure.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -185,6 +210,7 @@ public func vmemCommitAnon(sizeBytes: UInt64): UInt64 {
 }
 
 // Commits a previously reserved range in place (`mprotect(PROT_READ | PROT_WRITE)`).
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -194,6 +220,7 @@ public func vmemCommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
 }
 
 // Releases physical backing pages while keeping virtual reservation (`MADV_DONTNEED`).
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -203,6 +230,7 @@ public func vmemDiscardPages(addr: UInt64, sizeBytes: UInt64): Bool {
 }
 
 // Marks a page range inaccessible (`PROT_NONE`) for CJThread stack guard / safepoint pages.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -211,6 +239,7 @@ public func vmemGuardPages(addr: UInt64, sizeBytes: UInt64): Bool {
     return sysMprotect(addr, sizeBytes, VMEM_PROT_NONE).isOk()
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

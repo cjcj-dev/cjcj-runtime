@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Wave 13 Track D: cross-platform L0 substrate contract and compile gate.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SDK_DIR="${CANGJIE_SDK_DIR:-/root/cj_build/bench_v008/sdk_v008/cangjie}"
+CJC="${CJC:-/root/cj_build/wt_008_fix_freestanding_rtmem/target/release/bin/cjc}"
+CLANG="${CLANG:-${SDK_DIR}/third_party/llvm/bin/clang}"
+export CANGJIE_HOME="${CANGJIE_HOME:-${SDK_DIR}}"
+export LD_LIBRARY_PATH="/tmp/v006_reg_sdk/sdk/cangjie/runtime/lib/linux_x86_64_cjnative:/tmp/v006_reg_sdk/sdk/cangjie/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
+
+fail() { printf 'XPLAT_L0_CONTRACT FAIL: %s\n' "$1" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "missing tool: $1"; }
+need "$CJC"
+need "$CLANG"
+
+ASM_DIR="$ROOT_DIR/packages/rt_asm/src"
+SYS_DIR="$ROOT_DIR/packages/rt_sys/src"
+
+# Surgical R2G guards: these intentionally fail when an ABI constant, section,
+# register convention, or symbol-prefix invariant is changed.
+grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/syscall_linux.cj" || fail 'Linux syscall gate missing'
+grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/futex.cj" || fail 'Linux futex gate missing'
+grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/poller.cj" || fail 'Linux poller gate missing'
+grep -Fq '@When[os == "macOS"]' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin target gate missing'
+grep -Fq '@When[os == "Windows"]' "$SYS_DIR/platform_windows.cj" || fail 'Windows target gate missing'
+grep -Fq '.section __TEXT,__text' "$ASM_DIR/x86_64_darwin.S" || fail 'Darwin x86 Mach-O text section missing'
+grep -Fq '.section __TEXT,__text' "$ASM_DIR/aarch64_darwin.S" || fail 'Darwin arm64 Mach-O text section missing'
+grep -Fq '_cj_ctx_swap' "$ASM_DIR/x86_64_darwin.S" || fail 'Darwin x86 underscore prefix missing'
+grep -Fq '_cj_ctx_swap' "$ASM_DIR/aarch64_darwin.S" || fail 'Darwin arm64 underscore prefix missing'
+grep -Fq 'movq %gs:0x30' "$ASM_DIR/x86_64_win.S" || fail 'Win64 TEB TLS base invariant missing'
+grep -Fq 'subq $32' "$ASM_DIR/x86_64_win.S" || fail 'Win64 shadow-space invariant missing'
+for xmm in 6 7 8 9 10 11 12 13 14 15; do
+    grep -Fq "xmm${xmm}" "$ASM_DIR/x86_64_win.S" || fail "Win64 XMM${xmm} save/restore invariant missing"
+done
+grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant R2G missing'
+grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
+
+declare -a MATRIX=(
+    'linux-x86_64|x86_64-unknown-linux-gnu|x86_64.S'
+    'linux-aarch64|aarch64-unknown-linux-gnu|aarch64.S'
+    'darwin-x64|x86_64-apple-darwin|x86_64_darwin.S'
+    'darwin-arm64|aarch64-apple-darwin|aarch64_darwin.S'
+    'windows-x64|x86_64-w64-mingw32|x86_64_win.S'
+)
+
+for row in "${MATRIX[@]}"; do
+    IFS='|' read -r name target asm <<< "$row"
+    out="$(mktemp -d "/tmp/cjcj-xplat-l0.${name}.XXXXXX")"
+    "$CLANG" --target="$target" -Wall -Werror -c "$ASM_DIR/$asm" -o "$out/rt_asm.o"
+    "$CJC" --freestanding --target="$target" -Woff unused \
+        -p "$ASM_DIR" --output-type=staticlib -o "$out/librt_asm.a"
+    "$CJC" --freestanding --target="$target" -Woff unused \
+        -p "$SYS_DIR" --import-path "$out" --output-type=staticlib -o "$out/librt_sys.a"
+    "$CJC" --freestanding --target="$target" -Woff unused \
+        -p "$ROOT_DIR/packages/rt_mem/src" --import-path "$out" \
+        --output-type=staticlib -o "$out/librt_mem.a"
+    "$CJC" --freestanding --target="$target" -Woff unused \
+        -p "$ROOT_DIR/packages/rt_obj" --import-path "$out" \
+        --output-type=staticlib -o "$out/librt_obj.a"
+    printf 'XPLAT_L0 target=%s assembly=PASS rt_asm=PASS rt_sys=PASS rt_mem=PASS rt_obj=PASS\n' "$name"
+done
+
+printf 'XPLAT_L0_CONTRACT PASS targets=5 r2g=PASS\n'

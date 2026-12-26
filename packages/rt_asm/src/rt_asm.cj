@@ -15,6 +15,7 @@ package rt_asm
 // =============================================================================
 
 // Matches runtime/src/CJThread/src/runtime/schedule/include/inner/gas/x86/x86_64/context_offset.h:13-22
+@When[os != "Windows"]
 @C
 public struct CjContextX64 {
     public var rsp: UInt64 = 0u64       // +0x00
@@ -29,6 +30,29 @@ public struct CjContextX64 {
     public var fpucw: UInt16 = 0u16     // +0x44
     public var _pad: UInt16 = 0u16      // +0x46
     public var reserved: UInt64 = 0u64  // +0x48 (total = 80 bytes, 16B aligned)
+}
+
+// Win64 preserves RSI/RDI and XMM6-XMM15 in addition to the SysV callee-saved
+// set.  Keep this layout target-selected so the same foreign surface can be
+// used by the Windows context stubs without weakening the Linux ABI contract.
+@When[os == "Windows"]
+@C
+public struct CjContextX64 {
+    public var rsp: UInt64 = 0u64       // +0x00
+    public var rbp: UInt64 = 0u64       // +0x08
+    public var rbx: UInt64 = 0u64       // +0x10
+    public var rsi: UInt64 = 0u64       // +0x18
+    public var rdi: UInt64 = 0u64       // +0x20
+    public var r12: UInt64 = 0u64       // +0x28
+    public var r13: UInt64 = 0u64       // +0x30
+    public var r14: UInt64 = 0u64       // +0x38
+    public var r15: UInt64 = 0u64       // +0x40
+    public var rip: UInt64 = 0u64       // +0x48
+    public var mxcsr: UInt32 = 0u32     // +0x50
+    public var fpucw: UInt16 = 0u16     // +0x54
+    public var _pad: UInt16 = 0u16      // +0x56
+    public var xmmWords: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64) // +0x58..+0xf7
+    public var reserved: UInt64 = 0u64  // +0xf8 (total = 256 bytes, 16B aligned)
 }
 
 // Matches runtime/src/CJThread/src/runtime/schedule/include/inner/gas/arm/arm64/context_offset.h:13-39

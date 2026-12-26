@@ -42,6 +42,7 @@ public const DARWIN_ULF_WAKE_ALL: UInt32 = 0x00000100u32
 public const DARWIN_ULF_NO_ERRNO: UInt32 = 0x01000000u32
 
 // Raw Linux `SYS_futex(uaddr, FUTEX_WAIT_PRIVATE, expected, timeoutPtr, NULL, 0)`
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -63,6 +64,7 @@ public func sysFutexWaitPrivate(
 }
 
 // Raw Linux `SYS_futex(uaddr, FUTEX_WAKE_PRIVATE, maxWake, NULL, NULL, 0)`
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -80,6 +82,7 @@ public func sysFutexWakePrivate(uaddr: CPointer<UInt32>, maxWake: Int32): SysRes
 }
 
 // Raw Linux `SYS_futex(uaddr, FUTEX_REQUEUE_PRIVATE, maxWake, maxRequeue, uaddr2, 0)`
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -103,6 +106,7 @@ public func sysFutexRequeuePrivate(
 
 // Unified Cross-OS Address-Wait PAL (`timeoutNs == 0` => wait indefinitely).
 // Returns 0 on wakeup or value mismatch (`EAGAIN`), or negative `-ETIMEDOUT` on timeout.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -140,6 +144,7 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
     return -res.errno()
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -160,6 +165,7 @@ public func osAddrWaitTimed32(
     return -err
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -170,6 +176,7 @@ public func osAddrWakeOne32(uaddr: CPointer<UInt32>): Int32 {
     return if (res.isOk()) { res.valI32() } else { -res.errno() }
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

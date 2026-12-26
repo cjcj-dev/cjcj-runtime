@@ -43,6 +43,7 @@ public const DARWIN_EV_ENABLE: UInt16 = 0x0004u16
 public const DARWIN_EV_CLEAR: UInt16 = 0x0020u16
 
 // Exact 12-byte Linux x86_64 `struct epoll_event` ABI
+@When[os == "Linux" || env == "ohos"]
 @C
 public struct EpollEventX64 {
     public var events: UInt32 = 0u32    // +0
@@ -73,6 +74,7 @@ public struct EpollEventX64 {
 }
 
 // Exact 16-byte Linux AArch64 `struct epoll_event` ABI
+@When[os == "Linux" || env == "ohos"]
 @C
 public struct EpollEventA64 {
     public var events: UInt32 = 0u32    // +0
@@ -80,6 +82,7 @@ public struct EpollEventA64 {
     public var data: UInt64 = 0u64      // +8 (total = 16 bytes, align 8)
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -88,6 +91,7 @@ public func sysEpollCreate1(flags: Int32): SysResult {
     return sysSyscall1(SYS_NR_EPOLL_CREATE1, Int64(flags))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -109,6 +113,7 @@ public func sysEpollCtlX64(
 
 // `epoll_pwait(epfd, events, maxevents, timeoutMs, NULL, 8)` — works identically on x86_64 & aarch64
 // (`SYS_epoll_wait` is absent on aarch64 Linux; `epoll_pwait` with null sigmask is universal).
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -130,6 +135,7 @@ public func sysEpollPwaitX64(
     )
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
