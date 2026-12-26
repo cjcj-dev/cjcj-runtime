@@ -1165,6 +1165,40 @@ func testFieldInfo(): Unit {
         (UInt64.Max - 15u64, UInt64.Max - 15u64), (UInt64.Max - 14u64, UInt64.Max), (UInt64.Max, UInt64.Max)]) {
         checkEqU64("value record footprint ${size}", miValueRecordFootprint(size), footprint)
     }
+
+    // Receivers: (type kind, generic, enum kind modifier, first field kind, unknown size, known layout, value record)
+    let info = ti + 0x400u64
+    let ctor = ti + 0x500u64
+    let first = ti + 0x600u64
+    rawWriteU64(ti + 88u64, info)
+    rawWriteU64(types, first)
+    rawWriteU64(info, ctor - info)
+    rawWriteU32(info + 12u64, 2u32)
+    let receivers = [(22u8, 0u8, 0u32, 2u8, 0u32, false, true), (22u8, 1u8, 0u32, 2u8, 1u32, false, false),
+        (128u8, 0u8, 0u32, 2u8, 0u32, false, false), (23u8, 0u8, 0x2000u32, 2u8, 0u32, true, false),
+        (23u8, 1u8, 0x2000u32, 2u8, 0u32, true, false), (23u8, 0u8, 0x4000u32, 2u8, 0u32, true, false),
+        (23u8, 0u8, 0x8000u32, 2u8, 0u32, true, true), (23u8, 0u8, 0x8000u32, 128u8, 0u32, true, false),
+        (23u8, 0u8, 0x10000u32, 2u8, 0u32, true, true), (23u8, 1u8, 0x10000u32, 2u8, 0u32, false, false),
+        (132u8, 0u8, 0x10000u32, 2u8, 0u32, true, true), (23u8, 0u8, 0x10000u32, 2u8, 1u32, false, false)]
+    for ((kind, generic, modifier, field0, unknown, known, value) in receivers) {
+        rawWriteU8(ti + 8u64, kind)
+        rawWriteU8(ti + 29u64, generic)
+        rawWriteU32(info + 8u64, modifier)
+        rawWriteU8(first + 8u64, field0)
+        let name = "receiver kind ${kind} generic ${generic} modifier ${modifier} field ${field0} unknown ${unknown}"
+        check("${name}: known enum", (miKnownEnumReceiver(ti, unknown) != 0u32) == known)
+        check("${name}: value", (miPassesValueReceiver(ti, unknown) != 0u32) == value)
+    }
+
+    for ((kind, isObject) in [(128u8, true), (129u8, false), (130u8, false), (131u8, true), (132u8, true), (133u8, true),
+        (134u8, true), (135u8, true), (136u8, true), (137u8, false), (254u8, false), (255u8, false), (0u8, false),
+        (22u8, false), (23u8, false)]) {
+        rawWriteU8(ti + 8u64, kind)
+        check("object kind ${kind}", (omTypeIsObject(ti) != 0u32) == isObject)
+    }
+    rawWriteU64(first, UInt64.Max)
+    checkEqU64("initialized object", omObjectInit(first, 0xFFFF_1234_5678_9AB8u64), first)
+    checkEqU64("object header", rawReadU64(first), 0x1234_5678_9AB8u64)
     let _ = sysMunmap(ti, 4096u64)
 }
 
