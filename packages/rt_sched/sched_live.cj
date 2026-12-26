@@ -1945,12 +1945,19 @@ public func schedLiveCJThreadNewCore(
     }
     // Enqueue onto local processor if on same schedule, else global queue
     let localProc = curProcessor()
+    var localQueued = false
     if (localProc != 0u64 && rawReadU64(localProc + PROC_OFF_SCHEDULE) == sch) {
         let _ = procEnqueue(localProc, cjt, false)
+        localQueued = true
     } else {
         let _ = schGlobalQueuePushOne(sch, cjt)
     }
-    wakeAfterEnqueue(sch)
+    // A task published to this processor's runnext/deque is visible to the
+    // current dispatcher without starting an idle searcher.  Waking here
+    // creates a futex storm during 1:1 CJThread handoff.
+    if (!localQueued) {
+        wakeAfterEnqueue(sch)
+    }
     return cjt
 }
 
@@ -2072,15 +2079,19 @@ public func schedLiveCJThreadReadyForBroadcast(cjt: UInt64, deferWakeSch: UInt64
         return false
     }
     let local = curProcessor()
+    var localQueued = false
     if (local != 0u64 && rawReadU64(local + PROC_OFF_SCHEDULE) == sch) {
         let _ = procEnqueue(local, cjt, false)
+        localQueued = true
     } else {
         let _ = schGlobalQueuePushOne(sch, cjt)
     }
-    if (sch == deferWakeSch && deferWakeSch != 0u64) {
+    if (sch == deferWakeSch && deferWakeSch != 0u64 && !localQueued) {
         return true
     }
-    wakeAfterEnqueue(sch)
+    if (!localQueued) {
+        wakeAfterEnqueue(sch)
+    }
     return false
 }
 
@@ -3796,6 +3807,13 @@ public func schedLiveCanSpin(): Bool {
     if (sch == 0u64) { return false }
     let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
     if (pnum <= 1u32) { return false }
+    // Match the C++ ProcessorCanSpin policy: spinning is useful only when
+    // another processor is actually running.  A free/searching processor can
+    // run the owner or the handoff, while spinning on an oversubscribed
+    // schedule only delays the scheduler and amplifies contention.
+    let freeNum = UInt64(memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE))
+    let searchingNum = UInt64(memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE))
+    if (UInt64(pnum - 1u32) <= freeNum + searchingNum) { return false }
     let proc = curProcessor()
     if (proc == 0u64) { return false }
     if (memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED) != 0u64) { return false }

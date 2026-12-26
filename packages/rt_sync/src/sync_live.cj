@@ -43,7 +43,6 @@ import rt_sched.{
     schedLiveThreadId,
     schedLiveCanSpin,
     schedMonotonicNanos,
-    schedLiveSemaTryAcquire,
     schedLiveSemaAcquire,
     schedLiveSemaRelease,
     schedLiveWaitqueuePark,
@@ -109,8 +108,6 @@ const LIVE_WAITER_UNIT: UInt64 = 8u64
 const LIVE_STARVING_MICROS: UInt64 = 1000u64
 const LIVE_SPIN_TRIES: Int64 = 4
 const LIVE_SPIN_PAUSES: Int64 = 30
-const LIVE_SEMA_SPIN_TRIES: Int64 = 8
-const LIVE_SEMA_SPIN_PAUSES: Int64 = 16
 const LIVE_QUEUE_LOCKED: UInt32 = 0xFFFFFFFFu32
 const LIVE_FUTURE_TRIES: Int64 = 33
 
@@ -180,26 +177,7 @@ func liveMicros(): UInt64 {
 func liveSemAcquireAndResolve(node: UInt64, toHead: UInt64): UInt64 {
     if (schedLiveIsActive()) {
         let _ = atomicFetchAddU32(syncAddrToU32Ptr(node + LNM_BUSY_OFF), 1u32)
-        // A mutex/future handoff that is already in flight should not pay for
-        // a scheduler park.  Keep this bounded: after a few pauses the normal
-        // wait queue path yields the processor and preserves fairness.
-        var spinTry: Int64 = 0
-        var acquired = false
-        while (spinTry < LIVE_SEMA_SPIN_TRIES) {
-            if (schedLiveSemaTryAcquire(node)) {
-                acquired = true
-                break
-            }
-            var pause: Int64 = 0
-            while (pause < LIVE_SEMA_SPIN_PAUSES) {
-                cpuPause()
-                pause = pause + 1
-            }
-            spinTry = spinTry + 1
-        }
-        if (!acquired) {
-            let _ = schedLiveSemaAcquire(node, toHead != 0u64)
-        }
+        let _ = schedLiveSemaAcquire(node, toHead != 0u64)
         let mutex = liveHook(HOOK_PINNED_MUTEX, node, 0u64, 0u64)
         let _ = liveHook(HOOK_UNPIN_MUTEX, node, 0u64, 0u64)
         return mutex
