@@ -8,7 +8,6 @@ g_cj_sched_hooks:       .quad 0
 g_cj_api_hooks:         .quad 0
     .p2align 6
 cj_rt_root_slots_bss:   .zero 64
-
     .text
     .p2align 2
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
@@ -20,7 +19,6 @@ cj_sys_syscall6:
     svc #0; ret
     .cfi_endproc
     .size   cj_sys_syscall6, .-cj_sys_syscall6
-
 // 2. Cooperative context init & symmetric swap (192B CjContextA64 / CJThreadContext)
 .macro CjCtxSave c
     stp x18, x19, [\c, #0x00]; stp x20, x21, [\c, #0x10]; stp x22, x23, [\c, #0x20]
@@ -44,10 +42,8 @@ cj_sys_syscall6:
 .macro CjRebind cur, dst, thr, gslot
     str xzr, [\cur, #0x10]; str \thr, [\dst, #0x10]; str \dst, [\thr, #0x10]; str \dst, [\gslot]
 .endm
-
 .Lcj_ctx_trampoline:
     mov x29, xzr; mov x30, xzr; mov x0, x20; blr x19; brk #1
-
     .globl  cj_ctx_init
     .type   cj_ctx_init, %function
 cj_ctx_init:
@@ -59,7 +55,6 @@ cj_ctx_init:
     mrs x4, fpcr; str x4, [x0, #0xb8]; ret
     .cfi_endproc
     .size   cj_ctx_init, .-cj_ctx_init
-
     .globl  cj_ctx_swap
     .type   cj_ctx_swap, %function
 cj_ctx_swap:
@@ -68,7 +63,6 @@ cj_ctx_swap:
     CjCtxResume x1
     .cfi_endproc
     .size   cj_ctx_swap, .-cj_ctx_swap
-
 // 2b. M:N CJThread scheduler context-switch stubs (thread@0x10, context@0x18, Thread.cjthread@0x10, cjthread0@0x18)
     .globl  CJThreadMcall
     .type   CJThreadMcall, %function
@@ -82,7 +76,6 @@ CJThreadMcall:
     ldr x17, [x2, #0xb8]; msr fpcr, x17; br x3
     .cfi_endproc
     .size   CJThreadMcall, .-CJThreadMcall
-
     .globl  CJThreadMcallNosave
     .type   CJThreadMcallNosave, %function
 CJThreadMcallNosave:
@@ -93,7 +86,6 @@ CJThreadMcallNosave:
     ldr x17, [x2, #0xb8]; msr fpcr, x17; br x3
     .cfi_endproc
     .size   CJThreadMcallNosave, .-CJThreadMcallNosave
-
     .globl  CJThreadExecute
     .type   CJThreadExecute, %function
 CJThreadExecute:
