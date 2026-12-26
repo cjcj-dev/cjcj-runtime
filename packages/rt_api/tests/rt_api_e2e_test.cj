@@ -519,7 +519,13 @@ func testSignalAndMutatorState() {
     }
     check(routes, "W17.sig: route of signals 1..64")
 
-    // Pending counters: lowest number first, one count per take, the exit slot (65) included
+    // Invalid signal/pointer inputs fail closed before any signal-table access.
+    check(rtSigPendingAdd(0u64, 10i32) == 0u64 && rtSigPendingAdd(page, 0i32) == 0u64 &&
+        rtSigPendingAdd(page, -1i32) == 0u64 && rtSigPendingAdd(page, 66i32) == 0u64,
+        "W17.sig: pending add rejects null table and out-of-range signals")
+    check(rtSigPendingTake(0u64, 64i32) == -1i32 && rtSigPendingTake(page, 0i32) == -1i32 &&
+        rtSigPendingTake(page, -1i32) == -1i32 && rtSigPendingTake(page, 66i32) == -1i32,
+        "W17.sig: pending take rejects null table and oversized last")
     check(rtSigPendingTake(page, 65i32) == -1i32, "W17.sig: empty table takes nothing")
     let _ = rtSigPendingAdd(page, 65i32)
     let _ = rtSigPendingAdd(page, 12i32)
@@ -539,6 +545,11 @@ func testSignalAndMutatorState() {
     let _ = rtSigMaskDropMarked(set, marks, 24u64, 65i32)
     check(rawReadU64(set) == 0x7FFF_FFFF_FFFF_FBFFu64 && rawReadU64(set + 8u64) == 0x55u64,
         "W17.sig: mask drops exactly signals 11 and 64")
+    check(rtSigMaskDropMarked(0u64, marks, 24u64, 65i32) == 0u64 &&
+        rtSigMaskDropMarked(set, 0u64, 24u64, 65i32) == 0u64 &&
+        rtSigMaskDropMarked(set, marks, 0u64, 65i32) == 0u64 &&
+        rtSigMaskDropMarked(set, marks, 24u64, 1025i32) == 0u64,
+        "W17.sig: mask drop rejects null pointers and oversized nsig")
 
     // Chained handler plan
     rawWriteU64(set, 0u64)
@@ -549,6 +560,11 @@ func testSignalAndMutatorState() {
         rawReadU64(set) == 0u64, "W17.sig: SA_NODEFER keeps the mask")
     check(rtSigChainPlan(0x1000u64, 0x8000_0000u32, 10i32, set) == (RT_SIG_CHAIN_CALL | RT_SIG_CHAIN_RESET) &&
         rawReadU64(set) == 0x200u64, "W17.sig: signal joins the mask, SA_RESETHAND reported")
+    check(rtSigChainPlan(0x1000u64, 0u32, 0i32, set) == RT_SIG_CHAIN_NONE &&
+        rtSigChainPlan(0x1000u64, 0u32, -1i32, set) == RT_SIG_CHAIN_NONE &&
+        rtSigChainPlan(0x1000u64, 0u32, RT_SIG_NSIG, set) == RT_SIG_CHAIN_NONE &&
+        rtSigChainPlan(0x1000u64, 0u32, 10i32, 0u64) == RT_SIG_CHAIN_NONE,
+        "W17.sig: chain plan rejects invalid signals and null mask")
 
     // Handler lookup by function pointer (16-byte entries)
     let tab = page + 4096u64
@@ -557,6 +573,9 @@ func testSignalAndMutatorState() {
     rawWriteU64(tab + 32u64, 0xB0u64)
     check(rtSigHandlerFind(tab, 3u64, 16u64, 0xB0u64) == 1i64 && rtSigHandlerFind(tab, 3u64, 16u64, 0xC0u64) == -1i64 &&
         rtSigHandlerFind(tab, 0u64, 16u64, 0xA0u64) == -1i64, "W17.sig: first match, miss and empty table")
+    check(rtSigHandlerFind(0u64, 1u64, 16u64, 0xA0u64) == -1i64 &&
+        rtSigHandlerFind(tab, 1u64, 0u64, 0xA0u64) == -1i64,
+        "W17.sig: handler lookup rejects null entries and zero stride")
 
     // si_code name ids
     check(rtSigCodeNameId(11i32, 0i32) == 0i32 && rtSigCodeNameId(11i32, 128i32) == 1i32 &&

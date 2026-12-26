@@ -36,6 +36,8 @@ const RT_SIGFPE: Int32 = 8i32
 const RT_SIGSEGV: Int32 = 11i32
 const RT_SIGPIPE: Int32 = 13i32
 const RT_SIGXFSZ: Int32 = 25i32
+public const RT_SIG_NSIG: Int32 = 65i32
+const RT_SIG_PENDING_CAP: Int32 = RT_SIG_NSIG + 1i32
 
 public const RT_SIG_ROUTE_CHAIN: Int32 = 0i32
 public const RT_SIG_ROUTE_PLATFORM: Int32 = 1i32
@@ -84,16 +86,22 @@ public func rtSigRoute(signal: Int32): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtSigPendingAdd(table: UInt64, signal: Int32): UInt64 {
+    if (table == 0u64 || signal <= 0i32 || signal >= RT_SIG_PENDING_CAP) {
+        return 0u64
+    }
     return UInt64(atomicFetchAddU32(liveU32Ptr(table + UInt64(signal) * 4u64), 1u32))
 }
 
-// Consume one pending signal in 0..=last, lowest number first; -1 when none is pending.
+// Consume one pending signal in 1..=last, lowest number first; -1 when none is pending.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtSigPendingTake(table: UInt64, last: Int32): Int32 {
-    var signal: Int32 = 0i32
+    if (table == 0u64 || last <= 0i32 || last >= RT_SIG_PENDING_CAP) {
+        return -1i32
+    }
+    var signal: Int32 = 1i32
     while (signal <= last) {
         let slot = liveU32Ptr(table + UInt64(signal) * 4u64)
         let pending = atomicLoadAcquireU32(slot)
@@ -113,6 +121,9 @@ public func rtSigPendingTake(table: UInt64, last: Int32): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtSigMaskDropMarked(set: UInt64, marks: UInt64, stride: UInt64, nsig: Int32): UInt64 {
+    if (set == 0u64 || marks == 0u64 || stride == 0u64 || nsig <= 0i32 || nsig > 1024i32) {
+        return 0u64
+    }
     var signal: UInt64 = 1u64
     let end = UInt64(nsig)
     while (signal < end) {
@@ -139,6 +150,10 @@ public func rtSigChainPlan(handler: UInt64, flags: UInt32, signal: Int32, mask: 
     if (handler == 1u64) {
         return RT_SIG_CHAIN_IGNORED
     }
+    if (signal <= 0i32 || signal >= RT_SIG_NSIG ||
+        ((flags & RT_SA_NODEFER) == 0u32 && mask == 0u64)) {
+        return RT_SIG_CHAIN_NONE
+    }
     if ((flags & RT_SA_NODEFER) == 0u32) {
         let bit = UInt64(signal) - 1u64
         let word = mask + (bit >> 6u64) * 8u64
@@ -160,6 +175,9 @@ public func rtSigChainPlan(handler: UInt64, flags: UInt32, signal: Int32, mask: 
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtSigHandlerFind(entries: UInt64, count: UInt64, stride: UInt64, fn: UInt64): Int64 {
+    if (entries == 0u64 || stride == 0u64) {
+        return -1i64
+    }
     var i: UInt64 = 0u64
     while (i < count) {
         if (rawReadU64(entries + i * stride) == fn) {
