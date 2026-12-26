@@ -119,8 +119,10 @@ foreign func cj_stack_pivot_call(
     arg1: UInt64
 ): UInt64
 
+@FastNative
 foreign func cj_sync_set_hooks(table: UInt64): Unit
 
+@FastNative
 foreign func cj_sync_hook_call(
     index: UInt64,
     arg0: UInt64,
