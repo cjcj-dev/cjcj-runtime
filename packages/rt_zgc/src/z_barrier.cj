@@ -112,6 +112,15 @@ public struct ZStoreBarrierBuffer {
 public const Z_STORE_BARRIER_BUFFER_STRUCT_BYTES: UInt64 = 536u64
 public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 512
 
+// Compiler-visible StoreBarrierBuffer ABI layout globals (CompilerCalls.cpp:102-106).
+// Literal initializers keep every non-zero global in `.data` under `--freestanding`
+// (which prunes package-init hooks).
+public var g_cjStoreBarrierBufferCurrentOffset: UInt64 = 512u64
+public var g_cjStoreBarrierBufferBufferOffset: UInt64 = 0u64
+public var g_cjStoreBarrierEntrySize: UInt64 = 16u64
+public var g_cjStoreBarrierEntryPOffset: UInt64 = 0u64
+public var g_cjStoreBarrierEntryPrevOffset: UInt64 = 8u64
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

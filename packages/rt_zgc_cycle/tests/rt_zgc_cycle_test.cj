@@ -1,8 +1,11 @@
 // Executable suite for rt_zgc_cycle. Usage: rt_zgc_cycle_test <test-name>
 // Each test builds its own heap; run_tests.sh runs every test in a separate process.
 
-import rt_sys.{vmemCommitAnon, sysSchedYield}
-import rt_zgc.{zU64ToU64Ptr}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2}
+import rt_zgc.{
+    zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
+    g_cjHeapRangeCount, g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
+}
 import rt_zgc_cycle.*
 
 const KIB: UInt64 = 1024u64
@@ -847,6 +850,462 @@ func testLivePageAllocator(): Unit {
     eq(zPageAllocatorLivePartitionIndex(2u64, 1u64, 3u64), 0u64, "partition index wraps")
 }
 
+var g_finalizerCalls: UInt64 = 0u64
+var g_finalizerLastObj: UInt64 = 0u64
+
+@C
+func testFinalizerCallback(obj: UInt64, _: UInt64): Unit {
+    g_finalizerCalls = g_finalizerCalls + 1u64
+    g_finalizerLastObj = obj
+}
+
+func makeMccTypes(): UInt64 {
+    // 4 KiB page holding TypeInfo records at 256B offsets:
+    //   +0    : nodeClass   (class: ref a @8, ref b @16, u64 id @24; instSize=24, gctib=0x8000..0003)
+    //   +256  : weakClass   (WeakRef class: kind=-123, ref referent @8; instSize=8, gctib=0x8000..0001)
+    //   +512  : pairStruct  (struct: kind=22, ref r @0, u64 tag @8; instSize=16, gctib=0x8000..0001)
+    //   +768  : refArrTi    (RawArray<nodeClass>)
+    //   +1024 : u8Ti        (UInt8: kind=4, size=1)
+    //   +1280 : u16Ti       (UInt16: kind=5, size=2)
+    //   +1536 : u32Ti       (UInt32: kind=6, size=4)
+    //   +1792 : u64Ti       (UInt64: kind=7, size=8)
+    //   +2048 : arr8Ti      (RawArray<UInt8>)
+    //   +2304 : arr16Ti     (RawArray<UInt16>)
+    //   +2560 : arr32Ti     (RawArray<UInt32>)
+    //   +2816 : arr64Ti     (RawArray<UInt64>)
+    //   +3072 : pairArrTi   (RawArray<pairStruct>)
+    //   +3328 : tupleTi     (Tuple(nodeClass, UInt64): kind=21, fieldNum=2, instSize=16)
+    //   +3584 : tupleFieldOffsets (u32[2] = {0, 8})
+    //   +3648 : tupleFieldTypes   (u64[2] = {nodeClass, u64Ti})
+    //   +3712 : boxU64Ti    (UInt64 boxed wrapper: instSize=8, no refs)
+    let blk = vmemCommitAnon(4096u64)
+    let nodeClass = blk + 0u64
+    let weakClass = blk + 256u64
+    let pairStruct = blk + 512u64
+    let refArrTi = blk + 768u64
+    let u8Ti = blk + 1024u64
+    let u16Ti = blk + 1280u64
+    let u32Ti = blk + 1536u64
+    let u64Ti = blk + 1792u64
+    let arr8Ti = blk + 2048u64
+    let arr16Ti = blk + 2304u64
+    let arr32Ti = blk + 2560u64
+    let arr64Ti = blk + 2816u64
+    let pairArrTi = blk + 3072u64
+    let tupleTi = blk + 3328u64
+    let tupleOffs = blk + 3584u64
+    let tupleTypes = blk + 3648u64
+    let boxU64Ti = blk + 3712u64
+
+    Types.make(nodeClass, 0x80u64, 1u64, 24u64, 0x8000_0000_0000_0003u64, 0u64)
+    // Install finalizer callback on nodeClass (@+40, typeArgsNum@+29 == 0)
+    let finFnPtr: CFunc<(UInt64, UInt64) -> Unit> = testFinalizerCallback
+    zSt(nodeClass + 40u64, UInt64(CPointer<Unit>(finFnPtr).toUIntNative()))
+
+    Types.make(weakClass, 0x85u64, 1u64, 8u64, 0x8000_0000_0000_0001u64, 0u64) // -123 == 0x85
+    Types.make(pairStruct, 22u64, 1u64, 16u64, 0x8000_0000_0000_0001u64, 0u64)
+    Types.make(refArrTi, 0x82u64, 1u64, 8u64, 0u64, nodeClass)
+    Types.make(u8Ti, 4u64, 0u64, 1u64, 0u64, 0u64)
+    Types.make(u16Ti, 5u64, 0u64, 2u64, 0u64, 0u64)
+    Types.make(u32Ti, 6u64, 0u64, 4u64, 0u64, 0u64)
+    Types.make(u64Ti, 7u64, 0u64, 8u64, 0u64, 0u64)
+    Types.make(arr8Ti, 0x82u64, 0u64, 1u64, 0u64, u8Ti)
+    Types.make(arr16Ti, 0x82u64, 0u64, 2u64, 0u64, u16Ti)
+    Types.make(arr32Ti, 0x82u64, 0u64, 4u64, 0u64, u32Ti)
+    Types.make(arr64Ti, 0x82u64, 0u64, 8u64, 0u64, u64Ti)
+    Types.make(pairArrTi, 0x82u64, 1u64, 16u64, 0u64, pairStruct)
+
+    Types.make(tupleTi, 21u64, 1u64, 16u64, 0x8000_0000_0000_0001u64, 0u64) // TYPE_KIND_TUPLE=21
+    zSt8(tupleTi + 10u64, 2u64) // fieldNum = 2
+    zSt8(tupleTi + 11u64, 0u64)
+    zSt(tupleTi + 32u64, tupleOffs)
+    zSt(tupleTi + 56u64, tupleTypes)
+    zSt32(tupleOffs + 0u64, 0u64)
+    zSt32(tupleOffs + 4u64, 8u64)
+    zSt(tupleTypes + 0u64, nodeClass)
+    zSt(tupleTypes + 8u64, u64Ti)
+
+    Types.make(boxU64Ti, 7u64, 0u64, 8u64, 0u64, 0u64)
+    return blk
+}
+
+func testMccAlloc(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    check(h != 0u64, "runtime heap initialized")
+    eq(g_cjHeapRangeCount, 1u64, "g_cjHeapRangeCount published")
+    eq(UInt64(g_cjFixedLoadShift16), 16u64, "g_cjFixedLoadShift16 is 16")
+    eq(g_cjStoreBarrierBufferCurrentOffset, 512u64, "g_cjStoreBarrierBufferCurrentOffset is 512")
+
+    let blk = makeMccTypes()
+    let nodeClass = blk + 0u64
+    let refArrTi = blk + 768u64
+    let arr8Ti = blk + 2048u64
+    let arr16Ti = blk + 2304u64
+    let arr32Ti = blk + 2560u64
+    let arr64Ti = blk + 2816u64
+    let pairArrTi = blk + 3072u64
+    let tupleTi = blk + 3328u64
+    let boxU64Ti = blk + 3712u64
+
+    let obj = zMccNewObject(nodeClass, 32u32)
+    check(obj != 0u64 && zGlobalsIsHeapAddress(obj), "NewObject allocates in heap")
+    eq(zTypeInfoOf(obj), nodeClass, "NewObject sets StateWord TypeInfo")
+    zSt(obj + 24u64, 0xCAFEu64)
+
+    let pinned = zMccNewPinnedObject(nodeClass, 32u32)
+    check(pinned != 0u64 && zGlobalsIsHeapAddress(pinned), "NewPinnedObject allocates in heap")
+    zSt(pinned + 24u64, 0xBEEFu64)
+
+    // Keep both obj & pinned rooted across GC, allocate garbage to force evacuation.
+    let hObj = zMccCreateExportHandle(obj)
+    let hPin = zMccCreateExportHandle(pinned)
+    var i: UInt64 = 0u64
+    while (i < 70000u64) {
+        let _ = zMccNewObject(nodeClass, 32u32)
+        i = i + 1u64
+    }
+    let _ = zMccInvokeGC(true)
+    let objAfter = zMccGetExportedRef(hObj)
+    let pinAfter = zMccGetExportedRef(hPin)
+    check(objAfter != 0u64 && objAfter != obj, "normal object relocated during GC")
+    eq(zLd(objAfter + 24u64), 0xCAFEu64, "relocated object payload preserved")
+    eq(pinAfter, pinned, "pinned object never relocates during GC")
+    eq(zLd(pinAfter + 24u64), 0xBEEFu64, "pinned object payload preserved")
+    let _ = zMccRemoveExportedRef(hObj)
+    let _ = zMccRemoveExportedRef(hPin)
+
+    // Typed & generic array allocations
+    let a8 = zMccNewArray8(arr8Ti, 13)
+    let a16 = zMccNewArray16(arr16Ti, 7)
+    let a32 = zMccNewArray32(arr32Ti, 5)
+    let a64 = zMccNewArray64(arr64Ti, 4)
+    let aObj = zMccNewObjArray(refArrTi, 3)
+    let aStruct = zMccNewArray(pairArrTi, 2)
+    let aGenRef = zMccNewArrayGeneric(refArrTi, 4)
+    let aGen8 = zMccNewArrayGeneric(arr8Ti, 9)
+    let aGen64 = zMccNewArrayGeneric(arr64Ti, 6)
+    eq(zLd(a8 + 8u64), 13u64, "NewArray8 length")
+    eq(zLd(a16 + 8u64), 7u64, "NewArray16 length")
+    eq(zLd(a32 + 8u64), 5u64, "NewArray32 length")
+    eq(zLd(a64 + 8u64), 4u64, "NewArray64 length")
+    eq(zLd(aObj + 8u64), 3u64, "NewObjArray length")
+    eq(zLd(aStruct + 8u64), 2u64, "NewArray struct length")
+    eq(zLd(aGenRef + 8u64), 4u64, "NewArrayGeneric ref length")
+    eq(zLd(aGen8 + 8u64), 9u64, "NewArrayGeneric u8 length")
+    eq(zLd(aGen64 + 8u64), 6u64, "NewArrayGeneric u64 length")
+    eq(zMccNewArray8(arr8Ti, -1), 0u64, "negative array length rejected")
+    eq(zMccNewArray64(arr64Ti, 0x2000_0000_0000_0000), 0u64, "overflow array length rejected")
+
+    // NewAndInitEnumTupleObject: tuple(nodeClass, UInt64)
+    let child = zMccNewObject(nodeClass, 32u32)
+    zSt(child + 24u64, 777u64)
+    let boxedVal = zMccNewObject(boxU64Ti, 16u32)
+    zSt(boxedVal + 8u64, 0x12345678u64)
+    let argArr = zMccNewObjArray(refArrTi, 2)
+    let _ = zMccWriteRefFieldStrong(child, argArr, argArr + 16u64)
+    let _ = zMccWriteRefFieldStrong(boxedVal, argArr, argArr + 24u64)
+    let cjArrBuf = vmemCommitAnon(4096u64)
+    zSt(cjArrBuf + 0u64, argArr)
+    zSt(cjArrBuf + 8u64, 0u64)
+    zSt(cjArrBuf + 16u64, 2u64)
+    let tup = zMccNewAndInitEnumTupleObject(tupleTi, cjArrBuf)
+    check(tup != 0u64, "NewAndInitEnumTupleObject created tuple")
+    eq(zMccReadRefField(tup, tup + 8u64), child, "tuple ref field initialized")
+    eq(zLd(tup + 16u64), 0x12345678u64, "tuple primitive field initialized")
+
+    let _ = vmemRelease(cjArrBuf, 4096u64)
+    let _ = vmemRelease(blk, 4096u64)
+    let _ = zRuntimeHeapShutdown()
+}
+
+func testMccBarriers(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    let blk = makeMccTypes()
+    let nodeClass = blk + 0u64
+    let pairStruct = blk + 512u64
+    let refArrTi = blk + 768u64
+    let pairArrTi = blk + 3072u64
+
+    let n1 = zMccNewObject(nodeClass, 32u32)
+    let n2 = zMccNewObject(nodeClass, 32u32)
+    let n3 = zMccNewObject(nodeClass, 32u32)
+    zSt(n1 + 24u64, 101u64)
+    zSt(n2 + 24u64, 202u64)
+    zSt(n3 + 24u64, 303u64)
+
+    // WriteRefField / ReadRefField + StaticRef surviving live GC relocation
+    let _ = zMccWriteRefField(n2, n1, n1 + 8u64)
+    eq(zMccReadRefField(n1, n1 + 8u64), n2, "ReadRefField matches WriteRefField")
+
+    let staticBuf = vmemCommitAnon(4096u64)
+    let staticSlot = staticBuf
+    let _ = zMccWriteStaticRef(n1, staticSlot)
+    eq(zMccReadStaticRef(staticSlot), n1, "ReadStaticRef matches WriteStaticRef")
+
+    // ArrayCopyRef (disjoint + backward overlapping)
+    let arrA = zMccNewObjArray(refArrTi, 4)
+    let arrB = zMccNewObjArray(refArrTi, 4)
+    let _ = zMccWriteRefFieldStrong(n1, arrA, arrA + 16u64)
+    let _ = zMccWriteRefFieldStrong(n2, arrA, arrA + 24u64)
+    let _ = zMccWriteRefFieldStrong(n3, arrA, arrA + 32u64)
+    let _ = zMccArrayCopyRef(arrB, arrB + 16u64, 24u64, arrA, arrA + 16u64, 24u64)
+    eq(zMccReadRefField(arrB, arrB + 16u64), n1, "ArrayCopyRef[0]")
+    eq(zMccReadRefField(arrB, arrB + 24u64), n2, "ArrayCopyRef[1]")
+    eq(zMccReadRefField(arrB, arrB + 32u64), n3, "ArrayCopyRef[2]")
+    // Overlapping shift right by 1 element inside arrB: [n1, n2, n3, 0] -> [n1, n1, n2, n3]
+    let _ = zMccArrayCopyRef(arrB, arrB + 24u64, 24u64, arrB, arrB + 16u64, 24u64)
+    eq(zMccReadRefField(arrB, arrB + 24u64), n1, "ArrayCopyRef overlap[1]")
+    eq(zMccReadRefField(arrB, arrB + 32u64), n2, "ArrayCopyRef overlap[2]")
+    eq(zMccReadRefField(arrB, arrB + 40u64), n3, "ArrayCopyRef overlap[3]")
+
+    // Struct read/write & ArrayCopyStruct & ArrayCopyGeneric (struct {ref, u64})
+    let sArr = zMccNewArray(pairArrTi, 3)
+    let stackPair = staticBuf + 256u64
+    zSt(stackPair + 0u64, n2)
+    zSt(stackPair + 8u64, 0xABCDu64)
+    let gctibPair = 0x8000_0000_0000_0001u64
+    let _ = zMccWriteStructField(sArr, sArr + 16u64, 16u64, stackPair, 16u64, gctibPair)
+    let _ = zMccArrayCopyGeneric(sArr, sArr + 32u64, 16u64, sArr, sArr + 16u64, 16u64)
+    let outPair = staticBuf + 512u64
+    let _ = zMccReadStructField(outPair, sArr, sArr + 32u64, 16u64, gctibPair)
+    eq(zLd(outPair + 0u64), n2, "ReadStructField/ArrayCopyGeneric ref preserved")
+    eq(zLd(outPair + 8u64), 0xABCDu64, "ReadStructField/ArrayCopyGeneric prim preserved")
+
+    // WriteStaticStruct / ReadStaticStruct
+    let staticStruct = staticBuf + 768u64
+    let _ = zMccWriteStaticStruct(staticStruct, 16u64, stackPair, 16u64, gctibPair)
+    let outStaticStruct = staticBuf + 896u64
+    let _ = zMccReadStaticStruct(outStaticStruct, 16u64, staticStruct, 16u64, gctibPair)
+    eq(zLd(outStaticStruct + 0u64), n2, "ReadStaticStruct ref preserved")
+    eq(zLd(outStaticStruct + 8u64), 0xABCDu64, "ReadStaticStruct prim preserved")
+
+    // WriteGeneric / ReadGeneric / WriteGenericPayload / ReadGenericPayload / AssignGeneric
+    let boxSrc = zMccNewObject(pairStruct, 24u32)
+    let boxDst = zMccNewObject(pairStruct, 24u32)
+    let _ = zMccWriteGenericPayload(boxSrc, stackPair, 16u64)
+    let _ = zMccAssignGeneric(boxDst, boxSrc, pairStruct)
+    let outPayload = staticBuf + 1024u64
+    let _ = zMccReadGenericPayload(outPayload, boxDst, 16u64)
+    eq(zLd(outPayload + 0u64), n2, "AssignGeneric/ReadGenericPayload ref")
+    eq(zLd(outPayload + 8u64), 0xABCDu64, "AssignGeneric/ReadGenericPayload prim")
+    let boxDst2 = zMccNewObject(pairStruct, 24u32)
+    let _ = zMccWriteGeneric(sArr, sArr + 48u64, boxSrc, 16u64)
+    let _ = zMccReadGeneric(boxDst2, sArr, sArr + 48u64, 16u64)
+    eq(zMccReadRefField(boxDst2, boxDst2 + 8u64), n2, "WriteGeneric/ReadGeneric ref")
+    eq(zLd(boxDst2 + 16u64), 0xABCDu64, "WriteGeneric/ReadGeneric prim")
+
+    // Atomic Read / Write / Swap / CompareSwap across live GC phase flip!
+    let _ = zMccAtomicWriteReference(n2, n1, n1 + 16u64, 5i32)
+    eq(zMccAtomicReadReference(n1, n1 + 16u64, 2i32), n2, "AtomicReadReference")
+    let prevSwap = zMccAtomicSwapReference(n3, n1, n1 + 16u64, 5i32)
+    eq(prevSwap, n2, "AtomicSwapReference returns previous")
+    check(!zMccAtomicCompareSwapReference(n2, n1, n1, n1 + 16u64, 5i32, 2i32), "AtomicCAS rejects mismatch")
+    check(zMccAtomicCompareSwapReference(n3, n2, n1, n1 + 16u64, 5i32, 2i32), "AtomicCAS succeeds on match")
+
+    // Trigger live GC relocation while n1 is rooted only via staticSlot!
+    var i: UInt64 = 0u64
+    while (i < 70000u64) {
+        let _ = zMccNewObject(nodeClass, 32u32)
+        i = i + 1u64
+    }
+    let _ = zMccInvokeGC(true)
+    let n1New = zMccReadStaticRef(staticSlot)
+    check(n1New != 0u64 && n1New != n1, "static root survived and relocated")
+    eq(zLd(n1New + 24u64), 101u64, "relocated static root payload intact")
+    // Preloaded load barrier on stale-colored field of n1New must remap & self-heal!
+    let staleRaw = zLd(n1New + 8u64)
+    let n2New = zMccLoadBarrierOnOopFieldPreloaded(staleRaw, n1New + 8u64)
+    check(n2New != 0u64 && n2New != n2, "preloaded load barrier remapped child")
+    eq(zLd(n2New + 24u64), 202u64, "remapped child payload intact")
+    eq(zLd(n1New + 8u64) & zColor(h).loadBadMask, 0u64, "preloaded load barrier self-healed slot")
+    // Atomic CAS against n1New+16u64 (which held n2 before GC) must match relocated n2New!
+    check(zMccAtomicCompareSwapReference(n2New, n1New, n1New, n1New + 16u64, 5i32, 2i32),
+        "AtomicCAS matches uncolored relocated identity after GC")
+    eq(zMccAtomicReadReference(n1New, n1New + 16u64, 2i32), n1New, "AtomicCAS wrote new ref")
+
+    let _ = vmemRelease(staticBuf, 4096u64)
+    let _ = vmemRelease(blk, 4096u64)
+    let _ = zRuntimeHeapShutdown()
+}
+
+func testMccLocalRegion(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    let blk = makeMccTypes()
+    let nodeClass = blk + 0u64
+    let pairStruct = blk + 512u64
+    let arr8Ti = blk + 2048u64
+    let arr32Ti = blk + 2560u64
+    let refArrTi = blk + 768u64
+    g_finalizerCalls = 0u64
+    g_finalizerLastObj = 0u64
+
+    eq(zMccGetAllocatedLocalObjectSize(), 0u64, "local size starts at 0")
+    let _ = zMccStartLocalRegion(0x1000u64)
+    let outerObj = zMccNewLocalObject(nodeClass, 32u32)
+    check(outerObj != 0u64 && zIsLocalAddress(outerObj), "NewLocalObject in local region")
+    let afterOuter = zMccGetAllocatedLocalObjectSize()
+    check(afterOuter >= 32u64, "local allocated bytes grew")
+
+    // Store a heap object inside outerObj via MaybeLocalWriteRef, then force GC evacuation!
+    let heapTarget = zMccNewObject(nodeClass, 32u32)
+    zSt(heapTarget + 24u64, 9876u64)
+    let _ = zMccMaybeLocalWriteRef(heapTarget, outerObj, outerObj + 8u64)
+    eq(zMccReadRefField(outerObj, outerObj + 8u64), heapTarget, "local field holds heap target")
+
+    // Inner nested region with local arrays + local finalizers
+    let _ = zMccStartLocalRegion(0x2000u64)
+    let innerObj = zMccNewLocalFinalizer(nodeClass, 32u32)
+    let innerEarly = zMccNewLocalFinalizer(nodeClass, 32u32)
+    let lArr8 = zMccNewLocalArray8(arr8Ti, 16)
+    let lArr32 = zMccNewLocalArray32(arr32Ti, 4)
+    let lGenArr = zMccNewLocalGenericArray(refArrTi, 2)
+    check(lArr8 != 0u64 && lArr32 != 0u64 && lGenArr != 0u64, "local arrays allocated")
+    check(zMccGetAllocatedLocalObjectSize() > afterOuter, "inner local bytes grew")
+
+    // Register two finalizers; remove one early, let EndLocalRegion run the other.
+    let _ = zMccAddLocalFinalizer(innerObj)
+    let _ = zMccAddLocalFinalizer(innerEarly)
+    let _ = zMccRemoveLocalFinalizer(innerEarly)
+    eq(g_finalizerCalls, 1u64, "RemoveLocalFinalizer ran early finalizer")
+    eq(g_finalizerLastObj, innerEarly, "early finalizer received innerEarly")
+
+    // Modal struct & generic writes into local object
+    let localBox = zMccNewLocalObject(pairStruct, 24u32)
+    let localBox2 = zMccNewLocalObject(pairStruct, 24u32)
+    let tmpPair = vmemCommitAnon(4096u64)
+    zSt(tmpPair, heapTarget)
+    zSt(tmpPair + 8u64, 555u64)
+    let _ = zMccMaybeLocalWriteStruct(localBox, localBox + 8u64, 16u64, tmpPair, 16u64, 0x8000_0000_0000_0001u64)
+    let _ = zMccAssignLocalGeneric(localBox2, localBox, pairStruct)
+    eq(zMccReadRefField(localBox2, localBox2 + 8u64), heapTarget, "AssignLocalGeneric copied ref")
+    eq(zLd(localBox2 + 16u64), 555u64, "AssignLocalGeneric copied prim")
+
+    let _ = zMccEndLocalRegion(0x2000u64)
+    eq(g_finalizerCalls, 2u64, "EndLocalRegion ran remaining inner finalizer")
+    eq(g_finalizerLastObj, innerObj, "inner finalizer received innerObj")
+    eq(zMccGetAllocatedLocalObjectSize(), afterOuter, "inner local bytes reclaimed cleanly")
+
+    // Trigger GC while heapTarget is rooted ONLY through outerObj's local-root entry!
+    var i: UInt64 = 0u64
+    while (i < 70000u64) {
+        let _ = zMccNewObject(nodeClass, 32u32)
+        i = i + 1u64
+    }
+    let _ = zMccInvokeGC(true)
+    let remappedTarget = zMccReadRefField(outerObj, outerObj + 8u64)
+    check(remappedTarget != 0u64 && remappedTarget != heapTarget, "local root kept heap target alive and remapped it")
+    eq(zLd(remappedTarget + 24u64), 9876u64, "remapped heap target payload intact")
+
+    let _ = zMccEndLocalRegion(0x1000u64)
+    eq(zMccGetAllocatedLocalObjectSize(), 0u64, "outer local bytes reclaimed to 0")
+    check(!zIsLocalAddress(outerObj), "outerObj no longer a local address after EndLocalRegion")
+
+    let _ = vmemRelease(tmpPair, 4096u64)
+    let _ = vmemRelease(blk, 4096u64)
+    let _ = zRuntimeHeapShutdown()
+}
+
+func testMccGcRefsAndDedup(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    let blk = makeMccTypes()
+    let nodeClass = blk + 0u64
+    let weakClass = blk + 256u64
+    let arr8Ti = blk + 2048u64
+    g_finalizerCalls = 0u64
+    g_finalizerLastObj = 0u64
+
+    // Stats before GC
+    eq(zMccGetMaxHeapSize(), 64u64 * MIB, "GetMaxHeapSize")
+    eq(zMccGetGCCount(), 0u64, "GetGCCount starts 0")
+    check(!zMccIsGCRunning(), "IsGCRunning false at rest")
+
+    // Export handles + ABA generation safety + CrossAccessBarrier
+    let expObj = zMccNewObject(nodeClass, 32u32)
+    zSt(expObj + 24u64, 4242u64)
+    let h1 = zMccCreateExportHandle(expObj)
+    check(h1 != Z_INVALID_EXPORT_HANDLE, "CreateExportHandle succeeded")
+    eq(zMccGetExportedRef(h1), expObj, "GetExportedRef returns object")
+    let _ = zMccCrossAccessBarrier(h1)
+    let _ = zMccRemoveExportedRef(h1)
+    eq(zMccGetExportedRef(h1), 0u64, "GetExportedRef returns 0 after remove")
+    let expObj2 = zMccNewObject(nodeClass, 32u32)
+    let h2 = zMccCreateExportHandle(expObj2)
+    check(h2 != h1, "reused export slot bumps ABA generation")
+    eq(zMccGetExportedRef(h1), 0u64, "stale handle rejected after slot reuse")
+    eq(zMccGetExportedRef(h2), expObj2, "new handle resolves")
+    let _ = zMccRemoveExportedRef(h2)
+
+    // WeakRef clearing across GC
+    let wRef = zMccNewWeakRefObject(weakClass, 16u32)
+    let wTarget = zMccNewObject(nodeClass, 32u32)
+    let _ = zMccWriteRefFieldWeak(wTarget, wRef, wRef + 8u64)
+    eq(zMccReadWeakRef(wRef, wRef + 8u64), wTarget, "ReadWeakRef returns live referent before GC")
+    let hWeak = zMccCreateExportHandle(wRef)
+
+    // Finalizer registration & resurrection across GC
+    let _ = zMccSetReferenceMethods(0x111u64, 0x222u64, 0x333u64)
+    check(zMccReferenceRuntimeRunning(), "ReferenceRuntimeRunning true")
+    let finObj = zMccNewObject(nodeClass, 32u32)
+    zSt(finObj + 24u64, 8888u64)
+    eq(zMccOnFinalizerCreated(finObj), finObj, "OnFinalizerCreated returns object")
+
+    // String deduplication
+    let s1 = zMccNewArray8(arr8Ti, 5)
+    let s2 = zMccNewArray8(arr8Ti, 5)
+    let s3 = zMccNewArray8(arr8Ti, 5)
+    zSt32(s1 + 16u64, 0x6C6C6568u64) // "hell"
+    zSt8(s1 + 20u64, 0x6Fu64)        // "o"
+    zSt32(s2 + 16u64, 0x6C6C6568u64)
+    zSt8(s2 + 20u64, 0x6Fu64)
+    zSt32(s3 + 16u64, 0x726F7721u64)
+    zSt8(s3 + 20u64, 0x64u64)
+    let hStr = zMccCreateExportHandle(s1)
+    eq(zMccStringDedupCanonical(arr8Ti, s1), s1, "first canonical installs s1")
+    eq(zMccStringDedupCanonical(arr8Ti, s2), s1, "duplicate s2 deduplicates to s1")
+    eq(zMccStringDedupCanonical(arr8Ti, s3), s3, "distinct s3 installs s3")
+
+    // Force GC: wTarget is dead (weak only), finObj is unreachable (must be resurrected to pending),
+    // s1 is live (rooted via hStr) while s3 is dead.
+    var i: UInt64 = 0u64
+    while (i < 70000u64) {
+        let _ = zMccNewObject(nodeClass, 32u32)
+        i = i + 1u64
+    }
+    let _ = zMccInvokeGC(true)
+    check(zMccGetGCCount() >= 1u64, "GetGCCount incremented")
+    check(zMccGetGCFreedSize() > 0u64, "GetGCFreedSize positive after garbage reclamation")
+    check(zMccGetRealHeapSize() >= 0, "GetRealHeapSize non-negative")
+    check(zMccGetAllocatedHeapSize() > 0u64, "GetAllocatedHeapSize positive")
+
+    let wRefAfter = zMccGetExportedRef(hWeak)
+    eq(zMccReadWeakRef(wRefAfter, wRefAfter + 8u64), 0u64, "WeakRef referent cleared after GC")
+
+    let pendingObj = zMccReferenceWaitPending()
+    check(pendingObj != 0u64, "unreachable finalizer object enqueued to pending list")
+    eq(zLd(pendingObj + 24u64), 8888u64, "resurrected finalizer object payload intact")
+    let _ = zMccReferenceInvokeFinalize(pendingObj)
+    eq(g_finalizerCalls, 1u64, "ReferenceInvokeFinalize invoked finalizer callback")
+    eq(g_finalizerLastObj, pendingObj, "finalizer received resurrected object")
+
+    // Heap dump to a real pipe fd (Linux SYS_pipe2 = 293 on x86_64)
+    check(!zMccDumpCJHeapData(-1i32), "DumpCJHeapData rejects negative fd")
+    let pipeBuf = vmemCommitAnon(4096u64)
+    let pr = sysSyscall2(293, Int64(pipeBuf), 0)
+    if (pr.isOk()) {
+        let rfd = Int32(zLd32(pipeBuf))
+        let wfd = Int32(zLd32(pipeBuf + 4u64))
+        check(zMccDumpCJHeapData(wfd), "DumpCJHeapData writes binary snapshot to pipe fd")
+        let _ = sysClose(wfd)
+        let _ = sysClose(rfd)
+    }
+
+    let _ = zMccRemoveExportedRef(hWeak)
+    let _ = zMccRemoveExportedRef(hStr)
+    let _ = vmemRelease(pipeBuf, 4096u64)
+    let _ = vmemRelease(blk, 4096u64)
+    let _ = zRuntimeHeapShutdown()
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
@@ -864,10 +1323,14 @@ main(args: Array<String>): Int64 {
         case "live-select" => testLiveSelect()
         case "live-control" => testLiveControl()
         case "live-roots" => testLiveRoots()
+        case "mcc-alloc" => testMccAlloc()
+        case "mcc-barriers" => testMccBarriers()
+        case "mcc-local" => testMccLocalRegion()
+        case "mcc-gc-refs" => testMccGcRefsAndDedup()
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")

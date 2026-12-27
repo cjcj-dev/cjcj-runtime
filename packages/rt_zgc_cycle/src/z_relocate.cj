@@ -261,9 +261,13 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         let live = zLd(d + ZP_LIVE_BYTES)
         let size = zLd(d + ZP_SIZE)
         if (live == 0u64) {
+            if (zLd(d + ZP_PINNED) != 0u64 && d == zLd(h + ZH_PINNED_PAGE)) {
+                zSt(h + ZH_PINNED_PAGE, 0u64)
+            }
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
-        } else if (zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
+            zAdd(h + ZH_STAT_GC_FREED_BYTES, size)
+        } else if (zLd(d + ZP_PINNED) != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
             } else {
@@ -438,6 +442,7 @@ func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Un
     }
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
     zFreePage(h, zPageOf(h, zAddressOf(h, f.startOffset)))
+    zAdd(h + ZH_STAT_GC_FREED_BYTES, f.regionSize)
 }
 
 // Slides the objects not yet copied out to the start of their own page, which then serves

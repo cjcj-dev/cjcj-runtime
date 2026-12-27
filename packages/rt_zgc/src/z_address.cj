@@ -934,3 +934,110 @@ public struct ZColorState {
         return storeGood(addr)
     }
 }
+
+// =============================================================================
+// Compiler-Visible ZGC Global Variables (zAddress.cpp:20-34)
+// Exact ABI sizes:
+//   g_cjHeapRangeStart / g_cjHeapRangeEnd : uintptr_t[100] (800 B each)
+//   g_cjHeapRangeCount / g_cjHeapStart / g_cjHeapEnd : uintptr_t (8 B)
+//   g_cj{Load,Mark,Store}{Good,Bad}Mask : uintptr_t (8 B)
+//   g_cjLoadShift : size_t (8 B, 16)
+//   g_cjFixedLoadShift16 : uint32_t (4 B, 16)
+// =============================================================================
+
+@C
+public struct ZHeapRangeTable100 {
+    public var slots: VArray<UInt64, $100> = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ]
+}
+
+public var g_cjLoadGoodMask: UInt64 = 0u64
+public var g_cjLoadBadMask: UInt64 = 0u64
+public var g_cjMarkGoodMask: UInt64 = 0u64
+public var g_cjMarkBadMask: UInt64 = 0u64
+public var g_cjStoreGoodMask: UInt64 = 0u64
+public var g_cjStoreBadMask: UInt64 = 0u64
+public var g_cjLoadShift: UInt64 = 16u64
+public var g_cjFixedLoadShift16: UInt32 = 16u32
+public var g_cjHeapStart: UInt64 = 0u64
+public var g_cjHeapEnd: UInt64 = 0u64
+public var g_cjHeapRangeCount: UInt64 = 0u64
+public var g_cjHeapRangeStart: ZHeapRangeTable100 = ZHeapRangeTable100()
+public var g_cjHeapRangeEnd: ZHeapRangeTable100 = ZHeapRangeTable100()
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zGlobalsPublishMasks(cfg: ZColorState): Unit {
+    g_cjLoadGoodMask = cfg.loadGoodMask
+    g_cjLoadBadMask = cfg.loadBadMask
+    g_cjMarkGoodMask = cfg.markGoodMask
+    g_cjMarkBadMask = cfg.markBadMask
+    g_cjStoreGoodMask = cfg.storeGoodMask
+    g_cjStoreBadMask = cfg.storeBadMask
+    g_cjLoadShift = Z_POINTER_FIXED_ADDRESS_SHIFT
+    g_cjFixedLoadShift16 = UInt32(Z_POINTER_FIXED_ADDRESS_SHIFT)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
+    if (endAddr <= startAddr) {
+        g_cjHeapStart = 0u64
+        g_cjHeapEnd = 0u64
+        g_cjHeapRangeStart.slots[0] = 0u64
+        g_cjHeapRangeEnd.slots[0] = 0u64
+        g_cjHeapRangeCount = 0u64
+        return
+    }
+    g_cjHeapStart = startAddr
+    g_cjHeapEnd = endAddr
+    g_cjHeapRangeStart.slots[0] = startAddr
+    g_cjHeapRangeEnd.slots[0] = endAddr
+    g_cjHeapRangeCount = 1u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zGlobalsClearHeapRanges(): Unit {
+    g_cjHeapStart = 0u64
+    g_cjHeapEnd = 0u64
+    g_cjHeapRangeStart.slots[0] = 0u64
+    g_cjHeapRangeEnd.slots[0] = 0u64
+    g_cjHeapRangeCount = 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zGlobalsIsHeapAddress(addr: UInt64): Bool {
+    let n = g_cjHeapRangeCount
+    if (n == 0u64) {
+        return false
+    }
+    let base = g_cjHeapRangeStart.slots[0]
+    let end = g_cjHeapRangeEnd.slots[0]
+    if (n == 1u64) {
+        return (addr - base) < (end - base)
+    }
+    if ((addr - base) < (end - base)) {
+        return true
+    }
+    return addr >= g_cjHeapStart && addr < g_cjHeapEnd
+}

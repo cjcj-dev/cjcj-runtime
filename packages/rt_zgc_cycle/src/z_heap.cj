@@ -16,7 +16,7 @@ import rt_zgc.{
     ZColorState, ZPageTable, ZForwardingTable, ZGranuleMap, zPageListInit, zU64ToU64Ptr,
     zU64ToBytePtr, zPageLiveAllocObjectAtomic, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT, zMarkStripeSetCreate,
     zMarkStripeSetDestroy, zMarkTlsCreate, zMarkTlsDestroy, ZMarkStripeSet,
-    ZMarkThreadLocalStacks
+    ZMarkThreadLocalStacks, zGlobalsPublishMasks
 }
 
 // --- scalar words -----------------------------------------------------------
@@ -83,6 +83,15 @@ public const ZH_STAT_MARK_CONTINUES: UInt64 = 472u64
 public const ZH_STAT_MUTATOR_RELOCATED: UInt64 = 480u64
 public const ZH_STAT_IN_PLACE_OLD: UInt64 = 488u64  // the old-generation part of ZH_STAT_IN_PLACE
 
+// --- extended GC telemetry & pinned allocation slots (768..832, before ZH_COLOR@1024) ---
+public const ZH_STAT_ALLOCATED_BYTES: UInt64 = 768u64
+public const ZH_STAT_GC_FREED_BYTES: UInt64 = 776u64
+public const ZH_STAT_GC_TIME_NS: UInt64 = 784u64
+public const ZH_STAT_GC_RUNNING: UInt64 = 792u64
+public const ZH_STAT_LIVE_BYTES_ALLOC: UInt64 = 800u64
+public const ZH_PINNED_PAGE: UInt64 = 808u64
+public const ZH_PINNED_LOCK: UInt64 = 816u64
+
 // --- embedded structs -------------------------------------------------------
 public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
 public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
@@ -122,6 +131,7 @@ public const ZP_LIVE_OBJECTS: UInt64 = 48u64
 public const ZP_LIVE_BYTES: UInt64 = 56u64
 public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (no copy)
 public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan
+public const ZP_PINNED: UInt64 = 96u64          // non-zero => pinned page, never relocated
 public const ZP_FREE_NEXT: UInt64 = 120u64
 public const Z_DESC_BYTES: UInt64 = 128u64
 public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -274,6 +284,9 @@ func zSetColor(h: UInt64, cfg: ZColorState): Unit {
     zSt(c + 32u64, cfg.markedOld)
     zSt(c + 40u64, cfg.finalizable)
     zSt(c + 48u64, cfg.remembered)
+    if (h == zRuntimeBoundHeap()) {
+        zGlobalsPublishMasks(cfg)
+    }
 }
 
 @OverflowWrapping
@@ -454,6 +467,7 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
     spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
     spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
+    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
     zSetColor(h, ZColorState.create(bits, false))
     zHandshakeInit(h)
     if (!zHeapIsComplete(h)) {
