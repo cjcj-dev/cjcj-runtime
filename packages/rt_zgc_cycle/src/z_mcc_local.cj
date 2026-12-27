@@ -14,7 +14,7 @@ package rt_zgc_cycle
 import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicFetchSubU64, atomicCasValU64, rawMemCopy
+    atomicFetchSubU64, atomicCasValU64, rawMemCopy, rawMemMove
 }
 import rt_obj.{
     initObjectHeaderRelease, GCTibSlotStream,
@@ -839,32 +839,19 @@ public func zMccDemodeWriteRef(value: UInt64, owner: UInt64, field: UInt64): UIn
     return zMccMaybeLocalWriteRef(value, owner, field)
 }
 
-// Overlap-safe raw byte copy (memmove semantics without libc).
+// Value copies can overlap in either direction.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zRawMemMove(dst: UInt64, src: UInt64, len: UInt64): Unit {
-    if (len == 0u64 || dst == src) {
-        return
-    }
+    // A single word is common between reference bits, and is overlap-safe.
     if (len == 8u64 && ((dst | src) & 7u64) == 0u64) {
         zSt(dst, zLd(src))
         return
     }
-    if (dst > src && dst - src < len) {
-        var i = len
-        while ((i & 7u64) != 0u64) {
-            i = i - 1u64
-            zSt8(dst + i, zLd8(src + i))
-        }
-        while (i != 0u64) {
-            i = i - 8u64
-            zSt(dst + i, zLd(src + i))
-        }
-        return
-    }
-    rawMemCopy(dst, src, len)
+    rawMemMove(dst, src, len)
 }
 
 @OverflowWrapping

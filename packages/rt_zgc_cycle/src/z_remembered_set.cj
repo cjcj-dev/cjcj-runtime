@@ -123,16 +123,12 @@ func zxCtz(value: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func zxCtz(value: UInt64): UInt64 {
-    // Isolate the lowest set bit, then binary-search its position.
-    let low = value & (0u64 - value)
-    var n = 0u64
-    if ((low & 0xffffffffu64) == 0u64) { n = n + 32u64 }
-    if ((low & 0x0000ffff0000ffffu64) == 0u64) { n = n + 16u64 }
-    if ((low & 0x00ff00ff00ff00ffu64) == 0u64) { n = n + 8u64 }
-    if ((low & 0x0f0f0f0f0f0f0f0fu64) == 0u64) { n = n + 4u64 }
-    if ((low & 0x3333333333333333u64) == 0u64) { n = n + 2u64 }
-    if ((low & 0x5555555555555555u64) == 0u64) { n = n + 1u64 }
-    return n
+    var out = 0u64
+    unsafe {
+        asm!("rbit {out}, {value}; clz {out}, {out}", out = out("reg") out,
+            value = in("reg") value, options(nostack, nomem, pure))
+    }
+    return out
 }
 
 // Scalar bitmap ABI used by the native ZRememberedSet. The C++ object owns the

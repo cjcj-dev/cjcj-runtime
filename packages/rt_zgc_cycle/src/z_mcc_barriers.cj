@@ -220,7 +220,7 @@ func zLoadNativeSlot(h: UInt64, slot: UInt64): UInt64 {
     if (zGlobalsIsHeapAddress(raw)) {
         return raw
     }
-    return zLoadBarrier(h, slot)
+    return zResolveLoad(h, slot, raw)
 }
 
 @OverflowWrapping
@@ -235,7 +235,6 @@ func zStoreNativeSlot(h: UInt64, slot: UInt64, ref: UInt64): Unit {
         zStRel(slot, ref)
         return
     }
-    let cfg = zColor(h)
     let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
     if (marking) {
         let prev = zLoadNativeSlot(h, slot)
@@ -247,10 +246,10 @@ func zStoreNativeSlot(h: UInt64, slot: UInt64, ref: UInt64): Unit {
         }
     }
     if (ref == 0u64) {
-        zStRel(slot, cfg.colorNull().raw)
+        zStRel(slot, zLd(h + ZH_COLOR_NULL))
     } else if (zGlobalsIsHeapAddress(ref)) {
         zStaticRootRegister(slot)
-        zStRel(slot, cfg.storeGood(ZAddress.make(ref)).raw)
+        zStoreColored(h, slot, ref)
     } else {
         zStRel(slot, ref)
     }
@@ -301,6 +300,7 @@ public func zMccReadStaticRef(field: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zWriteHeapSlot(h: UInt64, field: UInt64, ref: UInt64): Unit {
     if (h == 0u64) {
         zStRel(field, ref)
@@ -344,11 +344,9 @@ public func zMccWriteRefFieldWeak(ref: UInt64, obj: UInt64, field: UInt64): UInt
     let h = zRuntimeBoundHeap()
     if (zGlobalsIsHeapAddress(field)) {
         // Weak field write: no SATB keep-alive on previous referent, only remember old slot.
-        let _ = zMccStoreBarrierOnHeapFieldNoKeepAlive(field)
         if (h != 0u64) {
-            let cfg = zColor(h)
-            let colored = if (ref == 0u64) { cfg.colorNull().raw } else { cfg.storeGood(ZAddress.make(ref)).raw }
-            zStRel(field, colored)
+            zRemember(h, field)
+            zStoreColored(h, field, ref)
         } else {
             zStRel(field, ref)
         }
@@ -427,6 +425,78 @@ func zWriteSlotByKind(h: UInt64, slot: UInt64, val: UInt64, kind: UInt64): Unit 
     zStRel(slot, val)
 }
 
+// A zero descriptor and an empty inline bitmap both denote plain bytes.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zNoRefSlots(gctib: UInt64): Bool {
+    return (gctib & !GCTIB_INLINE_SIGN_BIT) == 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zValueGctib(ti: UInt64): UInt64 {
+    if (ti == 0u64 || !zTypeHasRefs(ti)) { return 0u64 }
+    return zLd(ti + UInt64(TI64_GCTIB_OFFSET))
+}
+
+// Both endpoints are known heap fields here. Do not dispatch on their
+// kinds per slot. Keep raw gaps separate so the pre-store sees the old value.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCopyHeapInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UInt64): Unit {
+    var bits = mask
+    var cursor = 0u64
+    while (bits != 0u64) {
+        let off = zxCtz(bits) << 3u64
+        if (off + 8u64 > len) { break }
+        if (off > cursor) { zRawMemMove(dst + cursor, src + cursor, off - cursor) }
+        let value = zLoadBarrier(h, src + off)
+        zPreStore(h, 0u64, dst + off)
+        zStoreColored(h, dst + off, value)
+        cursor = off + 8u64
+        bits = bits & (bits - 1u64)
+    }
+    if (cursor < len) { zRawMemMove(dst + cursor, src + cursor, len - cursor) }
+}
+
+// Avoid constructing the external bitmap stream for the common inline
+// representation. Reference slots still require barriers on both endpoints.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCopyInline(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
+    len: UInt64, mask: UInt64): Unit {
+    var bits = mask
+    var cursor = 0u64
+    while (bits != 0u64) {
+        let off = zxCtz(bits) << 3u64
+        if (off + 8u64 > len) { break }
+        if (off > cursor) { zRawMemMove(dst + cursor, src + cursor, off - cursor) }
+        let value = zReadSlotByKind(h, src + off, srcKind)
+        zWriteSlotByKind(h, dst + off, value, dstKind)
+        cursor = off + 8u64
+        bits = bits & (bits - 1u64)
+    }
+    if (cursor < len) { zRawMemMove(dst + cursor, src + cursor, len - cursor) }
+}
+
+// A right shift must consume the high slots first. At most 63 bits,
+// including any slots outside a partial copy, are examined once.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCopyInlineBackward(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
+    len: UInt64, mask: UInt64): Unit {
+    var cursor = len
+    var index = if (len < 504u64) { len >> 3u64 } else { 63u64 }
+    while (index != 0u64) {
+        index -= 1u64
+        if ((mask & (1u64 << (index & 63u64))) == 0u64) { continue }
+        let off = index << 3u64
+        let end = off + 8u64
+        if (end < cursor) { zRawMemMove(dst + end, src + end, cursor - end) }
+        let value = zReadSlotByKind(h, src + off, srcKind)
+        zWriteSlotByKind(h, dst + off, value, dstKind)
+        cursor = off
+    }
+    if (cursor != 0u64) { zRawMemMove(dst, src, cursor) }
+}
+
 // GCTib-guided value copy covering [0, copyLen) where `gctibBase` is the base address
 // that `gctib` bit 0 corresponds to (for object payload: obj + 8; for struct: structBase).
 @OverflowWrapping
@@ -438,11 +508,28 @@ func zValueCopyGuided(dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64
     if (copyLen == 0u64 || dst == src || dst == 0u64 || src == 0u64) {
         return
     }
-    if (gctib == 0u64 || (dstKind == ZVK_PLAIN && srcKind == ZVK_PLAIN)) {
+    if (zNoRefSlots(gctib) || (dstKind == ZVK_PLAIN && srcKind == ZVK_PLAIN)) {
         zRawMemMove(dst, src, copyLen)
         return
     }
     let h = zRuntimeBoundHeap()
+    if (gctibBaseOnDst == dst && (gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
+        let bits = gctib & !GCTIB_INLINE_SIGN_BIT
+        if (dst > src && dst - src < copyLen) {
+            zCopyInlineBackward(h, dst, dstKind, src, srcKind, copyLen, bits)
+        } else if (srcKind == ZVK_HEAP && dstKind == ZVK_HEAP && h != 0u64) {
+            zCopyHeapInline(h, dst, src, copyLen, bits)
+        } else {
+            zCopyInline(h, dst, dstKind, src, srcKind, copyLen, bits)
+        }
+        return
+    }
+    zCopySlotStream(h, dst, dstKind, src, srcKind, copyLen, gctib, gctibBaseOnDst)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCopySlotStream(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
+    copyLen: UInt64, gctib: UInt64, gctibBaseOnDst: UInt64): Unit {
     let dstEnd = dst + copyLen
     if (dst > src && dst - src < copyLen) {
         // Overlapping right shift: iterate ref slots in reverse order.
@@ -483,23 +570,6 @@ func zValueCopyGuided(dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64
         if (cursor > 0u64) {
             zRawMemMove(dst, src, cursor)
         }
-        return
-    }
-    // Inline bitmaps cover the common boxed generic copy. Walk the
-    // reference bits directly, retaining barriers on both sides.
-    if (srcKind == ZVK_HEAP && dstKind == ZVK_HEAP && gctibBaseOnDst == dst &&
-        (gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
-        var bits = gctib & !GCTIB_INLINE_SIGN_BIT
-        var copied = 0u64
-        while (bits != 0u64) {
-            let off = zxCtz(bits) << 3u64
-            if (off + 8u64 > copyLen) { break }
-            if (off > copied) { zRawMemMove(dst + copied, src + copied, off - copied) }
-            zWriteHeapSlot(h, dst + off, zLoadBarrier(h, src + off))
-            copied = off + 8u64
-            bits = bits & (bits - 1u64)
-        }
-        if (copied < copyLen) { zRawMemMove(dst + copied, src + copied, copyLen - copied) }
         return
     }
     var cursor: UInt64 = 0u64
@@ -545,6 +615,10 @@ public func zMccReadStructField(dstPtr: UInt64, obj: UInt64, srcField: UInt64, s
     if (size == 0u64 || dstPtr == 0u64 || srcField == 0u64) {
         return 0u64
     }
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dstPtr, zStripGlobalTag(srcField), size)
+        return 0u64
+    }
     let srcKind = zClassifyFieldKind(obj, srcField)
     let cleanSrc = if (srcKind == ZVK_NATIVE) { zStripGlobalTag(srcField) } else { srcField }
     zValueCopyGuided(dstPtr, ZVK_PLAIN, cleanSrc, srcKind, size, gctib, dstPtr)
@@ -575,6 +649,10 @@ public func zMccWriteStructField(obj: UInt64, dst: UInt64, dstLen: UInt64, src: 
     if (srcLen == 0u64 || srcLen > dstLen || dst == 0u64 || src == 0u64) {
         return 0u64
     }
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(zStripGlobalTag(dst), src, srcLen)
+        return 0u64
+    }
     let dstKind = zClassifyFieldKind(obj, dst)
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(dst) } else { dst }
     let srcKind = if (zGlobalsIsHeapAddress(src)) { ZVK_HEAP } else { ZVK_PLAIN }
@@ -589,6 +667,10 @@ public func zMccWriteStructField(obj: UInt64, dst: UInt64, dstLen: UInt64, src: 
 @NoWriteBarrierRec
 public func zMccWriteStaticStruct(dst: UInt64, dstLen: UInt64, src: UInt64, srcLen: UInt64, gctib: UInt64): UInt64 {
     if (srcLen == 0u64 || srcLen > dstLen || dst == 0u64 || src == 0u64) {
+        return 0u64
+    }
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dst, src, srcLen)
         return 0u64
     }
     let srcKind = if (zGlobalsIsHeapAddress(src)) { ZVK_HEAP } else { ZVK_PLAIN }
@@ -606,14 +688,19 @@ public func zMccWriteGeneric(obj: UInt64, fieldPtr: UInt64, src: UInt64, size: U
         return 0u64
     }
     let srcPayload = src + UInt64(OBJECT_HEADER_SIZE)
+    let gctib = zValueGctib(zTypeInfoOf(src))
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(zStripGlobalTag(fieldPtr), srcPayload, size)
+        return 0u64
+    }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let dstKind = zClassifyFieldKind(obj, fieldPtr)
     if ((dstKind != ZVK_HEAP && zIsLocalAddress(fieldPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(src))) {
-        return zMccMaybeLocalWriteGeneric(obj, fieldPtr, src, UInt32(size & 0xFFFF_FFFFu64))
+        let len = size & 0xFFFF_FFFFu64
+        zCopyMaybeLocalStructImpl(obj, fieldPtr, len, src, srcPayload, len, gctib)
+        return 0u64
     }
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }
-    let srcTi = zTypeInfoOf(src)
-    let gctib = if (srcTi != 0u64 && zTypeHasRefs(srcTi)) { zLd(srcTi + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
     zValueCopyGuided(cleanDst, dstKind, srcPayload, srcKind, size, gctib, cleanDst)
     return 0u64
 }
@@ -629,7 +716,11 @@ public func zMccReadGeneric(dstPtr: UInt64, obj: UInt64, fieldPtr: UInt64, size:
     }
     let dstPayload = dstPtr + UInt64(OBJECT_HEADER_SIZE)
     let dstTi = zTypeInfoOf(dstPtr)
-    let gctib = if (dstTi != 0u64 && zTypeHasRefs(dstTi)) { zLd(dstTi + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
+    let gctib = zValueGctib(dstTi)
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dstPayload, zStripGlobalTag(fieldPtr), size)
+        return 0u64
+    }
     let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = zClassifyFieldKind(obj, fieldPtr)
     if ((dstKind != ZVK_HEAP && zIsLocalAddress(dstPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(fieldPtr))) {
@@ -654,12 +745,17 @@ public func zMccAssignGeneric(dst: UInt64, src: UInt64, typeInfo: UInt64): UInt6
     if (instSize == 0u64) {
         return 0u64
     }
-    if (zIsLocalAddress(dst) || zIsLocalAddress(src)) {
-        return zMccAssignLocalGeneric(dst, src, typeInfo)
-    }
     let dstPayload = dst + UInt64(OBJECT_HEADER_SIZE)
     let srcPayload = src + UInt64(OBJECT_HEADER_SIZE)
-    let gctib = if (zTypeHasRefs(typeInfo)) { zLd(typeInfo + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
+    let gctib = zValueGctib(typeInfo)
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dstPayload, srcPayload, instSize)
+        return 0u64
+    }
+    if (zIsLocalAddress(dst) || zIsLocalAddress(src)) {
+        zCopyMaybeLocalStructImpl(dst, dstPayload, instSize, src, srcPayload, instSize, gctib)
+        return 0u64
+    }
     let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     zValueCopyGuided(dstPayload, dstKind, srcPayload, srcKind, instSize, gctib, dstPayload)
@@ -677,7 +773,11 @@ public func zMccWriteGenericPayload(dst: UInt64, srcField: UInt64, srcSize: UInt
     }
     let ti = zTypeInfoOf(dst)
     let dstAddr = dst + UInt64(OBJECT_HEADER_SIZE)
-    let gctib = if (ti != 0u64 && zTypeHasRefs(ti)) { zLd(ti + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
+    let gctib = zValueGctib(ti)
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dstAddr, srcField, srcSize)
+        return 0u64
+    }
     if (zIsLocalAddress(dst)) {
         zCopyMaybeLocalStructImpl(dst, dstAddr, srcSize, 0u64, srcField, srcSize, gctib)
         return 0u64
@@ -699,7 +799,11 @@ public func zMccReadGenericPayload(dstNative: UInt64, obj: UInt64, size: UInt64)
     }
     let ti = zTypeInfoOf(obj)
     let srcPayload = obj + UInt64(OBJECT_HEADER_SIZE)
-    let gctib = if (ti != 0u64 && zTypeHasRefs(ti)) { zLd(ti + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
+    let gctib = zValueGctib(ti)
+    if (zNoRefSlots(gctib)) {
+        zRawMemMove(dstNative, srcPayload, size)
+        return 0u64
+    }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     zValueCopyGuided(dstNative, ZVK_PLAIN, srcPayload, srcKind, size, gctib, dstNative)
     return 0u64

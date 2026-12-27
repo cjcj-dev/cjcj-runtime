@@ -168,6 +168,7 @@ func zRtState(): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zRuntimeBoundHeap(): UInt64 {
     let s = zRtStatePeek()
     if (s == 0u64) {
@@ -269,6 +270,7 @@ public func zRuntimeHeapInit(maxCapacity: UInt64, virtualSize: UInt64, tenuringT
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zRuntimeEnsureHeap(): UInt64 {
     let existing = zRuntimeBoundHeap()
     if (existing != 0u64) {
@@ -325,6 +327,7 @@ public func zRuntimeInstallHooks(tlsGetter: UInt64, imageRoots: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zRuntimeCurrentMutator(h: UInt64): UInt64 {
     let tls = sysCarrierTls()
     if (tls != 0u64 && h != 0u64) {

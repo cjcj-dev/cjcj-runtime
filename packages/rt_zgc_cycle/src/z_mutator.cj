@@ -8,14 +8,14 @@ package rt_zgc_cycle
 import rt_asm.{asmReadSp, asmReadFp}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
-    atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
+    rawMemSet, atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
 import rt_obj.{
     initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
     TI64_INSTANCE_SIZE_OFFSET
 }
 import rt_zgc.{
-    ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
+    Z_TLAB_ZEROING_STEP, ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
     zStoreBarrierBufferPending, zStoreBarrierBufferTryPush, ZPointer, zU64ToU64Ptr, zU64ToBytePtr,
     zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM,
     ZMarkThreadLocalStacks, zMarkTlsCreate, zMarkTlsDestroy
@@ -289,6 +289,7 @@ public func zFieldStore(m: UInt64, slot: UInt64, value: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 func zStoreColored(h: UInt64, slot: UInt64, value: UInt64): Unit {
     let colored = if (value == 0u64) { zLd(h + ZH_COLOR_NULL) } else {
         (value << 16u64) | zLd(h + ZH_STORE_GOOD)
@@ -297,13 +298,19 @@ func zStoreColored(h: UInt64, slot: UInt64, value: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 func zPreStore(h: UInt64, m: UInt64, slot: UInt64): Unit {
     let prev = zLdAcq(slot)
     if (prev != 0u64 && (prev & zLd(h + ZH_STORE_BAD)) == 0u64) { return }
     // A first store in young space has neither an SATB predecessor nor
     // an old-to-young edge. Old zero slots still need remembering.
     if (prev == 0u64 && zIsYoungPage(zPageOf(h, slot))) { return }
-    // Compiler barriers normally finish above without resolving carrier TLS.
+    zPreStoreSlow(h, m, slot, prev)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPreStoreSlow(h: UInt64, m: UInt64, slot: UInt64, prev: UInt64): Unit {
+    // Resolve carrier TLS only on the first bad store in this phase.
     let owner = if (m == 0u64) { zRuntimeCurrentMutator(h) } else { m }
     if (owner == 0u64) {
         if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
@@ -385,12 +392,38 @@ func zBumpPage(d: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64 {
     return base + top
 }
 
+// Only the owner advances a private eden. Both the refill and fast paths
+// advance the same zero frontier. Never clear ahead in a shared or relocation page.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zBumpEden(d: UInt64, bytes: UInt64, base: UInt64): UInt64 {
+    let top = zLd(d + ZP_TOP)
+    let next = top + bytes
+    let limit = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+    if (next > limit) { return 0u64 }
+    let ready = zLd(d + ZP_ZERO_END)
+    if (next > ready) {
+        let end = zAlign(next, Z_TLAB_ZEROING_STEP)
+        let clearTo = if (end > limit) { limit } else { end }
+        rawMemSet(base + ready, 0u8, clearTo - ready)
+        zSt(d + ZP_ZERO_END, clearTo)
+    }
+    zStRel(d + ZP_TOP, next)
+    return base + top
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zBumpMutatorPage(d: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64 {
+    if (kind == Z_PAGE_TYPE_SMALL) { return zBumpEden(d, bytes, base) }
+    return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proactive: Bool): UInt64 {
     let base = zLd(h + ZH_HEAP_BASE)
     let current = zLd(slot)
     if (current != 0u64) {
-        let addr = zBumpPage(current, kind, bytes, base)
+        let addr = zBumpMutatorPage(current, kind, bytes, base)
         if (addr != 0u64) {
             return addr
         }
@@ -401,7 +434,7 @@ func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proacti
         return 0u64
     }
     zSt(slot, d)
-    return zBumpPage(d, kind, bytes, base)
+    return zBumpMutatorPage(d, kind, bytes, base)
 }
 
 // Allocates a zeroed eden object. `count` is the element count for array types and is
@@ -422,7 +455,7 @@ public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
     if (addr == 0u64) {
         return 0u64
     }
-    zZero(addr, bytes)
+    if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr, bytes) }
     if (isArray) {
         zSt(addr + 8u64, count)
     }

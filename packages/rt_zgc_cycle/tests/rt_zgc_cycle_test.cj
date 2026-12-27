@@ -85,7 +85,33 @@ func finish(h: UInt64, m: UInt64): Unit {
     zHeapDestroy(h)
 }
 
+// Force a cache hit with stale words on both sides of an 8 KiB boundary.
+func testEdenZeroing(): Unit {
+    let h = zHeapCreate(8u64 * MIB, 32u64 * MIB, 2u64)
+    let a = ZPageAllocator(h)
+    let d = a.allocPage(0u8, 0u64, 0u8)
+    let start = zAddressOf(h, zLd(d + ZP_START))
+    zSt(start + 16u64, 11u64)
+    zSt(start + 8192u64, 22u64)
+    zSt(start + 16384u64, 33u64)
+    a.freePage(d)
+    let m = zMutatorCreate(h, 1u64)
+    zMutatorResume(m)
+    let t = Types()
+    let first = zMutatorAlloc(m, t.bytes, 8168u64)
+    eq(first, start, "private eden reuses the dirty page")
+    eq(zLd(first + 16u64), 0u64, "first chunk cleared on refill")
+    zSt(first + 16u64, 44u64)
+    let next = zMutatorAlloc(m, t.bytes, 8192u64)
+    eq(zLd(next + 8u64), 8192u64, "array header crosses the chunk boundary")
+    eq(zLd(next + 8200u64), 0u64, "payload cleared through the next chunk")
+    eq(zLd(first + 16u64), 44u64, "progressive clearing preserves earlier objects")
+    finish(h, m)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 func testPages(): Unit {
+    testEdenZeroing()
     let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
     check(h != 0u64, "heap created")
     let a = ZPageAllocator(h)
@@ -1190,6 +1216,22 @@ func testMccBarriers(): Unit {
     let _ = zMccReadGeneric(boxDst2, sArr, sArr + 48u64, 16u64)
     eq(zMccReadRefField(boxDst2, boxDst2 + 8u64), n2, "WriteGeneric/ReadGeneric ref")
     eq(zLd(boxDst2 + 16u64), 0xABCDu64, "WriteGeneric/ReadGeneric prim")
+
+    // Value-only boxes bypass reference classification, including for packed fields.
+    let prim = zMccNewObject(blk + 3712u64, 16u32)
+    let packed = staticBuf + 1201u64
+    zSt(prim + 8u64, 0x0123456789ABCDEFu64)
+    zSt8(packed + 8u64, 42u64)
+    let _ = zMccWriteGeneric(0u64, packed, prim, 8u64)
+    zSt(prim + 8u64, 0u64)
+    let _ = zMccReadGeneric(prim, 0u64, packed, 8u64)
+    eq(zLd(prim + 8u64), 0x0123456789ABCDEFu64, "packed generic round trip")
+    eq(zLd8(packed + 8u64), 42u64, "packed copy respects bounds")
+
+    // Shift a pair of references to the right in the same array.
+    let _ = zMccWriteStructField(arrB, arrB + 32u64, 16u64, arrB + 24u64, 16u64, 0x8000_0000_0000_0003u64)
+    eq(zMccReadRefField(arrB, arrB + 32u64), n1, "inline move first reference")
+    eq(zMccReadRefField(arrB, arrB + 40u64), n2, "inline move preserves unread reference")
 
     // Atomic Read / Write / Swap / CompareSwap across live GC phase flip!
     let _ = zMccAtomicWriteReference(n2, n1, n1 + 16u64, 5i32)

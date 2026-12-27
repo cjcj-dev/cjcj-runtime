@@ -4,7 +4,7 @@
 package rt_zgc_cycle
 
 import rt_obj.{
-    loadStateWordAcquire, GCTibSlotStream, isRefTypeKind, TYPE_KIND_RAWARRAY,
+    stateWordBitsTypeInfoAddr, GCTibSlotStream, isRefTypeKind, TYPE_KIND_RAWARRAY,
     TYPE_FLAG_HAS_REF_FIELD, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, TI64_TYPE_OFFSET,
     TI64_FLAG_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET
 }
@@ -13,15 +13,16 @@ import rt_obj.{
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zTypeInfoOf(obj: UInt64): UInt64 {
-    let state = unsafe { loadStateWordAcquire(UIntNative(obj)) }
-    return state.typeInfoAddr()
+    return stateWordBitsTypeInfoAddr(zLdAcq(obj))
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zTypeKind(ti: UInt64): Int8 {
     return Int8(zLd8(ti + UInt64(TI64_TYPE_OFFSET)))
 }
@@ -30,6 +31,7 @@ func zTypeKind(ti: UInt64): Int8 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zTypeHasRefs(ti: UInt64): Bool {
     return (zLd8(ti + UInt64(TI64_FLAG_OFFSET)) & UInt64(TYPE_FLAG_HAS_REF_FIELD)) != 0u64
 }

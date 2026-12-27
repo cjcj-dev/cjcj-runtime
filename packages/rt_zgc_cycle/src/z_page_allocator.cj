@@ -223,13 +223,15 @@ func zCommitNewLocked(h: UInt64, size: UInt64): UInt64 {
 // --- pages ------------------------------------------------------------------
 
 // Allocates and publishes a page; returns its descriptor or 0 at the capacity limit.
-// Page memory is not zeroed: object allocation zeroes what it hands out.
+// Only the never-used suffix of the anonymous reservation is known zero.
+// Cached and recommitted extents must be cleared again.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UInt64 {
     zLock(h, ZH_ALLOC_LOCK)
+    let virginTop = zLd(h + ZH_VIRTUAL_TOP)
     var start = zExtentRemove(h, ZH_CACHE_LIST, ZH_CACHE_MAP, size)
     if (start != Z_NO_OFFSET) {
         zAdd(h + ZH_STAT_CACHE_HITS, 1u64)
@@ -258,6 +260,7 @@ public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
     page.initPage(pageType, age, ZOffset.make(start), size, UInt32(seq & 0xFFFF_FFFFu64), 0u32,
         UInt32(Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT))
     unsafe { zU64ToPagePtr(d).write(page) }
+    zSt(d + ZP_ZERO_END, if (start == virginTop) { start + size } else { start })
     zPageInitListNode(zU64ToPagePtr(d))
     let _ = zPageTableOf(h).insert(zU64ToPagePtr(d))
     return d
@@ -308,6 +311,7 @@ public func zUncommit(h: UInt64, bytes: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zPageTypeFor(bytes: UInt64): UInt8 {
     if (bytes <= Z_OBJECT_SIZE_LIMIT_SMALL) {
         return Z_PAGE_TYPE_SMALL

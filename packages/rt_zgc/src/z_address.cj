@@ -1049,6 +1049,7 @@ public func zGlobalsClearHeapRanges(): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zGlobalsIsHeapAddress(addr: UInt64): Bool {
     // The standalone heap has a single range. Indexing the value-type
     // VArray here otherwise copies both 800-byte ABI tables per barrier.

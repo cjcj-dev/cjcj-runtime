@@ -305,91 +305,69 @@ public func rawWriteU64(addr: UInt64, val: UInt64): Unit {
 }
 
 // =============================================================================
-// Zero-Libc Bulk Raw Memory Operations (64-bit word stride + byte tail)
+// Native runtime only. Hosted targets provide these through libc, libSystem
+// or UCRT. Use the actual pointer signatures so LLVM can recognize libcalls.
 // =============================================================================
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@FastNative
+foreign func memset(dst: CPointer<UInt8>, byteVal: Int32, bytes: UInt64): CPointer<UInt8>
+@FastNative
+foreign func memcpy(dst: CPointer<UInt8>, src: CPointer<UInt8>, bytes: UInt64): CPointer<UInt8>
+@FastNative
+foreign func memmove(dst: CPointer<UInt8>, src: CPointer<UInt8>, bytes: UInt64): CPointer<UInt8>
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func rawMemSet(dstAddr: UInt64, byteVal: UInt8, bytes: UInt64): Unit {
-    if (dstAddr == 0u64 || bytes == 0u64) {
-        return
-    }
-    let b = UInt64(byteVal)
-    let word8 = b | (b << 8u64) | (b << 16u64) | (b << 24u64) |
-                (b << 32u64) | (b << 40u64) | (b << 48u64) | (b << 56u64)
-    let dst8 = RawAddr.make(dstAddr).toBytePtr()
-    var i: UInt64 = 0u64
-    let wordLimit = bytes & (!7u64)
-    let dst64 = CPointer<UInt64>(dst8)
-    while (i < wordLimit) {
-        unsafe { dst64.write(Int64(i >> 3u64), word8) }
-        i = i + 8u64
-    }
-    while (i < bytes) {
-        unsafe { dst8.write(Int64(i), byteVal) }
-        i = i + 1u64
-    }
+    if (dstAddr == 0u64 || bytes == 0u64) { return }
+    let _ = unsafe { memset(RawAddr.make(dstAddr).toBytePtr(), Int32(byteVal), bytes) }
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @Frozen
 public func rawMemZero(dstAddr: UInt64, bytes: UInt64): Unit {
-    rawMemSet(dstAddr, 0u8, bytes)
+    if (bytes == 0u64 || dstAddr == 0u64) { return }
+    if (bytes > 64u64 || ((dstAddr | bytes) & 7u64) != 0u64) {
+        rawMemSet(dstAddr, 0u8, bytes)
+        return
+    }
+    rawWriteU64(dstAddr, 0u64)
+    if (bytes >= 16u64) { rawWriteU64(dstAddr + 8u64, 0u64) }
+    if (bytes >= 24u64) { rawWriteU64(dstAddr + 16u64, 0u64) }
+    if (bytes >= 32u64) { rawWriteU64(dstAddr + 24u64, 0u64) }
+    if (bytes >= 40u64) { rawWriteU64(dstAddr + 32u64, 0u64) }
+    if (bytes >= 48u64) { rawWriteU64(dstAddr + 40u64, 0u64) }
+    if (bytes >= 56u64) { rawWriteU64(dstAddr + 48u64, 0u64) }
+    if (bytes == 64u64) { rawWriteU64(dstAddr + 56u64, 0u64) }
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+// Disjoint ranges only. Never issue a typed load for a packed field or a tail.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 public func rawMemCopy(dstAddr: UInt64, srcAddr: UInt64, bytes: UInt64): Unit {
-    if (bytes == 0u64 || dstAddr == srcAddr) {
+    if (bytes == 0u64 || dstAddr == srcAddr) { return }
+    if (bytes > 64u64 || ((dstAddr | srcAddr | bytes) & 7u64) != 0u64) {
+        let _ = unsafe { memcpy(RawAddr.make(dstAddr).toBytePtr(), RawAddr.make(srcAddr).toBytePtr(), bytes) }
         return
     }
-    let dst8 = RawAddr.make(dstAddr).toBytePtr()
-    let src8 = RawAddr.make(srcAddr).toBytePtr()
-    let dst64 = CPointer<UInt64>(dst8)
-    let src64 = CPointer<UInt64>(src8)
-    let wordLimit = bytes & (!7u64)
-    var i: UInt64 = 0u64
-    while (i < wordLimit) {
-        let idx = Int64(i >> 3u64)
-        let w = unsafe { src64.read(idx) }
-        unsafe { dst64.write(idx, w) }
-        i = i + 8u64
-    }
-    while (i < bytes) {
-        let b = unsafe { src8.read(Int64(i)) }
-        unsafe { dst8.write(Int64(i), b) }
-        i = i + 1u64
-    }
+    rawWriteU64(dstAddr, rawReadU64(srcAddr))
+    if (bytes >= 16u64) { rawWriteU64(dstAddr + 8u64, rawReadU64(srcAddr + 8u64)) }
+    if (bytes >= 24u64) { rawWriteU64(dstAddr + 16u64, rawReadU64(srcAddr + 16u64)) }
+    if (bytes >= 32u64) { rawWriteU64(dstAddr + 24u64, rawReadU64(srcAddr + 24u64)) }
+    if (bytes >= 40u64) { rawWriteU64(dstAddr + 32u64, rawReadU64(srcAddr + 32u64)) }
+    if (bytes >= 48u64) { rawWriteU64(dstAddr + 40u64, rawReadU64(srcAddr + 40u64)) }
+    if (bytes >= 56u64) { rawWriteU64(dstAddr + 48u64, rawReadU64(srcAddr + 48u64)) }
+    if (bytes == 64u64) { rawWriteU64(dstAddr + 56u64, rawReadU64(srcAddr + 56u64)) }
 }
 
-// Overlap-safe move (`memmove` semantics without libc)
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 public func rawMemMove(dstAddr: UInt64, srcAddr: UInt64, bytes: UInt64): Unit {
-    if (bytes == 0u64 || dstAddr == srcAddr) {
-        return
-    }
-    if (dstAddr < srcAddr || dstAddr >= srcAddr + bytes) {
+    if (bytes == 0u64 || dstAddr == srcAddr) { return }
+    if (dstAddr - srcAddr >= bytes && srcAddr - dstAddr >= bytes) {
         rawMemCopy(dstAddr, srcAddr, bytes)
         return
     }
-    let dst8 = RawAddr.make(dstAddr).toBytePtr()
-    let src8 = RawAddr.make(srcAddr).toBytePtr()
-    var rem = bytes
-    while (rem > 0u64) {
-        rem = rem - 1u64
-        let b = unsafe { src8.read(Int64(rem)) }
-        unsafe { dst8.write(Int64(rem), b) }
-    }
+    let _ = unsafe { memmove(RawAddr.make(dstAddr).toBytePtr(), RawAddr.make(srcAddr).toBytePtr(), bytes) }
 }
 
 @OverflowWrapping

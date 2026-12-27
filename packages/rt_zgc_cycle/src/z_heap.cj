@@ -9,7 +9,7 @@ package rt_zgc_cycle
 
 import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
 import rt_mem.{
-    IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
+    rawMemZero, IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
 }
 import rt_zgc.{
@@ -144,6 +144,7 @@ public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (
 public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan
 public const ZP_PINNED: UInt64 = 96u64          // non-zero => pinned page, never relocated
 const ZP_STACK_PIN: UInt64 = 104u64
+const ZP_ZERO_END: UInt64 = 112u64 // exclusive offset cleared for private eden bumps
 public const ZP_FREE_NEXT: UInt64 = 120u64
 public const Z_DESC_BYTES: UInt64 = 128u64
 public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -152,6 +153,7 @@ public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zLd(addr: UInt64): UInt64 {
     return unsafe { zU64ToU64Ptr(addr).read() }
 }
@@ -160,6 +162,7 @@ public func zLd(addr: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zSt(addr: UInt64, value: UInt64): Unit {
     unsafe { zU64ToU64Ptr(addr).write(value) }
 }
@@ -168,6 +171,7 @@ public func zSt(addr: UInt64, value: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zLd32(addr: UInt64): UInt64 {
     return UInt64(unsafe { CPointer<UInt32>(zU64ToBytePtr(addr)).read() })
 }
@@ -176,6 +180,7 @@ public func zLd32(addr: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zSt32(addr: UInt64, value: UInt64): Unit {
     unsafe { CPointer<UInt32>(zU64ToBytePtr(addr)).write(UInt32(value & 0xFFFF_FFFFu64)) }
 }
@@ -184,6 +189,7 @@ public func zSt32(addr: UInt64, value: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zLd8(addr: UInt64): UInt64 {
     return UInt64(unsafe { zU64ToBytePtr(addr).read() })
 }
@@ -192,6 +198,7 @@ public func zLd8(addr: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zSt8(addr: UInt64, value: UInt64): Unit {
     unsafe { zU64ToBytePtr(addr).write(UInt8(value & 0xFFu64)) }
 }
@@ -200,6 +207,7 @@ public func zSt8(addr: UInt64, value: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zLdAcq(addr: UInt64): UInt64 {
     return zxLoadU64(zU64ToU64Ptr(addr))
 }
@@ -208,12 +216,14 @@ public func zLdAcq(addr: UInt64): UInt64 {
 // reordering, as for zxLoadU64. Other architectures use rt_mem (stlr on ARM).
 @When[arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 public func zStRel(addr: UInt64, value: UInt64): Unit {
     unsafe { asm!("mov [{ptr}], {value}", ptr = in("reg") addr, value = in("reg") value, options(nostack)) }
 }
 
 @When[arch != "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 public func zStRel(addr: UInt64, value: UInt64): Unit {
     atomicStoreReleaseU64(zU64ToU64Ptr(addr), value)
 }
@@ -238,20 +248,9 @@ public func zSub(addr: UInt64, delta: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zZero(addr: UInt64, bytes: UInt64): Unit {
-    var p = addr
-    let end = addr + bytes
-    while (p + 32u64 <= end) {
-        zSt(p, 0u64)
-        zSt(p + 8u64, 0u64)
-        zSt(p + 16u64, 0u64)
-        zSt(p + 24u64, 0u64)
-        p += 32u64
-    }
-    while (p < end) {
-        zSt(p, 0u64)
-        p = p + 8u64
-    }
+    rawMemZero(addr, bytes)
 }
 
 @OverflowWrapping
@@ -283,6 +282,7 @@ func zListAt(h: UInt64, which: UInt64): CPointer<IntrusiveList> {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zColor(h: UInt64): ZColorState {
     let c = h + ZH_COLOR
     var cfg = ZColorState.create(zLd(c), false)
@@ -346,6 +346,7 @@ func zFwdTableOf(h: UInt64, which: UInt64): ZForwardingTable {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zOffsetOf(h: UInt64, addr: UInt64): UInt64 {
     return addr - zLd(h + ZH_HEAP_BASE)
 }
@@ -363,6 +364,7 @@ public func zAddressOf(h: UInt64, off: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zPageOf(h: UInt64, addr: UInt64): UInt64 {
     let off = zOffsetOf(h, addr)
     if (off >= zLd(h + ZH_VIRTUAL_SIZE)) {
@@ -383,6 +385,7 @@ public func zIsOldPage(d: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zIsYoungPage(d: UInt64): Bool {
     return d != 0u64 && zLd8(d + ZP_GEN) == 0u64
 }
@@ -417,6 +420,7 @@ func zPageAlign(d: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zAlign(value: UInt64, align: UInt64): UInt64 {
     return (value + align - 1u64) & (!(align - 1u64))
 }

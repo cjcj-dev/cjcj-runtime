@@ -20,7 +20,7 @@ package rt_zgc_cycle
 import rt_mem.{atomicCasValU64}
 
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
-import rt_mem.{cpuPause, rawMemCopy}
+import rt_mem.{cpuPause, rawMemCopy, rawMemMove}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
@@ -103,9 +103,20 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zLoadBarrier(h: UInt64, slot: UInt64): UInt64 {
-    let raw = zLdAcq(slot)
-    if ((raw >> 16u64) == 0u64 || (raw & zLd(h + ZH_LOAD_BAD)) == 0u64) { return raw >> 16u64 }
+    return zResolveLoad(h, slot, zLdAcq(slot))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zResolveLoad(h: UInt64, slot: UInt64, raw: UInt64): UInt64 {
+    if ((raw & zLd(h + ZH_LOAD_BAD)) == 0u64 || (raw >> 16u64) == 0u64) { return raw >> 16u64 }
+    return zLoadBarrierSlow(h, slot, raw)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zLoadBarrierSlow(h: UInt64, slot: UInt64, raw: UInt64): UInt64 {
     let cfg = zColor(h)
     let addr = zMakeLoadGood(h, raw, cfg)
     if (addr != 0u64 && (raw & cfg.loadBadMask) != 0u64) {
@@ -117,18 +128,13 @@ public func zLoadBarrier(h: UInt64, slot: UInt64): UInt64 {
 
 // --- object copy ----------------------------------------------------------------
 
-// Ascending word copy: safe when `to` is below an overlapping `from`. The StateWord is
-// the first word and moves verbatim.
+// In-place compaction can overlap. Move the StateWord verbatim.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zCopyUp(from: UInt64, to: UInt64, bytes: UInt64): Unit {
-    var i: UInt64 = 0u64
-    while (i < bytes) {
-        zSt(to + i, zLd(from + i))
-        i = i + 8u64
-    }
+    rawMemMove(to, from, bytes)
 }
 
 @OverflowWrapping

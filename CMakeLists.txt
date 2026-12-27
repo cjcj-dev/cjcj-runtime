@@ -289,6 +289,20 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
 elseif (CMAKE_HOST_APPLE)
     list(APPEND _compiler_env "DYLD_LIBRARY_PATH=${CANGJIE_HOME}/runtime/lib/darwin_${_host_arch}_cjnative:${CANGJIE_HOME}/tools/lib:${CANGJIE_HOME}/third_party/llvm/lib:$ENV{DYLD_LIBRARY_PATH}")
 endif()
+
+# Keep the archive pipeline for other platforms and compile-only consumers.
+option(CJCJ_RUNTIME_LTO "Optimize native Linux runtime packages together" ON)
+if (CJCJ_RUNTIME_LTO AND _platform MATCHES "^linux-" AND NOT CJCJ_COMPILE_ONLY)
+    set(_runtime_lto TRUE)
+    foreach(_tool llvm-link opt llc)
+        find_program(_cjcj_${_tool} NAMES ${_tool} HINTS "${_llvm_bin}" REQUIRED)
+    endforeach()
+    find_program(_cjcj_frontend NAMES cjc-frontend HINTS "${CANGJIE_HOME}/bin" NO_DEFAULT_PATH REQUIRED)
+    find_file(_cjcj_passes NAMES libcjcj-llvm-passes-plugin.so libcjcj-llvm-passes-plugin.dylib
+        libcjcj-llvm-passes-plugin.dll HINTS "${CANGJIE_HOME}/third_party/llvm/lib" NO_DEFAULT_PATH REQUIRED)
+    set(CJCJ_CJC "${_cjcj_frontend}")
+endif()
+
 set(_cjc_cmd
     "${CMAKE_COMMAND}" -E env ${_compiler_env}
     "${CJCJ_CJC}" --freestanding "--target=${_target_triple}" -O2 -Woff unused)
@@ -312,7 +326,11 @@ function(_cjcj_add_package pkg)
     set(one_value_args DIR)
     set(multi_value_args SOURCES DEPS)
     cmake_parse_arguments(PKG "" "DIR" "SOURCES;DEPS" ${ARGN})
-    set(_archive "${_out}/lib${pkg}.a")
+    if (_runtime_lto)
+        set(_archive "${_out}/${pkg}.bc")
+    else()
+        set(_archive "${_out}/lib${pkg}.a")
+    endif()
     set(_raw_cjo "${_out}/${pkg}.cjo")
     set(_module_cjo "${_module_out}/${pkg}.cjo")
     if (PKG_DIR)
@@ -514,16 +532,18 @@ if (CJCJ_BUILD_NATIVE)
         "MCC_AcquireRawData=_CN9rt_loader20loaderAcquireRawDataHmm"
         "MCC_DumpCJHeapData=_CN12rt_zgc_cycle18zMccDumpCJHeapDataHi"
         "MCC_InvokeGCImpl=_CN12rt_zgc_cycle12zMccInvokeGCHb"
-        "MCC_NewObject=cjcj_wrap_MCC_NewObject"
-        "MCC_NewArray=cjcj_wrap_MCC_NewArray"
-        "MCC_NewArray8=cjcj_wrap_MCC_NewArray8"
-        "MCC_NewArray16=cjcj_wrap_MCC_NewArray16"
-        "MCC_NewArray32=cjcj_wrap_MCC_NewArray32"
-        "MCC_NewArray64=cjcj_wrap_MCC_NewArray64"
-        "MCC_NewArrayGeneric=cjcj_wrap_MCC_NewArrayGeneric"
-        "MCC_NewObjArray=cjcj_wrap_MCC_NewObjArray"
-        "MCC_NewPinnedObject=cjcj_wrap_MCC_NewPinnedObject"
-        "MCC_NewWeakRefObject=cjcj_wrap_MCC_NewWeakRefObject"
+        # The allocation stubs already spill the managed callee-saves and
+        # reload TLS after the call. No second PreserveTlsBridge is needed.
+        "MCC_NewObject=_CN12rt_zgc_cycle13zMccNewObjectHmj"
+        "MCC_NewArray=_CN12rt_zgc_cycle12zMccNewArrayHml"
+        "MCC_NewArray8=_CN12rt_zgc_cycle13zMccNewArray8Hml"
+        "MCC_NewArray16=_CN12rt_zgc_cycle14zMccNewArray16Hml"
+        "MCC_NewArray32=_CN12rt_zgc_cycle14zMccNewArray32Hml"
+        "MCC_NewArray64=_CN12rt_zgc_cycle14zMccNewArray64Hml"
+        "MCC_NewArrayGeneric=_CN12rt_zgc_cycle19zMccNewArrayGenericHml"
+        "MCC_NewObjArray=_CN12rt_zgc_cycle15zMccNewObjArrayHml"
+        "MCC_NewPinnedObject=_CN12rt_zgc_cycle19zMccNewPinnedObjectHmj"
+        "MCC_NewWeakRefObject=_CN12rt_zgc_cycle20zMccNewWeakRefObjectHmj"
         "MCC_NewAndInitEnumTupleObject=_CN12rt_zgc_cycle29zMccNewAndInitEnumTupleObjectHmm"
         "MCC_NewLocalObject=_CN12rt_zgc_cycle18zMccNewLocalObjectHmj"
         "MCC_NewLocalArray=_CN12rt_zgc_cycle17zMccNewLocalArrayHml"

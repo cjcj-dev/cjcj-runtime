@@ -400,23 +400,56 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
     return unsafe { cj_rt_root_slot(idx) }
 }
 
-// Low-level hardware atomic entrypoints exposed to Layer 1 (`rt_mem`)
+// Keep a compiler memory clobber on every operation. Match the out-of-line
+// primitives: x86 TSO needs xchg for seq_cst stores, ARM uses LDAR/STLR.
+// ARM fetch-add retains the baseline exclusive loop (no LSE requirement).
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-public func asmAtomicLoadU32(ptr: CPointer<UInt32>, order: Int32): UInt32 {
-    return unsafe { cj_atomic_load_u32(ptr, order) }
+public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
+    var value = 0u32
+    unsafe { asm!("mov {value:e}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    return value
 }
 
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
+    var value = 0u32
+    unsafe { asm!("ldar {value:w}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    return value
+}
+
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, order: Int32): Unit {
-    unsafe { cj_atomic_store_u32(ptr, val, order) }
+    if (order == 5i32) {
+        var word = val
+        unsafe { asm!("xchg [{ptr}], {word:e}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
+    } else {
+        unsafe { asm!("mov [{ptr}], {val:e}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    }
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, _: Int32): Unit {
+    unsafe { asm!("stlr {val:w}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
 }
 
 @OverflowWrapping
@@ -437,13 +470,34 @@ public func asmAtomicXchgU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     return unsafe { cj_atomic_xchg_u32(ptr, val) }
 }
 
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
-    return unsafe { cj_atomic_fetch_add_u32(ptr, val) }
+    var old = val
+    unsafe { asm!("lock xadd [{ptr}], {old:e}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    return old
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
+    var old = 0u32
+    var next = 0u32
+    var status = 0u32
+    unsafe {
+        asm!("2: ldaxr {old:w}, [{ptr}]; add {next:w}, {old:w}, {val:w}; stlxr {status:w}, {next:w}, [{ptr}]; cbnz {status:w}, 2b",
+            old = out("reg") old, next = out("reg") next, status = out("reg") status,
+            ptr = in("reg") ptr, val = in("reg") val, options(nostack))
+    }
+    return old
 }
 
 @OverflowWrapping
@@ -464,22 +518,53 @@ public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     return unsafe { cj_atomic_fetch_and_u32(ptr, val) }
 }
 
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-public func asmAtomicLoadU64(ptr: CPointer<UInt64>, order: Int32): UInt64 {
-    return unsafe { cj_atomic_load_u64(ptr, order) }
+public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
+    var value = 0u64
+    unsafe { asm!("mov {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    return value
 }
 
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
+    var value = 0u64
+    unsafe { asm!("ldar {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    return value
+}
+
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, order: Int32): Unit {
-    unsafe { cj_atomic_store_u64(ptr, val, order) }
+    if (order == 5i32) {
+        var word = val
+        unsafe { asm!("xchg [{ptr}], {word}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
+    } else {
+        unsafe { asm!("mov [{ptr}], {val}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    }
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, _: Int32): Unit {
+    unsafe { asm!("stlr {val}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
 }
 
 @OverflowWrapping
@@ -500,13 +585,34 @@ public func asmAtomicXchgU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
     return unsafe { cj_atomic_xchg_u64(ptr, val) }
 }
 
+@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
-    return unsafe { cj_atomic_fetch_add_u64(ptr, val) }
+    var old = val
+    unsafe { asm!("lock xadd [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    return old
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
+    var old = 0u64
+    var next = 0u64
+    var status = 0u32
+    unsafe {
+        asm!("2: ldaxr {old}, [{ptr}]; add {next}, {old}, {val}; stlxr {status:w}, {next}, [{ptr}]; cbnz {status:w}, 2b",
+            old = out("reg") old, next = out("reg") next, status = out("reg") status,
+            ptr = in("reg") ptr, val = in("reg") val, options(nostack))
+    }
+    return old
 }
 
 @OverflowWrapping

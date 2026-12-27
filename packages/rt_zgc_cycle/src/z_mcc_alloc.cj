@@ -11,7 +11,7 @@ package rt_zgc_cycle
 
 import rt_mem.{rawMemCopy, atomicCasValU64}
 import rt_obj.{
-    initObjectHeaderRelease, isRefTypeKind,
+    initObjectHeaderRelease, StateWord, isRefTypeKind,
     OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, MAX_MANAGED_ARRAY_BYTES,
     TI64_FIELD_NUM_OFFSET, TI64_INSTANCE_SIZE_OFFSET,
     TI64_FIELD_OFFSETS_OFFSET, TI64_FIELDS_OFFSET, TI64_SUPER_OFFSET,
@@ -87,6 +87,7 @@ func zCalcArrayBytes(nElems: Int64, elemBytes: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     if (h == 0u64 || m == 0u64 || bytes == 0u64) {
         return 0u64
@@ -95,11 +96,10 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     // this monotonic counter, and zDriverStat sums it across the registry.
     let arena = zLd(m + ZM_EDEN)
     if (arena != 0u64 && zPageTypeFor(bytes) == Z_PAGE_TYPE_SMALL) {
-        let top = zLd(arena + ZP_TOP)
-        if (top + bytes <= zLd(arena + ZP_START) + zLd(arena + ZP_SIZE)) {
-            zStRel(arena + ZP_TOP, top + bytes)
+        let addr = zBumpEden(arena, bytes, zLd(h + ZH_HEAP_BASE))
+        if (addr != 0u64) {
             zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
-            return zLd(h + ZH_HEAP_BASE) + top
+            return addr
         }
     }
     return zAllocRefill(h, m, bytes)
@@ -219,8 +219,8 @@ public func zMccNewObject(klass: UInt64, size: UInt32): UInt64 {
     if (addr == 0u64) {
         return 0u64
     }
-    zZero(addr + 8u64, bytes - 8u64)
-    unsafe { initObjectHeaderRelease(UIntNative(addr), klass, false) }
+    if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 8u64, bytes - 8u64) }
+    zStRel(addr, StateWord.encode(klass, false).rawBits)
     zRecordStart(h, addr, bytes)
     return addr
 }
@@ -291,9 +291,9 @@ func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): 
     if (addr == 0u64) {
         return 0u64
     }
-    zZero(addr + 16u64, bytes - 16u64)
+    if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 16u64, bytes - 16u64) }
     zSt(addr + 8u64, UInt64(nElems))
-    unsafe { initObjectHeaderRelease(UIntNative(addr), arrayInfo, false) }
+    zStRel(addr, StateWord.encode(arrayInfo, false).rawBits)
     zRecordStart(h, addr, bytes)
     return addr
 }
@@ -492,6 +492,7 @@ public func zRuntimePinArray(array: UInt64, enter: Bool): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 func zRecordStart(h: UInt64, addr: UInt64, bytes: UInt64): Unit {
     let starts = zLd(h + ZH_OBJECT_STARTS)
     let off = zOffsetOf(h, addr)

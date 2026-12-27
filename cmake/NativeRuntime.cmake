@@ -1,5 +1,4 @@
-# Native packages are already archives. Only ELF supports the relocatable
-# link used here. Mach-O and COFF keep the individual archive members.
+# Only ELF uses a relocatable link. Mach-O and COFF keep archive members.
 set(CJCJ_SYSROOT "${CMAKE_SYSROOT}" CACHE PATH "Native target sysroot")
 set(CJCJ_LINK_OPTIONS "" CACHE STRING "Additional native clang link arguments")
 set(_clang "${_cjcj_clang}" "--target=${_target_triple}")
@@ -75,14 +74,37 @@ endif()
 
 set(_link ${_clang} -fuse-ld=lld -nostdlib ${CJCJ_LINK_OPTIONS})
 if (_target_kind STREQUAL "elf")
+    if (_runtime_lto)
+        # Optimize before resolving the stub/data aliases. Keep external linkage
+        # for assembly entry points and share the same PIC object across .a/.so.
+        # The larger inlining budget folds zAllocHeapBytesRetry into NewObject.
+        # zMutatorPark and the stack walkers require a real frame chain.
+        set(_bc "${_out}/runtime.bc")
+        set(_prelink_bc "${_out}/runtime.prelink.bc")
+        set(_opt_bc "${_out}/runtime.opt.bc")
+        set(_lto_obj "${_out}/runtime.lto.o")
+        add_custom_command(OUTPUT "${_lto_obj}" BYPRODUCTS "${_bc}" "${_prelink_bc}" "${_opt_bc}"
+            COMMAND "${_cjcj_llvm-link}" ${_all_pkg_archives} -o "${_bc}"
+            # Run the cjc --lto=full prelink pass *after* llvm-link. Otherwise
+            # CJFillMetadata treats imported rt_loader calls as read-only and
+            # removes loaderSetRuntimeHook before its definition is visible.
+            COMMAND "${_cjcj_opt}" "-load-pass-plugin=${_cjcj_passes}" -passes=cangjie-lto-prelink
+                --cj-disable-lto-reflection --cangjie-lto "${_bc}" -o "${_prelink_bc}"
+            COMMAND "${_cjcj_opt}" -O3 -inline-threshold=450 "${_prelink_bc}" -o "${_opt_bc}"
+            COMMAND "${_cjcj_llc}" -O3 -frame-pointer=all -relocation-model=pic -filetype=obj "${_opt_bc}" -o "${_lto_obj}"
+            DEPENDS ${_all_pkg_archives} "${_cjcj_passes}" VERBATIM)
+        set(_package_inputs "${_lto_obj}")
+    else()
+        set(_package_inputs ${_all_pkg_archives})
+    endif()
     set(_merged_o "${_out}/cjcj-runtime-merged.o")
     set(_raw "${_out}/runtime.unlocalized.o")
     add_custom_command(OUTPUT "${_merged_o}" BYPRODUCTS "${_raw}"
-        COMMAND "${_cjcj_ld}" -r ${_ld_alias_flags} --whole-archive ${_all_pkg_archives}
+        COMMAND "${_cjcj_ld}" -r ${_ld_alias_flags} --whole-archive ${_package_inputs}
             --no-whole-archive ${_asm_objects} -o "${_raw}"
         COMMAND "${_cjcj_objcopy}" ${_data_names} --wildcard --localize-symbol=__atomic_* --localize-symbol=*.ti
             --localize-symbol=cjcj_wrap_* "${_raw}" "${_merged_o}"
-        DEPENDS ${_all_pkg_archives} ${_asm_objects} VERBATIM)
+        DEPENDS ${_package_inputs} ${_asm_objects} VERBATIM)
     add_custom_target(cjcj-runtime-merged DEPENDS "${_merged_o}")
     add_custom_command(OUTPUT "${_runtime_a}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${_runtime_a}"
