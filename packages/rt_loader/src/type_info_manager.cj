@@ -13,7 +13,7 @@
 package rt_loader
 
 import rt_asm.{asmCallFn3}
-import rt_sys.{sysSchedYield, sysGetTid}
+import rt_sys.{sysSchedYield, sysCarrierTid}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
@@ -883,7 +883,7 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
     // A recursive layout callback may use its own unfinished shell. Other
     // threads must wait for the entire graph (including mutual recursion)
     // before reading instance sizes, field offsets or GC bitmaps.
-    let tid = UInt64(sysGetTid())
+    let tid = UInt64(sysCarrierTid())
     while (rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != 0u64 && rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != tid) {
         futexMutexUnlock(lock)
         let _ = sysSchedYield()

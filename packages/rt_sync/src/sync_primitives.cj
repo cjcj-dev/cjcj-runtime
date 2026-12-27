@@ -18,7 +18,7 @@ import rt_sys.{
     osAddrWakeAll32,
     sysClockMonotonicNanos,
     sysNanosleep,
-    sysGetTid,
+    sysCarrierTid,
     sysSchedYield,
     SYS_ETIMEDOUT
 }
@@ -95,7 +95,7 @@ public const CJ_MCM_BYTES: UInt64 = 16u64
 @NoWriteBarrierRec
 @Frozen
 func currentTidU64(): UInt64 {
-    return UInt64(Int64(sysGetTid()))
+    return UInt64(Int64(sysCarrierTid()))
 }
 
 // Acquires 1 permit from a futex semaphore stored at `node + SYNC_NODE_OFF_FUTEX`.

@@ -17,9 +17,10 @@ package rt_zgc_cycle
 
 import rt_asm.{asmCallFn3}
 import rt_sys.{
-    vmemCommitAnon, vmemRelease, sysGetTid, sysWrite, osAddrWait32, osAddrWakeAll32
+    vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite, osAddrWait32, osAddrWakeAll32
 }
 import rt_mem.{
+    rawMemCopy,
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFenceSeqCst
 }
@@ -61,17 +62,17 @@ const ZRS_REF_HANDLER_STATE: UInt64 = 376u64  // 0=WAITING, 1=BOUND, 2=UNAVAILAB
 const ZRS_PENDING_FUTEX: UInt64 = 384u64      // UInt32 futex epoch for pending queue
 
 // Off-heap table base pointers
-const ZRS_EXPORT_TABLE: UInt64 = 400u64       // ExportHandleEntry[ZRT_EXPORT_CAP]
+const ZRS_EXPORT_TABLE: UInt64 = 400u64       // ExportHandleEntry
 const ZRS_EXPORT_FREE: UInt64 = 408u64        // head index + 1 (0 = empty)
 const ZRS_EXPORT_COUNT: UInt64 = 416u64       // high-water mark
-const ZRS_FINALIZER_TABLE: UInt64 = 424u64    // UInt64 colored slots [ZRT_FINALIZER_CAP]
+const ZRS_FINALIZER_TABLE: UInt64 = 424u64    // UInt64 colored slots
 const ZRS_FINALIZER_COUNT: UInt64 = 432u64
-const ZRS_PENDING_QUEUE: UInt64 = 440u64      // UInt64 colored slots [ZRT_FINALIZER_CAP]
+const ZRS_PENDING_QUEUE: UInt64 = 440u64      // UInt64 colored slots
 const ZRS_PENDING_HEAD: UInt64 = 448u64
 const ZRS_PENDING_TAIL: UInt64 = 456u64
-const ZRS_WEAKREF_TABLE: UInt64 = 464u64      // UInt64 weakref object slots [ZRT_WEAKREF_CAP]
+const ZRS_WEAKREF_TABLE: UInt64 = 464u64      // UInt64 weakref object slots
 const ZRS_WEAKREF_COUNT: UInt64 = 472u64
-const ZRS_STATIC_TABLE: UInt64 = 480u64       // UInt64 slot addresses [ZRT_STATIC_CAP]
+const ZRS_STATIC_TABLE: UInt64 = 480u64       // UInt64 slot addresses
 const ZRS_STATIC_COUNT: UInt64 = 488u64
 const ZRS_DEDUP_TABLE: UInt64 = 496u64        // DedupEntry[ZRT_DEDUP_CAP]
 
@@ -80,11 +81,13 @@ const ZRS_TID_MAP: UInt64 = 1024u64
 const ZRT_TID_SLOTS: UInt64 = 64u64
 
 // Capacities (all powers of two)
-const ZRT_EXPORT_CAP: UInt64 = 4096u64
 const ZRT_EXPORT_ENTRY_BYTES: UInt64 = 32u64
-const ZRT_FINALIZER_CAP: UInt64 = 4096u64
-const ZRT_WEAKREF_CAP: UInt64 = 4096u64
-const ZRT_STATIC_CAP: UInt64 = 4096u64
+const ZRS_STATIC_CAP: UInt64 = 504u64
+const ZRS_EXPORT_CAP: UInt64 = 512u64
+const ZRS_FINALIZER_CAP: UInt64 = 520u64
+const ZRS_WEAKREF_CAP: UInt64 = 528u64
+const ZRS_PENDING_CAP: UInt64 = 536u64
+const ZRT_INITIAL_CAP: UInt64 = 1024u64
 const ZRT_DEDUP_CAP: UInt64 = 4096u64
 const ZRT_DEDUP_MASK: UInt64 = ZRT_DEDUP_CAP - 1u64
 const ZRT_DEDUP_ENTRY_BYTES: UInt64 = 16u64 // { hash: UInt64, coloredRef: UInt64 }
@@ -302,12 +305,32 @@ public func zRuntimeDetach(m: UInt64): Unit {
     zRtUnlock(s, ZRS_INIT_LOCK)
 }
 
+// Supplied by rt_api after pthread key creation. Standalone users keep
+// the TID map and do not need to link the image loader or pthreads.
+var g_zImageRoots = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeInstallHooks(tlsGetter: UInt64, imageRoots: UInt64): Unit {
+    sysInstallCarrierTlsGetter(tlsGetter)
+    g_zImageRoots = imageRoots
+}
+
 // Returns the ZGC mutator handle for the current OS thread, creating one if needed.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func zRuntimeCurrentMutator(h: UInt64): UInt64 {
+    let tls = sysCarrierTls()
+    if (tls != 0u64 && h != 0u64) {
+        let m = zLd(tls + TLD_OFFSET_MUTATOR)
+        if (m != 0u64 && zLd(m + ZM_HEAP) == h) { return m }
+    }
+    return zLookupMutator(h)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zLookupMutator(h: UInt64): UInt64 {
     let s = zRtState()
     if (s == 0u64 || h == 0u64) {
         return 0u64
@@ -368,27 +391,27 @@ public func zRuntimeHeapShutdown(): UInt64 {
 
     let expTbl = zLd(s + ZRS_EXPORT_TABLE)
     if (expTbl != 0u64) {
-        let _ = vmemRelease(expTbl, ZRT_EXPORT_CAP * ZRT_EXPORT_ENTRY_BYTES)
+        let _ = vmemRelease(expTbl, zLd(s + ZRS_EXPORT_CAP) * ZRT_EXPORT_ENTRY_BYTES)
         zSt(s + ZRS_EXPORT_TABLE, 0u64)
     }
     let finTbl = zLd(s + ZRS_FINALIZER_TABLE)
     if (finTbl != 0u64) {
-        let _ = vmemRelease(finTbl, ZRT_FINALIZER_CAP * 8u64)
+        let _ = vmemRelease(finTbl, zLd(s + ZRS_FINALIZER_CAP) * 8u64)
         zSt(s + ZRS_FINALIZER_TABLE, 0u64)
     }
     let pendQ = zLd(s + ZRS_PENDING_QUEUE)
     if (pendQ != 0u64) {
-        let _ = vmemRelease(pendQ, ZRT_FINALIZER_CAP * 8u64)
+        let _ = vmemRelease(pendQ, zLd(s + ZRS_PENDING_CAP) * 8u64)
         zSt(s + ZRS_PENDING_QUEUE, 0u64)
     }
     let weakTbl = zLd(s + ZRS_WEAKREF_TABLE)
     if (weakTbl != 0u64) {
-        let _ = vmemRelease(weakTbl, ZRT_WEAKREF_CAP * 8u64)
+        let _ = vmemRelease(weakTbl, zLd(s + ZRS_WEAKREF_CAP) * 8u64)
         zSt(s + ZRS_WEAKREF_TABLE, 0u64)
     }
     let staticTbl = zLd(s + ZRS_STATIC_TABLE)
     if (staticTbl != 0u64) {
-        let _ = vmemRelease(staticTbl, ZRT_STATIC_CAP * 8u64)
+        let _ = vmemRelease(staticTbl, zLd(s + ZRS_STATIC_CAP) * 8u64)
         zSt(s + ZRS_STATIC_TABLE, 0u64)
     }
     let dedupTbl = zLd(s + ZRS_DEDUP_TABLE)
@@ -417,36 +440,121 @@ public func zRuntimeHeapShutdown(): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func zStaticBucket(tbl: UInt64, mask: UInt64, key: UInt64): UInt64 {
+    var hash = key >> 3u64
+    hash = (hash ^ (hash >> 16u64)) * 0x9e3779b97f4a7c15u64
+    var i = (hash ^ (hash >> 32u64)) & mask
+    while (zLd(tbl + i * 8u64) != 0u64 && zLd(tbl + i * 8u64) != key) {
+        i = (i + 1u64) & mask
+    }
+    return tbl + i * 8u64
+}
+
+// Marking without a complete work list or root set can free live objects.
+@FastNative
+foreign func abort(): Unit
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zGrowTable(s: UInt64, table: UInt64, capacity: UInt64, stride: UInt64): UInt64 {
+    let old = zLd(s + table)
+    let cap = zLd(s + capacity)
+    let next = if (cap == 0u64) { ZRT_INITIAL_CAP } else { cap << 1u64 }
+    let tbl = vmemCommitAnon(next * stride)
+    if (tbl == 0u64) { unsafe { abort() } }
+    if (old != 0u64) {
+        if (table == ZRS_STATIC_TABLE) {
+            var i = 0u64
+            while (i < cap) {
+                let key = zLd(old + i * 8u64)
+                if (key != 0u64) { zSt(zStaticBucket(tbl, next - 1u64, key), key) }
+                i += 1u64
+            }
+        } else {
+            rawMemCopy(tbl, old, cap * stride)
+        }
+        let _ = vmemRelease(old, cap * stride)
+    }
+    zSt(s + table, tbl)
+    zSt(s + capacity, next)
+    return tbl
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zStaticRootRegister(slotAddr: UInt64): Unit {
-    if (slotAddr == 0u64) {
-        return
-    }
+    if (slotAddr == 0u64) { return }
     let s = zRtState()
-    if (s == 0u64) {
-        return
-    }
     zRtLock(s, ZRS_STATIC_LOCK)
     var tbl = zLd(s + ZRS_STATIC_TABLE)
-    if (tbl == 0u64) {
-        tbl = vmemCommitAnon(ZRT_STATIC_CAP * 8u64)
-        zSt(s + ZRS_STATIC_TABLE, tbl)
+    let count = zLd(s + ZRS_STATIC_COUNT)
+    if (count * 2u64 >= zLd(s + ZRS_STATIC_CAP)) {
+        tbl = zGrowTable(s, ZRS_STATIC_TABLE, ZRS_STATIC_CAP, 8u64)
     }
-    if (tbl != 0u64) {
-        let count = zLd(s + ZRS_STATIC_COUNT)
-        var i: UInt64 = 0u64
-        while (i < count) {
-            if (zLd(tbl + i * 8u64) == slotAddr) {
-                zRtUnlock(s, ZRS_STATIC_LOCK)
-                return
-            }
-            i = i + 1u64
-        }
-        if (count < ZRT_STATIC_CAP) {
-            zSt(tbl + count * 8u64, slotAddr)
-            zSt(s + ZRS_STATIC_COUNT, count + 1u64)
-        }
+    let bucket = zStaticBucket(tbl, zLd(s + ZRS_STATIC_CAP) - 1u64, slotAddr)
+    if (zLd(bucket) == 0u64) {
+        zSt(bucket, slotAddr)
+        zSt(s + ZRS_STATIC_COUNT, count + 1u64)
     }
     zRtUnlock(s, ZRS_STATIC_LOCK)
+}
+
+// Restore the probe chain after removing a duplicate of an unloaded slot.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRemoveStatic(s: UInt64, key: UInt64): Unit {
+    let tbl = zLd(s + ZRS_STATIC_TABLE)
+    if (tbl == 0u64) { return }
+    let mask = zLd(s + ZRS_STATIC_CAP) - 1u64
+    let bucket = zStaticBucket(tbl, mask, key)
+    if (zLd(bucket) == 0u64) { return }
+    zSt(s + ZRS_STATIC_COUNT, zLd(s + ZRS_STATIC_COUNT) - 1u64)
+    zSt(bucket, 0u64)
+    var i = (((bucket - tbl) >> 3u64) + 1u64) & mask
+    while (zLd(tbl + i * 8u64) != 0u64) {
+        let entry = zLd(tbl + i * 8u64)
+        zSt(tbl + i * 8u64, 0u64)
+        zSt(zStaticBucket(tbl, mask, entry), entry)
+        i = (i + 1u64) & mask
+    }
+}
+
+// A zero context denotes unload. Otherwise bit 0 of the page-aligned
+// heap distinguishes marking from remapping. Both tables contain NativeSlot*.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitStaticTable(tbl: UInt64, count: UInt64, context: UInt64): UInt64 {
+    let h = context & !1u64
+    let mark = context != h
+    let s = g_zRuntimeState
+    if (s == 0u64 || tbl == 0u64) { return 0u64 }
+    zRtLock(s, ZRS_STATIC_LOCK)
+    zVisitStaticTableLocked(s, tbl, count, h, mark)
+    zRtUnlock(s, ZRS_STATIC_LOCK)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitStaticTableLocked(s: UInt64, tbl: UInt64, count: UInt64, h: UInt64, mark: Bool): Unit {
+    var i = 0u64
+    while (i < count) {
+        let slot = zLd(tbl + i * 8u64)
+        i += 1u64
+        if (slot == 0u64) { continue }
+        if (h == 0u64) {
+            zRemoveStatic(s, slot)
+            continue
+        }
+        let raw = zLdAcq(slot)
+        if (raw == 0u64) { continue }
+        if (zOffsetOf(h, raw) < zLd(h + ZH_VIRTUAL_SIZE)) {
+            // A pre-barrier plain heap address cannot be lazily healed.
+            if (mark) { zPinRoot(h, raw) }
+        } else if (zOffsetOf(h, raw >> 16u64) < zLd(h + ZH_VIRTUAL_SIZE)) {
+            if (mark) {
+                let _ = zMarkField(h, slot, h + ZH_DRIVER_TLS)
+            } else {
+                let _ = zLoadBarrier(h, slot)
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -458,11 +566,10 @@ func zStaticRootRegister(slotAddr: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zEnsureExportTableLocked(s: UInt64): UInt64 {
-    var tbl = zLd(s + ZRS_EXPORT_TABLE)
-    if (tbl == 0u64) {
-        tbl = vmemCommitAnon(ZRT_EXPORT_CAP * ZRT_EXPORT_ENTRY_BYTES)
-        zSt(s + ZRS_EXPORT_TABLE, tbl)
+    if (zLd(s + ZRS_EXPORT_FREE) == 0u64 && zLd(s + ZRS_EXPORT_COUNT) == zLd(s + ZRS_EXPORT_CAP)) {
+        return zGrowTable(s, ZRS_EXPORT_TABLE, ZRS_EXPORT_CAP, ZRT_EXPORT_ENTRY_BYTES)
     }
+    let tbl = zLd(s + ZRS_EXPORT_TABLE)
     return tbl
 }
 
@@ -530,7 +637,7 @@ public func zMccCreateExportHandle(obj: UInt64): UInt64 {
         }
     } else {
         idx = zLd(s + ZRS_EXPORT_COUNT)
-        if (idx >= ZRT_EXPORT_CAP) {
+        if (idx > 0xffff_ffffu64) {
             zRtUnlock(s, ZRS_EXPORT_LOCK)
             return Z_INVALID_EXPORT_HANDLE
         }
@@ -650,17 +757,12 @@ func zRegisterWeakRefObject(h: UInt64, obj: UInt64): Unit {
     let colored = cfg.storeGood(ZAddress.make(obj)).raw
     zRtLock(s, ZRS_REF_LOCK)
     var tbl = zLd(s + ZRS_WEAKREF_TABLE)
-    if (tbl == 0u64) {
-        tbl = vmemCommitAnon(ZRT_WEAKREF_CAP * 8u64)
-        zSt(s + ZRS_WEAKREF_TABLE, tbl)
+    let count = zLd(s + ZRS_WEAKREF_COUNT)
+    if (count == zLd(s + ZRS_WEAKREF_CAP)) {
+        tbl = zGrowTable(s, ZRS_WEAKREF_TABLE, ZRS_WEAKREF_CAP, 8u64)
     }
-    if (tbl != 0u64) {
-        let count = zLd(s + ZRS_WEAKREF_COUNT)
-        if (count < ZRT_WEAKREF_CAP) {
-            zStRel(tbl + count * 8u64, colored)
-            zSt(s + ZRS_WEAKREF_COUNT, count + 1u64)
-        }
-    }
+    zStRel(tbl + count * 8u64, colored)
+    zSt(s + ZRS_WEAKREF_COUNT, count + 1u64)
     zRtUnlock(s, ZRS_REF_LOCK)
 }
 
@@ -682,17 +784,12 @@ public func zMccOnFinalizerCreated(ref: UInt64): UInt64 {
     let colored = cfg.storeGood(ZAddress.make(ref)).raw
     zRtLock(s, ZRS_REF_LOCK)
     var tbl = zLd(s + ZRS_FINALIZER_TABLE)
-    if (tbl == 0u64) {
-        tbl = vmemCommitAnon(ZRT_FINALIZER_CAP * 8u64)
-        zSt(s + ZRS_FINALIZER_TABLE, tbl)
+    let count = zLd(s + ZRS_FINALIZER_COUNT)
+    if (count == zLd(s + ZRS_FINALIZER_CAP)) {
+        tbl = zGrowTable(s, ZRS_FINALIZER_TABLE, ZRS_FINALIZER_CAP, 8u64)
     }
-    if (tbl != 0u64) {
-        let count = zLd(s + ZRS_FINALIZER_COUNT)
-        if (count < ZRT_FINALIZER_CAP) {
-            zStRel(tbl + count * 8u64, colored)
-            zSt(s + ZRS_FINALIZER_COUNT, count + 1u64)
-        }
-    }
+    zStRel(tbl + count * 8u64, colored)
+    zSt(s + ZRS_FINALIZER_COUNT, count + 1u64)
     zRtUnlock(s, ZRS_REF_LOCK)
     return ref
 }
@@ -728,19 +825,17 @@ public func zMccSetReferenceMethods(registration: UInt64, handler: UInt64, final
 @NoWriteBarrierRec
 func zPendingPushLocked(s: UInt64, coloredRef: UInt64): Unit {
     var q = zLd(s + ZRS_PENDING_QUEUE)
-    if (q == 0u64) {
-        q = vmemCommitAnon(ZRT_FINALIZER_CAP * 8u64)
-        zSt(s + ZRS_PENDING_QUEUE, q)
-    }
-    if (q == 0u64) {
-        return
-    }
     let head = zLd(s + ZRS_PENDING_HEAD)
-    let tail = zLd(s + ZRS_PENDING_TAIL)
-    let nextTail = (tail + 1u64) & (ZRT_FINALIZER_CAP - 1u64)
-    if (nextTail == head) {
-        return
+    var tail = zLd(s + ZRS_PENDING_TAIL)
+    let cap = zLd(s + ZRS_PENDING_CAP)
+    if (cap == 0u64 || ((tail + 1u64) & (cap - 1u64)) == head) {
+        q = zGrowTable(s, ZRS_PENDING_QUEUE, ZRS_PENDING_CAP, 8u64)
+        if (tail < head) {
+            rawMemCopy(q + cap * 8u64, q, tail * 8u64)
+            tail += cap
+        }
     }
+    let nextTail = (tail + 1u64) & (zLd(s + ZRS_PENDING_CAP) - 1u64)
     zStRel(q + tail * 8u64, coloredRef)
     zStRel(s + ZRS_PENDING_TAIL, nextTail)
     let futexPtr = CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX))
@@ -766,7 +861,7 @@ func zPendingPopLocked(h: UInt64, s: UInt64): UInt64 {
     let slot = q + head * 8u64
     let addr = if (h != 0u64) { zLoadBarrier(h, slot) } else { zLdAcq(slot) }
     zStRel(slot, 0u64)
-    zStRel(s + ZRS_PENDING_HEAD, (head + 1u64) & (ZRT_FINALIZER_CAP - 1u64))
+    zStRel(s + ZRS_PENDING_HEAD, (head + 1u64) & (zLd(s + ZRS_PENDING_CAP) - 1u64))
     return addr
 }
 
@@ -995,6 +1090,7 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
     zVisitLocalRoots(h, mark)
 
     // 2. Active export handles (strong roots)
+    zRtLock(s, ZRS_EXPORT_LOCK)
     let expTbl = zLd(s + ZRS_EXPORT_TABLE)
     if (expTbl != 0u64) {
         let count = zLd(s + ZRS_EXPORT_COUNT)
@@ -1013,21 +1109,33 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
         }
     }
 
-    // 3. Registered static/global reference slots
-    let staticTbl = zLd(s + ZRS_STATIC_TABLE)
-    if (staticTbl != 0u64) {
-        let count = zLd(s + ZRS_STATIC_COUNT)
-        var i: UInt64 = 0u64
-        while (i < count) {
-            let slot = zLd(staticTbl + i * 8u64)
-            if (slot != 0u64) {
-                if (mark) {
-                    let _ = zMarkField(h, slot, h + ZH_DRIVER_TLS)
-                } else {
-                    let _ = zLoadBarrier(h, slot)
-                }
+    zRtUnlock(s, ZRS_EXPORT_LOCK)
+
+    // Never hold the barrier registry lock while entering the loader.
+    let flag = if (mark) { 1u64 } else { 0u64 }
+    if (g_zImageRoots != 0u64) {
+        let visit: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = zVisitStaticTable
+        let _ = asmCallFn3(g_zImageRoots, UInt64(CPointer<Unit>(visit).toUIntNative()), h, flag)
+    }
+    // Snapshot the backing allocation only after excluding resize/unload.
+    zRtLock(s, ZRS_STATIC_LOCK)
+    zVisitStaticTableLocked(s, zLd(s + ZRS_STATIC_TABLE), zLd(s + ZRS_STATIC_CAP), h, mark)
+    zRtUnlock(s, ZRS_STATIC_LOCK)
+
+    zRtLock(s, ZRS_REF_LOCK)
+    // Weak tables must be healed while this epoch's forwarding tables
+    // still exist. They are deliberately excluded from strong marking.
+    if (!mark) {
+        zRemapReferenceTable(h, zLd(s + ZRS_FINALIZER_TABLE), zLd(s + ZRS_FINALIZER_COUNT), false)
+        zRemapReferenceTable(h, zLd(s + ZRS_WEAKREF_TABLE), zLd(s + ZRS_WEAKREF_COUNT), true)
+        let dedup = zLd(s + ZRS_DEDUP_TABLE)
+        if (dedup != 0u64) {
+            var i = 0u64
+            while (i < ZRT_DEDUP_CAP) {
+                let entry = dedup + i * ZRT_DEDUP_ENTRY_BYTES
+                if (zLd(entry) != 0u64) { let _ = zLoadBarrier(h, entry + 8u64) }
+                i += 1u64
             }
-            i = i + 1u64
         }
     }
 
@@ -1043,8 +1151,19 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
             } else {
                 let _ = zLoadBarrier(h, slot)
             }
-            idx = (idx + 1u64) & (ZRT_FINALIZER_CAP - 1u64)
+            idx = (idx + 1u64) & (zLd(s + ZRS_PENDING_CAP) - 1u64)
         }
+    }
+    zRtUnlock(s, ZRS_REF_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRemapReferenceTable(h: UInt64, table: UInt64, count: UInt64, weak: Bool): Unit {
+    var i = 0u64
+    while (i < count) {
+        let obj = zLoadBarrier(h, table + i * 8u64)
+        if (weak && obj != 0u64) { let _ = zLoadBarrier(h, obj + UInt64(OBJECT_HEADER_SIZE)) }
+        i += 1u64
     }
 }
 
@@ -1091,6 +1210,7 @@ func zProcessWeakAndFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
     let cfg = zColor(h)
     let genIndex: UInt64 = if (oldGenCycle) { 1u64 } else { 0u64 }
 
+    zRtLock(s, ZRS_REF_LOCK)
     // 1. Weak references: clear referent field (at +8, first field after StateWord) if dead.
     let weakTbl = zLd(s + ZRS_WEAKREF_TABLE)
     if (weakTbl != 0u64) {
@@ -1167,6 +1287,7 @@ func zProcessWeakAndFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
             zStRel(h + ZH_YOUNG_PHASE + (genIndex << 3u64), Z_PHASE_MARK_COMPLETE)
         }
     }
+    zRtUnlock(s, ZRS_REF_LOCK)
 }
 
 // =============================================================================
@@ -1369,6 +1490,31 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
 func zRuntimeCollect(h: UInt64, major: Bool): Unit {
     let s = zRtState()
     zRtLock(s, ZRS_INIT_LOCK)
+    zCollectLocked(h, major)
+    zRtUnlock(s, ZRS_INIT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCollectionDue(h: UInt64): Bool {
+    return zLdAcq(h + ZH_USED) >= zLdAcq(h + ZH_GC_THRESHOLD) &&
+        zLdAcq(h + ZH_STAT_GC_RUNNING) == 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCollectIfDue(h: UInt64): Unit {
+    let s = zRtState()
+    zRtLock(s, ZRS_INIT_LOCK)
+    // Another parked carrier may already have relieved the pressure.
+    if (zCollectionDue(h)) {
+        let used = zLd(h + ZH_USED)
+        let max = zLd(h + ZH_MAX_CAPACITY)
+        zCollectLocked(h, used >= max - (max >> 2u64) || used >= zLd(h + ZH_MAJOR_THRESHOLD))
+    }
+    zRtUnlock(s, ZRS_INIT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCollectLocked(h: UInt64, major: Bool): Unit {
     zStRel(h + ZH_CARRIER_PAUSE, 1u64)
     atomicFenceSeqCst()
     zCarrierPolls(h, 1u64)
@@ -1377,9 +1523,19 @@ func zRuntimeCollect(h: UInt64, major: Bool): Unit {
     } else {
         let _ = zDriverCollectMinor(h)
     }
+    let live = zLdAcq(h + ZH_USED)
+    let floor = zLd(h + ZH_MIN_THRESHOLD)
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    // Escalate when survivors have pushed the next cycle well above
+    // baseline. Allow another half baseline of growth after a major.
+    if (major) {
+        let high = if (live * 2u64 > floor) { live * 2u64 } else { floor }
+        zSt(h + ZH_MAJOR_THRESHOLD, high + (floor >> 1u64))
+    }
+    let next = if (live * 2u64 < floor) { floor } else { live * 2u64 }
+    zStRel(h + ZH_GC_THRESHOLD, if (next < max) { next } else { max })
     zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
     zStRel(h + ZH_CARRIER_PAUSE, 0u64)
-    zRtUnlock(s, ZRS_INIT_LOCK)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1424,3 +1580,9 @@ func CJ_MRT_FlushGCInfo(): UInt64 {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func CJ_MRT_RolveCycleRef(): UInt64 { return zMccInvokeGC(true) }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zVisitStaticTableAddr(): UInt64 {
+    let visit: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = zVisitStaticTable
+    return UInt64(CPointer<Unit>(visit).toUIntNative())
+}

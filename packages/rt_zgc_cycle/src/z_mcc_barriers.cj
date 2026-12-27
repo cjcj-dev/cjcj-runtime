@@ -19,7 +19,7 @@ import rt_mem.{
     MEMORY_ORDER_RELEASE, MEMORY_ORDER_SEQ_CST
 }
 import rt_obj.{
-    GCTibSlotStream, isRefTypeKind,
+    GCTibSlotStream, GCTIB_INLINE_SIGN_BIT, isRefTypeKind,
     OBJECT_HEADER_SIZE,
     TI64_INSTANCE_SIZE_OFFSET, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET,
     TYPE_KIND_WEAKREF_CLASS,
@@ -27,8 +27,8 @@ import rt_obj.{
 }
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
-    zBarrierSelfHealLoadGood, zBarrierStoreFastOnHeapOopField,
-    zGlobalsIsHeapAddress, Z_STORE_BARRIER_NEEDS_FLUSH
+    zBarrierSelfHealLoadGood,
+    zGlobalsIsHeapAddress
 }
 
 // =============================================================================
@@ -110,7 +110,7 @@ public func zMccLoadBarrierOnOopFieldPreloaded(o: UInt64, p: UInt64): UInt64 {
         return 0u64
     }
     let h = zRuntimeBoundHeap()
-    if (h == 0u64) {
+    if (h == 0u64 || (o & zLd(h + ZH_LOAD_BAD)) == 0u64) {
         return o >> 16u64
     }
     let cfg = zColor(h)
@@ -174,16 +174,12 @@ public func zMccStoreBarrierOnHeapField(slot: UInt64): UInt64 {
     if (h == 0u64) {
         return 0u64
     }
-    let cfg = zColor(h)
     let m = zRuntimeCurrentMutator(h)
     if (m != 0u64) {
-        let buf = zMutatorBuffer(m)
-        if (zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buf, cfg) == Z_STORE_BARRIER_NEEDS_FLUSH) {
-            zMutatorFlush(m)
-            let _ = zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buf, cfg)
-        }
+        zPreStore(h, m, slot)
         return 0u64
     }
+    let cfg = zColor(h)
     let prev = zLdAcq(slot)
     let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
     if (marking) {
@@ -509,6 +505,23 @@ func zValueCopyGuided(dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64
         if (cursor > 0u64) {
             zRawMemMove(dst, src, cursor)
         }
+        return
+    }
+    // Inline bitmaps cover the common boxed generic copy. Walk the
+    // reference bits directly, retaining barriers on both sides.
+    if (srcKind == ZVK_HEAP && dstKind == ZVK_HEAP && gctibBaseOnDst == dst &&
+        (gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
+        var bits = gctib & !GCTIB_INLINE_SIGN_BIT
+        var copied = 0u64
+        while (bits != 0u64) {
+            let off = zxCtz(bits) << 3u64
+            if (off + 8u64 > copyLen) { break }
+            if (off > copied) { zRawMemMove(dst + copied, src + copied, off - copied) }
+            zWriteHeapSlot(h, dst + off, zLoadBarrier(h, src + off))
+            copied = off + 8u64
+            bits = bits & (bits - 1u64)
+        }
+        if (copied < copyLen) { zRawMemMove(dst + copied, src + copied, copyLen - copied) }
         return
     }
     var cursor: UInt64 = 0u64

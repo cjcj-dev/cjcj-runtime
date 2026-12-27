@@ -11,7 +11,7 @@
 
 package rt_zgc_cycle
 
-import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicFetchSubU64, rawMemCopy
@@ -145,7 +145,7 @@ func zLocalThreadData(create: Bool): UInt64 {
     if (s == 0u64) {
         return 0u64
     }
-    let tid = UInt64(Int64(sysGetTid()))
+    let tid = UInt64(Int64(sysCarrierTid()))
     var i: UInt64 = 0u64
     while (i < ZLOC_MAX_THREADS) {
         let td = s + ZLS_THREAD_TABLE + i * ZLT_SIZE
@@ -222,7 +222,7 @@ func zLocalShutdownThread(_: UInt64, td: UInt64): Unit {
     }
     let roots = zLd(td + ZLT_ROOT_POOL)
     if (roots != 0u64) {
-        let _ = vmemRelease(roots, zAlign(ZLROOT_HDR_BYTES + ZLOC_MAX_ROOT_NODES * ZLROOT_ENTRY_BYTES, 4096u64))
+        let _ = vmemRelease(roots, zAlign(ZLROOT_HDR_BYTES + zLd(roots + 8u64) * ZLROOT_ENTRY_BYTES, 4096u64))
     }
     zZero(td, ZLT_SIZE)
 }
@@ -292,6 +292,11 @@ func zVisitLocalRoots(h: UInt64, mark: Bool): Unit {
     if (s == 0u64) {
         return
     }
+    // Plain local slots carry no epoch bits. Apply only the forwarding
+    // table just completed, exactly once, before the mutator resumes.
+    let young = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_RELOCATE
+    if (!mark && !young && zLdAcq(h + ZH_OLD_PHASE) != Z_PHASE_RELOCATE) { return }
+    let which = if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD }
     let cfg = zColor(h)
     var i: UInt64 = 0u64
     while (i < ZLOC_MAX_THREADS) {
@@ -310,23 +315,11 @@ func zVisitLocalRoots(h: UInt64, mark: Bool): Unit {
                 if (slot != 0u64) {
                     let target = zLdAcq(slot)
                     if (target != 0u64 && zGlobalsIsHeapAddress(target)) {
-                        // Local object slots store uncolored heap addresses (RootSlot);
-                        // remap through forwarding tables and mark if marking.
-                        var resolved = target
-                        let youngFwd = zForwardingOf(h, ZH_YOUNG_FWD, target)
-                        if (youngFwd != 0u64) {
-                            resolved = zForwardObject(h, ZH_YOUNG_FWD, target, cfg, false)
+                        if (mark) {
+                            zMarkObject(h, target, h + ZH_DRIVER_TLS)
                         } else {
-                            let oldFwd = zForwardingOf(h, ZH_OLD_FWD, target)
-                            if (oldFwd != 0u64) {
-                                resolved = zForwardObject(h, ZH_OLD_FWD, target, cfg, false)
-                            }
-                        }
-                        if (resolved != target) {
-                            zStRel(slot, resolved)
-                        }
-                        if (mark && resolved != 0u64) {
-                            zMarkObject(h, resolved, h + ZH_DRIVER_TLS)
+                            let resolved = zForwardObject(h, which, target, cfg, false)
+                            if (resolved != target) { zStRel(slot, resolved) }
                         }
                     }
                 }
@@ -345,7 +338,7 @@ func zLocalAddRoot(td: UInt64, owner: UInt64, fieldSlot: UInt64): Unit {
     if (td == 0u64 || fieldSlot == 0u64) {
         return
     }
-    let roots = zLd(td + ZLT_ROOT_POOL)
+    var roots = zLd(td + ZLT_ROOT_POOL)
     if (roots == 0u64) {
         return
     }
@@ -358,12 +351,20 @@ func zLocalAddRoot(td: UInt64, owner: UInt64, fieldSlot: UInt64): Unit {
         }
         i = i + 1u64
     }
-    if (count < cap) {
-        let entry = roots + ZLROOT_HDR_BYTES + count * ZLROOT_ENTRY_BYTES
-        zSt(entry, owner)
-        zSt(entry + 8u64, fieldSlot)
-        zStRel(roots, count + 1u64)
+    if (count == cap) {
+        let bytes = ZLROOT_HDR_BYTES + cap * ZLROOT_ENTRY_BYTES
+        let next = vmemCommitAnon(zAlign(ZLROOT_HDR_BYTES + cap * 2u64 * ZLROOT_ENTRY_BYTES, 4096u64))
+        if (next == 0u64) { unsafe { abort() } }
+        rawMemCopy(next, roots, bytes)
+        zSt(next + 8u64, cap * 2u64)
+        zStRel(td + ZLT_ROOT_POOL, next)
+        let _ = vmemRelease(roots, zAlign(bytes, 4096u64))
+        roots = next
     }
+    let entry = roots + ZLROOT_HDR_BYTES + count * ZLROOT_ENTRY_BYTES
+    zSt(entry, owner)
+    zSt(entry + 8u64, fieldSlot)
+    zStRel(roots, count + 1u64)
 }
 
 @OverflowWrapping

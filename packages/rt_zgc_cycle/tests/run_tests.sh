@@ -42,7 +42,7 @@ lib rt_sched "${ROOT}"/rt_sched/{atomic_prim,work_deque,handshake,cjthread}.cj
 
 echo "== engine and suite"
 build_engine "${PKG_DIR}/src" "${B}/green"
-for t in pages live minor remset remset-copy-clear major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots stress stress-tight; do
+for t in pages live minor remset static-roots remset-copy-clear major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
     timeout 120 "${B}/green/rt_zgc_cycle_test" "${t}"
 done
 

@@ -13,6 +13,7 @@ import rt_sync.{
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
 }
 import rt_eh.{ehDetachCarrier}
+import rt_loader.{loaderVisitStaticRootsAddr, loaderSetRuntimeHook, LOADER_HOOK_UNREGISTER_ROOTS}
 import rt_obj.{stateWordBitsTypeInfoAddr, rtObjHasWrappedEnv}
 import rt_sched.{
     schedInstallCarrierIO, schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
@@ -22,7 +23,7 @@ import rt_sched.{
 import rt_zgc_cycle.{
     zMccReadRefField, zRuntimeEnsureHeap, zRuntimeCurrentMutator, zMccCreateExportHandle, zMccGetExportedRef,
     zMccRemoveExportedRef, Z_INVALID_EXPORT_HANDLE, zRuntimeDetach, zRootSet, zMutatorPark,
-    zMutatorResume, zMutatorPoll, zMutatorMasks, zBindCarrierStack
+    zMutatorResume, zMutatorPoll, zMutatorMasks, zBindCarrierStack, zRuntimeInstallHooks, zVisitStaticTableAddr
 }
 
 @When[os != "Windows"]
@@ -114,6 +115,8 @@ func rtInstallCarrier(tls: UInt64): Bool {
     if (unsafe { pthread_setspecific(g_carrierKey, tls) } != 0i32 || !syncSetSaferegionHooks(rtPark, rtResume, 0u64)) {
         return false
     }
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, zVisitStaticTableAddr())
+    zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), loaderVisitStaticRootsAddr())
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 1u32)
     return true
 }
@@ -210,11 +213,47 @@ public func rtSpawnClosure(fn: UInt64, obj: UInt64, scheduler: UInt64, ti: UInt6
     return rtSpawnCarrier(fn, obj, ti)
 }
 
+// The binding frame returns before managed execution. Its FP can be
+// below live caller frames, especially on callbacks from a native host.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+foreign {
+    @FastNative
+    func pthread_self(): UInt64
+    @FastNative
+    func pthread_getattr_np(thread: UInt64, attr: UInt64): Int32
+    @FastNative
+    func pthread_attr_getstack(attr: UInt64, addr: CPointer<UInt64>, size: CPointer<UInt64>): Int32
+    @FastNative
+    func pthread_attr_destroy(attr: UInt64): Int32
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCarrierStackTop(): UInt64 {
+    var attr = VArray<UInt64, $16>(repeat: 0u64)
+    var addr = 0u64
+    var size = 0u64
+    unsafe {
+        let buf = UInt64(CPointer<UInt64>(inout attr).toUIntNative())
+        if (pthread_getattr_np(pthread_self(), buf) == 0i32) {
+            let rc = pthread_attr_getstack(buf, CPointer<UInt64>(inout addr), CPointer<UInt64>(inout size))
+            let _ = pthread_attr_destroy(buf)
+            let fp = asmReadFp()
+            if (rc == 0i32 && fp >= addr && fp < addr + size) { return addr + size }
+        }
+    }
+    return asmReadFp()
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCarrierStackTop(): UInt64 { return asmReadFp() }
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtBindMutator(tls: UInt64): Bool {
     let m = zRuntimeCurrentMutator(zRuntimeEnsureHeap())
     if (m == 0u64) { return false }
-    zBindCarrierStack(m, asmReadFp(), schedLiveCJThreadGetArg() + LWT_DATA_OFF_THREAD_OBJ, tls + 48u64)
+    zBindCarrierStack(m, rtCarrierStackTop(), schedLiveCJThreadGetArg() + LWT_DATA_OFF_THREAD_OBJ, tls + 48u64)
     rawWriteU64(tls, tls + CARRIER_BUFFER)
     rawWriteU64(tls + 8u64, m)
     rawWriteU64(tls + 96u64, zMutatorMasks(m))
@@ -284,6 +323,8 @@ func rtDetachCarrier(tls: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUninstallCarrier(): Unit {
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
+    zRuntimeInstallHooks(0u64, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)
     syncClearRefResolveHook()
     syncClearSaferegionHooks()
     let _ = schedLiveGetTlsHookRegister(0u64)

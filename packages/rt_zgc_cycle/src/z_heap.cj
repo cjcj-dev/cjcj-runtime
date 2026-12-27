@@ -95,6 +95,14 @@ public const ZH_PINNED_PAGE: UInt64 = 808u64
 public const ZH_PINNED_LOCK: UInt64 = 816u64
 
 // --- embedded structs -------------------------------------------------------
+public const ZH_GC_THRESHOLD: UInt64 = 896u64
+const ZH_MIN_THRESHOLD: UInt64 = 904u64
+const ZH_MAJOR_THRESHOLD: UInt64 = 912u64
+const ZH_LOAD_BAD: UInt64 = 1080u64
+const ZH_STORE_BAD: UInt64 = 1088u64
+const ZH_STORE_GOOD: UInt64 = 1096u64
+const ZH_COLOR_NULL: UInt64 = 1104u64
+
 public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
 public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
 public const ZH_COLOR: UInt64 = 1024u64         // 7 words of ZColorState, written only inside pauses
@@ -287,6 +295,10 @@ func zSetColor(h: UInt64, cfg: ZColorState): Unit {
     zSt(c + 32u64, cfg.markedOld)
     zSt(c + 40u64, cfg.finalizable)
     zSt(c + 48u64, cfg.remembered)
+    zSt(h + ZH_LOAD_BAD, cfg.loadBadMask)
+    zSt(h + ZH_STORE_BAD, cfg.storeBadMask)
+    zSt(h + ZH_STORE_GOOD, cfg.storeGoodMask)
+    zSt(h + ZH_COLOR_NULL, cfg.colorNull().raw)
     if (h == zRuntimeBoundHeap()) {
         zGlobalsPublishMasks(cfg)
         var i = 0u64
@@ -452,6 +464,13 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_HEAP_BASE, base)
     zSt(h + ZH_VIRTUAL_SIZE, vsize)
     zSt(h + ZH_MAX_CAPACITY, zAlign(maxCapacity, Z_GRANULE_SIZE))
+    let capacity = zLd(h + ZH_MAX_CAPACITY)
+    let baseline = if ((capacity >> 3u64) < 67108864u64) { 67108864u64 } else { capacity >> 3u64 }
+    let ceiling = capacity - (capacity >> 2u64)
+    let threshold = if (baseline < ceiling) { baseline } else { ceiling }
+    zSt(h + ZH_MIN_THRESHOLD, threshold)
+    zSt(h + ZH_MAJOR_THRESHOLD, threshold + (threshold >> 1u64))
+    zSt(h + ZH_GC_THRESHOLD, threshold)
     zSt(h + ZH_SLOTS, slots)
     zSt(h + ZH_TENURING, tenuringThreshold)
     zSt(h + ZH_YOUNG_SEQ, 1u64)

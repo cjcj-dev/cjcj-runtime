@@ -8,7 +8,7 @@ import rt_sched.{TLD_OFF_CJTHREAD, TLD_OFF_MUTATOR}
 import rt_sync.syncEnterSaferegion
 import rt_loader.*
 import rt_mem.{rawReadU64, rawReadU32}
-import rt_sys.{osDlopen, osDlsym, osDlclose, sysGetTid}
+import rt_sys.{osDlopen, osDlsym, osDlclose, sysCarrierTid}
 import rt_zgc.zGlobalsIsHeapAddress
 import rt_zgc_cycle.{
     zMccNewObject, zMccNewArray64, zMccNewArray, zMccReadRefField, zMccWriteRefField,
@@ -77,7 +77,7 @@ func rtLoaderThread(_: UInt64, _: UInt64, _: UInt64): UInt64 {
         let thread = rawReadU64(tls + TLD_OFF_CJTHREAD)
         if (thread != 0u64) { return thread }
     }
-    return UInt64(sysGetTid())
+    return UInt64(sysCarrierTid())
 }
 
 @C

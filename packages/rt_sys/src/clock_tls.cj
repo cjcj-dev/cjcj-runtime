@@ -101,6 +101,32 @@ public func sysGetTid(): Int32 {
     return sysSyscall0(SYS_NR_GETTID).valI32()
 }
 
+// Installed once the pthread key is live, cleared before key deletion.
+// Signal paths and OS thread creation continue to use the raw sysGetTid.
+var g_carrierTlsGetter = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysInstallCarrierTlsGetter(getter: UInt64): Unit {
+    g_carrierTlsGetter = getter
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysCarrierTls(): UInt64 {
+    let getter = g_carrierTlsGetter
+    if (getter == 0u64) { return 0u64 }
+    return asmCallFn3(getter, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysCarrierTid(): Int32 {
+    let tls = sysCarrierTls()
+    if (tls != 0u64) {
+        let tid = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(tls + TLD_OFFSET_TID)).read() }
+        if (tid != 0u64) { return Int32(tid) }
+    }
+    return sysGetTid()
+}
+
 // Hardware OS thread-pointer base:
 //   - Linux x86_64:  `%fs:0`
 //   - Linux aarch64: `tpidr_el0`

@@ -91,7 +91,15 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     if (h == 0u64 || m == 0u64 || bytes == 0u64) {
         return 0u64
     }
-    var addr = zAllocRaw(m, bytes)
+    // The page slow path signals pressure only. All allocation locks
+    // (including the shared medium page lock) are released before parking.
+    var addr = zAllocRaw(m, bytes, true)
+    if (addr == 0u64 && zCollectionDue(h)) {
+        zMutatorPark(m)
+        zCollectIfDue(h)
+        zMutatorResume(m)
+        addr = zAllocRaw(m, bytes, false)
+    }
     if (addr != 0u64) {
         zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
         return addr
@@ -100,7 +108,7 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     zMutatorPark(m)
     zRuntimeCollect(h, false)
     zMutatorResume(m)
-    addr = zAllocRaw(m, bytes)
+    addr = zAllocRaw(m, bytes, false)
     if (addr != 0u64) {
         zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
         return addr
@@ -108,7 +116,7 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     zMutatorPark(m)
     zRuntimeCollect(h, true)
     zMutatorResume(m)
-    addr = zAllocRaw(m, bytes)
+    addr = zAllocRaw(m, bytes, false)
     if (addr != 0u64) {
         zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
     }
@@ -195,9 +203,9 @@ public func zMccNewObject(klass: UInt64, size: UInt32): UInt64 {
     if (addr == 0u64) {
         return 0u64
     }
-    zZero(addr, bytes)
+    zZero(addr + 8u64, bytes - 8u64)
     unsafe { initObjectHeaderRelease(UIntNative(addr), klass, false) }
-    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
+    zRecordStart(h, addr, bytes)
     return addr
 }
 
@@ -267,10 +275,10 @@ func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): 
     if (addr == 0u64) {
         return 0u64
     }
-    zZero(addr, bytes)
+    zZero(addr + 16u64, bytes - 16u64)
     zSt(addr + 8u64, UInt64(nElems))
     unsafe { initObjectHeaderRelease(UIntNative(addr), arrayInfo, false) }
-    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
+    zRecordStart(h, addr, bytes)
     return addr
 }
 
@@ -464,5 +472,18 @@ public func zRuntimePinArray(array: UInt64, enter: Bool): Unit {
             if (old == pins) { return }
             pins = old
         }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRecordStart(h: UInt64, addr: UInt64, bytes: UInt64): Unit {
+    let starts = zLd(h + ZH_OBJECT_STARTS)
+    let off = zOffsetOf(h, addr)
+    if (zPageTypeFor(bytes) == Z_PAGE_TYPE_SMALL) {
+        // Granule-aligned private pages never share a bitmap word.
+        let word = starts + ((off >> 9u64) << 3u64)
+        zSt(word, zLd(word) | (1u64 << ((off >> 3u64) & 63u64)))
+    } else {
+        let _ = zBitSet(starts, off)
     }
 }

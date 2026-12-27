@@ -998,10 +998,12 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
     if (endAddr <= startAddr) {
         return
     }
+    let starts = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeStart)) }
+    let ends = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeEnd)) }
     var i: UInt64 = 0u64
     while (i < g_cjHeapRangeCount) {
-        if (g_cjHeapRangeStart.slots[Int64(i)] == startAddr) {
-            g_cjHeapRangeEnd.slots[Int64(i)] = endAddr
+        if (unsafe { starts.read(Int64(i)) } == startAddr) {
+            unsafe { ends.write(Int64(i), endAddr) }
             if (i == 0u64) {
                 g_cjHeapStart = startAddr
                 g_cjHeapEnd = endAddr
@@ -1013,8 +1015,8 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
     if (g_cjHeapRangeCount >= 100u64) {
         return
     }
-    g_cjHeapRangeStart.slots[Int64(g_cjHeapRangeCount)] = startAddr
-    g_cjHeapRangeEnd.slots[Int64(g_cjHeapRangeCount)] = endAddr
+    unsafe { starts.write(Int64(g_cjHeapRangeCount), startAddr) }
+    unsafe { ends.write(Int64(g_cjHeapRangeCount), endAddr) }
     g_cjHeapRangeCount = g_cjHeapRangeCount + 1u64
     if (g_cjHeapRangeCount == 1u64) {
         g_cjHeapStart = startAddr
@@ -1032,10 +1034,12 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
 public func zGlobalsClearHeapRanges(): Unit {
     g_cjHeapStart = 0u64
     g_cjHeapEnd = 0u64
+    let starts = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeStart)) }
+    let ends = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeEnd)) }
     var i: UInt64 = 0u64
     while (i < 100u64) {
-        g_cjHeapRangeStart.slots[Int64(i)] = 0u64
-        g_cjHeapRangeEnd.slots[Int64(i)] = 0u64
+        unsafe { starts.write(Int64(i), 0u64) }
+        unsafe { ends.write(Int64(i), 0u64) }
         i = i + 1u64
     }
     g_cjHeapRangeCount = 0u64
@@ -1046,14 +1050,19 @@ public func zGlobalsClearHeapRanges(): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zGlobalsIsHeapAddress(addr: UInt64): Bool {
+    // The standalone heap has a single range. Indexing the value-type
+    // VArray here otherwise copies both 800-byte ABI tables per barrier.
     let n = g_cjHeapRangeCount
+    if (n == 1u64) { return addr - g_cjHeapStart < g_cjHeapEnd - g_cjHeapStart }
     if (n == 0u64) {
         return false
     }
+    let starts = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeStart)) }
+    let ends = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeEnd)) }
     var i: UInt64 = 0u64
     while (i < n) {
-        let base = g_cjHeapRangeStart.slots[Int64(i)]
-        let end = g_cjHeapRangeEnd.slots[Int64(i)]
+        let base = unsafe { starts.read(Int64(i)) }
+        let end = unsafe { ends.read(Int64(i)) }
         if ((addr - base) < (end - base)) {
             return true
         }

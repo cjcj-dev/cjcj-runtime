@@ -105,6 +105,7 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
 @NoWriteBarrierRec
 public func zLoadBarrier(h: UInt64, slot: UInt64): UInt64 {
     let raw = zLdAcq(slot)
+    if ((raw >> 16u64) == 0u64 || (raw & zLd(h + ZH_LOAD_BAD)) == 0u64) { return raw >> 16u64 }
     let cfg = zColor(h)
     let addr = zMakeLoadGood(h, raw, cfg)
     if (addr != 0u64 && (raw & cfg.loadBadMask) != 0u64) {
@@ -627,7 +628,9 @@ func zPreparePromotion(h: UInt64, d: UInt64, cfg: ZColorState): Unit {
         while (slot != 0u64) {
             let raw = zLdAcq(slot)
             let addr = cfg.uncolorUnsafe(ZPointer.make(raw))
-            let good = cfg.storeGood(ZAddress.make(addr.raw))
+            // A promoted slot has no recorded store in the new epoch.
+            // Keep both remembered bits set until its first mutator write.
+            let good = cfg.loadGood(ZAddress.make(addr.raw), ZPointer.make(raw))
             let _ = atomicCasValU64(zU64ToU64Ptr(slot), raw, good.raw)
             slot = it.next()
         }

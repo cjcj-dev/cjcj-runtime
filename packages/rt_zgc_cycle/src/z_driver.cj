@@ -28,8 +28,8 @@ import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
 import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS}
 import rt_zgc.{
-    ZPointer, ZAddress, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
-    zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty, zBarrierSelfHealLoadGood, zU64ToU64Ptr,
+    ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
+    zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty,
     zU64ToBytePtr
 }
 import rt_sched.{
@@ -86,8 +86,8 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
     zAdd(d + ZP_LIVE_OBJECTS, 1u64)
     zAdd(d + ZP_LIVE_BYTES, zAlign(zObjectSize(addr), zPageAlign(d)))
     zAdd(h + ZH_STAT_MARKED, 1u64)
-    let _ = zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), 0u64,
-        ZMarkStackEntry.forObject(off, true, true, true, false), false)
+    if (!zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), 0u64,
+        ZMarkStackEntry.forObject(off, true, true, true, false), false)) { unsafe { abort() } }
 }
 
 // Heals and marks through one field; returns the current target address or 0.
@@ -96,17 +96,8 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zMarkField(h: UInt64, slot: UInt64, pair: UInt64): UInt64 {
-    let raw = zLdAcq(slot)
-    let cfg = zColor(h)
-    let addr = zMakeLoadGood(h, raw, cfg)
-    if (addr == 0u64) {
-        return 0u64
-    }
-    if ((raw & cfg.loadBadMask) != 0u64) {
-        let _ = zBarrierSelfHealLoadGood(zU64ToU64Ptr(slot), ZPointer.make(raw),
-            cfg.loadGood(ZAddress.make(addr), ZPointer.make(raw)), false, cfg)
-    }
-    zMarkObject(h, addr, pair)
+    let addr = zLoadBarrier(h, slot)
+    if (addr != 0u64) { zMarkObject(h, addr, pair) }
     return addr
 }
 
@@ -330,17 +321,19 @@ func zRemapYoungReferences(h: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zHealPageFields(h: UInt64, d: UInt64): Unit {
-    let align = zPageAlign(d)
-    let end = zAddressOf(h, zLdAcq(d + ZP_TOP))
-    var obj = zAddressOf(h, zLd(d + ZP_START))
-    while (obj < end) {
-        var it = ZSlotIter.of(obj)
+    // Pinned/flip-aged pages can have holes. Do not heal dead fields
+    // through a forwarding table that only covers live object starts.
+    let starts = zLd(h + ZH_OBJECT_STARTS)
+    let end = zLdAcq(d + ZP_TOP)
+    var off = zBitNext(starts, zLd(d + ZP_START), end)
+    while (off < end) {
+        var it = ZSlotIter.of(zAddressOf(h, off))
         var slot = it.next()
         while (slot != 0u64) {
             let _ = zLoadBarrier(h, slot)
             slot = it.next()
         }
-        obj = obj + zAlign(zObjectSize(obj), align)
+        off = zBitNext(starts, off + 8u64, end)
     }
 }
 
@@ -361,6 +354,7 @@ func zCollectYoung(h: UInt64, major: Bool): Bool {
     let selected = zSelectRelocationSet(h, true)
     zPauseRelocateStart(h, 0u64)
     zRelocateAll(h, true)
+    zVisitRoots(h, false)
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_IDLE)
     return selected
 }
@@ -378,6 +372,7 @@ func zCollectOld(h: UInt64): Bool {
     let selected = zSelectRelocationSet(h, false)
     zPauseRelocateStart(h, 1u64)
     zRelocateAll(h, false)
+    zVisitRoots(h, false)
     zStRel(h + ZH_OLD_PHASE, Z_PHASE_IDLE)
     return selected
 }

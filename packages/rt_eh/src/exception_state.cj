@@ -10,7 +10,7 @@
 package rt_eh
 
 import rt_asm.{asmReadFp, asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
-import rt_sys.{sysMmap, sysMunmap, sysGetTid, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
+import rt_sys.{sysMmap, sysMunmap, sysCarrierTid, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
@@ -91,7 +91,7 @@ public func ehGetThreadWrapper(): UInt64 {
     if (tbl == 0u64) {
         return 0u64
     }
-    let tid = UInt64(Int64(sysGetTid()))
+    let tid = UInt64(Int64(sysCarrierTid()))
     let lock = ehTableLock(tbl)
     futexMutexLock(lock)
     var freeIdx: Int64 = -1
@@ -203,7 +203,7 @@ public func ehPersonalityV0(): Int32 {
 public func ehDetachCarrier(): Unit {
     let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
     if (tbl == 0u64) { return }
-    let tid = UInt64(sysGetTid())
+    let tid = UInt64(sysCarrierTid())
     let lock = ehTableLock(tbl)
     futexMutexLock(lock)
     var i = 0i64

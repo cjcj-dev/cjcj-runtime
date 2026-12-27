@@ -5,6 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
+import rt_asm.asmCallFn3
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
@@ -1387,6 +1388,18 @@ func fnAddrOf(f: CFunc<(UInt64, UInt64, UInt64) -> UInt64>): UInt64 {
     return UInt64(CPointer<Unit>(f).toUIntNative())
 }
 
+var expectedTable = 0u64
+var rootVisits = 0u64
+
+@C
+func testVisitRoots(table: UInt64, count: UInt64, context: UInt64): UInt64 {
+    if (table == expectedTable && count == 2u64 && rawReadU64(table) == table + 16u64 &&
+        rawReadU64(table + 8u64) == table + 24u64) {
+        rootVisits += context + 1u64
+    }
+    return 0u64
+}
+
 func testImageFormatAbstraction(): Unit {
     let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap image format page", r.isOk())
@@ -1415,6 +1428,12 @@ func testImageFormatAbstraction(): Unit {
     let hdr = page + 1024u64
     rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
     rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    // Two NativeSlot* entries in CJFileHeaderV2.tables[6].
+    expectedTable = page + 3000u64
+    rawWriteU64(hdr + 128u64, expectedTable)
+    rawWriteU64(hdr + 136u64, expectedTable + 16u64)
+    rawWriteU64(expectedTable, expectedTable + 16u64)
+    rawWriteU64(expectedTable + 8u64, expectedTable + 24u64)
     var desc = cjFileDescFromHeader(hdr, IMAGE_FORMAT_MACHO64, page, 0x1000u64)
     desc.codeBegin = page + 4096u64
     desc.codeEnd = page + 4608u64
@@ -1425,7 +1444,19 @@ func testImageFormatAbstraction(): Unit {
     checkEqU64("slot loadBias == 0x1000", loaderSlotField(slot, SLOT_OFF_LOAD_BIAS), 0x1000u64)
     check("slot contains codeBegin+16", loaderSlotContainsAddr(slot, page + 4112u64))
     check("slot does not contain outside addr", !loaderSlotContainsAddr(slot, page + 5000u64))
+    let visit = loaderVisitStaticRootsAddr()
+    let visitor = fnAddrOf(testVisitRoots)
+    rootVisits = 0u64
+    let _ = asmCallFn3(visit, visitor, 4096u64, 1u64)
+    checkEqU64("mark registered root table", rootVisits, 4098u64)
+    let _ = asmCallFn3(visit, visitor, 4096u64, 0u64)
+    checkEqU64("remap registered root table", rootVisits, 8195u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, visitor)
     check("unregister synthetic Mach-O desc", loaderUnregisterImage(hdr))
+    checkEqU64("unload visits slots before removal", rootVisits, 8196u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)
+    let _ = asmCallFn3(visit, visitor, 4096u64, 1u64)
+    checkEqU64("unloaded image skipped", rootVisits, 8196u64)
 
     // Synthetic ELF64 with `.dynsym` + `.dynstr` -> verify pure-Cangjie `elfFindSymbolAddr`!
     let elfBase = page + 4096u64

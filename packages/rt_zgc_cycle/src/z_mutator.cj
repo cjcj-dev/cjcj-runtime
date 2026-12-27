@@ -5,6 +5,7 @@
 
 package rt_zgc_cycle
 
+import rt_asm.{asmReadSp, asmReadFp}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
 import rt_mem.{
     atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
@@ -15,7 +16,7 @@ import rt_obj.{
 }
 import rt_zgc.{
     ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
-    zStoreBarrierBufferPending, zBarrierStoreFastOnHeapOopField, zU64ToU64Ptr, zU64ToBytePtr,
+    zStoreBarrierBufferPending, zStoreBarrierBufferTryPush, ZPointer, zU64ToU64Ptr, zU64ToBytePtr,
     zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM,
     ZMarkThreadLocalStacks, zMarkTlsCreate, zMarkTlsDestroy
 }
@@ -41,7 +42,16 @@ const ZM_STATE: UInt64 = 512u64       // HandshakeState
 const ZM_BUFFER: UInt64 = 1024u64     // ZStoreBarrierBuffer
 const ZM_NODES: UInt64 = 2048u64
 const ZM_NODE_CAPACITY: UInt64 = 16u64
+const ZM_PARK_FRAME: UInt64 = 2560u64
+const ZM_REGISTERS: UInt64 = 3840u64
 const ZM_ROOTS: UInt64 = 4096u64
+
+// AAPCS64 can place saved x19..x28 and d8..d15 above the x29/x30 pair.
+// On x86-64 the nonvolatile spills are below the frame record.
+@When[arch == "aarch64"]
+const ZM_FRAME_TAIL: UInt64 = 160u64
+@When[arch != "aarch64"]
+const ZM_FRAME_TAIL: UInt64 = 16u64
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -181,8 +191,22 @@ public func zMutatorResume(m: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMutatorPark(m: UInt64): Unit {
-    var anchor = 0u64
-    zSt(m + ZM_STACK_LOW, UInt64(unsafe { CPointer<UInt64>(inout anchor).toUIntNative() }))
+    if (zLd(m + ZM_STACK_BASE) != 0u64) {
+        zSaveRegisters(m + ZM_REGISTERS)
+        // The prologue itself may have repurposed nonvolatile registers.
+        // Preserve its spills too, before the caller reuses this frame.
+        let sp = asmReadSp()
+        let fp = asmReadFp()
+        var bytes = if (fp >= sp) { fp - sp + ZM_FRAME_TAIL } else { 0u64 }
+        if (ZM_FRAME_TAIL > 16u64) {
+            let high = zLd(m + ZM_STACK_BASE)
+            if (high <= sp) { bytes = 0u64 }
+            else if (bytes > high - sp) { bytes = high - sp }
+        }
+        if (bytes > ZM_REGISTERS - ZM_PARK_FRAME) { bytes = ZM_REGISTERS - ZM_PARK_FRAME }
+        zCopyUp(sp, m + ZM_PARK_FRAME, bytes)
+        zSt(m + ZM_STACK_LOW, sp)
+    }
     let _ = handshakeEnterSafe(zMutatorState(m))
 }
 
@@ -247,14 +271,26 @@ public func zFieldLoad(m: UInt64, slot: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zFieldStore(m: UInt64, slot: UInt64, value: UInt64): Unit {
-    let cfg = zColor(zLd(m + ZM_HEAP))
-    let buffer = zMutatorBuffer(m)
-    if (zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buffer, cfg) == 2u8) {
-        zMutatorFlush(m)
-        let _ = zBarrierStoreFastOnHeapOopField(zU64ToU64Ptr(slot), true, buffer, cfg)
+    let h = zLd(m + ZM_HEAP)
+    zPreStore(h, m, slot)
+    let colored = if (value == 0u64) { zLd(h + ZH_COLOR_NULL) } else {
+        (value << 16u64) | zLd(h + ZH_STORE_GOOD)
     }
-    let colored = if (value == 0u64) { cfg.colorNull() } else { cfg.storeGood(ZAddress.make(value)) }
-    atomicStoreReleaseU64(zU64ToU64Ptr(slot), colored.raw)
+    atomicStoreReleaseU64(zU64ToU64Ptr(slot), colored)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPreStore(h: UInt64, m: UInt64, slot: UInt64): Unit {
+    let prev = zLdAcq(slot)
+    if (prev != 0u64 && (prev & zLd(h + ZH_STORE_BAD)) == 0u64) { return }
+    // A first store in young space has neither an SATB predecessor nor
+    // an old-to-young edge. Old zero slots still need remembering.
+    if (prev == 0u64 && zIsYoungPage(zPageOf(h, slot))) { return }
+    let buffer = zMutatorBuffer(m)
+    if (!zStoreBarrierBufferTryPush(buffer, slot, ZPointer.make(prev))) {
+        zMutatorFlush(m)
+        let _ = zStoreBarrierBufferTryPush(buffer, slot, ZPointer.make(prev))
+    }
 }
 
 // Processes buffered stores: snapshot-marks previous values and remembers old fields.
@@ -291,19 +327,20 @@ func zMutatorFlush(m: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zAllocRaw(m: UInt64, bytes: UInt64): UInt64 {
+func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     let h = zLd(m + ZM_HEAP)
     let base = zLd(h + ZH_HEAP_BASE)
     let kind = zPageTypeFor(bytes)
     if (kind == Z_PAGE_TYPE_SMALL) {
-        return zAllocFromSlot(h, m + ZM_EDEN, kind, bytes)
+        return zAllocFromSlot(h, m + ZM_EDEN, kind, bytes, proactive)
     }
     if (kind == Z_PAGE_TYPE_MEDIUM) {
         zLock(h, ZH_MEDIUM_LOCK)
-        let addr = zAllocFromSlot(h, h + ZH_EDEN_MEDIUM, kind, bytes)
+        let addr = zAllocFromSlot(h, h + ZH_EDEN_MEDIUM, kind, bytes, proactive)
         zUnlock(h, ZH_MEDIUM_LOCK)
         return addr
     }
+    if (proactive && zCollectionDue(h)) { return 0u64 }
     let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
     return if (d == 0u64) { 0u64 } else { zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
 }
@@ -312,21 +349,32 @@ func zAllocRaw(m: UInt64, bytes: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64): UInt64 {
+func zBumpPage(d: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64 {
+    if (kind != Z_PAGE_TYPE_SMALL) { return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
+    // Only the owning carrier allocates here. All callers pass aligned sizes.
+    let top = zLd(d + ZP_TOP)
+    if (top + bytes > zLd(d + ZP_START) + zLd(d + ZP_SIZE)) { return 0u64 }
+    zSt(d + ZP_TOP, top + bytes)
+    return base + top
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proactive: Bool): UInt64 {
     let base = zLd(h + ZH_HEAP_BASE)
     let current = zLd(slot)
     if (current != 0u64) {
-        let addr = zPageAllocObjectAtomic(zU64ToPagePtr(current), bytes, base)
+        let addr = zBumpPage(current, kind, bytes, base)
         if (addr != 0u64) {
             return addr
         }
     }
+    if (proactive && zCollectionDue(h)) { return 0u64 }
     let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
     if (d == 0u64) {
         return 0u64
     }
     zSt(slot, d)
-    return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
+    return zBumpPage(d, kind, bytes, base)
 }
 
 // Allocates a zeroed eden object. `count` is the element count for array types and is
@@ -343,7 +391,7 @@ public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
     } else {
         zAlign(UInt64(OBJECT_HEADER_SIZE) + unit, 8u64)
     }
-    let addr = zAllocRaw(m, bytes)
+    let addr = zAllocRaw(m, bytes, false)
     if (addr == 0u64) {
         return 0u64
     }
@@ -352,6 +400,7 @@ public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
         zSt(addr + 8u64, count)
     }
     unsafe { initObjectHeaderRelease(UIntNative(addr), typeInfo, false) }
+    zRecordStart(zLd(m + ZM_HEAP), addr, bytes)
     return addr
 }
 
@@ -447,31 +496,55 @@ public func zBindCarrierStack(m: UInt64, base: UInt64, threadSlot: UInt64, poll:
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
-    let base = zLd(m + ZM_STACK_BASE)
-    var slot = zLd(m + ZM_STACK_LOW)
-    if (slot == 0u64 || slot >= base) { return }
-    let threadSlot = zLd(m + ZM_THREAD_SLOT)
-    if (threadSlot != 0u64) {
-        let thread = zLdAcq(threadSlot)
-        let page = zPageOf(h, thread)
-        if (page != 0u64) {
-            zSt(page + ZP_STACK_PIN, 1u64)
-            zMarkObject(h, thread, h + ZH_DRIVER_TLS)
+func zPinRoot(h: UInt64, addr: UInt64): Unit {
+    let off = zOffsetOf(h, addr)
+    if (off < zLd(h + ZH_VIRTUAL_SIZE) && (off & 7u64) == 0u64 && zBitTest(zLd(h + ZH_OBJECT_STARTS), off)) {
+        let d = zPageOf(h, addr)
+        if (d != 0u64) {
+            zSt(d + ZP_STACK_PIN, 1u64)
+            zMarkObject(h, addr, h + ZH_DRIVER_TLS)
         }
     }
-    let starts = zLd(h + ZH_OBJECT_STARTS)
+}
+
+// Park can return before the collector scans this carrier. Keep the ABI
+// nonvolatile registers in the mutator, not in a transient helper frame.
+@When[arch == "x86_64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zSaveRegisters(dst: UInt64): Unit {
+    unsafe {
+        asm!("mov [{p}], rbx; mov [{p}+8], rbp; mov [{p}+16], r12; mov [{p}+24], r13; mov [{p}+32], r14; mov [{p}+40], r15; mov [{p}+48], rdi; mov [{p}+56], rsi",
+            p = in("reg") dst, options(nostack))
+    }
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zSaveRegisters(dst: UInt64): Unit {
+    unsafe {
+        asm!("stp x19, x20, [{p}]; stp x21, x22, [{p}, #16]; stp x23, x24, [{p}, #32]; stp x25, x26, [{p}, #48]; stp x27, x28, [{p}, #64]; stp x29, x30, [{p}, #80]; stp d8, d9, [{p}, #96]; stp d10, d11, [{p}, #112]; stp d12, d13, [{p}, #128]; stp d14, d15, [{p}, #144]",
+            p = in("reg") dst, options(nostack))
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zScanWords(h: UInt64, low: UInt64, base: UInt64): Unit {
+    var slot = low
     while (slot < base) {
         let word = zLd(slot)
         let addr = if (zOffsetOf(h, word) < zLd(h + ZH_VIRTUAL_SIZE)) { word } else { word >> 16u64 }
-        let off = zOffsetOf(h, addr)
-        if (off < zLd(h + ZH_VIRTUAL_SIZE) && (off & 7u64) == 0u64 && zBitTest(starts, off)) {
-            let d = zPageOf(h, addr)
-            if (d != 0u64) {
-                zSt(d + ZP_STACK_PIN, 1u64)
-                zMarkObject(h, addr, h + ZH_DRIVER_TLS)
-            }
-        }
+        zPinRoot(h, addr)
         slot += 8u64
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
+    let base = zLd(m + ZM_STACK_BASE)
+    if (base == 0u64) { return }
+    let threadSlot = zLd(m + ZM_THREAD_SLOT)
+    if (threadSlot != 0u64) { zPinRoot(h, zLdAcq(threadSlot)) }
+    zScanWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64)
+    let low = zLd(m + ZM_STACK_LOW)
+    if (low != 0u64) { zScanWords(h, low, base) }
 }

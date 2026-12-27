@@ -15,7 +15,9 @@
 
 package rt_api
 
-import rt_zgc_cycle.{zRuntimeHeapInit, ZRT_DEFAULT_TENURING}
+import rt_zgc_cycle.{
+    zRuntimeHeapInit, ZRT_DEFAULT_TENURING, zMccLoadBarrierOnOopFieldPreloaded, zMccWriteStaticRef
+}
 
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
@@ -54,7 +56,6 @@ import rt_zgc.{
     ZForwarding,
     ZAllocBuffer,
     zPageAllocObjectAtomic,
-    zBarrierLoadOnOopField,
     zBarrierMakeLoadGoodNoRelocate,
     zBarrierSelfHealLoadGood,
     zBarrierSelfHealStoreGood,
@@ -352,29 +353,11 @@ public func rtApiReadRefField(slotAddr: UInt64): UInt64 {
     if (slotAddr == 0u64) {
         return 0u64
     }
-    let raw = rawReadU64(slotAddr)
-    if (raw == 0u64) {
-        return 0u64
-    }
-    let shifted = raw >> 16u64
-    if (raw >= (1u64 << 48u64) && shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
-        return shifted
-    }
-    if (zGlobalsIsHeapAddress(raw)) {
-        return raw
-    }
-    if (g_heapBaseAddr != 0u64 && raw < g_heapBytes) {
-        return g_heapBaseAddr + raw
-    }
-    let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }
-    let good = zBarrierLoadOnOopField(slotPtr, g_youngFwdTable, g_oldFwdTable, g_colorState)
-    return good.raw
+    return rtApiLoadBarrierPreloaded(rawReadU64(slotAddr), slotAddr)
 }
 
-// Bootstrap-compatible static slots are native/global words, not colored ZGC
-// heap addresses.  Keep the compiler's static-reference ABI on the same raw
-// storage used by the standalone runtime while no live scheduler heap binding
-// is present.
+// Static slots use the same colored encoding as heap fields. Bootstrap
+// callers can also supply a plain address before a live heap is installed.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -382,25 +365,10 @@ public func rtApiReadRefField(slotAddr: UInt64): UInt64 {
 public func rtApiReadStaticRef(fieldAddr: UInt64): UInt64 {
     if (fieldAddr == 0u64) { return 0u64 }
     let raw = rawReadU64(fieldAddr)
-    if (raw == 0u64) {
-        return raw
+    if (raw < (1u64 << 48u64)) {
+        return if (raw < 65536u64) { 0u64 } else { raw }
     }
-    let shifted = raw >> 16u64
-    if (shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
-        return shifted
-    }
-    // Native static slots use the fixed-address ZPointer encoding.  Plain
-    // heap addresses are accepted as a bootstrap compatibility form.
-    if (raw >= (1u64 << 48u64)) {
-        return raw >> 16u64
-    }
-    if (g_heapBaseAddr != 0u64 && raw >= g_heapBaseAddr && raw < g_heapBaseAddr + g_heapBytes) {
-        return raw
-    }
-    if (zGlobalsIsHeapAddress(raw)) {
-        return raw
-    }
-    return raw
+    return rtApiLoadBarrierPreloaded(raw, fieldAddr)
 }
 
 @OverflowWrapping
@@ -414,7 +382,7 @@ public func rtApiWriteStaticRef(ref: UInt64, fieldAddr: UInt64): UInt64 {
         } else if (g_heapBaseAddr != 0u64 && ref >= g_heapBaseAddr && ref < g_heapBaseAddr + g_heapBytes) {
             g_colorState.storeGood(ZAddress.make(ref)).raw
         } else if (zGlobalsIsHeapAddress(ref)) {
-            (ref << 16u64) | g_cjStoreGoodMask
+            return zMccWriteStaticRef(ref, fieldAddr)
         } else {
             ref
         }
@@ -430,23 +398,19 @@ public func rtApiWriteStaticRef(ref: UInt64, fieldAddr: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLoadBarrierPreloaded(preloadedRaw: UInt64, slotAddr: UInt64): UInt64 {
-    if (preloadedRaw == 0u64) {
-        return preloadedRaw
-    }
+    if (preloadedRaw == 0u64 || zGlobalsIsHeapAddress(preloadedRaw)) { return preloadedRaw }
     let shifted = preloadedRaw >> 16u64
-    if (preloadedRaw >= (1u64 << 48u64) && shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
-        return shifted
-    }
-    if (zGlobalsIsHeapAddress(preloadedRaw)) {
-        return preloadedRaw
-    }
-    if (g_heapBaseAddr != 0u64 && preloadedRaw < g_heapBytes) {
-        return g_heapBaseAddr + preloadedRaw
+    // The bootstrap arena is also published in the global heap ranges.
+    // Its colored pointers must use its own forwarding tables first.
+    if (g_heapBaseAddr == 0u64 || shifted - g_heapBaseAddr >= g_heapBytes) {
+        if (shifted == 0u64) { return 0u64 }
+        if (g_heapBaseAddr != 0u64 && preloadedRaw < g_heapBytes) {
+            return g_heapBaseAddr + preloadedRaw
+        }
+        return zMccLoadBarrierOnOopFieldPreloaded(preloadedRaw, slotAddr)
     }
     let observed = ZPointer.make(preloadedRaw)
-    if (observed.isNullAny()) {
-        return 0u64
-    }
+    if (g_colorState.isLoadGoodOrNull(observed)) { return shifted }
     let good = zBarrierMakeLoadGoodNoRelocate(observed, g_youngFwdTable, g_oldFwdTable, g_colorState)
     if (slotAddr != 0u64) {
         let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }

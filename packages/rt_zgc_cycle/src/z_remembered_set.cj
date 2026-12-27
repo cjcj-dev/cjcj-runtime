@@ -14,7 +14,7 @@
 package rt_zgc_cycle
 
 import rt_mem.*
-import rt_zgc.{zU64ToU64Ptr}
+import rt_zgc.{zU64ToU64Ptr, Z_POINTER_REMEMBERED_MASK}
 
 // -----------------------------------------------------------------------------
 // Package-local atomics. On x86_64 each one is a single inline instruction, so the
@@ -393,6 +393,13 @@ func zScanRememberedField(h: UInt64, slot: UInt64): Unit {
     let target = zMarkField(h, slot, h + ZH_DRIVER_TLS)
     if (target != 0u64 && zIsYoungPage(zPageOf(h, target))) {
         zRememberUnchecked(h, slot)
+    } else {
+        // A dropped old-to-old edge must not look store-good when the
+        // two alternating epochs wrap. Force its next store to enqueue.
+        let raw = zLdAcq(slot)
+        if (raw != 0u64) {
+            let _ = zxCasU64(zU64ToU64Ptr(slot), raw, raw | Z_POINTER_REMEMBERED_MASK)
+        }
     }
 }
 

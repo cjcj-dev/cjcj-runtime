@@ -1,7 +1,7 @@
 // Executable suite for rt_zgc_cycle. Usage: rt_zgc_cycle_test <test-name>
 // Each test builds its own heap; run_tests.sh runs every test in a separate process.
 
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2, TLD_OFFSET_MUTATOR, TLD_OFFSET_TID}
 import rt_zgc.{
     Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET, zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
     g_cjHeapRangeCount, g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
@@ -212,7 +212,78 @@ func testRemset(): Unit {
     eq(ageOf(h, y2), 15u64, "target is promoted")
     eq(zLd(y2 + 24u64), 42u64, "promoted target payload")
     check(!rs.isRemembered(a + 8u64), "field is forgotten once its target is old")
+    // A stale store-good color must not become valid again when the
+    // remembered epoch wraps and the slot has fallen out of the set.
+    zFieldStore(m, a + 16u64, a)
+    minor(d, m)
+    minor(d, m)
+    check(!rs.isRemembered(a + 16u64), "old self-reference was forgotten")
+    zFieldStore(m, a + 16u64, newNode(m, t, 123u64))
+    minor(d, m)
+    let next = zFieldLoad(m, a + 16u64)
+    eq(ageOf(h, next), 1u64, "replacement survives the wrapped epoch")
+    if (zPageOf(h, next) != 0u64) {
+        eq(zLd(next + 24u64), 123u64, "replacement payload")
+    }
     finish(h, m)
+}
+
+// The managed test runner may migrate a single test across kernel threads.
+// Keep its one simulated carrier bound for the entire allocation/GC loop.
+var testTls = 0u64
+
+@C
+func testCarrierTls(_: UInt64, _: UInt64, _: UInt64): UInt64 { return testTls }
+
+func bindTestCarrier(h: UInt64): Unit {
+    testTls = vmemCommitAnon(4096u64)
+    zSt(testTls + TLD_OFFSET_MUTATOR, zLd(h + ZH_MUTATORS))
+    zSt(testTls + TLD_OFFSET_TID, 1u64)
+    let getter: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = testCarrierTls
+    zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), 0u64)
+    eq(zRuntimeCurrentMutator(h), zLd(h + ZH_MUTATORS), "bound mutator")
+}
+
+func unbindTestCarrier(): Unit {
+    zRuntimeInstallHooks(0u64, 0u64)
+    let _ = vmemRelease(testTls, 4096u64)
+    testTls = 0u64
+}
+
+func testStaticRoots(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    bindTestCarrier(h)
+    let t = Types()
+    let slots = vmemCommitAnon(65536u64)
+    eq(zLd(h + ZH_GC_THRESHOLD), 48u64 * MIB, "initial soft limit")
+    var i = 0u64
+    while (i < 5000u64) {
+        let obj = zMccNewObject(t.node, 32u32)
+        zSt(obj + 24u64, i + 1u64)
+        let _ = zMccWriteStaticRef(obj, slots + i * 8u64)
+        let _ = zMccWriteStaticRef(obj, slots + i * 8u64)
+        i++
+    }
+    for (_ in 0..8) {
+        check(zMccNewArray8(t.bytes, 6 * 1024 * 1024) != 0u64, "large temporary array")
+    }
+    check(zMccGetGCCount() > 0u64, "soft limit triggers before allocation failure")
+    for (_ in 0..4) {
+        let _ = zMccInvokeGC(true)
+        i = 0u64
+        while (i < 5000u64) {
+            let obj = zMccReadStaticRef(slots + i * 8u64)
+            if (zPageOf(h, obj) == 0u64 || zLd(obj + 24u64) != i + 1u64) {
+                check(false, "lost static root ${i}")
+                break
+            }
+            i++
+        }
+    }
+    eq(zLd(h + ZH_STAT_BAD_REFS), 0u64, "static references stay valid")
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(slots, 65536u64)
 }
 
 func testRemsetCopyAndClear(): Unit {
@@ -1020,6 +1091,7 @@ func testMccAlloc(): Unit {
 
 func testMccBarriers(): Unit {
     let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    bindTestCarrier(h)
     let blk = makeMccTypes()
     let nodeClass = blk + 0u64
     let pairStruct = blk + 512u64
@@ -1125,11 +1197,13 @@ func testMccBarriers(): Unit {
 
     let _ = vmemRelease(staticBuf, 4096u64)
     let _ = vmemRelease(blk, 4096u64)
+    unbindTestCarrier()
     let _ = zRuntimeHeapShutdown()
 }
 
 func testMccLocalRegion(): Unit {
     let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    bindTestCarrier(h)
     let blk = makeMccTypes()
     let nodeClass = blk + 0u64
     let pairStruct = blk + 512u64
@@ -1202,11 +1276,13 @@ func testMccLocalRegion(): Unit {
 
     let _ = vmemRelease(tmpPair, 4096u64)
     let _ = vmemRelease(blk, 4096u64)
+    unbindTestCarrier()
     let _ = zRuntimeHeapShutdown()
 }
 
 func testMccGcRefsAndDedup(): Unit {
     let h = zRuntimeHeapInit(64u64 * MIB, 512u64 * MIB, 2u64)
+    bindTestCarrier(h)
     let blk = makeMccTypes()
     let nodeClass = blk + 0u64
     let weakClass = blk + 256u64
@@ -1301,8 +1377,40 @@ func testMccGcRefsAndDedup(): Unit {
 
     let _ = zMccRemoveExportedRef(hWeak)
     let _ = zMccRemoveExportedRef(hStr)
+
+    // Grow all three registries and the pending queue. The earlier pop
+    // leaves the ring head nonzero, exercising wraparound during resize.
+    let handles = vmemCommitAnon(65536u64)
+    i = 0u64
+    while (i < 5000u64) {
+        let weak = zMccNewWeakRefObject(weakClass, 16u32)
+        let obj = zMccNewObject(nodeClass, 32u32)
+        zSt(obj + 24u64, i + 1u64)
+        let _ = zMccWriteRefFieldWeak(obj, weak, weak + 8u64)
+        zSt(handles + i * 8u64, zMccCreateExportHandle(weak))
+        let _ = zMccOnFinalizerCreated(obj)
+        i++
+    }
+    let _ = zMccInvokeGC(true)
+    let _ = zMccInvokeGC(true)
+    i = 0u64
+    while (i < 5000u64) {
+        let handle = zLd(handles + i * 8u64)
+        let weak = zMccGetExportedRef(handle)
+        let obj = zReferencePollPending()
+        if (weak == 0u64 || obj == 0u64 || zLd(obj + 24u64) != i + 1u64 ||
+            zMccReadWeakRef(weak, weak + 8u64) != 0u64) {
+            check(false, "reference table growth lost entry ${i}")
+            break
+        }
+        let _ = zMccRemoveExportedRef(handle)
+        i++
+    }
+    eq(zReferencePollPending(), 0u64, "all pending entries consumed")
+    let _ = vmemRelease(handles, 65536u64)
     let _ = vmemRelease(pipeBuf, 4096u64)
     let _ = vmemRelease(blk, 4096u64)
+    unbindTestCarrier()
     let _ = zRuntimeHeapShutdown()
 }
 
@@ -1313,6 +1421,7 @@ main(args: Array<String>): Int64 {
         case "live" => testLive()
         case "minor" => testMinor()
         case "remset" => testRemset()
+        case "static-roots" => testStaticRoots()
         case "remset-copy-clear" => testRemsetCopyAndClear()
         case "major" => testMajor()
         case "inplace" => testInPlace()
@@ -1330,7 +1439,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
