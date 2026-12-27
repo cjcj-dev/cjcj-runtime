@@ -1298,4 +1298,49 @@ public class RtZgcTest {
         zRawFreeBytes(chunkSeenRaw)
         zMarkStripeSetDestroy(stripesPtr)
     }
+
+    @TestCase
+    func testCompilerVisibleZgcGlobalsAndHeapRanges(): Unit {
+        @Expect(g_cjLoadShift, 16u64)
+        @Expect(g_cjFixedLoadShift16, 16u32)
+        @Expect(g_cjStoreBarrierBufferCurrentOffset, 512u64)
+        @Expect(g_cjStoreBarrierBufferBufferOffset, 0u64)
+        @Expect(g_cjStoreBarrierEntrySize, 16u64)
+        @Expect(g_cjStoreBarrierEntryPOffset, 0u64)
+        @Expect(g_cjStoreBarrierEntryPrevOffset, 8u64)
+
+        var cfg = ZColorState.create(42u64, false)
+        zGlobalsPublishMasks(cfg)
+        @Expect(g_cjLoadGoodMask, cfg.loadGoodMask)
+        @Expect(g_cjLoadBadMask, cfg.loadBadMask)
+        @Expect(g_cjMarkGoodMask, cfg.markGoodMask)
+        @Expect(g_cjMarkBadMask, cfg.markBadMask)
+        @Expect(g_cjStoreGoodMask, cfg.storeGoodMask)
+        @Expect(g_cjStoreBadMask, cfg.storeBadMask)
+
+        cfg.flipYoungMarkStart()
+        cfg.flipYoungRelocateStart()
+        zGlobalsPublishMasks(cfg)
+        @Expect(g_cjLoadGoodMask, cfg.loadGoodMask)
+        @Expect(g_cjStoreGoodMask, cfg.storeGoodMask)
+
+        let base: UInt64 = 1u64 << 42u64
+        let end: UInt64 = base + (64u64 * 1024u64 * 1024u64)
+        zGlobalsPublishHeapRange(base, end)
+        @Expect(g_cjHeapRangeCount, 1u64)
+        @Expect(g_cjHeapStart, base)
+        @Expect(g_cjHeapEnd, end)
+        @Expect(g_cjHeapRangeStart.slots[0], base)
+        @Expect(g_cjHeapRangeEnd.slots[0], end)
+        @Expect(zGlobalsIsHeapAddress(base), true)
+        @Expect(zGlobalsIsHeapAddress(base + 4096u64), true)
+        @Expect(zGlobalsIsHeapAddress(end - 8u64), true)
+        @Expect(zGlobalsIsHeapAddress(base - 8u64), false)
+        @Expect(zGlobalsIsHeapAddress(end), false)
+        @Expect(zGlobalsIsHeapAddress(0u64), false)
+
+        zGlobalsClearHeapRanges()
+        @Expect(g_cjHeapRangeCount, 0u64)
+        @Expect(zGlobalsIsHeapAddress(base + 4096u64), false)
+    }
 }

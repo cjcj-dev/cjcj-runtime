@@ -26,6 +26,7 @@ package rt_zgc_cycle
 
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
+import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS}
 import rt_zgc.{
     ZPointer, ZAddress, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
     zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty, zBarrierSelfHealLoadGood, zU64ToU64Ptr,
@@ -120,10 +121,16 @@ func zMarkFollow(h: UInt64, old: UInt64): Unit {
         if (!popped[0]) {
             return
         }
-        var it = ZSlotIter.of(zAddressOf(h, popped[1].objectAddress()))
+        let obj = zAddressOf(h, popped[1].objectAddress())
+        let ti = zTypeInfoOf(obj)
+        let isWeakRef = ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
+        let referentSlot = obj + UInt64(OBJECT_HEADER_SIZE)
+        var it = ZSlotIter.of(obj)
         var slot = it.next()
         while (slot != 0u64) {
-            let _ = zMarkField(h, slot, pair)
+            if (!isWeakRef || slot != referentSlot) {
+                let _ = zMarkField(h, slot, pair)
+            }
             slot = it.next()
         }
     }
@@ -149,6 +156,7 @@ func zVisitRoots(h: UInt64, mark: Bool): Unit {
         }
         i = i + 1u64
     }
+    zVisitRuntimeRoots(h, mark)
 }
 
 // --- pauses -----------------------------------------------------------------------
@@ -345,6 +353,7 @@ func zCollectYoung(h: UInt64, major: Bool): Bool {
     while (!zPauseMarkEnd(h, 0u64)) {
         zMarkFollow(h, 0u64)
     }
+    zProcessWeakAndFinalizers(h, false)
     let selected = zSelectRelocationSet(h, true)
     zPauseRelocateStart(h, 0u64)
     zRelocateAll(h, true)
@@ -361,6 +370,7 @@ func zCollectOld(h: UInt64): Bool {
     while (!zPauseMarkEnd(h, 1u64)) {
         zMarkFollow(h, 1u64)
     }
+    zProcessWeakAndFinalizers(h, true)
     let selected = zSelectRelocationSet(h, false)
     zPauseRelocateStart(h, 1u64)
     zRelocateAll(h, false)
@@ -387,7 +397,12 @@ public struct ZDriver {
     @NoStackGrow
     @NoWriteBarrierRec
     public func collectMinor(): Bool {
+        let t0 = UInt64(schedMonotonicNanos())
+        zStRel(h + ZH_STAT_GC_RUNNING, 1u64)
         let ok = zCollectYoung(h, false)
+        let dt = UInt64(schedMonotonicNanos()) - t0
+        zAdd(h + ZH_STAT_GC_TIME_NS, dt)
+        zStRel(h + ZH_STAT_GC_RUNNING, 0u64)
         zAdd(h + ZH_STAT_MINOR, 1u64)
         return ok
     }
@@ -398,8 +413,13 @@ public struct ZDriver {
     @NoStackGrow
     @NoWriteBarrierRec
     public func collectMajor(): Bool {
+        let t0 = UInt64(schedMonotonicNanos())
+        zStRel(h + ZH_STAT_GC_RUNNING, 1u64)
         let young = zCollectYoung(h, true)
         let old = zCollectOld(h)
+        let dt = UInt64(schedMonotonicNanos()) - t0
+        zAdd(h + ZH_STAT_GC_TIME_NS, dt)
+        zStRel(h + ZH_STAT_GC_RUNNING, 0u64)
         zAdd(h + ZH_STAT_MAJOR, 1u64)
         return young && old
     }
@@ -421,7 +441,12 @@ public struct ZDriver {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zDriverCollectMinor(heap: UInt64): Bool {
+    let t0 = UInt64(schedMonotonicNanos())
+    zStRel(heap + ZH_STAT_GC_RUNNING, 1u64)
     let ok = zCollectYoung(heap, false)
+    let dt = UInt64(schedMonotonicNanos()) - t0
+    zAdd(heap + ZH_STAT_GC_TIME_NS, dt)
+    zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
     zAdd(heap + ZH_STAT_MINOR, 1u64)
     return ok
 }
@@ -431,8 +456,13 @@ public func zDriverCollectMinor(heap: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zDriverCollectMajor(heap: UInt64): Bool {
+    let t0 = UInt64(schedMonotonicNanos())
+    zStRel(heap + ZH_STAT_GC_RUNNING, 1u64)
     let young = zCollectYoung(heap, true)
     let old = zCollectOld(heap)
+    let dt = UInt64(schedMonotonicNanos()) - t0
+    zAdd(heap + ZH_STAT_GC_TIME_NS, dt)
+    zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
     zAdd(heap + ZH_STAT_MAJOR, 1u64)
     return young && old
 }
