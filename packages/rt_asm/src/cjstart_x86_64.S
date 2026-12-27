@@ -21,9 +21,9 @@ __CJ_Init_Start:
     movl    $1, %esi
 #if defined(__ANDROID__) || defined(__OHOS__)
     leaq    __CJ_ImageRetainV1(%rip), %rdx
-    callq   MRT_LibraryOnLoadRetainedV1@PLT
+    callq   _CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm@PLT
 #else
-    callq   MRT_LibraryOnLoad@PLT
+    callq   _CN9rt_loader19loaderLibraryOnLoadHmj@PLT
 #endif
     popq    %rax
     .cfi_def_cfa_offset 8
@@ -58,7 +58,7 @@ __CJ_Fini_End:
     pushq   %rax
     .cfi_def_cfa_offset 16
     leaq    __CJMetadataStart(%rip), %rdi
-    callq   MRT_LibraryUnLoad@PLT
+    callq   _CN9rt_loader19loaderLibraryUnLoadHm@PLT
     popq    %rax
     .cfi_def_cfa_offset 8
     retq

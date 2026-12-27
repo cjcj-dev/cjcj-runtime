@@ -544,6 +544,11 @@ EXPORTS
     _CN6rt_net23netSockRecvfromNonBlockHlmjim
     _CN6rt_net23netSocketBufferRecvFromHmmilmi
     _CN6rt_net24netSocketBufferSetHandleHml
+    _CN9rt_loader19loaderLibraryOnLoadHmj
+    _CN9rt_loader19loaderLibraryUnLoadHm
+    _CN9rt_loader25loaderLibraryNativeAttachHmj
+    _CN9rt_loader25loaderLibraryNativeDetachHm
+    _CN9rt_loader26loaderLibraryOnLoadPendingHmjm
     g_cjHeapEnd DATA
     g_cjHeapStart DATA
     g_cjLoadBadMask DATA

@@ -28,9 +28,9 @@ __CJ_Init_Start:
 #if defined(__ANDROID__) || defined(__OHOS__)
     adrp    x2, __CJ_ImageRetainV1
     add     x2, x2, :lo12:__CJ_ImageRetainV1
-    bl      MRT_LibraryOnLoadRetainedV1
+    bl      _CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm
 #else
-    bl      MRT_LibraryOnLoad
+    bl      _CN9rt_loader19loaderLibraryOnLoadHmj
 #endif
     ldr     x30, [sp], #16
     .cfi_def_cfa_offset 0
@@ -84,7 +84,7 @@ __CJ_Fini_End:
     .cfi_offset x30, -16
     adrp    x0, __CJMetadataStart
     add     x0, x0, :lo12:__CJMetadataStart
-    bl      MRT_LibraryUnLoad
+    bl      _CN9rt_loader19loaderLibraryUnLoadHm
     ldr     x30, [sp], #16
     .cfi_def_cfa_offset 0
 #if defined(ENABLE_BACKWARD_PTRAUTH_CFI)

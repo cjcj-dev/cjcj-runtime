@@ -479,6 +479,49 @@ public func loaderLibraryOnLoadRetainedV1(address: UInt64, enableGC: UInt32, ret
     return 1u64
 }
 
+// Windows PE image registration lifecycle (direct Cangjie ABI from cjstart.o / cjstartdllentry.o).
+// Returns a non-zero cookie (metadata header address) and stores it into *cookieSlot.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderLibraryOnLoadPending(address: UInt64, enableGC: UInt32, cookieSlot: UInt64): UInt64 {
+    if (address == 0u64 || cookieSlot == 0u64) {
+        return 0u64
+    }
+    rawWriteU64(cookieSlot, address)
+    let _ = loaderLibraryOnLoad(address, enableGC)
+    return address
+}
+
+// Completes Windows DLL attach: rolls back registration when DllMain fails (succeeded == 0).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderLibraryNativeAttach(cookie: UInt64, succeeded: UInt32): UInt64 {
+    if (cookie == 0u64) {
+        return 0u64
+    }
+    if (succeeded == 0u32) {
+        let _ = loaderLibraryUnLoad(cookie)
+        return 0u64
+    }
+    return 1u64
+}
+
+// Detaches a previously registered Windows native image during CRT fini.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderLibraryNativeDetach(cookie: UInt64): UInt64 {
+    if (cookie == 0u64) {
+        return 0u64
+    }
+    return loaderLibraryUnLoad(cookie)
+}
+
 // `MRT_LibraryUnLoad(address)` (`CangjieRuntime.cpp:91-98`)
 @OverflowWrapping
 @NoHeapAlloc
