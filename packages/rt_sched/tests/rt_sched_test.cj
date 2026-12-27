@@ -4,6 +4,7 @@
 package rt_sched_test
 
 import rt_sched.*
+import rt_mem.{rawReadU8, rawWriteU8, rawReadU64, rawWriteU64, rawMemZero}
 
 func failTest(name: String, detail: String): Unit {
     eprintln("[FAIL] ${name}: ${detail}")
@@ -1239,6 +1240,145 @@ func testSpawnAndSpinLiveness(): Unit {
     println("[PASS] testSpawnAndSpinLiveness")
 }
 
+@C
+func schedLifecycleStartProbe(a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
+    let _ = a0
+    let _ = a1
+    let _ = a2
+    return 0x5A5Au64
+}
+
+@C
+func schedLifecycleMccTaskNoop(obj: UInt64, ti: UInt64, unused: UInt64): UInt64 {
+    let _ = obj
+    let _ = ti
+    let _ = unused
+    return 0u64
+}
+
+func testLifecycleCliArgsThreadObjectSnapshotsAndSignals(): Unit {
+    // 1. ThreadLocalData ABI layout check (`CJ_MCC_CheckThreadLocalDataOffset`)
+    expectTrue("tld.layoutValid", schedLiveVerifyThreadLocalDataLayout())
+    expectEqU64("tld.checkZero", schedLiveCheckThreadLocalDataOffset(), 0u64)
+
+    // 2. RuntimeInitWithConfigV1 + CLI Args deep copy + RuntimeStart + Fini
+    let _ = schedLiveResetRuntimeStateForTest()
+    unsafe {
+        let scratch = LibC.malloc<UInt8>(count: 4096)
+        rawMemZero(UInt64(scratch.toUIntNative()), 4096u64)
+        let base = UInt64(scratch.toUIntNative())
+
+        // Config entry 0: ("cjProcessorNum", "4"), entry 1: ("cjStackSize", "256")
+        let k0 = base + 64u64
+        let v0 = base + 96u64
+        let k1 = base + 128u64
+        let v1 = base + 160u64
+        let ks0 = "cjProcessorNum"
+        let vs0 = "4"
+        let ks1 = "cjStackSize"
+        let vs1 = "256"
+        var i: Int64 = 0
+        while (i < ks0.size) { rawWriteU8(k0 + UInt64(i), ks0[i]); i = i + 1 }
+        rawWriteU8(v0, vs0[0])
+        i = 0
+        while (i < ks1.size) { rawWriteU8(k1 + UInt64(i), ks1[i]); i = i + 1 }
+        i = 0
+        while (i < vs1.size) { rawWriteU8(v1 + UInt64(i), vs1[i]); i = i + 1 }
+
+        rawWriteU64(base, k0)
+        rawWriteU64(base + 8u64, v0)
+        rawWriteU64(base + 16u64, k1)
+        rawWriteU64(base + 24u64, v1)
+
+        let _ = schedLiveRuntimeInitWithConfigV1(base, 2u64)
+        expectTrue("lifecycle.inited", schedLiveIsRuntimeInited())
+        expectEqU64("lifecycle.cfgProcNum", UInt64(g_rtProcNum), 4u64)
+        expectEqU64("lifecycle.cfgStackKB", g_rtCoStackKB, 256u64)
+
+        // CLI args deep copy verification
+        let arg0 = base + 256u64
+        let arg1 = base + 320u64
+        rawWriteU8(arg0, 97u8); rawWriteU8(arg0 + 1u64, 112u8); rawWriteU8(arg0 + 2u64, 112u8)
+        rawWriteU8(arg1, 45u8); rawWriteU8(arg1 + 1u64, 120u8)
+        let argvTab = base + 384u64
+        rawWriteU64(argvTab, arg0)
+        rawWriteU64(argvTab + 8u64, arg1)
+        let _ = schedLiveSetCommandLineArgs(2i32, argvTab)
+        // Mutate source buffer after copy to prove deep-copy isolation
+        rawWriteU8(arg0, 90u8)
+        let copiedArgv = schedLiveGetCommandLineArgs()
+        expectTrue("cli.argvNonNull", copiedArgv != 0u64)
+        expectEqU64("cli.argc", UInt64(schedLiveGetCommandLineArgCount()), 2u64)
+        let copied0 = rawReadU64(copiedArgv)
+        expectEqU64("cli.deepCopyIsolated", UInt64(rawReadU8(copied0)), 97u64)
+
+        // RuntimeStart direct standalone callback
+        let startFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = schedLifecycleStartProbe
+        let startRet = schedLiveRuntimeStart(UInt64(CPointer<Unit>(startFn).toUIntNative()))
+        expectEqU64("lifecycle.startRet", startRet, 0x5A5Au64)
+
+        // Thread object get/set/isInited + ReferenceNanoTime + coErrno
+        expectTrue("threadObj.initiallyFalse", !schedLiveMccIsThreadObjectInited())
+        let _ = schedLiveMccSetCurrentCJThreadObject(0xCAFE_BABEu64)
+        expectTrue("threadObj.afterSetTrue", schedLiveMccIsThreadObjectInited())
+        expectEqU64("threadObj.getExact", schedLiveMccGetCurrentCJThreadObject(), 0xCAFE_BABEu64)
+        let _ = schedLiveMccSetCurrentCJThreadObject(0u64)
+        expectTrue("threadObj.cleared", !schedLiveMccIsThreadObjectInited())
+
+        let t0 = schedLiveMccReferenceNanoTime()
+        let t1 = schedLiveMccReferenceNanoTime()
+        expectTrue("refNanoTime.monotonic", t0 > 0 && t1 >= t0)
+
+        let _ = schedLiveCJThreadErrnoSet(115i32)
+        expectEqU64("coErrno.roundtrip", UInt64(schedLiveCJThreadErrnoGet()), 115u64)
+
+        // Thread snapshot capture (current & all)
+        let snapBuf = base + 512u64
+        let pcsBuf = base + 1024u64
+        let curSnap = schedLiveMccGetCurrentThreadSnapshot(snapBuf, pcsBuf, 16)
+        expectEqU64("snapshot.currentNonNull", curSnap, snapBuf)
+        expectTrue("snapshot.currentIdNonZero", rawReadU64(snapBuf + TSNAP_OFF_ID) != 0u64)
+        expectTrue("snapshot.currentFramesGt0", rawReadU64(snapBuf + TSNAP_OFF_FRAME_COUNT) > 0u64)
+        let allCnt = schedLiveMccGetAllThreadSnapshot(snapBuf, 8u64, pcsBuf, 16)
+        expectTrue("snapshot.allCountGe1", allCnt >= 1u64)
+
+        // Signal stack add/remove (`CJ_MCC_AddSignalHandler` / `CJ_MCC_RemoveSignalHandler`)
+        let sigAct = base + 2048u64
+        rawWriteU64(sigAct, 0x1234_5678u64)
+        let beforeCnt = schedLiveSignalHandlerCount(10i32) // SIGUSR1
+        let _ = schedLiveMccAddSignalHandler(10i32, sigAct)
+        expectEqU64("sig.addIncremented", UInt64(schedLiveSignalHandlerCount(10i32)), UInt64(beforeCnt + 1u32))
+        let _ = schedLiveMccRemoveSignalHandler(10i32, 0x1234_5678u64)
+        expectEqU64("sig.removeRestored", UInt64(schedLiveSignalHandlerCount(10i32)), UInt64(beforeCnt))
+
+        // Spawn CJThread via `schedLiveMccNewCJThread` / `schedLiveMccNewCJThreadNoReturn` on sub-scheduler
+        let subSch = schedLiveRuntimeNewSubScheduler()
+        expectTrue("subSched.created", subSch != 0u64)
+        let taskFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = schedLifecycleMccTaskNoop
+        let h1 = schedLiveMccNewCJThread(UInt64(CPointer<Unit>(taskFn).toUIntNative()), 0x1111u64, subSch)
+        let h2 = schedLiveMccNewCJThreadNoReturn(UInt64(CPointer<Unit>(taskFn).toUIntNative()), 0x2222u64, subSch, 0x3333u64)
+        expectTrue("mccNewCJThread.created", h1 != 0u64)
+        expectTrue("mccNewCJThreadNoReturn.created", h2 != 0u64)
+        expectTrue("mccGetCJThreadNumber >= 2", schedLiveMccGetCJThreadNumber() >= 2u64)
+        let _ = schedLiveStopSubScheduler(subSch)
+
+        // Canonical ExclusiveScope.S ABI alignment (THREAD_PROCESSOR_OFFSET == 0x38,
+        // 1-arg ExclusiveGetThreadContext, 2-arg ExclusiveExecutor, 4-arg ExclusiveRestore)
+        expectEqU64("exclusive.thrOffProcessor", THR_OFF_PROCESSOR, 0x38u64)
+        let fakeThr = base + 2560u64
+        expectEqU64("exclusive.getThreadContext", schedLiveExclusiveGetThreadContext(fakeThr), fakeThr + THR_OFF_CONTEXT)
+        let excCjt = schedLiveMccNewExclusiveCJThread(UInt64(CPointer<Unit>(taskFn).toUIntNative()), 0x4444u64, 0u64)
+        expectTrue("exclusive.mccNewCreated", excCjt != 0u64 && schedLiveIsExclusiveCJThread(excCjt))
+
+        // Clean FiniCJRuntime
+        expectEqU64("lifecycle.finiOk", UInt64(schedLiveFiniCJRuntime()), 0u64)
+        expectTrue("lifecycle.finished", schedLiveIsRuntimeFinished())
+        let _ = schedLiveResetRuntimeStateForTest()
+        LibC.free(scratch)
+    }
+    println("[PASS] testLifecycleCliArgsThreadObjectSnapshotsAndSignals")
+}
+
 main(): Int64 {
     testAbiOffsetsAndSizes()
     testWorkDequeSingleThreadAndGrow()
@@ -1252,6 +1392,7 @@ main(): Int64 {
     testLiveEngineNetpollSemaWaitqueueAndClock()
     testLiveStackGrowOffsetAndQuiescentExit()
     testSpawnAndSpinLiveness()
-    println("=== ALL 12 RT_SCHED TEST SUITES PASSED ===")
+    testLifecycleCliArgsThreadObjectSnapshotsAndSignals()
+    println("=== ALL 13 RT_SCHED TEST SUITES PASSED ===")
     return 0
 }
