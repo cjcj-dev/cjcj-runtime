@@ -231,8 +231,8 @@ MRT_StackGrow:
     xorl    %eax, %eax             // delta = 0 (in-place)
     retq
 
-    .globl  MRT_TakeStackOverflowException
-MRT_TakeStackOverflowException:
+    .globl  _CN5rt_eh25ehTakeStackOverflowObjectHv
+_CN5rt_eh25ehTakeStackOverflowObjectHv:
     xorl    %eax, %eax
     retq
 

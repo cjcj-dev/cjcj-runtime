@@ -1462,7 +1462,7 @@ unwindPCForStackGrowStubEnd:
     bl      MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_all_x28]
     bl      MRT_DeleteC2NContext
-    bl      MRT_TakeStackOverflowException
+    bl      _CN5rt_eh25ehTakeStackOverflowObjectHv
     str     x0, [sp, #.Lmrt_a64_all_x0]
     A64AllRegsRestore
     add     sp, sp, #MRT_AARCH64_STUB_FRAME_BYTES

@@ -635,12 +635,16 @@ cj_sched_hook_call:
     .globl cj_call_fn3_with_tls
     .seh_proc cj_call_fn3_with_tls
 cj_call_fn3_with_tls:
+    pushq   %rbp
+    .seh_pushreg %rbp
+    movq    %rsp, %rbp
+    .seh_setframe %rbp, 0
     pushq   %r15
     .seh_pushreg %r15
-    subq    $32, %rsp
-    .seh_stackalloc 32
+    subq    $40, %rsp
+    .seh_stackalloc 40
     .seh_endprologue
-    movq    80(%rsp), %r15  // fifth argument, entry rsp + 40
+    movq    48(%rbp), %r15  // fifth argument, entry rsp + 40
     movq    %rcx, %rax
     testq   %rax, %rax
     je      1f
@@ -648,10 +652,18 @@ cj_call_fn3_with_tls:
     movq    %r8, %rdx
     movq    %r9, %r8
     callq   *%rax
-1:  addq    $32, %rsp
+.Lwin_tls_call_return:
+1:  addq    $40, %rsp
     popq    %r15
+    popq    %rbp
     retq
     .seh_endproc
+
+    .def cj_tls_call_return_pc; .scl 2; .type 32; .endef
+    .globl cj_tls_call_return_pc
+cj_tls_call_return_pc:
+    leaq    .Lwin_tls_call_return(%rip), %rax
+    retq
 
     .def cj_call_fn3; .scl 2; .type 32; .endef
     .globl cj_call_fn3
@@ -1360,7 +1372,63 @@ ApplyCangjieMethodStubFloat64:
 
     .globl unwindPCForC2RStubStart
 unwindPCForC2RStubStart:
-    CalleeSavedRegistersStub MCC_ThrowException CJ_MCC_ThrowException
+    .def CJ_MCC_ThrowException; .scl 2; .type 32; .endef
+    .globl CJ_MCC_ThrowException
+    .p2align 4, 0x90
+CJ_MCC_ThrowException:
+    .seh_proc CJ_MCC_ThrowException
+    subq    $280, %rsp
+    .seh_stackalloc 280
+    .seh_endprologue
+    movq    280(%rsp), %rax
+    movq    %rax, 32(%rsp)
+    leaq    288(%rsp), %rax
+    movq    %rax, 40(%rsp)
+    movq    %rbp, 48(%rsp)
+    movq    %rbx, 56(%rsp)
+    movq    %rsi, 64(%rsp)
+    movq    %rdi, 72(%rsp)
+    movq    %r12, 80(%rsp)
+    movq    %r13, 88(%rsp)
+    movq    %r14, 96(%rsp)
+    movq    %r15, 104(%rsp)
+    movdqu  %xmm6,  112(%rsp)
+    movdqu  %xmm7,  128(%rsp)
+    movdqu  %xmm8,  144(%rsp)
+    movdqu  %xmm9,  160(%rsp)
+    movdqu  %xmm10, 176(%rsp)
+    movdqu  %xmm11, 192(%rsp)
+    movdqu  %xmm12, 208(%rsp)
+    movdqu  %xmm13, 224(%rsp)
+    movdqu  %xmm14, 240(%rsp)
+    movdqu  %xmm15, 256(%rsp)
+    leaq    32(%rsp), %rdx
+    callq   _CN5rt_eh17ehPrepareTransferHmm
+    testq   %rax, %rax
+    je      .Lwin_throw_abort
+    movq    48(%rsp), %rbp
+    movq    56(%rsp), %rbx
+    movq    64(%rsp), %rsi
+    movq    72(%rsp), %rdi
+    movq    80(%rsp), %r12
+    movq    88(%rsp), %r13
+    movq    96(%rsp), %r14
+    movq    104(%rsp), %r15
+    movdqu  112(%rsp), %xmm6
+    movdqu  128(%rsp), %xmm7
+    movdqu  144(%rsp), %xmm8
+    movdqu  160(%rsp), %xmm9
+    movdqu  176(%rsp), %xmm10
+    movdqu  192(%rsp), %xmm11
+    movdqu  208(%rsp), %xmm12
+    movdqu  224(%rsp), %xmm13
+    movdqu  240(%rsp), %xmm14
+    movdqu  256(%rsp), %xmm15
+    movq    40(%rsp), %rsp
+    jmpq    *%rax
+.Lwin_throw_abort:
+    callq   abort
+    .seh_endproc
     CalleeSavedRegistersStub MCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
     CalleeSavedRegistersStub MCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
     CalleeSavedRegistersStub MCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
@@ -1645,6 +1713,8 @@ windowsStackGrowBodyStart:
     callq   MRT_StackGrow
     .globl unwindPCForStackGrowStub
 unwindPCForStackGrowStub:
+    cmpq    $-1, %rax
+    je      .Lwin_stack_grow_overflow
     addq    %rax, %rsp
     addq    %rax, %rbp
     addq    %rax, %gs:0x08
@@ -1670,6 +1740,24 @@ windowsStackGrowBodyEnd:
     addq    $StackGrowStubFrame, %rsp
     popq    %rbp
     retq
+.Lwin_stack_grow_overflow:
+    callq   rtCarrierTls
+    movq    %rax, %r15
+    movq    %rax, %rcx
+    callq   rtDeleteC2N
+    callq   _CN5rt_eh25ehTakeStackOverflowObjectHv
+    movq    %rax, -24(%rbp)
+    movq     -8(%rbp), %rax; movq  -16(%rbp), %rbx; movq  -24(%rbp), %rcx; movq  -32(%rbp), %rdx
+    movq    -40(%rbp), %rdi; movq  -48(%rbp), %rsi; movq  -56(%rbp), %r8;  movq  -64(%rbp), %r9
+    movq    -72(%rbp), %r10; movq  -80(%rbp), %r11; movq  -88(%rbp), %r12; movq  -96(%rbp), %r13
+    movq   -104(%rbp), %r14
+    movapd -128(%rbp), %xmm0;  movapd -144(%rbp), %xmm1;  movapd -160(%rbp), %xmm2;  movapd -176(%rbp), %xmm3
+    movapd -192(%rbp), %xmm4;  movapd -208(%rbp), %xmm5;  movapd -224(%rbp), %xmm6;  movapd -240(%rbp), %xmm7
+    movapd -256(%rbp), %xmm8;  movapd -272(%rbp), %xmm9;  movapd -288(%rbp), %xmm10; movapd -304(%rbp), %xmm11
+    movapd -320(%rbp), %xmm12; movapd -336(%rbp), %xmm13; movapd -352(%rbp), %xmm14; movapd -368(%rbp), %xmm15
+    addq    $StackGrowStubFrame, %rsp
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException
     .seh_endproc
 
     .def CJ_MCC_ThrowStackOverflowError; .scl 2; .type 32; .endef

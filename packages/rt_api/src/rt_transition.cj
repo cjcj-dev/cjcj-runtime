@@ -2,7 +2,7 @@
 // including while the platform ABI permits native code to reuse the TLS register.
 package rt_api
 
-import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C, ehRaiseStackOverflowObject, ehTakeStackOverflowObject}
+import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C, ehRaiseStackOverflowObject}
 import rt_mem.{rawReadU64, rawWriteU64}
 import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_asm.{asmReadSp}
@@ -112,12 +112,6 @@ func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
     }
     unsafe { abort() }
     return 0u64
-}
-
-@C
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtTakeStackOverflowException(): UInt64 {
-    return ehTakeStackOverflowObject()
 }
 
 @C

@@ -19,7 +19,7 @@
 package rt_eh
 
 import rt_sys.sysCarrierTls
-import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP}
+import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
 import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
@@ -342,26 +342,30 @@ public func ehMccDecodeStackTraceRaw(
 
 @When[arch == "aarch64"]
 const EH_REG_COUNT: UInt32 = 20u32
-@When[arch != "aarch64"]
+@When[arch != "aarch64" && os == "Windows"]
+const EH_REG_COUNT: UInt32 = 17u32
+@When[arch != "aarch64" && os != "Windows"]
 const EH_REG_COUNT: UInt32 = 5u32
-@When[arch == "aarch64"]
-const EH_SLOT_STEP: UInt64 = 8u64
-@When[arch != "aarch64"]
-const EH_SLOT_STEP: UInt64 = 0xffff_ffff_ffff_fff8u64
 
-// ELF uses direct landing-pad transfer. A pending exception may return
-// through the TLS trampoline only while a package initializer is active.
-@When[os == "Linux" || env == "ohos"]
+@When[arch == "aarch64"]
+const EH_CTX_BYTES: UInt64 = 184u64
+@When[arch != "aarch64" && os == "Windows"]
+const EH_CTX_BYTES: UInt64 = 240u64
+@When[arch != "aarch64" && os != "Windows"]
+const EH_CTX_BYTES: UInt64 = 64u64
+
+@When[arch == "aarch64" && os != "macOS" && os != "iOS"]
+const EH_SLOT_FACTOR: Int64 = 8i64
+@When[arch != "aarch64" || os == "macOS" || os == "iOS"]
+const EH_SLOT_FACTOR: Int64 = -8i64
+
+// Direct landing-pad transfer boundary: an escaping exception from an
+// initializer or implicit-exception raiser stops at cj_call_fn3_with_tls.
 @FastNative
 foreign func cj_tls_call_return_pc(): UInt64
 
-@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ehInitReturnPc(): UInt64 { return unsafe { cj_tls_call_return_pc() } }
-
-@When[os != "Linux" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func ehInitReturnPc(): UInt64 { return 0u64 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
@@ -408,7 +412,86 @@ public func ehTakeStackOverflowObject(): UInt64 {
     if (wrapper == 0u64) { return 0u64 }
     let ex = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
     ehClearWrapper(wrapper)
+    rawWriteU64(wrapper + EH_SLOT_OFF_SOF_PENDING, 1u64)
     return ex
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindPrologueFrame(fp: UInt64, map: UInt64, context: UInt64): Bool {
+    var ids = VArray<UInt32, $20>(repeat: 0u32)
+    var offsets = VArray<UInt32, $20>(repeat: 0u32)
+    var above = 0u32
+    unsafe {
+        let idPtr = CPointer<UInt32>(inout ids)
+        let offPtr = CPointer<UInt32>(inout offsets)
+        let count = rtStackMapDecodePrologue(CPointer<UInt8>() + Int64(map), idPtr, offPtr, EH_REG_COUNT)
+        var i = 0i64
+        while (i < Int64(count)) {
+            let reg = idPtr.read(i)
+            let off = offPtr.read(i)
+            if (reg >= EH_REG_COUNT) { return false }
+            if (EH_SLOT_FACTOR > 0 && off > 1u32) { above += 1u32 }
+            let slot = fp + UInt64(aarch64CalleeSavedByteOffset(reg, off, EH_SLOT_FACTOR))
+            rawWriteU64(context + 24u64 + UInt64(reg) * 8u64, rawReadU64(slot))
+            i += 1
+        }
+    }
+    let sp = aarch64ManagedCallerSP(UIntNative(fp), above, EH_SLOT_FACTOR < 0)
+    rawWriteU64(context + 8u64, UInt64(sp))
+    return true
+}
+
+@When[arch != "aarch64" && os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindPrologueFrame(fp: UInt64, map: UInt64, context: UInt64): Bool {
+    var ids = VArray<UInt32, $20>(repeat: 0u32)
+    var offsets = VArray<UInt32, $20>(repeat: 0u32)
+    unsafe {
+        let idPtr = CPointer<UInt32>(inout ids)
+        let offPtr = CPointer<UInt32>(inout offsets)
+        let count = rtStackMapDecodePrologue(CPointer<UInt8>() + Int64(map), idPtr, offPtr, EH_REG_COUNT)
+        var i = 0i64
+        while (i < Int64(count)) {
+            let reg = idPtr.read(i)
+            let off = offPtr.read(i)
+            if (reg >= EH_REG_COUNT) { return false }
+            let slot = fp - UInt64(off) * 8u64
+            if (reg < 7u32) {
+                rawWriteU64(context + 24u64 + UInt64(reg) * 8u64, rawReadU64(slot))
+            } else {
+                let dst = context + 80u64 + UInt64(reg - 7u32) * 16u64
+                rawWriteU64(dst, rawReadU64(slot))
+                rawWriteU64(dst + 8u64, rawReadU64(slot + 8u64))
+            }
+            i += 1
+        }
+    }
+    rawWriteU64(context + 8u64, fp + 16u64)
+    return true
+}
+
+@When[arch != "aarch64" && os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindPrologueFrame(fp: UInt64, map: UInt64, context: UInt64): Bool {
+    var ids = VArray<UInt32, $20>(repeat: 0u32)
+    var offsets = VArray<UInt32, $20>(repeat: 0u32)
+    unsafe {
+        let idPtr = CPointer<UInt32>(inout ids)
+        let offPtr = CPointer<UInt32>(inout offsets)
+        let count = rtStackMapDecodePrologue(CPointer<UInt8>() + Int64(map), idPtr, offPtr, EH_REG_COUNT)
+        var i = 0i64
+        while (i < Int64(count)) {
+            let reg = idPtr.read(i)
+            let off = offPtr.read(i)
+            if (reg >= EH_REG_COUNT) { return false }
+            let slot = fp - UInt64(off) * 8u64
+            rawWriteU64(context + 24u64 + UInt64(reg) * 8u64, rawReadU64(slot))
+            i += 1
+        }
+    }
+    rawWriteU64(context + 8u64, fp + 16u64)
+    return true
 }
 
 // The throw entry captures the caller's PC, SP, FP, then the callee-saves
@@ -421,6 +504,8 @@ public func ehTakeStackOverflowObject(): UInt64 {
 public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
     let wrapper = ehGetThreadWrapper()
     if (wrapper == 0u64 || ex == 0u64) { return 0u64 }
+    let skipPrologue0 = rawReadU64(wrapper + EH_SLOT_OFF_SOF_PENDING) != 0u64
+    rawWriteU64(wrapper + EH_SLOT_OFF_SOF_PENDING, 0u64)
     let thrownTi = stateWordBitsTypeInfoAddr(rawReadU64(ex))
     rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, ex)
     rawWriteU64(wrapper + EH_SLOT_OFF_THROW_COUNT, rawReadU64(wrapper + EH_SLOT_OFF_THROW_COUNT) + 1u64)
@@ -445,7 +530,7 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
             rawWriteU64(wrapper + EH_SLOT_OFF_TYPE_INDEX, res.typeIndex)
             rawWriteU64(wrapper + EH_SLOT_OFF_IS_CAUGHT, if (res.isCaught) { 1u64 } else { 0u64 })
             rawWriteU64(context + 16u64, fp)
-            rawMemCopy(wrapper + EH_SAVED_CONTEXT, context, 24u64 + UInt64(EH_REG_COUNT) * 8u64)
+            rawMemCopy(wrapper + EH_SAVED_CONTEXT, context, EH_CTX_BYTES)
             let tls = sysCarrierTls()
             if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
                 let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
@@ -455,28 +540,14 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
             }
             return UInt64(res.landingPad)
         }
-        let map = funcDescStackMap(desc)
-        if (map == 0u64) { return 0u64 }
-        var ids = VArray<UInt32, $20>(repeat: 0u32)
-        var offsets = VArray<UInt32, $20>(repeat: 0u32)
-        var above = 0u32
-        unsafe {
-            let idPtr = CPointer<UInt32>(inout ids)
-            let offPtr = CPointer<UInt32>(inout offsets)
-            let count = rtStackMapDecodePrologue(CPointer<UInt8>() + Int64(map), idPtr, offPtr, EH_REG_COUNT)
-            var i = 0i64
-            while (i < Int64(count)) {
-                let reg = idPtr.read(i)
-                let off = offPtr.read(i)
-                if (reg >= EH_REG_COUNT) { return 0u64 }
-                if (off > 1u32) { above += 1u32 }
-                let slot = fp + UInt64(off) * EH_SLOT_STEP
-                rawWriteU64(context + 24u64 + UInt64(reg) * 8u64, rawReadU64(slot))
-                i += 1
-            }
+        if (n == 0u64 && skipPrologue0) {
+            // StackOverflowError fired in prologue before callee-saved registers
+            // were spilled; live registers in `context` already belong to caller.
+            rawWriteU64(context + 8u64, fp + 16u64)
+        } else {
+            let map = funcDescStackMap(desc)
+            if (map == 0u64 || !ehUnwindPrologueFrame(fp, map, context)) { return 0u64 }
         }
-        let sp = aarch64ManagedCallerSP(UIntNative(fp), above, EH_SLOT_STEP != 8u64)
-        rawWriteU64(context + 8u64, UInt64(sp))
         let next = rawReadU64(fp)
         if (next <= fp || next - fp > UNWIND_MAX_FRAME_STRIDE || (next & 7u64) != 0u64) {
             return 0u64
@@ -496,12 +567,18 @@ func rtRestoreContext(dst: UInt64): UInt64 {
     let wrapper = ehGetThreadWrapper()
     if (wrapper == 0u64) { return 0u64 }
     let src = wrapper + EH_SAVED_CONTEXT
-    let n = UInt64(EH_REG_COUNT) * 8u64
-    rawMemCopy(dst, src + 24u64, n)
     if (EH_REG_COUNT == 5u32) {
+        rawMemCopy(dst, src + 24u64, 40u64)
         rawWriteU64(dst + 40u64, rawReadU64(src + 16u64))
         rawWriteU64(dst + 48u64, rawReadU64(src + 8u64))
+    } else if (EH_REG_COUNT == 17u32) {
+        rawMemCopy(dst, src + 24u64, 56u64)
+        rawWriteU64(dst + 56u64, 0u64)
+        rawMemCopy(dst + 64u64, src + 80u64, 160u64)
+        rawWriteU64(dst + 224u64, rawReadU64(src + 16u64))
+        rawWriteU64(dst + 232u64, rawReadU64(src + 8u64))
     } else {
+        rawMemCopy(dst, src + 24u64, 160u64)
         rawWriteU64(dst + 80u64, rawReadU64(src + 16u64))
         rawWriteU64(dst + 160u64, rawReadU64(src + 8u64))
     }

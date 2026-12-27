@@ -291,7 +291,54 @@ func rtCarrierStackBounds(): (UInt64, UInt64) {
     return (0u64, asmReadFp())
 }
 
-@When[os != "Linux" || env == "android" || env == "ohos"]
+@When[os == "macOS" || os == "iOS"]
+foreign {
+    @FastNative
+    func pthread_self(): UInt64
+    @FastNative
+    func pthread_get_stackaddr_np(thread: UInt64): UInt64
+    @FastNative
+    func pthread_get_stacksize_np(thread: UInt64): UInt64
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCarrierStackBounds(): (UInt64, UInt64) {
+    let fp = asmReadFp()
+    unsafe {
+        let th = pthread_self()
+        let high = pthread_get_stackaddr_np(th)
+        let size = pthread_get_stacksize_np(th)
+        if (high > size && size != 0u64) {
+            let low = high - size
+            if (fp >= low && fp < high) { return (low, high) }
+        }
+    }
+    return (0u64, fp)
+}
+
+@When[os == "Windows"]
+foreign {
+    @FastNative
+    func GetCurrentThreadStackLimits(low: CPointer<UInt64>, high: CPointer<UInt64>): Unit
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCarrierStackBounds(): (UInt64, UInt64) {
+    let fp = asmReadFp()
+    var low = 0u64
+    var high = 0u64
+    unsafe {
+        GetCurrentThreadStackLimits(CPointer<UInt64>(inout low), CPointer<UInt64>(inout high))
+    }
+    if (low != 0u64 && high > low && fp >= low && fp < high) {
+        return (low, high)
+    }
+    return (0u64, fp)
+}
+
+@When[(os != "Linux" || env == "android" || env == "ohos") && os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCarrierStackBounds(): (UInt64, UInt64) { return (0u64, asmReadFp()) }
 

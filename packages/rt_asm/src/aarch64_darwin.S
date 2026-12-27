@@ -699,6 +699,7 @@ _cj_call_fn3_with_tls:
     mov x1, x2
     mov x2, x3
     blr x9
+L_tls_call_return:
 1:  ldr x28, [sp], #16
     .cfi_restore x28
     .cfi_def_cfa_offset 16
@@ -708,6 +709,11 @@ _cj_call_fn3_with_tls:
     .cfi_restore x30
     ret
     .cfi_endproc
+
+    .globl _cj_tls_call_return_pc
+_cj_tls_call_return_pc:
+    adr x0, L_tls_call_return
+    ret
 
     .globl _cj_call_fn3
 _cj_call_fn3:
@@ -1421,6 +1427,8 @@ L_unwindPCForStackGrowStubStart:
     ldr  x2, [sp, #0x08]
     bl   _MRT_StackGrow
 L_unwindPCForStackGrowStub:
+    cmn  x0, #1
+    b.eq L_stack_grow_overflow
     add  x29, x29, x0
     add  sp, sp, x0
     bl   _MRT_FreeOldStack
@@ -1430,6 +1438,14 @@ L_unwindPCForStackGrowStub:
 L_unwindPCForStackGrowStubEnd:
     RestoreAllRegsA64
     ret
+L_stack_grow_overflow:
+    bl   _rtCarrierTls
+    str  x0, [sp, #0xf0]
+    bl   _rtDeleteC2N
+    bl   __CN5rt_eh25ehTakeStackOverflowObjectHv
+    str  x0, [sp, #0x10]
+    RestoreAllRegsA64
+    b    _CJ_MCC_ThrowException
     .cfi_endproc
 
     .globl _unwindPCForStackGrowStub
@@ -1799,7 +1815,43 @@ _unwindPCForC2RStubStart:
     CalleeSavedStubA64 CJ_MCC_NewLocalWeakRefObject,         MCC_NewLocalWeakRefObject
     CalleeSavedStubA64 CJ_MCC_AddLocalFinalizer,             MCC_AddLocalFinalizer
     CalleeSavedStubA64 CJ_MCC_RemoveLocalFinalizer,          MCC_RemoveLocalFinalizer
-    CalleeSavedStubA64 CJ_MCC_ThrowException,                MCC_ThrowException
+    .p2align 2
+    .globl _CJ_MCC_ThrowException
+_CJ_MCC_ThrowException:
+    .cfi_startproc
+    mov  x2, sp
+    sub  sp, sp, #192
+    .cfi_adjust_cfa_offset 192
+    stp  x30, x2, [sp]
+    .cfi_offset x30, -192
+    str  x29, [sp, #16]
+    stp  x19, x20, [sp, #24]
+    stp  x21, x22, [sp, #40]
+    stp  x23, x24, [sp, #56]
+    stp  x25, x26, [sp, #72]
+    stp  x27, x28, [sp, #88]
+    stp  d8, d9, [sp, #120]
+    stp  d10, d11, [sp, #136]
+    stp  d12, d13, [sp, #152]
+    stp  d14, d15, [sp, #168]
+    mov  x1, sp
+    bl   __CN5rt_eh17ehPrepareTransferHmm
+    cbz  x0, L_darwin_a64_throw_abort
+    ldp  x2, x29, [sp, #8]
+    ldp  x19, x20, [sp, #24]
+    ldp  x21, x22, [sp, #40]
+    ldp  x23, x24, [sp, #56]
+    ldp  x25, x26, [sp, #72]
+    ldp  x27, x28, [sp, #88]
+    ldp  d8, d9, [sp, #120]
+    ldp  d10, d11, [sp, #136]
+    ldp  d12, d13, [sp, #152]
+    ldp  d14, d15, [sp, #168]
+    mov  sp, x2
+    br   x0
+L_darwin_a64_throw_abort:
+    bl   _abort
+    .cfi_endproc
     CalleeSavedStubA64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError
     CalleeSavedStubA64 CJ_MCC_LoadPackage,                   MCC_LoadPackage
     CalleeSavedStubA64 CJ_MCC_GetSubPackages,                MCC_GetSubPackages

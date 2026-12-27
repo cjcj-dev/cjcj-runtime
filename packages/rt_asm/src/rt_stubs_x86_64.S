@@ -1304,7 +1304,7 @@ unwindPCForStackGrowStubEnd:
     movq    %rax, %r15
     movq    %rax, %rdi
     callq   MRT_DeleteC2NContext@PLT
-    callq   MRT_TakeStackOverflowException@PLT
+    callq   _CN5rt_eh25ehTakeStackOverflowObjectHv@PLT
     movq    %rax, -40(%rbp)
     MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
     addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp

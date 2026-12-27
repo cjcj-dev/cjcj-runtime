@@ -676,6 +676,7 @@ _cj_call_fn3_with_tls:
     movq %rdx, %rsi
     movq %rcx, %rdx
     callq *%rax
+L_tls_call_return:
 1:  addq $8, %rsp
     popq %r15
     .cfi_restore %r15
@@ -684,6 +685,11 @@ _cj_call_fn3_with_tls:
     .cfi_def_cfa %rsp, 8
     retq
     .cfi_endproc
+
+    .globl _cj_tls_call_return_pc
+_cj_tls_call_return_pc:
+    leaq L_tls_call_return(%rip), %rax
+    retq
 
     .globl _cj_call_fn3
 _cj_call_fn3:
@@ -1441,6 +1447,8 @@ L_unwindPCForStackGrowStubStart:
     movq  8(%rbp),  %rdx
     callq _MRT_StackGrow
 L_unwindPCForStackGrowStub:
+    cmpq  $-1, %rax
+    je    L_stack_grow_overflow
     addq  %rax, %rsp
     addq  %rax, %rbp
     movq  %rax, %rdi
@@ -1452,6 +1460,15 @@ L_unwindPCForStackGrowStub:
 L_unwindPCForStackGrowStubEnd:
     RestoreAllRegsX64
     retq
+L_stack_grow_overflow:
+    callq _rtCarrierTls
+    movq  %rax, %r15
+    movq  %rax, %rdi
+    callq _rtDeleteC2N
+    callq __CN5rt_eh25ehTakeStackOverflowObjectHv
+    movq  %rax, -40(%rbp)
+    RestoreAllRegsX64
+    jmp   _CJ_MCC_ThrowException
     .cfi_endproc
 
     .globl _unwindPCForStackGrowStub
@@ -1665,7 +1682,37 @@ _unwindPCForC2RStubStart:
     CalleeSavedStubX64 CJ_MCC_NewLocalWeakRefObject,         MCC_NewLocalWeakRefObject
     CalleeSavedStubX64 CJ_MCC_AddLocalFinalizer,             MCC_AddLocalFinalizer
     CalleeSavedStubX64 CJ_MCC_RemoveLocalFinalizer,          MCC_RemoveLocalFinalizer
-    CalleeSavedStubX64 CJ_MCC_ThrowException,                MCC_ThrowException
+    .p2align 4
+    .globl _CJ_MCC_ThrowException
+_CJ_MCC_ThrowException:
+    .cfi_startproc
+    subq  $72, %rsp
+    .cfi_adjust_cfa_offset 72
+    movq  72(%rsp), %rax
+    movq  %rax, (%rsp)
+    leaq  80(%rsp), %rax
+    movq  %rax, 8(%rsp)
+    movq  %rbp, 16(%rsp)
+    movq  %rbx, 24(%rsp)
+    movq  %r12, 32(%rsp)
+    movq  %r13, 40(%rsp)
+    movq  %r14, 48(%rsp)
+    movq  %r15, 56(%rsp)
+    movq  %rsp, %rsi
+    callq __CN5rt_eh17ehPrepareTransferHmm
+    testq %rax, %rax
+    je    L_darwin_x64_throw_abort
+    movq  16(%rsp), %rbp
+    movq  24(%rsp), %rbx
+    movq  32(%rsp), %r12
+    movq  40(%rsp), %r13
+    movq  48(%rsp), %r14
+    movq  56(%rsp), %r15
+    movq  8(%rsp), %rsp
+    jmpq  *%rax
+L_darwin_x64_throw_abort:
+    callq _abort
+    .cfi_endproc
     CalleeSavedStubX64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError
     CalleeSavedStubX64 CJ_MCC_LoadPackage,                   MCC_LoadPackage
     CalleeSavedStubX64 CJ_MCC_GetSubPackages,                MCC_GetSubPackages
