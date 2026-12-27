@@ -139,7 +139,7 @@ func tiVExtensionDataStart(ti: UInt64): UInt64 {
         let source = rawReadU64(ti + GTI_OFF_SOURCE_GENERIC)
         return if (source == 0u64) { 0u64 } else { rawReadU64(source + TT_OFF_VEXT) }
     }
-    let direct = rawReadU64(ti + TI_OFF_VEXT)
+    let direct = timAcquire(ti + TI_OFF_VEXT)
     if (direct != 0u64 || rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM) == 0u8) {
         return direct
     }
@@ -151,9 +151,7 @@ func tiVExtensionDataStart(ti: UInt64): UInt64 {
 }
 
 // Returns the fixed interface TypeInfo stored in one ExtensionData record.
-// Generic extension records carry a callback instead; those are intentionally
-// left to the C++ fallback because invoking an arbitrary compiler callback is
-// outside the no-heap loader ABI.
+// Generic records and where conditions are resolved by the manager on a miss.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -173,7 +171,7 @@ func extensionInterfaceType(ed: UInt64): UInt64 {
 @Frozen
 func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
     let generic = tiIsGeneric(ti)
-    let count = tiValidInheritNum(ti)
+    let count = if (generic) { 0u64 } else { tiValidInheritNum(ti) }
     if (!generic && count == 0u64) { return 0u64 }
     let entries = tiVExtensionDataStart(ti)
     if (entries == 0u64) { return 0u64 }
@@ -190,7 +188,7 @@ func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
             rawReadU64(ed + ED_OFF_TARGET) != genericTarget)) {
             return 0u64
         }
-        if (extensionInterfaceType(ed) == itf) {
+        if (extensionInterfaceType(ed) == itf && rawReadU64(ed + ED_OFF_WHERE_COND_FN) == 0u64) {
             return ed
         }
         i += 1u64
@@ -350,12 +348,11 @@ func isVariantSubtype(source: UInt64, target: UInt64): Bool {
 @NoWriteBarrierRec
 @Frozen
 public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
-    if (ti == 0u64 || target == 0u64) {
-        return 0u32
-    }
-    if (ti == target) {
-        return 1u32
-    }
+    return timLookupSubtype(ti, target)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timSubtypeSlow(ti: UInt64, target: UInt64, unstable: CPointer<UInt64>): UInt32 {
     if (tiType(ti) == TI_KIND_NOTHING) {
         return 1u32
     }
@@ -398,11 +395,7 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
         }
         return 0u32
     }
-    let targetUuid = timTiUuid(target)
-    let tiUuid = timTiUuid(ti)
-    if (targetUuid != 0u32 && tiUuid != 0u32 && targetUuid == tiUuid) {
-        return 1u32
-    }
+    if (timSameType(ti, target)) { return 1u32 }
     let targetKind = tiType(target)
     if (tiIsTuple(ti) && tiIsTuple(target)) {
         let sourceCount = UInt64(rawReadU8(ti + TI_OFF_FIELD_NUM)) |
@@ -446,16 +439,7 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
         return 1u32
     }
     if (targetKind == TI_KIND_INTERFACE) {
-        var cur = ti
-        var hops = 0u64
-        while (cur != 0u64 && hops < 65536u64) {
-            if (findDirectExtensionData(cur, target) != 0u64) {
-                return 1u32
-            }
-            cur = rawReadU64(cur + TI_OFF_SUPER)
-            hops += 1u64
-        }
-        return 0u32
+        return if (timFindExtensionDataAny(ti, target, unstable) != 0u64) { 1u32 } else { 0u32 }
     }
     if (!tiIsClass(ti) || !tiIsClass(target)) {
         return 0u32
@@ -463,6 +447,7 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
     if (tiIsObject(target)) {
         return if (tiType(ti) == TI_KIND_TEMP_ENUM) { 0u32 } else { 1u32 }
     }
+    let targetUuid = timTiUuid(target)
     var curSuper = rawReadU64(ti + TI_OFF_SUPER)
     if (curSuper != 0u64 && tiType(curSuper) == TI_KIND_FUNC) {
         return 0u32

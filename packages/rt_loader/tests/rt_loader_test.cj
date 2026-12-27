@@ -1224,6 +1224,7 @@ var g_testThrowCount: UInt64 = 0u64
 var g_testFieldTiToReturn: UInt64 = 0u64
 var g_testSuperTiToReturn: UInt64 = 0u64
 var g_testWhereResult: UInt64 = 1u64
+var g_testDynItfCalls: UInt64 = 0u64
 var g_testDynItfResult: UInt64 = 0u64
 var g_testOuterTiResult: UInt64 = 0u64
 
@@ -1341,6 +1342,7 @@ func testWhereFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
 
 @C
 func testDynItfFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_testDynItfCalls += 1u64
     return g_testDynItfResult
 }
 
@@ -1765,6 +1767,165 @@ func testDynamicImageAndPackageLifecycle(): Unit {
     let _ = sysMunmap(page, 65536u64)
 }
 
+var recursiveTemplate = 0u64
+var recursiveShell = 0u64
+var recursiveUsesShell = 0u64
+var recursiveEarlyId = 0u32
+var recursiveEarlySubtype = false
+
+@C
+func recursiveSuper(_: UInt64, args: UInt64, _: UInt64): UInt64 {
+    let base = rawReadU64(args)
+    recursiveShell = loaderGetOrCreateTypeInfo(recursiveTemplate, 1u32, args)
+    var child = recursiveShell
+    let ptr = unsafe { UInt64(CPointer<UInt64>(inout child).toUIntNative()) }
+    recursiveUsesShell = loaderGetOrCreateTypeInfo(recursiveTemplate + TYPE_TEMPLATE_BYTES, 1u32, ptr)
+    recursiveEarlyId = rawReadU32(recursiveShell + TI_OFF_UUID)
+    recursiveEarlySubtype = loaderIsSubType(recursiveShell, base)
+    return base
+}
+
+func lookupWorker(tt: UInt64, args: UInt64, ti: UInt64, itf: UInt64, other: UInt64,
+    ft: UInt64, out: UInt64): UInt64 {
+    let first = loaderGetOrCreateTypeInfo(tt, 4u32, args)
+    if (first == 0u64 || rawReadU64(first + TI_OFF_SOURCE_GENERIC) != tt ||
+        rawReadU32(first + TI_OFF_UUID) == 0u32) { return 0u64 }
+    for (i in 0..5000) {
+        let index = UInt64(i % 2)
+        let table = loaderGetMTableAndOuterTI(ti, itf, index, out)
+        let expected = if (index == 0u64) { ti } else { itf }
+        if (table != ft || rawReadU64(out) != expected || !loaderIsSubType(ti, itf) ||
+            loaderIsSubType(ti, other) || loaderGetOrCreateTypeInfo(tt, 4u32, args) != first) {
+            return 0u64
+        }
+    }
+    return first
+}
+
+// A loadable macro can add an interface to a receiver in a different,
+// surviving image. The same header, template and ED addresses may be reused.
+func testMacroLookupCache(): Unit {
+    let r = sysMmap(0u64, 65536u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap macro metadata", r.isOk())
+    let hdr = r.valU64()
+    let tt = hdr + 0x400u64
+    let ti = hdr + 0x500u64
+    let itf = hdr + 0x600u64
+    let other = hdr + 0x700u64
+    let ed = hdr + 0x800u64
+    let ft = hdr + 0x900u64
+    let args = hdr + 0xA00u64
+    let out = hdr + 0xB00u64
+    let name = hdr + 0xC00u64
+    writeCStr(name, "macro:Box")
+    writeCStr(name + 32u64, "host:Receiver")
+    rawWriteU64(ti, name + 32u64)
+    rawWriteU8(ti + TI_OFF_TYPE, 128u8)
+    rawWriteU32(ti + TI_OFF_UUID, 8100u32)
+    rawWriteU8(itf + TI_OFF_TYPE, 129u8)
+    rawWriteU32(itf + TI_OFF_UUID, 8101u32)
+    rawWriteU8(other + TI_OFF_TYPE, 129u8)
+    rawWriteU32(other + TI_OFF_UUID, 8102u32)
+    rawWriteU64(tt, name)
+    rawWriteU8(tt + 8u64, 128u8)
+    rawWriteU8(tt + 12u64, 1u8)
+    rawWriteU64(args, ti)
+    rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    let range = hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_TYPE_TEMPLATE) * 16u64
+    rawWriteU64(range, tt)
+    rawWriteU64(range + 8u64, tt + TYPE_TEMPLATE_BYTES)
+    checkEqU64("macro load", loaderLibraryOnLoad(hdr, 1u32), 1u64)
+    check("no extension before registration", !loaderIsSubType(ti, itf))
+    rawWriteU8(ed + 5u64, 7u8)
+    rawWriteU8(ed + 6u64, 2u8)
+    rawWriteU64(ed + 8u64, ti)
+    rawWriteU64(ed + 16u64, fnAddrOf(testDynItfFn))
+    rawWriteU64(ed + 32u64, ft)
+    rawWriteU64(ft + 16u64, ti)
+    rawWriteU64(ft + 24u64, itf)
+    g_testDynItfResult = itf
+    g_testDynItfCalls = 0u64
+    checkEqU64("macro adds interface", loaderTimRegisterOuterExtension(hdr, ed), 1u64)
+    check("registration invalidates negative", loaderIsSubType(ti, itf))
+    check("positive hit on second API", loaderTypeInfoIsSubType(ti, itf) == 1u32)
+    checkEqU64("positive hit skips callback", g_testDynItfCalls, 1u64)
+    check("negative miss", !loaderIsSubType(ti, other))
+    check("negative hit", !loaderIsSubType(ti, other))
+    checkEqU64("negative hit skips callback", g_testDynItfCalls, 2u64)
+    checkEqU64("macro method 0", loaderGetMTableAndOuterTI(ti, itf, 0u64, out), ft)
+    checkEqU64("macro outer 0", rawReadU64(out), ti)
+    checkEqU64("macro method 1", loaderGetMTableAndOuterTI(ti, itf, 1u64, out), ft)
+    checkEqU64("macro outer 1", rawReadU64(out), itf)
+    let first = loaderGetOrCreateTypeInfo(tt, 1u32, args)
+    check("macro specialization", first != 0u64)
+    checkEqU64("method hit after generic creation", loaderGetMTableAndOuterTI(ti, itf, 0u64, out), ft)
+    checkEqU64("hit restores correct outer", rawReadU64(out), ti)
+    checkEqU64("creation preserves dispatch cache", g_testDynItfCalls, 4u64)
+    checkEqU64("table-only miss", loaderGetMTable(ti, itf), ft)
+    checkEqU64("table-only hit", loaderGetMTable(ti, itf), ft)
+    checkEqU64("outer-only hit", loaderGetMethodOuterTI(ti, itf, 1u64), itf)
+    checkEqU64("split calls skip repeated callbacks", g_testDynItfCalls, 5u64)
+    checkEqU64("unload macro", loaderLibraryUnLoad(hdr), 1u64)
+    check("unload invalidates positive", !loaderIsSubType(ti, itf))
+    checkEqU64("unload invalidates dispatch", loaderGetMTableAndOuterTI(ti, itf, 0u64, out), 0u64)
+    checkEqU64("unload clears outer result", rawReadU64(out), 0u64)
+    checkEqU64("reload at same address", loaderLibraryOnLoad(hdr, 1u32), 1u64)
+    let second = loaderGetOrCreateTypeInfo(tt, 1u32, args)
+    check("reloaded template has fresh specialization", second != 0u64 && second != first)
+    // Readers get separate out words. Race their first four-argument
+    // specialization and dispatch fills against unrelated image purges.
+    rawWriteU8(ed + 4u64, 1u8)
+    rawWriteU64(ed + 16u64, itf)
+    rawWriteU64(args + 8u64, ti)
+    rawWriteU64(args + 16u64, ti)
+    rawWriteU64(args + 24u64, ti)
+    let wide = tt + TYPE_TEMPLATE_BYTES
+    rawWriteU64(wide, name)
+    rawWriteU8(wide + 8u64, 128u8)
+    rawWriteU8(wide + 12u64, 4u8)
+    rawWriteU64(range + 8u64, wide + TYPE_TEMPLATE_BYTES)
+    let _ = loaderIndexImageMetadata(hdr)
+    let _ = loaderTimRegisterOuterExtension(hdr, ed)
+    let readers = Array<Future<UInt64>>(4, { i =>
+        spawn { => lookupWorker(wide, args, ti, itf, other, ft, out + UInt64(i) * 8u64) }
+    })
+    for (_ in 0..8) {
+        let _ = loaderPurgeImageMetadata(hdr + 0x3000u64)
+    }
+    let expected = loaderGetOrCreateTypeInfo(wide, 4u32, args)
+    check("concurrent specialization is complete", expected != 0u64)
+    for (reader in readers) {
+        checkEqU64("concurrent cache reader", reader.get(), expected)
+    }
+    rawWriteU64(args + 24u64, second)
+    let distinct = loaderGetOrCreateTypeInfo(wide, 4u32, args)
+    check("wide key compares last argument", distinct != 0u64 && distinct != expected)
+    // A creator can intern a dependency keyed by its own unfinished
+    // shell. Its subtype result must change when the super is installed.
+    recursiveTemplate = wide + TYPE_TEMPLATE_BYTES
+    let nested = recursiveTemplate + TYPE_TEMPLATE_BYTES
+    rawWriteU64(recursiveTemplate, name)
+    rawWriteU8(recursiveTemplate + 8u64, 128u8)
+    rawWriteU8(recursiveTemplate + 12u64, 1u8)
+    rawWriteU64(recursiveTemplate + 24u64, fnAddrOf(recursiveSuper))
+    rawWriteU64(nested, name)
+    rawWriteU8(nested + 8u64, 128u8)
+    rawWriteU8(nested + 12u64, 1u8)
+    rawWriteU64(range + 8u64, nested + TYPE_TEMPLATE_BYTES)
+    let _ = loaderIndexImageMetadata(hdr)
+    let complete = loaderGetOrCreateTypeInfo(recursiveTemplate, 1u32, args)
+    check("recursive shell reused", complete != 0u64 && recursiveShell == complete)
+    check("shell identity stays private until super ready", recursiveEarlyId == 0u32 &&
+        rawReadU32(complete + TI_OFF_UUID) != 0u32)
+    check("unfinished subtype was not cached", !recursiveEarlySubtype && loaderIsSubType(complete, ti))
+    rawWriteU64(args, complete)
+    check("nested dependency uses completed shell", recursiveUsesShell != 0u64 &&
+        loaderGetOrCreateTypeInfo(nested, 1u32, args) == recursiveUsesShell)
+    checkEqU64("unload replacement", loaderLibraryUnLoad(hdr), 1u64)
+    let _ = sysMunmap(hdr, 65536u64)
+}
+
 func testTypeInfoManagerAndVmt(): Unit {
     let r = sysMmap(0u64, 65536u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap tim page", r.isOk())
@@ -2166,6 +2327,7 @@ main(): Int64 {
     testPackageInitStateMachine()
     testPackageInitConcurrencyAndCycle()
     testDynamicImageAndPackageLifecycle()
+    testMacroLookupCache()
     testTypeInfoManagerAndVmt()
     testReflectRuntimeAndRawData()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")

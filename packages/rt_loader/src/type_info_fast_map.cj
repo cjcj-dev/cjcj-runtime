@@ -234,3 +234,66 @@ public func tiRangesBuild(src: UInt64, count: UInt64, dst: UInt64): UInt64 {
     }
     return out
 }
+
+// The native manager embeds a fixed Table and slots in its process-lifetime
+// allocation. Use the Entry's opaque value for the finished TypeInfo itself.
+// Larger keys have all arguments appended after the fixed ABI prefix.
+@Frozen @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timRememberGeneric(epoch: UInt64, tt: UInt64, count: UInt32, args: UInt64, ti: UInt64): Unit {
+    if (count == 1u32 || count == 2u32) {
+        let a = rawReadU64(args)
+        let b = if (count == 2u32) { rawReadU64(args + 8u64) } else { !0u64 }
+        let hash = timShortHash(tt, a, b)
+        var probe = 0u64
+        while (probe < TIM_PROBES) {
+            let slot = timGenericSlot(hash + probe * 64u64)
+            if (timAcquire(slot) != epoch) {
+                timCacheFill(slot, epoch, tt, a, ti, true, b, 0u64)
+                return
+            }
+            if (timMatch(slot, tt, a) && timAcquire(slot + 32u64) == b) { return }
+            probe += 1u64
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timGenericLookup(mgr: UInt64, tt: UInt64, count: UInt32, args: UInt64): UInt64 {
+    let hash = tiFastMapComputeHash(tt, count, args)
+    var slot = hash & (TIM_FAST_MAP_CAP - 1u64)
+    // Every release-published entry, including its key, is arena-owned
+    // and immutable. Purge clears slots under the writer lock. The acquire
+    // of the matching slot linearizes the read, even across a later clear.
+    while (true) {
+        let entry = timAcquire(mgr + TIM_HDR_BYTES + slot * 8u64)
+        if (entry == 0u64) { return 0u64 }
+        if (rawReadU64(entry + TFM_ENTRY_OFF_TT) == tt && rawReadU32(entry + TFM_ENTRY_OFF_ARG_SIZE) == count) {
+            let key = if (count > TFM_MAX_INLINE_ARGS) { entry + TIM_FAST_ENTRY_BYTES } else { entry + TFM_ENTRY_OFF_ARGS }
+            var i = 0u64
+            while (i < UInt64(count) && rawReadU64(key + i * 8u64) == rawReadU64(args + i * 8u64)) {
+                i += 1u64
+            }
+            if (i == UInt64(count)) { return rawReadU64(entry + TFM_ENTRY_OFF_DESC) }
+        }
+        slot = (slot + 1u64) & (TIM_FAST_MAP_CAP - 1u64)
+        if (slot == (hash & (TIM_FAST_MAP_CAP - 1u64))) { return 0u64 }
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timGenericInsert(mgr: UInt64, tt: UInt64, count: UInt32, args: UInt64, ti: UInt64): Unit {
+    let table = mgr + TIM_OFF_FAST_TABLE
+    if ((rawReadU64(table + TFM_TABLE_OFF_SIZE) + 1u64) * 10u64 >= TIM_FAST_MAP_CAP * 7u64) { return }
+    let bytes = UInt64(count) * 8u64
+    let extra = if (count > TFM_MAX_INLINE_ARGS) { bytes } else { 0u64 }
+    let entry = loaderArenaAlloc(TIM_FAST_ENTRY_BYTES + extra)
+    if (entry == 0u64) { return }
+    rawWriteU64(entry + TFM_ENTRY_OFF_HASH, tiFastMapComputeHash(tt, count, args))
+    rawWriteU64(entry + TFM_ENTRY_OFF_TT, tt)
+    rawWriteU64(entry + TFM_ENTRY_OFF_ARG_SIZE, UInt64(count))
+    rawWriteU64(entry + TFM_ENTRY_OFF_DESC, ti)
+    let key = if (extra != 0u64) { entry + TIM_FAST_ENTRY_BYTES } else { entry + TFM_ENTRY_OFF_ARGS }
+    timCopyBytes(key, args, bytes)
+    let _ = tiFastMapInsertIntoTable(table, entry)
+}

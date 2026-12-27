@@ -27,6 +27,7 @@ import rt_mem.{
     atomicStoreReleaseU64,
     atomicCasValU64,
     atomicFetchAddU64,
+    atomicFetchSubU64,
     rawReadU8,
     rawReadU32,
     rawReadU64,
@@ -92,12 +93,12 @@ const TIM_HDR_BYTES: UInt64 = 160u64
 const GTD_OFF_HASH: UInt64 = 0u64
 const GTD_OFF_TT_UUID: UInt64 = 4u64
 const GTD_OFF_ARG_SIZE: UInt64 = 8u64
-const GTD_OFF_STATUS: UInt64 = 12u64       // 0=none, 1=initing, 2=inited
+const GTD_OFF_STATUS: UInt64 = 12u64       // 0=none, 1=initing, 2=inited, 3=retiring
 const GTD_OFF_TT: UInt64 = 16u64
 const GTD_OFF_TYPE_INFO: UInt64 = 24u64
 const GTD_OFF_ARGS: UInt64 = 32u64         // UInt64* array of TypeInfo*
 const GTD_OFF_ARG_UUIDS: UInt64 = 40u64    // UInt32* array of arg UUIDs
-const GTD_OFF_IMAGE_HDR: UInt64 = 48u64
+const GTD_OFF_PENDING_UUID: UInt64 = 48u64
 const GTD_BYTES: UInt64 = 64u64
 
 // Outer extension entry `{ hdr: UInt64, ed: UInt64 }` (16B).
@@ -262,8 +263,9 @@ func timGetOrAssignTtUuid(mgr: UInt64, tt: UInt64): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func timTiUuid(ti: UInt64): UInt32 {
-    return atomicLoadAcquireU32(timU32Ptr(ti + TI_OFF_UUID))
+    return ptrAtomicLoad<UInt32>(timU32Ptr(ti + TI_OFF_UUID), 2i32)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -278,6 +280,26 @@ func timEnsureTiUuid(mgr: UInt64, ti: UInt64): UInt32 {
     let id = timNextTiUuid(mgr)
     let prev = atomicCasValU32(timU32Ptr(ti + TI_OFF_UUID), 0u32, id)
     return if (prev == 0u32) { id } else { prev }
+}
+
+// Recursive keys need an identity before the superclass is ready. The
+// builder can use the reserved ID under the manager lock. Only completion
+// publishes it at TypeInfo+24 (the IsSuperReady acquire/release pair).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timArgumentIdLocked(mgr: UInt64, ti: UInt64): UInt32 {
+    if (ti == 0u64) { return 0u32 }
+    let id = timTiUuid(ti)
+    if (id != 0u32) { return id }
+    let descs = rawReadU64(mgr + TIM_OFF_DESCS)
+    var i = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    while (i != 0u64) {
+        i -= 1u64
+        let desc = descs + i * GTD_BYTES
+        if (rawReadU64(desc + GTD_OFF_TYPE_INFO) == ti) {
+            return rawReadU32(desc + GTD_OFF_PENDING_UUID)
+        }
+    }
+    return timEnsureTiUuid(mgr, ti)
 }
 
 @OverflowWrapping
@@ -307,9 +329,9 @@ func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
     // frontend specializations of generic types (CjFileLoader::ParseTypeInfo).
     let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
     let kind = rawReadU8(ti + TI_OFF_TYPE)
-    if (source != 0u64 && (tiTypeArgCount(ti) > 0u64 || kind == XM_KIND_RAWARRAY ||
+    if (hdr != 0u64 && source != 0u64 && (tiTypeArgCount(ti) > 0u64 || kind == XM_KIND_RAWARRAY ||
         kind == XM_KIND_VARRAY || kind == XM_KIND_CPOINTER)) {
-        rawWriteU64(ti + TI_OFF_VEXT, rawReadU64(source + TT_OFF_VEXT))
+        atomicStoreReleaseU64(timU64Ptr(ti + TI_OFF_VEXT), rawReadU64(source + TT_OFF_VEXT))
     }
     let _ = timEnsureTiUuid(mgr, ti)
     if (rawReadU64(mgr + TIM_OFF_ANY_TI) == 0u64 && tiIsAny(ti)) {
@@ -425,6 +447,7 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
     rawWriteU64(dst + OEXT_OFF_HDR, hdr)
     atomicStoreReleaseU64(timU64Ptr(dst + OEXT_OFF_ED), ed)
     if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT), count + 1u64) }
+    timInvalidate()
     futexMutexUnlock(lock)
     return 1u64
 }
@@ -475,8 +498,84 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
         }
         i = i + 1u64
     }
+    timInvalidate()
     futexMutexUnlock(lock)
     return nTi + nTt
+}
+
+// Only the writer uses GTDs. The fast map stores the finished TI, so the
+// descriptor array can be compacted without moving reader-visible storage.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timMarkDependents(mgr: UInt64, removed: UInt64, template: Bool): Unit {
+    if (removed == 0u64) { return }
+    let descs = rawReadU64(mgr + TIM_OFF_DESCS)
+    let count = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    var i = 0u64
+    while (i < count) {
+        let d = descs + i * GTD_BYTES
+        i += 1u64
+        if (rawReadU32(d + GTD_OFF_STATUS) != 2u32) { continue }
+        let ti = rawReadU64(d + GTD_OFF_TYPE_INFO)
+        if (template) {
+            if (rawReadU64(d + GTD_OFF_TT) != removed) { continue }
+        } else if (rawReadU64(ti + TI_OFF_SUPER) != removed) {
+            let args = rawReadU64(d + GTD_OFF_ARGS)
+            let n = UInt64(rawReadU32(d + GTD_OFF_ARG_SIZE))
+            var k = 0u64
+            while (k < n && rawReadU64(args + k * 8u64) != removed) { k += 1u64 }
+            if (k == n) {
+                let fields = rawReadU64(ti + TI_OFF_FIELDS)
+                let size = UInt64(readU16LE(ti + TI_OFF_FIELD_NUM))
+                k = 0u64
+                while (fields != 0u64 && k < size && rawReadU64(fields + k * 8u64) != removed) { k += 1u64 }
+                if (fields == 0u64 || k == size) { continue }
+            }
+        }
+        rawWriteU32(d + GTD_OFF_STATUS, 3u32)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timRetireGenerics(mgr: UInt64): Unit {
+    let descs = rawReadU64(mgr + TIM_OFF_DESCS)
+    let count = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
+    let n = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+    // A nested instantiation can precede or follow its dependency.
+    var changed = true
+    while (changed) {
+        changed = false
+        var i = 0u64
+        while (i < count) {
+            let d = descs + i * GTD_BYTES
+            i += 1u64
+            if (rawReadU32(d + GTD_OFF_STATUS) != 3u32) { continue }
+            changed = true
+            rawWriteU32(d + GTD_OFF_STATUS, 0u32)
+            let ti = rawReadU64(d + GTD_OFF_TYPE_INFO)
+            timMarkDependents(mgr, ti, false)
+            var j = 0u64
+            while (j < n) {
+                let ptr = list + j * CAT_BYTES + CAT_OFF_PTR
+                if (rawReadU64(ptr) == ti) {
+                    atomicStoreReleaseU64(timU64Ptr(ptr), 0u64)
+                    break
+                }
+                j += 1u64
+            }
+        }
+    }
+    var kept = 0u64
+    var i = 0u64
+    while (i < count) {
+        let d = descs + i * GTD_BYTES
+        if (rawReadU32(d + GTD_OFF_STATUS) == 2u32) {
+            if (i != kept) { timCopyBytes(descs + kept * GTD_BYTES, d, GTD_BYTES) }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    rawWriteU64(mgr + TIM_OFF_DESC_COUNT, kept)
 }
 
 // Purges cached metadata entries belonging to `hdr` and invalidates the generic fast map.
@@ -491,12 +590,22 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     }
     let lock = timLockPtr(mgr)
     futexMutexLock(lock)
+    // A recursive builder keeps GTD pointers while it runs callbacks.
+    while (timAcquire(mgr + TIM_OFF_BUILD_OWNER) != 0u64) {
+        futexMutexUnlock(lock)
+        sysSchedYield()
+        futexMutexLock(lock)
+    }
     let tiList = rawReadU64(mgr + TIM_OFF_TI_LIST)
     let tiCnt = rawReadU64(mgr + TIM_OFF_TI_COUNT)
     var i = 0u64
     while (i < tiCnt) {
         let e = tiList + i * CAT_BYTES
         if (rawReadU64(e + CAT_OFF_HDR) == hdr) {
+            let ti = rawReadU64(e + CAT_OFF_PTR)
+            timMarkDependents(mgr, ti, false)
+            if (rawReadU64(mgr + TIM_OFF_ANY_TI) == ti) { rawWriteU64(mgr + TIM_OFF_ANY_TI, 0u64) }
+            if (rawReadU64(mgr + TIM_OFF_OBJ_TI) == ti) { rawWriteU64(mgr + TIM_OFF_OBJ_TI, 0u64) }
             rawWriteU64(e + CAT_OFF_HDR, 0u64)
             atomicStoreReleaseU64(timU64Ptr(e + CAT_OFF_PTR), 0u64)
         }
@@ -508,11 +617,13 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     while (i < ttCnt) {
         let e = ttList + i * CAT_BYTES
         if (rawReadU64(e + CAT_OFF_HDR) == hdr) {
+            timMarkDependents(mgr, rawReadU64(e + CAT_OFF_PTR), true)
             rawWriteU64(e + CAT_OFF_HDR, 0u64)
             atomicStoreReleaseU64(timU64Ptr(e + CAT_OFF_PTR), 0u64)
         }
         i = i + 1u64
     }
+    timRetireGenerics(mgr)
     let extList = rawReadU64(mgr + TIM_OFF_EXT_LIST)
     let extCnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
     i = 0u64
@@ -535,7 +646,14 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     }
     rawWriteU64(tableAddr + TFM_TABLE_OFF_SIZE, 0u64)
     let _ = atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION), 1u64)
+    timInvalidate()
     futexMutexUnlock(lock)
+    // Readers that followed an image pointer before detachment must finish
+    // before dlclose. Never wait with the manager lock held across callbacks.
+    // The RMW orders detachment before every later reader increment.
+    if (atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 0u64) != 0u64) {
+        while (timAcquire(mgr + TIM_OFF_READERS) != 0u64) { sysSchedYield() }
+    }
     return 1u64
 }
 
@@ -753,7 +871,7 @@ func timCalculateGcTib(ti: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64, shell: UInt64): UInt64 {
+func timBuildNewTypeInfo(tt: UInt64, argSize: UInt32, args: UInt64, shell: UInt64): UInt64 {
     let ti = if (shell != 0u64) { shell } else { loaderArenaAlloc(TYPE_INFO_BYTES) }
     if (ti == 0u64) {
         return 0u64
@@ -854,8 +972,6 @@ func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64,
         }
     }
 
-    // A recursive field callback may already have assigned this shell an ID.
-    let _ = timEnsureTiUuid(mgr, ti)
     return ti
 }
 
@@ -865,33 +981,39 @@ func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64,
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
-    if (tt == 0u64 || (argSize > 0u32 && typeArgs == 0u64)) {
-        return 0u64
-    }
-    let mgr = timManager()
-    if (mgr == 0u64) {
-        return 0u64
-    }
-    // Lock-free fast-map lookup for inline arities (<= 3).
-    var obsGen = 0u64
-    if (argSize <= TFM_MAX_INLINE_ARGS) {
-        let fastMap = mgr + TIM_OFF_FAST_MAP
-        let genPtr = timU64Ptr(fastMap + TFM_MAP_OFF_GENERATION)
-        obsGen = atomicLoadAcquireU64(genPtr)
-        let table = atomicLoadAcquireU64(timU64Ptr(fastMap + TFM_MAP_OFF_ACTIVE_TABLE))
-        let h = tiFastMapComputeHash(tt, argSize, typeArgs)
-        let entry = tiFastMapFindInTable(table, h, tt, argSize, typeArgs)
-        if (entry != 0u64 && atomicLoadAcquireU64(genPtr) == obsGen) {
-            let desc = rawReadU64(entry + TFM_ENTRY_OFF_DESC)
-            if (desc != 0u64) {
-                let ti = rawReadU64(desc + GTD_OFF_TYPE_INFO)
-                if (ti != 0u64) {
-                    return ti
-                }
+    // A single cache line covers the common arities. The sentinel is
+    // not a valid TypeInfo address and distinguishes [a] from [a, null].
+    if (typeArgs != 0u64 && (argSize == 1u32 || argSize == 2u32)) {
+        let a = unsafe { timU64Ptr(typeArgs).read() }
+        let b = if (argSize == 2u32) { unsafe { timU64Ptr(typeArgs + 8u64).read() } } else { !0u64 }
+        let hash = timShortHash(tt, a, b)
+        let epoch = timEpoch()
+        var probe = 0u64
+        while (probe < TIM_PROBES) {
+            let slot = timGenericSlot(hash + probe * 64u64)
+            if (timAcquire(slot) != epoch) { break }
+            if (timMatch(slot, tt, a) && timAcquire(slot + 32u64) == b) {
+                let result = timAcquire(slot + 24u64)
+                if (timAcquire(slot) == epoch) { return result }
+                break
             }
+            probe += 1u64
         }
     }
+    return timGenericMiss(tt, argSize, typeArgs)
+}
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
+    if (tt == 0u64 || (argSize > 0u32 && typeArgs == 0u64)) { return 0u64 }
+    let mgr = timManager()
+    if (mgr == 0u64) { return 0u64 }
+    let epoch = timEpoch()
+    let existing = timGenericLookup(mgr, tt, argSize, typeArgs)
+    if (existing != 0u64) {
+        timRememberGeneric(epoch, tt, argSize, typeArgs, existing)
+        return existing
+    }
     let lock = timLockPtr(mgr)
     futexMutexLock(lock)
     // A recursive layout callback may use its own unfinished shell. Other
@@ -903,16 +1025,25 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
         let _ = sysSchedYield()
         futexMutexLock(lock)
     }
+    // A competing creator may have published while we waited.
+    let hit = timGenericLookup(mgr, tt, argSize, typeArgs)
+    if (hit != 0u64) {
+        futexMutexUnlock(lock)
+        return hit
+    }
+    let generation = timAcquire(mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION)
     let nested = rawReadU64(mgr + TIM_OFF_BUILD_OWNER) == tid
     let ttUuid = timGetOrAssignTtUuid(mgr, tt)
     let uuidsBuf = if (argSize > 0u32) { loaderArenaAlloc(UInt64(argSize) * 4u64) } else { 0u64 }
+    if (argSize != 0u32 && uuidsBuf == 0u64) {
+        futexMutexUnlock(lock)
+        return 0u64
+    }
     var i = 0u32
     while (i < argSize) {
         let argTi = rawReadU64(typeArgs + UInt64(i) * 8u64)
-        let u = timEnsureTiUuid(mgr, argTi)
-        if (uuidsBuf != 0u64) {
-            rawWriteU32(uuidsBuf + UInt64(i) * 4u64, u)
-        }
+        let u = timArgumentIdLocked(mgr, argTi)
+        rawWriteU32(uuidsBuf + UInt64(i) * 4u64, u)
         i = i + 1u32
     }
     let keyHash = tiKeyHash(ttUuid, uuidsBuf, argSize)
@@ -949,11 +1080,6 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
                 }
                 if (k == UInt64(argSize)) {
                     resultTi = ti
-                    foundDesc = loaderArenaAlloc(GTD_BYTES)
-                    if (foundDesc != 0u64) {
-                        rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, ti)
-                        rawWriteU64(foundDesc + GTD_OFF_IMAGE_HDR, rawReadU64(e + CAT_OFF_HDR))
-                    }
                 }
             }
             idx += 1u64
@@ -980,13 +1106,13 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
         rawWriteU32(foundDesc + GTD_OFF_STATUS, 1u32)
         rawWriteU64(foundDesc + GTD_OFF_TT, tt)
         rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, shell)
+        rawWriteU32(foundDesc + GTD_OFF_PENDING_UUID, timNextTiUuid(mgr))
         rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
         rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
-        rawWriteU64(mgr + TIM_OFF_BUILD_OWNER, tid)
+        atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_BUILD_OWNER), tid)
         futexMutexUnlock(lock)
-        resultTi = timBuildNewTypeInfo(mgr, tt, argSize, typeArgs, shell)
+        resultTi = timBuildNewTypeInfo(tt, argSize, typeArgs, shell)
         futexMutexLock(lock)
-        if (!nested) { rawWriteU64(mgr + TIM_OFF_BUILD_OWNER, 0u64) }
         if (resultTi != 0u64) {
             rawWriteU32(foundDesc + GTD_OFF_STATUS, 2u32)
             rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, resultTi)
@@ -1001,35 +1127,27 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
             var idx = descCnt
             let end = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
             while (idx < end) {
+                let d = descs + idx * GTD_BYTES
+                let complete = rawReadU64(d + GTD_OFF_TYPE_INFO)
+                if (complete != 0u64) {
+                    atomicStoreReleaseU32(timU32Ptr(complete + TI_OFF_UUID), rawReadU32(d + GTD_OFF_PENDING_UUID))
+                }
+                idx += 1u64
+            }
+            atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_BUILD_OWNER), 0u64)
+            idx = descCnt
+            while (idx < end) {
                 timRecordTiLocked(mgr, 0u64, rawReadU64(descs + idx * GTD_BYTES + GTD_OFF_TYPE_INFO))
                 idx += 1u64
             }
         }
     }
 
-    // Populate lock-free fast map if space available and generation matches.
-    if (!nested && foundDesc != 0u64 && resultTi != 0u64 && argSize <= TFM_MAX_INLINE_ARGS) {
-        let fastMap = mgr + TIM_OFF_FAST_MAP
-        let table = rawReadU64(fastMap + TFM_MAP_OFF_ACTIVE_TABLE)
-        let sz = rawReadU64(table + TFM_TABLE_OFF_SIZE)
-        let cap = rawReadU64(table + TFM_TABLE_OFF_CAPACITY)
-        let h = tiFastMapComputeHash(tt, argSize, typeArgs)
-        if (tiFastMapFindInTable(table, h, tt, argSize, typeArgs) == 0u64 && (sz + 1u64) * 10u64 < cap * 7u64) {
-            let entry = loaderArenaAlloc(TIM_FAST_ENTRY_BYTES)
-            if (entry != 0u64) {
-                rawMemZero(entry, TIM_FAST_ENTRY_BYTES)
-                rawWriteU64(entry + TFM_ENTRY_OFF_HASH, h)
-                rawWriteU64(entry + TFM_ENTRY_OFF_TT, tt)
-                rawWriteU32(entry + TFM_ENTRY_OFF_ARG_SIZE, argSize)
-                var k = 0u32
-                while (k < argSize) {
-                    rawWriteU64(entry + TFM_ENTRY_OFF_ARGS + UInt64(k) * 8u64, rawReadU64(typeArgs + UInt64(k) * 8u64))
-                    k = k + 1u32
-                }
-                rawWriteU64(entry + TFM_ENTRY_OFF_DESC, foundDesc)
-                let _ = tiFastMapInsertIntoTable(table, entry)
-            }
-        }
+    // Recursive callbacks may have dropped the lock. Never republish a
+    // stale image identity or let a partially constructed graph escape.
+    if (!nested && resultTi != 0u64 && generation == timAcquire(mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION)) {
+        timGenericInsert(mgr, tt, argSize, typeArgs, resultTi)
+        timRememberGeneric(epoch, tt, argSize, typeArgs, resultTi)
     }
     futexMutexUnlock(lock)
     return resultTi
@@ -1193,6 +1311,7 @@ func edMatchesWhere(ed: UInt64, ti: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func edTargetMatchesTi(ed: UInt64, ti: UInt64): Bool {
     if (ed == 0u64 || ti == 0u64) {
         return false
@@ -1222,6 +1341,7 @@ func edTargetMatchesTi(ed: UInt64, ti: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func timSameType(a: UInt64, b: UInt64): Bool {
     if (a == 0u64 || b == 0u64) { return false }
     if (a == b) { return true }
@@ -1235,11 +1355,11 @@ func timSameType(a: UInt64, b: UInt64): Bool {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
+func timFindExtensionDataAny(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>): UInt64 {
     if (ti == 0u64 || itf == 0u64) { return 0u64 }
     // Fast direct hierarchy lookup first.
     let direct = findExtensionDataInHierarchy(ti, itf)
-    if (direct != 0u64) {
+    if (direct != 0u64 || tiIsGeneric(ti)) {
         return direct
     }
     // Check dynamic/generic ExtensionData entries on hierarchy `vExtensionDataStart`.
@@ -1255,7 +1375,8 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
             if (ed == 0u64 || !edTargetMatchesTi(ed, cur)) {
                 break
             }
-            if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) == 0u64 || edMatchesWhere(ed, cur)) {
+            if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
+            if (edMatchesWhere(ed, cur)) {
                 let fixed = extensionInterfaceType(ed)
                 let edItf = if (fixed != 0u64) { fixed } else { edResolveInterface(ed, cur) }
                 if (edItf == itf || timSameType(edItf, itf)) {
@@ -1264,7 +1385,7 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
             }
             i = i + 1u64
         }
-        let outer = timFindOuterExtension(cur, itf)
+        let outer = timFindOuterExtension(cur, itf, unstable)
         if (outer != 0u64) { return outer }
         cur = rawReadU64(cur + TI_OFF_SUPER)
         hops = hops + 1u64
@@ -1274,7 +1395,7 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
 
 // An outer extension on a base class applies to its subclasses too.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timFindOuterExtension(ti: UInt64, itf: UInt64): UInt64 {
+func timFindOuterExtension(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>): UInt64 {
     // Check outer extensions registered from loaded images.
     let mgr = timManagerPeek()
     if (mgr != 0u64) {
@@ -1283,7 +1404,9 @@ func timFindOuterExtension(ti: UInt64, itf: UInt64): UInt64 {
         var i = 0u64
         while (i < cnt) {
             let ed = atomicLoadAcquireU64(timU64Ptr(list + i * OEXT_BYTES + OEXT_OFF_ED))
-            if (ed != 0u64 && edTargetMatchesTi(ed, ti) && edMatchesWhere(ed, ti)) {
+            if (ed != 0u64 && edTargetMatchesTi(ed, ti)) {
+                if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
+                if (!edMatchesWhere(ed, ti)) { i += 1u64; continue }
                 let edItf = edResolveInterface(ed, ti)
                 if (timSameType(edItf, itf)) {
                     return ed
@@ -1321,7 +1444,7 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
     if (selfUuid != 0u32 && selfUuid == itfUuid) {
         return 1u64
     }
-    let itfVext = rawReadU64(itf + TI_OFF_VEXT)
+    let itfVext = tiVExtensionDataStart(itf)
     if (itfVext == 0u64) {
         return 0u64
     }
@@ -1355,7 +1478,8 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
             var source = itfExt
             let sup = rawReadU64(ti + TI_OFF_SUPER)
             if (sup != 0u64) {
-                let supEd = timFindExtensionDataAny(sup, itf)
+                var ignored = 0u64
+                let supEd = timFindExtensionDataAny(sup, itf, unsafe { CPointer<UInt64>(inout ignored) })
                 if (supEd != 0u64 && supEd != ed) {
                     if (!edIsUpdated(supEd)) {
                         let _ = loaderUpdateVMT(sup, itf, supEd)
@@ -1405,13 +1529,14 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderGetMTable(ti: UInt64, itf: UInt64): UInt64 {
-    let ed = timDispatchEntry(ti, itf)
-    return if (ed == 0u64) { 0u64 } else { rawReadU64(ed + ED_OFF_FUNC_TABLE) }
+    // No valid method has this index. Cache table-only calls without
+    // evaluating an outer TypeInfo callback that the caller did not request.
+    return loaderGetMTableAndOuterTI(ti, itf, !0u64, 0u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timDispatchEntry(ti: UInt64, itf: UInt64): UInt64 {
-    let ed = timFindExtensionDataAny(ti, itf)
+func timDispatchEntry(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>): UInt64 {
+    let ed = timFindExtensionDataAny(ti, itf, unstable)
     if (ed != 0u64 && !edIsUpdated(ed) && loaderUpdateVMT(ti, itf, ed) == 0u64) {
         return 0u64
     }
@@ -1419,6 +1544,7 @@ func timDispatchEntry(ti: UInt64, itf: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 func timIsSelf(ti: UInt64, itf: UInt64): Bool {
     if (ti == 0u64 || itf == 0u64) { return false }
     if (ti == itf) { return true }
@@ -1430,13 +1556,15 @@ func timIsSelf(ti: UInt64, itf: UInt64): Bool {
 // `CJ_MCC_GetMethodOuterTI(ti, itf, index) -> TypeInfo*`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func loaderGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt64 {
-    if (timIsSelf(ti, itf)) { return ti }
-    return timOuterTI(ti, itf, index, timDispatchEntry(ti, itf))
+    if (ti == itf) { return ti }
+    var outer = 0u64
+    let _ = loaderGetMTableAndOuterTI(ti, itf, index, unsafe { UInt64(CPointer<UInt64>(inout outer).toUIntNative()) })
+    return outer
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64): UInt64 {
-    if (ed == 0u64) { return 0u64 }
+func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64, unstable: CPointer<UInt64>): UInt64 {
+    if (ed == 0u64 || tiIsGeneric(ti)) { return 0u64 }
     let ftSize = UInt64(readU16LE(ed + ED_OFF_FUNC_TABLE_SIZE))
     if (index >= ftSize) {
         return 0u64
@@ -1451,12 +1579,12 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64): UInt64 {
     if (entry == 0u64) {
         let sup = rawReadU64(ti + TI_OFF_SUPER)
         if (sup != 0u64 && sup != ti) {
-            let inherited = timDispatchEntry(sup, itf)
+            let inherited = timDispatchEntry(sup, itf, unstable)
             if (inherited != 0u64 && index < UInt64(readU16LE(inherited + ED_OFF_FUNC_TABLE_SIZE))) {
                 let parentFt = rawReadU64(inherited + ED_OFF_FUNC_TABLE)
                 if (parentFt != 0u64 && rawReadU64(parentFt + index * 8u64) == rawReadU64(ft + index * 8u64)) {
                     if (timIsSelf(sup, itf)) { return sup }
-                    return timOuterTI(sup, itf, index, inherited)
+                    return timOuterTI(sup, itf, index, inherited, unstable)
                 }
             }
         }
@@ -1469,39 +1597,56 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64): UInt64 {
     return asmCallFn3(entry, ti, 0u64, 0u64)
 }
 
-// `CJ_MCC_GetMTableAndOuterTI(ti, itf, index, outerTI*) -> FuncPtr*`
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func loaderGetMTableAndOuterTI(ti: UInt64, itf: UInt64, index: UInt64, outerTI: UInt64): UInt64 {
-    // Use a single resolved record for both halves of this dispatch.
-    let ed = timDispatchEntry(ti, itf)
-    let table = if (ed == 0u64) { 0u64 } else { rawReadU64(ed + ED_OFF_FUNC_TABLE) }
-    if (outerTI != 0u64) {
-        let outer = if (timIsSelf(ti, itf)) { ti } else { timOuterTI(ti, itf, index, ed) }
-        rawWriteU64(outerTI, outer)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timDispatchMiss(ti: UInt64, itf: UInt64, index: UInt64, out: UInt64): UInt64 {
+    let mgr = timManager()
+    if (mgr == 0u64 || ti == 0u64 || itf == 0u64) {
+        if (out != 0u64) { rawWriteU64(out, 0u64) }
+        return 0u64
     }
+    let readers = timU64Ptr(mgr + TIM_OFF_READERS)
+    let _ = atomicFetchAddU64(readers, 1u64)
+    let epoch = timEpoch()
+    let ready = timCacheable(mgr, ti, itf)
+    var dynamicWhere = 0u64
+    let unstable = unsafe { CPointer<UInt64>(inout dynamicWhere) }
+    let ed = timDispatchEntry(ti, itf, unstable)
+    let table = if (ed == 0u64) { 0u64 } else { rawReadU64(ed + ED_OFF_FUNC_TABLE) }
+    if (out != 0u64) {
+        let outer = if (timIsSelf(ti, itf)) { ti } else { timOuterTI(ti, itf, index, ed, unstable) }
+        rawWriteU64(out, outer)
+        if (ready && dynamicWhere == 0u64 && table != 0u64 && outer != 0u64 && edIsUpdated(ed)) {
+            timRemember(epoch, ti, itf, table, true, index, outer)
+        }
+    } else if (index == !0u64 && ready && dynamicWhere == 0u64 && table != 0u64 && edIsUpdated(ed)) {
+        let outer = if (timIsSelf(ti, itf)) { ti } else { 0u64 }
+        timRemember(epoch, ti, itf, table, true, index, outer)
+    }
+    let _ = atomicFetchSubU64(readers, 1u64)
     return table
 }
 
-// `CJ_MCC_IsSubType(typeInfo, superTypeInfo) -> Bool`
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func loaderIsSubType(ti: UInt64, target: UInt64): Bool {
-    if (loaderTypeInfoIsSubType(ti, target) != 0u32) {
-        return true
+    return timLookupSubtype(ti, target) != 0u32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timSubtypeMiss(ti: UInt64, target: UInt64): UInt32 {
+    let mgr = timManager()
+    if (mgr == 0u64) { return 0u32 }
+    let readers = timU64Ptr(mgr + TIM_OFF_READERS)
+    let _ = atomicFetchAddU64(readers, 1u64)
+    let epoch = timEpoch()
+    let ready = timCacheable(mgr, ti, target) && (tiIsInterface(target) || tiIsClass(target))
+    var dynamicWhere = 0u64
+    let unstable = unsafe { CPointer<UInt64>(inout dynamicWhere) }
+    let result = timSubtypeSlow(ti, target, unstable)
+    if (ready && dynamicWhere == 0u64) {
+        timRemember(epoch, ti, target, UInt64(result), false, 0u64, 0u64)
     }
-    if (ti == 0u64 || target == 0u64) {
-        return false
-    }
-    if (!tiIsGeneric(ti) && !tiIsGeneric(target) && timSameType(ti, target)) { return true }
-    if (tiIsInterface(target)) {
-        return timFindExtensionDataAny(ti, target) != 0u64
-    }
-    return false
+    let _ = atomicFetchSubU64(readers, 1u64)
+    return result
 }
 
 // `CJ_MCC_IsTupleTypeOf(obj, typeInfo, targetTypeInfo) -> Bool` (`CompilerCalls.cpp:2350-2417`)
