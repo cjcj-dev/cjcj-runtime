@@ -681,6 +681,34 @@ _cj_api_hook_call:
     ret
     .cfi_endproc
 
+    .globl  _cj_call_fn3_with_tls
+_cj_call_fn3_with_tls:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov x29, sp
+    str x28, [sp, #-16]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset x28, -32
+    cbz x0, 1f
+    mov x9, x0
+    mov x28, x4
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    blr x9
+1:  ldr x28, [sp], #16
+    .cfi_restore x28
+    .cfi_def_cfa_offset 16
+    ldp x29, x30, [sp], #16
+    .cfi_def_cfa_offset 0
+    .cfi_restore x29
+    .cfi_restore x30
+    ret
+    .cfi_endproc
+
     .globl _cj_call_fn3
 _cj_call_fn3:
     .cfi_startproc
@@ -733,6 +761,7 @@ _\symName:
     FreestandingPkgInitStubs 5, rt_eh
     FreestandingPkgInitStubs 6, rt_api
     FreestandingPkgInitStubs 7, rt_diag
+    FreestandingPkgInitStubs 6, rt_net
 
 // Apple Silicon (ARMv8.1+ A11/M1 and newer) unconditionally implements LSE atomics.
 // Bit 63 is reserved for the surgical negative test path.

@@ -26,6 +26,9 @@ if (NOT CANGJIE_HOME)
 endif()
 get_filename_component(CANGJIE_HOME "${CANGJIE_HOME}" ABSOLUTE)
 set(CJCJ_CJC "${CANGJIE_HOME}/bin/cjc")
+if (CMAKE_HOST_WIN32)
+    string(APPEND CJCJ_CJC ".exe")
+endif()
 if (NOT EXISTS "${CJCJ_CJC}")
     message(FATAL_ERROR "CANGJIE_HOME='${CANGJIE_HOME}' has no bin/cjc.")
 endif()
@@ -222,7 +225,7 @@ else()
     message(FATAL_ERROR "Unsupported CJCJ_TARGET_PLATFORM='${_platform}'.")
 endif()
 
-if (NOT "${CJCJ_TARGET_TRIPLE}" STREQUAL "")
+if (CJCJ_TARGET_TRIPLE AND NOT CJCJ_TARGET_TRIPLE STREQUAL _platform)
     set(_target_triple "${CJCJ_TARGET_TRIPLE}")
 endif()
 if (NOT "${CJCJ_WASM_TARGET}" STREQUAL "" AND _is_wasm)
@@ -239,8 +242,7 @@ if (NOT _is_wasm AND NOT CJCJ_BUILD_NATIVE)
     message(FATAL_ERROR "Native target '${_platform}' requires CJCJ_BUILD_NATIVE=ON.")
 endif()
 
-# The test harness under packages/*/tests is intentionally C, but production
-# package and runtime source trees are fail-closed against C/C++ contamination.
+# Include test harnesses in the same source hygiene check as the SDK driver.
 file(GLOB_RECURSE _cxx_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/packages/*.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/packages/*.cc"
@@ -252,7 +254,6 @@ file(GLOB_RECURSE _cxx_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cxx"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
-list(FILTER _cxx_sources EXCLUDE REGEX "/tests/")
 if (_cxx_sources)
     message(FATAL_ERROR "Zero-C/C++ hygiene violation in packages/ or src/: ${_cxx_sources}")
 endif()
@@ -262,7 +263,9 @@ find_program(_cjcj_clang NAMES clang clang-23 HINTS "${_llvm_bin}" REQUIRED)
 if (CJCJ_LD)
     set(_cjcj_ld "${CJCJ_LD}")
 else()
-    find_program(_cjcj_ld NAMES ld.lld ld HINTS "${_llvm_bin}" REQUIRED)
+    if (_target_kind STREQUAL "elf")
+        find_program(_cjcj_ld NAMES ld.lld ld HINTS "${_llvm_bin}" REQUIRED)
+    endif()
 endif()
 if (CJCJ_AR)
     set(_cjcj_ar "${CJCJ_AR}")
@@ -280,20 +283,23 @@ else()
     find_program(_cjcj_objcopy NAMES llvm-objcopy objcopy HINTS "${_llvm_bin}" REQUIRED)
 endif()
 
-string(REPLACE ":" ";" _host_path "$ENV{LD_LIBRARY_PATH}")
-set(_cjcj_library_path "${CANGJIE_HOME}/runtime/lib/linux_${_host_arch}_cjnative:${CANGJIE_HOME}/tools/lib:${CANGJIE_HOME}/third_party/llvm/lib")
-if (NOT "${_host_path}" STREQUAL "")
-    string(APPEND _cjcj_library_path ":$ENV{LD_LIBRARY_PATH}")
+set(_compiler_env "CANGJIE_HOME=${CANGJIE_HOME}")
+if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND _compiler_env "LD_LIBRARY_PATH=${CANGJIE_HOME}/runtime/lib/linux_${_host_arch}_cjnative:${CANGJIE_HOME}/tools/lib:${CANGJIE_HOME}/third_party/llvm/lib:$ENV{LD_LIBRARY_PATH}")
+elseif (CMAKE_HOST_APPLE)
+    list(APPEND _compiler_env "DYLD_LIBRARY_PATH=${CANGJIE_HOME}/runtime/lib/darwin_${_host_arch}_cjnative:${CANGJIE_HOME}/tools/lib:${CANGJIE_HOME}/third_party/llvm/lib:$ENV{DYLD_LIBRARY_PATH}")
 endif()
 set(_cjc_cmd
-    "${CMAKE_COMMAND}" -E env "CANGJIE_HOME=${CANGJIE_HOME}" "LD_LIBRARY_PATH=${_cjcj_library_path}"
+    "${CMAKE_COMMAND}" -E env ${_compiler_env}
     "${CJCJ_CJC}" --freestanding "--target=${_target_triple}" -O2 -Woff unused)
 set(CJCJ_CJC_JOBS "" CACHE STRING "Optional per-package compiler parallelism")
 if (CJCJ_CJC_JOBS)
     list(APPEND _cjc_cmd "-j${CJCJ_CJC_JOBS}")
 endif()
 if (_is_wasm AND CJW_THREADS)
-    list(APPEND _cjc_cmd --wasm-threads)
+    list(APPEND _cjc_cmd --wasm-threads --cfg=cjw_threads=on)
+elseif (_is_wasm)
+    list(APPEND _cjc_cmd --cfg=cjw_threads=off)
 endif()
 
 set(_out "${CMAKE_BINARY_DIR}/target")
@@ -370,7 +376,7 @@ if (CJCJ_BUILD_NATIVE)
     _cjcj_add_package(rt_loader SOURCES ${_rt_loader_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}")
     _cjcj_add_package(rt_zgc SOURCES ${_rt_zgc_srcs} DEPS "${CJCJ_PKG_rt_mem_CJO}")
     _cjcj_add_package(rt_sched SOURCES ${_rt_sched_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}")
-    _cjcj_add_package(rt_zgc_cycle SOURCES ${_rt_zgc_cycle_srcs} DEPS "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_zgc_CJO}" "${CJCJ_PKG_rt_sched_CJO}")
+    _cjcj_add_package(rt_zgc_cycle SOURCES ${_rt_zgc_cycle_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_obj_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_zgc_CJO}" "${CJCJ_PKG_rt_sched_CJO}")
     _cjcj_add_package(rt_sync SOURCES ${_rt_sync_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_sched_CJO}")
     _cjcj_add_package(rt_eh SOURCES ${_rt_eh_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_obj_CJO}" "${CJCJ_PKG_rt_loader_CJO}")
     _cjcj_add_package(rt_api SOURCES ${_rt_api_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_obj_CJO}" "${CJCJ_PKG_rt_loader_CJO}" "${CJCJ_PKG_rt_zgc_CJO}" "${CJCJ_PKG_rt_sched_CJO}" "${CJCJ_PKG_rt_zgc_cycle_CJO}" "${CJCJ_PKG_rt_sync_CJO}" "${CJCJ_PKG_rt_eh_CJO}")
@@ -402,10 +408,9 @@ if (CJCJ_BUILD_NATIVE)
     endif()
 
     # The freestanding package ABI is pure Cangjie, while the native entry
-    # stubs retain the historical runtime symbol names.  Bind those names at
-    # the relocatable link boundary; no wrapper object or C/C++ source is
-    # needed, and the same aliases are used by the companion archives.
-    set(_defsym_bindings
+    # stubs own the public callee-save entries. MCC_* names here identify
+    # call targets inside those stubs and must never become archive symbols.
+    set(_bindings
         "CJ_MCC_GetObjClass=_CN6rt_obj16rtObjGetObjClassHPu"
         "CJ_MCC_GetTypeForAny=_CN6rt_obj18rtObjGetTypeForAnyHPu"
         "CJ_MCC_GetTypeName=_CN6rt_obj16rtObjGetTypeNameHPu"
@@ -478,13 +483,11 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MCC_WaitQueueForMonitorInit=_CN7rt_sync31syncLiveWaitQueueForMonitorInitHm"
         "MonitorWait=_CN7rt_sync19syncLiveMonitorParkHmml"
         "MCC_MonitorWait=_CN7rt_sync19syncLiveMonitorWaitHml"
-        "CJ_MCC_MonitorWait=_CN7rt_sync19syncLiveMonitorWaitHml"
         "MCC_MonitorNotify=_CN7rt_sync21syncLiveMonitorNotifyHm"
         "CJ_MCC_MonitorNotify=_CN7rt_sync21syncLiveMonitorNotifyHm"
         "MCC_MonitorNotifyAll=_CN7rt_sync24syncLiveMonitorNotifyAllHm"
         "CJ_MCC_MonitorNotifyAll=_CN7rt_sync24syncLiveMonitorNotifyAllHm"
         "MCC_MultiConditionMonitorWait=_CN7rt_sync24syncLiveMultiMonitorWaitHmml"
-        "CJ_MCC_MultiConditionMonitorWait=_CN7rt_sync24syncLiveMultiMonitorWaitHmml"
         "MCC_MultiConditionMonitorNotify=_CN7rt_sync26syncLiveMultiMonitorNotifyHmm"
         "CJ_MCC_MultiConditionMonitorNotify=_CN7rt_sync26syncLiveMultiMonitorNotifyHmm"
         "MCC_MultiConditionMonitorNotifyAll=_CN7rt_sync29syncLiveMultiMonitorNotifyAllHmm"
@@ -507,89 +510,47 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MCC_ThrowException=cjcj_throw"
         "MCC_ThrowStackOverflowError=_CN5rt_eh20ehThrowStackOverflowHj"
         "MCC_StartCpuProfiling=_CN6rt_api26rtApiLiveStartCpuProfilingHv"
-        "CJ_MCC_StartCpuProfiling=_CN6rt_api26rtApiLiveStartCpuProfilingHv"
         "MCC_StopCpuProfiling=_CN6rt_api25rtApiLiveStopCpuProfilingHi"
-        "CJ_MCC_StopCpuProfiling=_CN6rt_api25rtApiLiveStopCpuProfilingHi"
         "MCC_AcquireRawData=_CN9rt_loader20loaderAcquireRawDataHmm"
-        "CJ_MCC_AcquireRawData=_CN9rt_loader20loaderAcquireRawDataHmm"
         "MCC_DumpCJHeapData=_CN12rt_zgc_cycle18zMccDumpCJHeapDataHi"
-        "CJ_MCC_DumpCJHeapData=_CN12rt_zgc_cycle18zMccDumpCJHeapDataHi"
         "MCC_InvokeGCImpl=_CN12rt_zgc_cycle12zMccInvokeGCHb"
-        "CJ_MCC_InvokeGC=_CN12rt_zgc_cycle12zMccInvokeGCHb"
         "MCC_NewObject=cjcj_wrap_MCC_NewObject"
-        "CJ_MCC_NewObject=cjcj_wrap_MCC_NewObject"
         "MCC_NewArray=cjcj_wrap_MCC_NewArray"
-        "CJ_MCC_NewArray=cjcj_wrap_MCC_NewArray"
         "MCC_NewArray8=cjcj_wrap_MCC_NewArray8"
-        "CJ_MCC_NewArray8=cjcj_wrap_MCC_NewArray8"
         "MCC_NewArray16=cjcj_wrap_MCC_NewArray16"
-        "CJ_MCC_NewArray16=cjcj_wrap_MCC_NewArray16"
         "MCC_NewArray32=cjcj_wrap_MCC_NewArray32"
-        "CJ_MCC_NewArray32=cjcj_wrap_MCC_NewArray32"
         "MCC_NewArray64=cjcj_wrap_MCC_NewArray64"
-        "CJ_MCC_NewArray64=cjcj_wrap_MCC_NewArray64"
         "MCC_NewArrayGeneric=cjcj_wrap_MCC_NewArrayGeneric"
-        "CJ_MCC_NewArrayGeneric=cjcj_wrap_MCC_NewArrayGeneric"
         "MCC_NewObjArray=cjcj_wrap_MCC_NewObjArray"
-        "CJ_MCC_NewObjArray=cjcj_wrap_MCC_NewObjArray"
         "MCC_NewPinnedObject=cjcj_wrap_MCC_NewPinnedObject"
-        "CJ_MCC_NewPinnedObject=cjcj_wrap_MCC_NewPinnedObject"
         "MCC_NewWeakRefObject=cjcj_wrap_MCC_NewWeakRefObject"
-        "CJ_MCC_NewWeakRefObject=cjcj_wrap_MCC_NewWeakRefObject"
         "MCC_NewAndInitEnumTupleObject=_CN12rt_zgc_cycle29zMccNewAndInitEnumTupleObjectHmm"
-        "CJ_MCC_NewAndInitEnumTupleObject=_CN12rt_zgc_cycle29zMccNewAndInitEnumTupleObjectHmm"
         "MCC_NewLocalObject=_CN12rt_zgc_cycle18zMccNewLocalObjectHmj"
-        "CJ_MCC_NewLocalObject=_CN12rt_zgc_cycle18zMccNewLocalObjectHmj"
         "MCC_NewLocalArray=_CN12rt_zgc_cycle17zMccNewLocalArrayHml"
-        "CJ_MCC_NewLocalArray=_CN12rt_zgc_cycle17zMccNewLocalArrayHml"
         "MCC_NewLocalArray8=_CN12rt_zgc_cycle18zMccNewLocalArray8Hml"
-        "CJ_MCC_NewLocalArray8=_CN12rt_zgc_cycle18zMccNewLocalArray8Hml"
         "MCC_NewLocalArray16=_CN12rt_zgc_cycle19zMccNewLocalArray16Hml"
-        "CJ_MCC_NewLocalArray16=_CN12rt_zgc_cycle19zMccNewLocalArray16Hml"
         "MCC_NewLocalArray32=_CN12rt_zgc_cycle19zMccNewLocalArray32Hml"
-        "CJ_MCC_NewLocalArray32=_CN12rt_zgc_cycle19zMccNewLocalArray32Hml"
         "MCC_NewLocalArray64=_CN12rt_zgc_cycle19zMccNewLocalArray64Hml"
-        "CJ_MCC_NewLocalArray64=_CN12rt_zgc_cycle19zMccNewLocalArray64Hml"
         "MCC_NewLocalObjArray=_CN12rt_zgc_cycle20zMccNewLocalObjArrayHml"
-        "CJ_MCC_NewLocalObjArray=_CN12rt_zgc_cycle20zMccNewLocalObjArrayHml"
         "MCC_NewLocalGenericObject=_CN12rt_zgc_cycle25zMccNewLocalGenericObjectHmj"
-        "CJ_MCC_NewLocalGenericObject=_CN12rt_zgc_cycle25zMccNewLocalGenericObjectHmj"
         "MCC_NewLocalGenericArray=_CN12rt_zgc_cycle24zMccNewLocalGenericArrayHml"
-        "CJ_MCC_NewLocalGenericArray=_CN12rt_zgc_cycle24zMccNewLocalGenericArrayHml"
         "MCC_NewLocalWeakRefObject=_CN12rt_zgc_cycle25zMccNewLocalWeakRefObjectHmj"
-        "CJ_MCC_NewLocalWeakRefObject=_CN12rt_zgc_cycle25zMccNewLocalWeakRefObjectHmj"
         "MCC_NewLocalFinalizer=_CN12rt_zgc_cycle21zMccNewLocalFinalizerHmj"
-        "CJ_MCC_NewLocalFinalizer=_CN12rt_zgc_cycle21zMccNewLocalFinalizerHmj"
         "MCC_AddLocalFinalizer=_CN12rt_zgc_cycle21zMccAddLocalFinalizerHm"
-        "CJ_MCC_AddLocalFinalizer=_CN12rt_zgc_cycle21zMccAddLocalFinalizerHm"
         "MCC_RemoveLocalFinalizer=_CN12rt_zgc_cycle24zMccRemoveLocalFinalizerHm"
-        "CJ_MCC_RemoveLocalFinalizer=_CN12rt_zgc_cycle24zMccRemoveLocalFinalizerHm"
         "MCC_OnFinalizerCreated=_CN12rt_zgc_cycle22zMccOnFinalizerCreatedHm"
-        "CJ_MCC_OnFinalizerCreated=_CN12rt_zgc_cycle22zMccOnFinalizerCreatedHm"
         "MCC_StartLocalRegion=_CN12rt_zgc_cycle20zMccStartLocalRegionHm"
-        "CJ_MCC_StartLocalRegion=_CN12rt_zgc_cycle20zMccStartLocalRegionHm"
         "MCC_EndLocalRegion=_CN12rt_zgc_cycle18zMccEndLocalRegionHm"
-        "CJ_MCC_EndLocalRegion=_CN12rt_zgc_cycle18zMccEndLocalRegionHm"
         "MCC_SetReferenceMethods=_CN12rt_zgc_cycle23zMccSetReferenceMethodsHmmm"
-        "CJ_MCC_SetReferenceMethods=_CN12rt_zgc_cycle23zMccSetReferenceMethodsHmmm"
         "MCC_ReferenceInvokeFinalize=_CN12rt_zgc_cycle27zMccReferenceInvokeFinalizeHm"
-        "CJ_MCC_ReferenceInvokeFinalize=_CN12rt_zgc_cycle27zMccReferenceInvokeFinalizeHm"
         "MCC_ReferenceWaitPending=_CN12rt_zgc_cycle24zMccReferenceWaitPendingHv"
-        "CJ_MCC_ReferenceWaitPending=_CN12rt_zgc_cycle24zMccReferenceWaitPendingHv"
         "MCC_StringDedupCanonicalImpl=_CN12rt_zgc_cycle24zMccStringDedupCanonicalHmm"
-        "CJ_MCC_StringDedupCanonical=_CN12rt_zgc_cycle24zMccStringDedupCanonicalHmm"
         "MCC_LoadPackage=_CN9rt_loader17loaderLoadPackageHm"
-        "CJ_MCC_LoadPackage=_CN9rt_loader17loaderLoadPackageHm"
         "MCC_PackageInitBegin=_CN9rt_loader22loaderPackageInitBeginHmmjm"
-        "CJ_MCC_PackageInitBegin=_CN9rt_loader22loaderPackageInitBeginHmmjm"
         "MCC_PackageInitComplete=_CN9rt_loader25loaderPackageInitCompleteHm"
-        "CJ_MCC_PackageInitComplete=_CN9rt_loader25loaderPackageInitCompleteHm"
         "MCC_PackageInitFail=_CN9rt_loader21loaderPackageInitFailHmj"
-        "CJ_MCC_PackageInitFail=_CN9rt_loader21loaderPackageInitFailHmj"
         "MCC_PackageInitAbort=_CN9rt_loader22loaderPackageInitAbortHmmjj"
-        "CJ_MCC_PackageInitAbort=_CN9rt_loader22loaderPackageInitAbortHmmjj"
         "MRT_PreInitializePackage=_CN9rt_loader26loaderPreInitializePackageHm"
-        "CJ_MRT_PreInitializePackage=_CN9rt_loader26loaderPreInitializePackageHm"
         "MCC_DecodeStackTraceImpl=rtDecodeTrace"
         "MCC_FillInStackTraceImpl=_CN6rt_api11rtFillTraceHmm"
         "MCC_GetAllThreadSnapshotImpl=_CN8rt_sched32schedLiveMccGetAllThreadSnapshotHmmml"
@@ -741,10 +702,10 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MRT_GetCJThreadState=_CN8rt_sched25schedLiveCJThreadGetStateHm"
         "CJ_MRT_GetCurrentCJThread=_CN8rt_sched14tlsGetCJThreadHv"
         "CJ_MRT_SetCJThreadName=_CN8rt_sched24schedLiveCJThreadSetNameHmmm"
-        "CJ_ScheduleDumpTrace=_CN8rt_sched27schedLiveScheduleTraceEventHjimi"
+        "CJ_ScheduleDumpTrace=_CN8rt_sched18schedLiveDumpTraceHm"
         "CJ_ScheduleGlobalWrite=_CN8rt_sched28schedLiveScheduleGlobalWriteHmj"
-        "CJ_ScheduleStartTrace=_CN8rt_sched27schedLiveScheduleTraceEventHjimi"
-        "CJ_ScheduleStopTrace=_CN8rt_sched27schedLiveScheduleTraceEventHjimi"
+        "CJ_ScheduleStartTrace=_CN8rt_sched19schedLiveStartTraceHt"
+        "CJ_ScheduleStopTrace=_CN8rt_sched18schedLiveStopTraceHv"
         "CJ_SemaAcquire=_CN8rt_sched20schedLiveSemaAcquireHmb"
         "CJ_SemaDelete=_CN8rt_sched19schedLiveSemaDeleteHm"
         "CJ_SemaNew=_CN8rt_sched16schedLiveSemaNewHmj"
@@ -752,6 +713,152 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_TimerNew=_CN8rt_sched17schedLiveTimerNewHmmmm"
         "CJ_TimerRelease=_CN8rt_sched21schedLiveTimerReleaseHm"
         "CJ_TimerTryStop=_CN8rt_sched21schedLiveTimerTryStopHm"
+        "AddHandlerToSignalStack=_CN6rt_api32rtApiLiveAddHandlerToSignalStackHim"
+        "AnyTask=_CN6rt_api16rtApiLiveAnyTaskHv"
+        "CJThreadGetspecific=_CN6rt_api28rtApiLiveCJThreadGetspecificHj"
+        "CJThreadKeyCreate=_CN6rt_api26rtApiLiveCJThreadKeyCreateHmm"
+        "CJThreadSetspecific=_CN6rt_api28rtApiLiveCJThreadSetspecificHjm"
+        "CJ_GetOptionInt=_CN6rt_net15netGetOptionIntHlii"
+        "CJ_MCC_CopyStructField=_CN12rt_zgc_cycle19zMccCopyStructFieldHmmmmmm"
+        "CJ_MCC_GetTypeByMangledName=_CN9rt_loader26loaderGetTypeByMangledNameHm"
+        "CJ_MCC_ReferenceRuntimeRunning=_CN12rt_zgc_cycle27zMccReferenceRuntimeRunningHv"
+        "CJ_NetpollAdd=_CN8rt_sched19schedLiveNetpollAddHmimj"
+        "CJ_NetpollCreate=_CN8rt_sched22schedLiveNetpollCreateHv"
+        "CJ_NetpollDel=_CN8rt_sched19schedLiveNetpollDelHmi"
+        "CJ_NetpollExit=_CN8rt_sched20schedLiveNetpollExitHm"
+        "CJ_NetpollWait=_CN8rt_sched20schedLiveNetpollWaitHmmii"
+        "CJ_RawAddressCreate=_CN6rt_net19netRawAddressCreateHmj"
+        "CJ_RawAddressDestroy=_CN6rt_net20netRawAddressDestroyHm"
+        "CJ_RawAddressLenGet=_CN6rt_net19netRawAddressLenGetHm"
+        "CJ_SOCKET_BufferClose=_CN6rt_net20netSocketBufferCloseHml"
+        "CJ_SOCKET_BufferInit=_CN6rt_net19netSocketBufferInitHlii"
+        "CJ_SOCKET_BufferRCopy=_CN6rt_net20netSocketBufferRCopyHmmli"
+        "CJ_SOCKET_BufferRead=_CN6rt_net19netSocketBufferReadHmmili"
+        "CJ_SOCKET_BufferRecvFrom=_CN6rt_net23netSocketBufferRecvFromHmmilmi"
+        "CJ_SOCKET_BufferSendto=_CN6rt_net21netSocketBufferSendtoHmmilmi"
+        "CJ_SOCKET_BufferSetHandle=_CN6rt_net24netSocketBufferSetHandleHml"
+        "CJ_SOCKET_BufferWCopy=_CN6rt_net20netSocketBufferWCopyHmmli"
+        "CJ_SOCKET_BufferWrite=_CN6rt_net20netSocketBufferWriteHmmili"
+        "CJ_SOCKET_ClampWindowSize=_CN6rt_net24netSocketClampWindowSizeHmii"
+        "CJ_SOCKET_TcpRecvNonBlock=_CN6rt_net18netTcpRecvNonBlockHlmj"
+        "CJ_SchdfdDeregister=_CN6rt_net19netSchdfdDeregisterHi"
+        "CJ_SchdfdInit=_CN6rt_net13netSchdfdInitHv"
+        "CJ_SchdfdLock=_CN6rt_net13netSchdfdLockHii"
+        "CJ_SchdfdNetpollAdd=_CN6rt_net19netSchdfdNetpollAddHi"
+        "CJ_SchdfdPdPut=_CN6rt_net14netSchdfdPdPutHim"
+        "CJ_SchdfdPdRemove=_CN6rt_net17netSchdfdPdRemoveHi"
+        "CJ_SchdfdRegister=_CN6rt_net17netSchdfdRegisterHi"
+        "CJ_SchdfdRegisterAndNetpollAdd=_CN6rt_net30netSchdfdRegisterAndNetpollAddHi"
+        "CJ_SchdfdUnlock=_CN6rt_net15netSchdfdUnlockHii"
+        "CJ_SchdfdWait=_CN6rt_net13netSchdfdWaitHii"
+        "CJ_SchdfdWaitInlock=_CN6rt_net19netSchdfdWaitInlockHii"
+        "CJ_SchdfdWaitInlockTimeout=_CN6rt_net26netSchdfdWaitInlockTimeoutHiim"
+        "CJ_SchdfdWaitTimeout=_CN6rt_net20netSchdfdWaitTimeoutHiim"
+        "CJ_SchdfdWakeAll=_CN6rt_net16netSchdfdWakeAllHi"
+        "CJ_SchdpollAcquire=_CN8rt_sched24schedLiveSchdpollAcquireHmmji"
+        "CJ_SchdpollInit=_CN8rt_sched21schedLiveSchdpollInitHv"
+        "CJ_SchdpollNotifyAdd=_CN8rt_sched26schedLiveSchdpollNotifyAddHiimm"
+        "CJ_SchdpollNotifyDel=_CN8rt_sched26schedLiveSchdpollNotifyDelHim"
+        "CJ_ScheduleNetpollInit=_CN8rt_sched28schedLiveScheduleNetpollInitHv"
+        "CJ_SchedulePreemptCheck=_CN8rt_sched23schedLivePreemptReschedHv"
+        "CJ_SetOptionInt=_CN6rt_net15netSetOptionIntHliii"
+        "CJ_SockAccept=_CN6rt_net13netSockAcceptHlm"
+        "CJ_SockAcceptTimeout=_CN6rt_net20netSockAcceptTimeoutHlmm"
+        "CJ_SockBind=_CN6rt_net11netSockBindHlmi"
+        "CJ_SockClose=_CN6rt_net12netSockCloseHl"
+        "CJ_SockConnect=_CN6rt_net14netSockConnectHlmm"
+        "CJ_SockConnectTimeout=_CN6rt_net21netSockConnectTimeoutHlmmm"
+        "CJ_SockCreate=_CN6rt_net13netSockCreateHiiim"
+        "CJ_SockDisconnect=_CN6rt_net17netSockDisconnectHlb"
+        "CJ_SockErrnoGet=_CN6rt_net15netSockErrnoGetHv"
+        "CJ_SockErrnoSet=_CN6rt_net15netSockErrnoSetHi"
+        "CJ_SockFdGet=_CN6rt_net12netSockFdGetHl"
+        "CJ_SockHandleMake=_CN6rt_net17netSockHandleMakeHjjj"
+        "CJ_SockHandleParse=_CN6rt_net18netSockHandleParseHlimm"
+        "CJ_SockHandleTypeGet=_CN6rt_net20netSockHandleTypeGetHl"
+        "CJ_SockKeepAliveSet=_CN6rt_net19netSockKeepAliveSetHlm"
+        "CJ_SockListen=_CN6rt_net13netSockListenHli"
+        "CJ_SockLocalAddrGet=_CN6rt_net19netSockLocalAddrGetHlm"
+        "CJ_SockNetTypeGet=_CN6rt_net17netSockNetTypeGetHl"
+        "CJ_SockOptionGet=_CN6rt_net16netSockOptionGetHliimm"
+        "CJ_SockOptionSet=_CN6rt_net16netSockOptionSetHliimi"
+        "CJ_SockPeerAddrGet=_CN6rt_net18netSockPeerAddrGetHlm"
+        "CJ_SockRecv=_CN6rt_net11netSockRecvHlmji"
+        "CJ_SockRecvNonBlock=_CN6rt_net19netSockRecvNonBlockHlmji"
+        "CJ_SockRecvTimeout=_CN6rt_net18netSockRecvTimeoutHlmjim"
+        "CJ_SockRecvfrom=_CN6rt_net15netSockRecvfromHlmjim"
+        "CJ_SockRecvfromNonBlock=_CN6rt_net23netSockRecvfromNonBlockHlmjim"
+        "CJ_SockRecvfromTimeout=_CN6rt_net22netSockRecvfromTimeoutHlmjimm"
+        "CJ_SockSend=_CN6rt_net11netSockSendHlmji"
+        "CJ_SockSendNonBlock=_CN6rt_net19netSockSendNonBlockHlmji"
+        "CJ_SockSendTimeout=_CN6rt_net18netSockSendTimeoutHlmjim"
+        "CJ_SockSendto=_CN6rt_net13netSockSendtoHlmjim"
+        "CJ_SockSendtoNonBlock=_CN6rt_net21netSockSendtoNonBlockHlmjim"
+        "CJ_SockSendtoTimeout=_CN6rt_net20netSockSendtoTimeoutHlmjimm"
+        "CJ_SockShutdown=_CN6rt_net15netSockShutdownHl"
+        "CJ_SockStrToNetType=_CN6rt_net19netSockStrToNetTypeHm"
+        "CJ_SockWaitRecv=_CN6rt_net15netSockWaitRecvHl"
+        "CJ_SockWaitRecvTimeout=_CN6rt_net22netSockWaitRecvTimeoutHlm"
+        "CJ_SockWaitSend=_CN6rt_net15netSockWaitSendHl"
+        "CJ_SockWaitSendTimeout=_CN6rt_net22netSockWaitSendTimeoutHlm"
+        "CJ_SockWinInit=_CN6rt_net14netSockWinInitHv"
+        "CreateCJThread=_CN6rt_api23rtApiLiveCreateCJThreadHmmmi"
+        "DestoryCJThread=_CN6rt_api24rtApiLiveDestoryCJThreadHm"
+        "FindCJSymbol=_CN6rt_api21rtApiLiveFindCJSymbolHmm"
+        "GetCJThreadResult=_CN6rt_api26rtApiLiveGetCJThreadResultHm"
+        "GetCJThreadState=_CN6rt_api25rtApiLiveGetCJThreadStateHm"
+        "GetTaskRet=_CN6rt_api19rtApiLiveGetTaskRetHmm"
+        "GetTaskRetWithTimeout=_CN6rt_api30rtApiLiveGetTaskRetWithTimeoutHmml"
+        "InitCJInterpreter=_CN6rt_api26rtApiLiveInitCJInterpreterHm"
+        "InitCJLibrary=_CN6rt_api22rtApiLiveInitCJLibraryHm"
+        "InitUIScheduler=_CN6rt_api24rtApiLiveInitUISchedulerHv"
+        "LoadCJLibrary=_CN6rt_api22rtApiLiveLoadCJLibraryHm"
+        "LoadCJLibraryWithInit=_CN6rt_api30rtApiLiveLoadCJLibraryWithInitHm"
+        "MRT_LibraryOnLoadRetainedV1=_CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm"
+        "MRT_SetStackGrow=_CN8rt_sched21schedLiveSetStackGrowHb"
+        "NetPollNotifyAdd=_CN6rt_api25rtApiLiveNetPollNotifyAddHiimm"
+        "NetPollNotifyDel=_CN6rt_api25rtApiLiveNetPollNotifyDelHim"
+        "RegisterArkVMInRuntime=_CN6rt_api31rtApiLiveRegisterArkVMInRuntimeHm"
+        "RegisterEventHandlerCallbacks=_CN8rt_sched29schedLiveRegisterEventHandlerHmm"
+        "RegisterStackInfoCallbacks=_CN6rt_api35rtApiLiveRegisterStackInfoCallbacksHm"
+        "ReleaseHandle=_CN6rt_api22rtApiLiveReleaseHandleHm"
+        "RemoveHandlerFromSignalStack=_CN6rt_api37rtApiLiveRemoveHandlerFromSignalStackHim"
+        "ResumeCJThread=_CN6rt_api23rtApiLiveResumeCJThreadHm"
+        "ResumeSchedule=_CN6rt_api23rtApiLiveResumeScheduleHv"
+        "RunUIScheduler=_CN6rt_api23rtApiLiveRunUISchedulerHm"
+        "SuspendCJThread=_CN6rt_api24rtApiLiveSuspendCJThreadHv"
+        "SuspendSchedule=_CN6rt_api24rtApiLiveSuspendScheduleHv"
+        "UnloadCJLibrary=_CN6rt_api24rtApiLiveUnloadCJLibraryHm"
+        "g_cjHeapEnd=_CN6rt_zgc11g_cjHeapEndE"
+        "g_cjHeapStart=_CN6rt_zgc13g_cjHeapStartE"
+        "g_cjLoadBadMask=_CN6rt_zgc15g_cjLoadBadMaskE"
+        "g_cjLoadGoodMask=_CN6rt_zgc16g_cjLoadGoodMaskE"
+        "g_cjLoadShift=_CN6rt_zgc13g_cjLoadShiftE"
+        "g_cjMarkBadMask=_CN6rt_zgc15g_cjMarkBadMaskE"
+        "g_cjMarkGoodMask=_CN6rt_zgc16g_cjMarkGoodMaskE"
+        "g_cjStoreBadMask=_CN6rt_zgc16g_cjStoreBadMaskE"
+        "g_cjStoreBarrierBufferBufferOffset=_CN6rt_zgc34g_cjStoreBarrierBufferBufferOffsetE"
+        "g_cjStoreBarrierBufferCurrentOffset=_CN6rt_zgc35g_cjStoreBarrierBufferCurrentOffsetE"
+        "g_cjStoreBarrierEntryPOffset=_CN6rt_zgc28g_cjStoreBarrierEntryPOffsetE"
+        "g_cjStoreBarrierEntryPrevOffset=_CN6rt_zgc31g_cjStoreBarrierEntryPrevOffsetE"
+        "g_cjStoreBarrierEntrySize=_CN6rt_zgc25g_cjStoreBarrierEntrySizeE"
+        "g_cjStoreGoodMask=_CN6rt_zgc17g_cjStoreGoodMaskE"
+        "CJ_MCC_DemodeWriteRef=_CN12rt_zgc_cycle18zMccDemodeWriteRefHmmm"
+        "CJ_MCC_GetExceptionTypeID=_CN5rt_eh23ehMccGetExceptionTypeIdHv"
+        "CJ_MCC_InvokeGCImpl=_CN12rt_zgc_cycle12zMccInvokeGCHb"
+        "CJ_MCC_IsGCRunning=_CN12rt_zgc_cycle15zMccIsGCRunningHv"
+        "CJ_MCC_ReleaseFreeHeap=_CN6rt_api24rtApiLiveReleaseFreeHeapHm"
+        "CJ_MCC_SignalKill=_CN6rt_api19rtApiLiveSignalKillHii"
+        "CJ_MCC_SignalProcMask=_CN6rt_api23rtApiLiveSignalProcMaskHimm"
+        "CJ_MCC_SignalRaise=_CN6rt_api20rtApiLiveSignalRaiseHi"
+        "CJ_MCC_SignalRegister=_CN6rt_api23rtApiLiveSignalRegisterHim"
+        "CJ_MRT_DemangleHandle=_CN6rt_api23rtApiLiveDemangleHandleHm"
+        "CJ_MRT_DumpHeapSnapshot=_CN6rt_api25rtApiLiveDumpHeapSnapshotHi"
+        "CJ_MRT_LibraryOnLoad=_CN9rt_loader19loaderLibraryOnLoadHmj"
+        "CJ_MRT_LibraryOnLoadRetainedV1=_CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm"
+        "CJ_MRT_LibraryUnLoad=_CN9rt_loader19loaderLibraryUnLoadHm"
+        "CJ_MRT_RuntimeNewSubScheduler=_CN8rt_sched31schedLiveRuntimeNewSubSchedulerHv"
+        "CJ_MRT_StopSubScheduler=_CN8rt_sched25schedLiveStopSubSchedulerHm"
         "MRT_LibraryOnLoad=_CN9rt_loader19loaderLibraryOnLoadHmj"
         "MRT_LibraryUnLoad=_CN9rt_loader19loaderLibraryUnLoadHm"
         "_CN9rt_loader31loaderRunPendingInitializersAbiHmmm=loaderRunPendingInitializersAbi"
@@ -760,187 +867,8 @@ if (CJCJ_BUILD_NATIVE)
         "g_cjHeapRangeEnd=_CN6rt_zgc16g_cjHeapRangeEndE"
         "g_cjHeapRangeStart=_CN6rt_zgc18g_cjHeapRangeStartE")
 
-    set(_ld_alias_flags)
-    foreach(_binding IN LISTS _defsym_bindings)
-        # Bind internal calls at assembly time. Only CJ_MCC_* is public.
-        if (_binding MATCHES "^MCC_")
-            list(APPEND _stub_defines "-D${_binding}")
-        else()
-            list(APPEND _ld_alias_flags --defsym "${_binding}")
-        endif()
-    endforeach()
+    include(cmake/NativeRuntime.cmake)
 
-    set(_asm_objects)
-    set(_asm_outputs)
-    set(_stub_source)
-    if ("${_target_kind}" STREQUAL "elf")
-        if ("${_target_arch}" STREQUAL "x86_64")
-            set(_stub_source "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/rt_stubs_x86_64.S")
-        elseif ("${_target_arch}" STREQUAL "aarch64")
-            set(_stub_source "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/rt_stubs_aarch64.S")
-        endif()
-    endif()
-    foreach(_asm_input IN ITEMS "${_asm_source}" "${_cpu_gate_source}" "${_bridge_source}" "${_stub_source}")
-        if (NOT "${_asm_input}" STREQUAL "")
-            set(_asm_defines)
-            if ("${_asm_input}" STREQUAL "${_stub_source}")
-                set(_asm_defines ${_stub_defines})
-            endif()
-            get_filename_component(_asm_name "${_asm_input}" NAME_WE)
-            set(_asm_output "${_out}/${_asm_name}.o")
-            add_custom_command(
-                OUTPUT "${_asm_output}"
-                COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fPIC ${_asm_defines} -c "${_asm_input}" -o "${_asm_output}"
-                DEPENDS "${_asm_input}"
-                COMMENT "Assembling ${_asm_name} (${_target_triple})"
-                VERBATIM)
-            list(APPEND _asm_objects "${_asm_output}")
-            list(APPEND _asm_outputs "${_asm_output}")
-        endif()
-    endforeach()
-    add_custom_target(cjcj-runtime-objects ALL DEPENDS ${_all_pkg_archives} ${_all_pkg_cjos} ${_asm_outputs})
-    add_custom_target(cjcj-runtime-asm DEPENDS ${_asm_outputs})
-
-    if (NOT CJCJ_COMPILE_ONLY)
-        set(_merged_o "${_out}/cjcj-runtime-merged.o")
-        add_custom_command(
-            OUTPUT "${_merged_o}"
-            COMMAND "${_cjcj_ld}" -r ${_ld_alias_flags} --whole-archive --start-group ${_all_pkg_archives} --end-group --no-whole-archive ${_asm_objects} -o "${_merged_o}"
-            DEPENDS ${_all_pkg_archives} ${_asm_objects}
-            COMMENT "Merging pure-Cangjie runtime objects (${_target_triple})"
-            VERBATIM)
-        add_custom_target(cjcj-runtime-merged DEPENDS "${_merged_o}")
-
-        set(_runtime_a "${_lib_out}/libcangjie-runtime.a")
-        add_custom_command(
-            OUTPUT "${_runtime_a}"
-            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_runtime_a}"
-            COMMAND "${_cjcj_ar}" rcs "${_runtime_a}" "${_merged_o}"
-            DEPENDS "${_merged_o}"
-            COMMENT "Archiving libcangjie-runtime.a (${_tuple})"
-            VERBATIM)
-
-        set(_thread_o "${_out}/cangjie-thread.o")
-        add_custom_command(
-            OUTPUT "${_thread_o}"
-            COMMAND "${_cjcj_ld}" -r --whole-archive --start-group
-                "${CJCJ_PKG_rt_sched_A}" "${CJCJ_PKG_rt_sync_A}" "${CJCJ_PKG_rt_mem_A}" "${CJCJ_PKG_rt_sys_A}" "${CJCJ_PKG_rt_asm_A}"
-                --end-group --no-whole-archive ${_asm_objects} -o "${_thread_o}"
-            DEPENDS ${_all_pkg_archives} ${_asm_objects}
-            COMMENT "Linking pure-Cangjie libcangjie-thread.a input"
-            VERBATIM)
-        set(_thread_a "${_lib_out}/libcangjie-thread.a")
-        add_custom_command(
-            OUTPUT "${_thread_a}"
-            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_thread_a}"
-            COMMAND "${_cjcj_ar}" rcs "${_thread_a}" "${_thread_o}"
-            DEPENDS "${_thread_o}"
-            VERBATIM)
-
-        set(_aio_o "${_out}/cangjie-aio.o")
-        if (_have_rt_net)
-            set(_aio_inputs "${CJCJ_PKG_rt_net_A}" "${CJCJ_PKG_rt_sched_A}" "${CJCJ_PKG_rt_sys_A}" "${CJCJ_PKG_rt_mem_A}" "${CJCJ_PKG_rt_asm_A}")
-        else()
-            set(_aio_inputs "${CJCJ_PKG_rt_sched_A}" "${CJCJ_PKG_rt_sys_A}" "${CJCJ_PKG_rt_mem_A}" "${CJCJ_PKG_rt_asm_A}")
-        endif()
-        add_custom_command(
-            OUTPUT "${_aio_o}"
-            COMMAND "${_cjcj_ld}" -r --whole-archive --start-group ${_aio_inputs} --end-group --no-whole-archive ${_asm_objects} -o "${_aio_o}"
-            DEPENDS ${_aio_inputs} ${_asm_objects}
-            COMMENT "Linking pure-Cangjie libcangjie-aio.a input"
-            VERBATIM)
-        set(_aio_a "${_lib_out}/libcangjie-aio.a")
-        add_custom_command(
-            OUTPUT "${_aio_a}"
-            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_aio_a}"
-            COMMAND "${_cjcj_ar}" rcs "${_aio_a}" "${_aio_o}"
-            DEPENDS "${_aio_o}"
-            VERBATIM)
-
-        set(_shared "${_lib_out}/libcangjie-runtime${_runtime_suffix}")
-        if ("${_target_kind}" STREQUAL "elf")
-            add_custom_command(
-                OUTPUT "${_shared}"
-                COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fuse-ld=lld -shared -nostdlib
-                    "-Wl,--undefined-version" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/local_export.map"
-                    "-Wl,-soname,libcangjie-runtime.so" "${_merged_o}" -lc -o "${_shared}"
-                DEPENDS "${_merged_o}" "${CMAKE_CURRENT_SOURCE_DIR}/src/local_export.map"
-                COMMENT "Linking libcangjie-runtime.so (${_tuple})"
-                VERBATIM)
-        elseif ("${_target_kind}" STREQUAL "darwin")
-            add_custom_command(
-                OUTPUT "${_shared}"
-                COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fuse-ld=lld -dynamiclib -nostdlib
-                    "-Wl,-undefined,dynamic_lookup"
-                    "-Wl,-install_name,@rpath/libcangjie-runtime.dylib" "${_merged_o}" -o "${_shared}"
-                DEPENDS "${_merged_o}"
-                COMMENT "Linking libcangjie-runtime.dylib (${_tuple})"
-                VERBATIM)
-        elseif ("${_target_kind}" STREQUAL "windows")
-            set(_import "${_lib_out}/libcangjie-runtime.dll.a")
-            if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/windows_x86_64_exports.def")
-                add_custom_command(
-                    OUTPUT "${_shared}" "${_import}"
-                    COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fuse-ld=lld -shared -nostdlib
-                        "-Wl,--out-implib=${_import}" "-Wl,${CMAKE_CURRENT_SOURCE_DIR}/src/windows_x86_64_exports.def"
-                        "${_merged_o}" -o "${_shared}"
-                    DEPENDS "${_merged_o}" "${CMAKE_CURRENT_SOURCE_DIR}/src/windows_x86_64_exports.def"
-                    COMMENT "Linking libcangjie-runtime.dll (${_tuple})"
-                    VERBATIM)
-            else()
-                message(STATUS "windows_x86_64_exports.def is absent; Windows shared link is deferred to the Windows export lane.")
-                set(_shared "")
-            endif()
-        endif()
-
-        set(_runtime_outputs "${_runtime_a}" "${_thread_a}" "${_aio_a}")
-        if (NOT "${_shared}" STREQUAL "")
-            list(APPEND _runtime_outputs "${_shared}")
-        endif()
-        add_custom_target(cjcj-runtime-artifacts ALL DEPENDS ${_runtime_outputs})
-        install(FILES "${_runtime_a}" "${_thread_a}" "${_aio_a}" DESTINATION "lib/${_tuple}")
-        install(FILES ${_all_pkg_cjos} DESTINATION "modules/${_tuple}")
-        if (NOT "${_shared}" STREQUAL "")
-            install(FILES "${_shared}" DESTINATION "runtime/lib/${_tuple}")
-            if ("${_target_kind}" STREQUAL "windows")
-                install(FILES "${_lib_out}/libcangjie-runtime.dll.a" DESTINATION "runtime/lib/${_tuple}")
-            endif()
-        endif()
-
-        set(_guard "${CMAKE_BINARY_DIR}/runtime_symbol_guard.cmake")
-        set(_guard_text [=[
-set(_nm "@NM@")
-set(_artifacts "@ARTIFACTS@")
-foreach(_artifact IN LISTS _artifacts)
-    execute_process(COMMAND "${_nm}" --defined-only -g "${_artifact}"
-        RESULT_VARIABLE _rc OUTPUT_VARIABLE _symbols ERROR_VARIABLE _err)
-    if (NOT _rc EQUAL 0)
-        message(FATAL_ERROR "symbol guard could not inspect ${_artifact}: ${_err}")
-    endif()
-    string(REGEX MATCH "(^|[ \t\n])_Z[^ \t\n]*" _cpp "${_symbols}")
-    string(REGEX MATCH "(^|[ \t\n])MCC_[^ \t\n]*" _legacy "${_symbols}")
-    if (_cpp OR _legacy)
-        message(FATAL_ERROR "forbidden runtime symbol in ${_artifact}: C++='${_cpp}' legacy='${_legacy}'")
-    endif()
-endforeach()
-]=])
-        string(REPLACE "@NM@" "${_cjcj_nm}" _guard_text "${_guard_text}")
-        set(_guard_artifacts "${_runtime_a};${_thread_a};${_aio_a}")
-        if (NOT "${_shared}" STREQUAL "")
-            string(APPEND _guard_artifacts ";${_shared}")
-        endif()
-        string(REPLACE "@ARTIFACTS@" "${_guard_artifacts}" _guard_text "${_guard_text}")
-        file(WRITE "${_guard}" "${_guard_text}")
-        set(_guard_stamp "${CMAKE_BINARY_DIR}/runtime_symbol_guard.stamp")
-        add_custom_command(
-            OUTPUT "${_guard_stamp}"
-            COMMAND "${CMAKE_COMMAND}" -P "${_guard}"
-            COMMAND "${CMAKE_COMMAND}" -E touch "${_guard_stamp}"
-            DEPENDS ${_runtime_outputs} "${_guard}"
-            COMMENT "Checking runtime symbols (0 _Z*, 0 MCC_*)"
-            VERBATIM)
-        add_custom_target(cjcj-runtime-symbol-guard ALL DEPENDS "${_guard_stamp}")
-    endif()
 endif()
 
 if (CJCJ_BUILD_WASM)
@@ -949,12 +877,29 @@ if (CJCJ_BUILD_WASM)
     list(FILTER _rt_wasm_srcs EXCLUDE REGEX "_test\\.cj$")
     _cjcj_add_package(rt_wasm SOURCES ${_rt_wasm_srcs})
     set(_wasm_runtime_a "${_lib_out}/libcangjie-runtime.a")
+    set(_wasm_input "${CJCJ_PKG_rt_wasm_A}")
+    if (CJW_THREADS)
+        set(_worker "${_out}/wasm_worker.o")
+        set(_worker_src "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_worker.S")
+        if (_platform STREQUAL "wasm32-js")
+            set(_worker_flags -DCJW_JS)
+        endif()
+        add_custom_command(OUTPUT "${_worker}"
+            COMMAND "${_cjcj_clang}" --target=wasm32-wasip1 -matomics -mbulk-memory
+                ${_worker_flags} -c "${_worker_src}" -o "${_worker}"
+            DEPENDS "${_worker_src}" VERBATIM)
+        set(_wasm_input "${_out}/threaded.a")
+        add_custom_command(OUTPUT "${_wasm_input}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${CJCJ_PKG_rt_wasm_A}" "${_wasm_input}"
+            COMMAND "${_cjcj_ar}" rcs "${_wasm_input}" "${_worker}"
+            DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}" VERBATIM)
+    endif()
     add_custom_command(
         OUTPUT "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CJCJ_PKG_rt_wasm_A}" "${_wasm_runtime_a}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_input}" "${_wasm_runtime_a}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CJCJ_PKG_rt_wasm_A}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        DEPENDS "${CJCJ_PKG_rt_wasm_A}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_input}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
+        DEPENDS "${_wasm_input}"
         VERBATIM)
     add_custom_target(cjcj-runtime-wasm ALL DEPENDS "${_wasm_runtime_a}" "${CJCJ_PKG_rt_wasm_MODULE}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a")
     install(FILES "${_wasm_runtime_a}" DESTINATION "lib/${_tuple}")

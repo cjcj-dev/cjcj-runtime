@@ -1451,3 +1451,11 @@ public func rtObjGetFunctionSignatureTypes(funcTi: CPointer<Unit>): CPointer<Uni
     }
     return rtObjGetTypeArgs(funcType)
 }
+
+// Keep the pointer conversion inside rt_obj. Freestanding consumers pass
+// the uncolored object address and do not need the TypeInfo layout.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func rtObjHasWrappedEnv(obj: UInt64): Bool {
+    let p = unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(obj)) }
+    return rtObjIsWrapperClassForAutoEnv(rtObjGetObjClass(p))
+}

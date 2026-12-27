@@ -27,11 +27,13 @@ import rt_mem.{
     MEMORY_ORDER_SEQ_CST
 }
 
-// Common POSIX signal numbers shared by Linux, Darwin, Android and OHOS. Windows
-// callers use the same logical table IDs; no platform signal ABI is read here.
+// Darwin has distinct signal numbers and sigaction flag bits.
 const RT_SIGILL: Int32 = 4i32
 const RT_SIGTRAP: Int32 = 5i32
 const RT_SIGABRT: Int32 = 6i32
+@When[os == "macOS" || os == "iOS"]
+const RT_SIGBUS: Int32 = 10i32
+@When[os != "macOS" && os != "iOS"]
 const RT_SIGBUS: Int32 = 7i32
 const RT_SIGFPE: Int32 = 8i32
 const RT_SIGSEGV: Int32 = 11i32
@@ -44,8 +46,17 @@ public const RT_SIG_ROUTE_CHAIN: Int32 = 0i32
 public const RT_SIG_ROUTE_PLATFORM: Int32 = 1i32
 public const RT_SIG_ROUTE_NOTIFY: Int32 = 2i32
 
+@When[os == "macOS" || os == "iOS"]
+const RT_SA_SIGINFO: UInt32 = 0x40u32
+@When[os != "macOS" && os != "iOS"]
 const RT_SA_SIGINFO: UInt32 = 0x4u32
+@When[os == "macOS" || os == "iOS"]
+const RT_SA_NODEFER: UInt32 = 0x10u32
+@When[os != "macOS" && os != "iOS"]
 const RT_SA_NODEFER: UInt32 = 0x4000_0000u32
+@When[os == "macOS" || os == "iOS"]
+const RT_SA_RESETHAND: UInt32 = 0x04u32
+@When[os != "macOS" && os != "iOS"]
 const RT_SA_RESETHAND: UInt32 = 0x8000_0000u32
 
 public const RT_SIG_CHAIN_NONE: Int32 = 0i32

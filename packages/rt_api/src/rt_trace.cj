@@ -3,7 +3,7 @@
 package rt_api
 
 import rt_eh.{ehMccFillInStackTraceRaw, ehMccDecodeStackTraceRaw}
-import rt_mem.{rawMemCopy}
+import rt_mem.{rawMemCopy, rawWriteU32, rawWriteU64, rawReadU64}
 import rt_zgc_cycle.{zMccNewArray64, zMccNewArray8}
 import rt_obj.{ARRAY_HEADER_SIZE}
 
@@ -50,4 +50,45 @@ public func rtDecodeTrace(ip: UInt64, pc: UInt64, desc: UInt64, ti: UInt64): RtT
     result.fileName = traceBytes(ti, buf + 1024u64, meta[3])
     result.line = meta[0]
     return result
+}
+
+@FastNative
+foreign func calloc(count: UInt64, bytes: UInt64): UInt64
+@FastNative
+foreign func free(ptr: UInt64): Unit
+
+// Trace consumers free each name separately. Only the current carrier can
+// be walked without a suspended mutator's saved unwind context.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MCC_InitCJthreadStackInfo(cap: UInt32, mutator: UInt64, pcs: UInt64,
+    methods: UInt64, files: UInt64, lines: UInt64): Int32 {
+    if (cap == 0u32 || pcs == 0u64 || methods == 0u64 || files == 0u64 || lines == 0u64) { return -1i32 }
+    if (mutator != 0u64) {
+        let tls = unsafe { rtCarrierTls() }
+        if (tls == 0u64 || rawReadU64(tls + 8u64) != mutator) { return -1i32 }
+    }
+    var frames = VArray<UInt64, $45>(repeat: 0u64)
+    var meta = VArray<UInt64, $4>(repeat: 0u64)
+    let data = UInt64(unsafe { CPointer<UInt64>(inout frames).toUIntNative() })
+    let info = UInt64(unsafe { CPointer<UInt64>(inout meta).toUIntNative() })
+    let count = ehMccFillInStackTraceRaw(data, 15)
+    var i = 0i64
+    while (i < count) {
+        let method = unsafe { calloc(1u64, UInt64(cap) + 1u64) }
+        let file = unsafe { calloc(1u64, UInt64(cap) + 1u64) }
+        if (method == 0u64 || file == 0u64) {
+            unsafe { free(method); free(file) }
+            break
+        }
+        let ip = frames[3 * i]
+        let _ = ehMccDecodeStackTraceRaw(ip, frames[3 * i + 1], frames[3 * i + 2],
+            0u64, 0, method, Int64(cap), file, Int64(cap), info)
+        rawWriteU32(pcs + UInt64(i) * 4u64, UInt32(ip))
+        rawWriteU64(methods + UInt64(i) * 8u64, method)
+        rawWriteU64(files + UInt64(i) * 8u64, file)
+        rawWriteU32(lines + UInt64(i) * 4u64, UInt32(meta[0]))
+        i += 1
+    }
+    return Int32(i)
 }

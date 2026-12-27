@@ -426,6 +426,30 @@ public func loaderRunPendingInitializersAbi(tls: UInt64, _: UInt64, _: UInt64): 
     return loaderRunPendingInitializers(tls)
 }
 
+// The callback lives in the loading image so dlopen uses its linker namespace.
+// Dl_info.dli_fname is a pathname, whereas address points at binary metadata.
+@When[env == "android" || env == "ohos"]
+@FastNative
+foreign func dladdr(address: UInt64, info: CPointer<UInt64>): Int32
+
+@When[env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func retainImage(address: UInt64, retainer: UInt64): Bool {
+    var info = VArray<UInt64, $4>(repeat: 0u64)
+    if (unsafe { dladdr(address, CPointer<UInt64>(inout info)) } == 0i32 || info[0] == 0u64) {
+        return false
+    }
+    return asmCallFn3(retainer, info[0], 2u64, 0u64) != 0u64 // RTLD_NOW
+}
+
+@When[env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func retainImage(address: UInt64, retainer: UInt64): Bool {
+    // Non-mobile embedders provide an image notification callback.
+    let _ = asmCallFn3(retainer, address, 2u64, 0u64)
+    return true
+}
+
 // `MRT_LibraryOnLoadRetainedV1(address, enableGC, retainer)` (`CangjieRuntime.cpp:62-71`)
 @OverflowWrapping
 @NoHeapAlloc
@@ -435,6 +459,7 @@ public func loaderLibraryOnLoadRetainedV1(address: UInt64, enableGC: UInt32, ret
     if (address == 0u64 || retainer == 0u64) {
         return 0u64
     }
+    if (!retainImage(address, retainer)) { return 0u64 }
     let ok = loaderLibraryOnLoad(address, enableGC)
     if (ok == 0u64) {
         return 0u64
@@ -444,7 +469,6 @@ public func loaderLibraryOnLoadRetainedV1(address: UInt64, enableGC: UInt32, ret
         rawWriteU64(slot + SLOT_OFF_RETAINER_FN, retainer)
         rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
     }
-    let _ = asmCallFn3(retainer, address, 0u64, 0u64)
     return 1u64
 }
 

@@ -124,9 +124,9 @@ foreign {
         events: CPointer<DarwinKevent>, nevents: Int32, timeout: CPointer<KernelTimespec>): Int32
 
     // POSIX threads, TLS & synchronization
-    func pthread_key_create(key: CPointer<UInt32>, destructor: UInt64): Int32
-    func pthread_getspecific(key: UInt32): UInt64
-    func pthread_setspecific(key: UInt32, value: UInt64): Int32
+    func pthread_key_create(key: CPointer<UInt64>, destructor: UInt64): Int32
+    func pthread_getspecific(key: UInt64): UInt64
+    func pthread_setspecific(key: UInt64, value: UInt64): Int32
     func pthread_self(): UInt64
     func pthread_create(thread: CPointer<UInt64>, attr: CPointer<UInt8>,
         startRoutine: UInt64, arg: UInt64): Int32
@@ -527,16 +527,7 @@ public func sysWrite(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult 
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemReserve(addrHint: UInt64, sizeBytes: UInt64): UInt64 {
-    if (sizeBytes == 0u64) { return 0u64 }
-    let pgMask = DARWIN_DEFAULT_PAGE_SIZE - 1u64
-    let alignedSize = (sizeBytes + pgMask) & (!pgMask)
-    var flags = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE
-    if (addrHint != 0u64) {
-        flags = flags | VMEM_MAP_FIXED
-    }
-    let r = sysMmap(addrHint, alignedSize, VMEM_PROT_NONE, flags,
-        darwinVmMakeTag(DARWIN_VM_TAG_CANGJIE_HEAP), 0u64)
-    return if (r.isOk()) { r.valU64() } else { 0u64 }
+    return vmemReserveTagged(addrHint, sizeBytes, DARWIN_VM_TAG_CANGJIE_HEAP)
 }
 
 // Reserves a VM-tagged anonymous range (e.g. `DARWIN_VM_TAG_CANGJIE_HEAP = 246`).
@@ -551,8 +542,14 @@ public func vmemReserveTagged(addrHint: UInt64, sizeBytes: UInt64, vmTag: Int32)
     let alignedSize = (sizeBytes + pgMask) & (!pgMask)
     let flags = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE
     let fd = if (vmTag > 0i32) { darwinVmMakeTag(vmTag) } else { -1i32 }
+    if (alignedSize < sizeBytes) { return 0u64 }
     let r = sysMmap(addrHint, alignedSize, VMEM_PROT_NONE, flags, fd, 0u64)
-    return if (r.isOk()) { r.valU64() } else { 0u64 }
+    if (!r.isOk()) { return 0u64 }
+    if (addrHint != 0u64 && r.valU64() != addrHint) {
+        let _ = sysMunmap(r.valU64(), alignedSize)
+        return 0u64
+    }
+    return r.valU64()
 }
 
 @When[os == "macOS" || os == "iOS"]
@@ -1083,9 +1080,9 @@ public func sysEpollCreate1(flags: Int32): SysResult {
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysTlsKeyAlloc(): UInt32 {
-    var key = 0u32
-    let r = unsafe { pthread_key_create(CPointer<UInt32>(inout key), 0u64) }
-    return if (r == 0i32) { key } else { 0xFFFF_FFFFu32 }
+    var key = 0u64
+    let r = unsafe { pthread_key_create(CPointer<UInt64>(inout key), 0u64) }
+    return if (r == 0i32) { UInt32(key) } else { 0xFFFF_FFFFu32 }
 }
 
 @When[os == "macOS" || os == "iOS"]
@@ -1093,7 +1090,7 @@ public func sysTlsKeyAlloc(): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysTlsGet(key: UInt32): UInt64 { return unsafe { pthread_getspecific(key) } }
+public func sysTlsGet(key: UInt32): UInt64 { return unsafe { pthread_getspecific(UInt64(key)) } }
 
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
@@ -1101,7 +1098,7 @@ public func sysTlsGet(key: UInt32): UInt64 { return unsafe { pthread_getspecific
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysTlsSet(key: UInt32, value: UInt64): Bool {
-    return unsafe { pthread_setspecific(key, value) } == 0i32
+    return unsafe { pthread_setspecific(UInt64(key), value) } == 0i32
 }
 
 @When[os == "macOS" || os == "iOS"]

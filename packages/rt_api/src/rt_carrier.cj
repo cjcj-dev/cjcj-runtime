@@ -1,17 +1,19 @@
-// Standalone ELF runtime: one POSIX carrier per task when no M:N scheduler
+// Standalone runtime: one native carrier per task when no M:N scheduler
 // was supplied. No managed allocation or pinned register is available on
 // entry from pthread_create.
 package rt_api
 
-import rt_asm.{asmReadFp}
-import rt_mem.{rawReadU64, rawWriteU64, atomicLoadAcquireU64, atomicStoreReleaseU64}
+@When[os == "Windows"]
+import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, winCloseHandle}
+import rt_asm.{asmReadFp, asmCallFn3}
+import rt_mem.{atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, rawReadU64, rawWriteU64, atomicLoadAcquireU64, atomicStoreReleaseU64}
 import rt_sys.{sysGetTid, sysSchedYield, vmemCommitAnon, vmemRelease}
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
 }
 import rt_eh.{ehDetachCarrier}
-import rt_obj.{stateWordBitsTypeInfoAddr}
+import rt_obj.{stateWordBitsTypeInfoAddr, rtObjHasWrappedEnv}
 import rt_sched.{
     schedInstallCarrierIO, schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
     schedAttachCarrier, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
@@ -23,24 +25,75 @@ import rt_zgc_cycle.{
     zMutatorResume, zMutatorPoll, zMutatorMasks, zBindCarrierStack
 }
 
+@When[os != "Windows"]
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@When[os != "Windows"]
 @FastNative
 foreign func pthread_detach(id: UInt64): Int32
 
 @FastNative
 foreign func ExecuteCangjieStub(a0: UInt64, a1: UInt64, a2: UInt64, fn: UInt64, tls: UInt64, sret: UInt64): UInt64
 
-@FastNative
-foreign func pthread_key_delete(key: UInt32): Int32
-@FastNative
-foreign func pthread_key_create(key: CPointer<UInt32>, destructor: UInt64): Int32
-@FastNative
-foreign func pthread_setspecific(key: UInt32, value: UInt64): Int32
-@FastNative
-foreign func pthread_getspecific(key: UInt32): UInt64
+// Darwin pthread_key_t is unsigned long. pthread_key_create writes the
+// entire native key through its output pointer.
+@When[os == "macOS" || os == "iOS"]
+type CarrierKey = UInt64
+@When[os != "macOS" && os != "iOS"]
+type CarrierKey = UInt32
 
-var g_carrierKey: UInt32 = 0u32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_key_delete(key: CarrierKey): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_key_create(key: CPointer<CarrierKey>, destructor: UInt64): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_setspecific(key: CarrierKey, value: UInt64): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_getspecific(key: CarrierKey): UInt64
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_create(id: CPointer<UInt64>, _: UInt64, start: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32 {
+    let handle = sysOsThreadCreateCrt(UInt64(CPointer<Unit>(start).toUIntNative()), arg, 0u32, CPointer<UInt32>())
+    unsafe { id.write(handle) }
+    return if (handle == 0u64) { -1i32 } else { 0i32 }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_detach(id: UInt64): Bool { return winCloseHandle(id) }
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_key_create(key: CPointer<UInt32>, _: UInt64): Int32 {
+    let k = sysTlsKeyAlloc()
+    unsafe { key.write(k) }
+    return if (k == 0xffff_ffffu32) { -1i32 } else { 0i32 }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_key_delete(key: UInt32): Bool { return sysTlsKeyFree(key) }
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_setspecific(key: UInt32, value: UInt64): Int32 {
+    return if (sysTlsSet(key, value)) { 0i32 } else { -1i32 }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_getspecific(key: UInt32): UInt64 { return sysTlsGet(key) }
+
+var g_cleanerKeyState = 0u32
+var g_cleanerKey: CarrierKey = 0
+var g_carrierInstalled = 0u32
+
+var g_carrierKey: CarrierKey = 0
 
 // Native frames are free to reuse the managed TLS register. Resolve the
 // binding independently of that register on re-entry and after C2R calls.
@@ -52,13 +105,17 @@ public func rtCarrierTls(): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtInstallCarrier(tls: UInt64): Bool {
-    if (unsafe { pthread_key_create(CPointer<UInt32>(inout g_carrierKey), 0u64) } != 0i32) {
+    if (unsafe { pthread_key_create(CPointer<CarrierKey>(inout g_carrierKey), 0u64) } != 0i32) {
         return false
     }
     if (!schedInstallCarrierIO() || !syncSetRefResolveHook(rtResolveField, 0u64)) { return false }
     let getter: CFunc<() -> UInt64> = rtCarrierTls
     let _ = schedLiveGetTlsHookRegister(UInt64(CPointer<Unit>(getter).toUIntNative()))
-    return unsafe { pthread_setspecific(g_carrierKey, tls) } == 0i32 && syncSetSaferegionHooks(rtPark, rtResume, 0u64)
+    if (unsafe { pthread_setspecific(g_carrierKey, tls) } != 0i32 || !syncSetSaferegionHooks(rtPark, rtResume, 0u64)) {
+        return false
+    }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 1u32)
+    return true
 }
 
 // The monitor owns a managed mutex reference. Resolve it through the same
@@ -226,6 +283,7 @@ func rtDetachCarrier(tls: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUninstallCarrier(): Unit {
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
     syncClearRefResolveHook()
     syncClearSaferegionHooks()
     let _ = schedLiveGetTlsHookRegister(0u64)
@@ -259,4 +317,57 @@ func rtWaitIO(pd: UInt64, event: Int32): Bool {
     let ready = schedLiveSchdpollWait(pd, event)
     syncLeaveSaferegion(token)
     return ready
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MCC_GetJSLambdaAddr(obj: UInt64): UInt64 {
+    var current = obj
+    while (current != 0u64) {
+        if (!rtObjHasWrappedEnv(current)) {
+            return rawReadU64(current + 8u64)
+        }
+        // Two function pointers precede the wrapped environment reference.
+        current = zMccReadRefField(current, current + 24u64)
+    }
+    return 0u64
+}
+
+// Macro hosts may install a different libc's thread-exit registrar before
+// InitCJRuntime. Keep its key independent of the runtime's disposable key.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCleanForeign(_: UInt64): UInt64 {
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }) != 0u32) {
+        let _ = unsafe { rtDetachForeign() }
+    }
+    let _ = unsafe { pthread_setspecific(g_cleanerKey, 0u64) }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MRT_SetForeignThreadCleanerRegistrarV1(registrar: UInt64): Int32 {
+    if (registrar == 0u64) { return 1i32 }
+    let state = unsafe { CPointer<UInt32>(inout g_cleanerKeyState) }
+    while (atomicLoadAcquireU32(state) != 2u32) {
+        if (atomicCasValU32(state, 0u32, 1u32) == 0u32) {
+            if (unsafe { pthread_key_create(CPointer<CarrierKey>(inout g_cleanerKey), 0u64) } != 0i32) {
+                atomicStoreReleaseU32(state, 0u32)
+                return 1i32
+            }
+            atomicStoreReleaseU32(state, 2u32)
+        }
+    }
+    let previous = unsafe { pthread_getspecific(g_cleanerKey) }
+    if (previous != 0u64) { return if (previous == registrar) { 0i32 } else { 2i32 } }
+    if (unsafe { pthread_setspecific(g_cleanerKey, registrar) } != 0i32) { return 1i32 }
+    let cleaner: CFunc<(UInt64) -> UInt64> = rtCleanForeign
+    let fn = UInt64(CPointer<Unit>(cleaner).toUIntNative())
+    // The registrar locates the owning image by an address inside it.
+    if (Int32(asmCallFn3(registrar, fn, 0u64, fn)) != 0i32) {
+        let _ = unsafe { pthread_setspecific(g_cleanerKey, 0u64) }
+        return 1i32
+    }
+    return 0i32
 }

@@ -631,6 +631,28 @@ cj_sched_hook_call:
     retq
     .seh_endproc
 
+    .def cj_call_fn3_with_tls; .scl 2; .type 32; .endef
+    .globl cj_call_fn3_with_tls
+    .seh_proc cj_call_fn3_with_tls
+cj_call_fn3_with_tls:
+    pushq   %r15
+    .seh_pushreg %r15
+    subq    $32, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    movq    80(%rsp), %r15  // fifth argument, entry rsp + 40
+    movq    %rcx, %rax
+    testq   %rax, %rax
+    je      1f
+    movq    %rdx, %rcx
+    movq    %r8, %rdx
+    movq    %r9, %r8
+    callq   *%rax
+1:  addq    $32, %rsp
+    popq    %r15
+    retq
+    .seh_endproc
+
     .def cj_call_fn3; .scl 2; .type 32; .endef
     .globl cj_call_fn3
 cj_call_fn3:
@@ -2073,6 +2095,7 @@ RestoreContextForEH:
     WinFreestandingPkgStubs 5, rt_eh
     WinFreestandingPkgStubs 6, rt_api
     WinFreestandingPkgStubs 7, rt_diag
+    WinFreestandingPkgStubs 6, rt_net
 
     .section .rdata,"dr"
     .macro WinFreestandingStructTiStub, symName
@@ -2092,6 +2115,8 @@ RestoreContextForEH:
     WinFreestandingStructTiStub rt_zgc:ZGranuleMap.ti
     WinFreestandingStructTiStub rt_zgc:ZMarkStackEntry.ti
     WinFreestandingStructTiStub rt_zgc:ZPage.ti
+    WinFreestandingStructTiStub rt_sched:WorkStealDeque.ti
+    WinFreestandingStructTiStub rt_zgc_cycle:ZSlotIter.ti
 
 // =============================================================================
 // 13. Baseline-ISA Startup CPU Feature Gate (`_CGP_cjcj_cpu_gate`, Win64 ABI)
@@ -2303,3 +2328,10 @@ _CGP_cjcj_cpu_gate:
     popq    %rbx
     retq
     .seh_endproc
+
+// No CRT initialization or loader-lock work. InitCJRuntime owns startup.
+    .text
+    .globl cjcj_dll_entry
+cjcj_dll_entry:
+    movl $1, %eax
+    retq

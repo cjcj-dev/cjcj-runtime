@@ -1,7 +1,7 @@
 // Layer 3e (`rt_net`) — OS Socket PAL (`net_pal.cj`).
 //
 // Zero-C++, zero-libc direct Linux kernel socket syscalls (`x86_64` & `aarch64`)
-// via `rt_sys.sysSyscall*`, with clean `@When[os == "macOS"]` (kqueue/POSIX)
+// via `rt_sys.sysSyscall*`, with clean `@When[os == "macOS" || os == "iOS"]` (kqueue/POSIX)
 // and `@When[os == "Windows"]` (Winsock2/WSAPoll/IOCP) PAL hooks.
 //
 // Every function is `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
@@ -396,7 +396,7 @@ public func netPalWaitFdReady(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int3
 // 4. Darwin (`kqueue` / POSIX) PAL Hooks
 // =============================================================================
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalCreateSocket(domain: Int32, sockType: Int32, protocol: Int32): SysResult {
     let _ = domain
@@ -405,97 +405,97 @@ public func netPalCreateSocket(domain: Int32, sockType: Int32, protocol: Int32):
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalBind(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
     let _ = fd; let _ = addrPtr; let _ = addrLen
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalListen(fd: Int32, backlog: Int32): SysResult {
     let _ = fd; let _ = backlog
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalAccept4(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
     let _ = fd; let _ = addrPtr; let _ = addrLenPtr
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalConnect(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
     let _ = fd; let _ = addrPtr; let _ = addrLen
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalSendto(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, destAddr: UInt64, destLen: UInt32): SysResult {
     let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = destAddr; let _ = destLen
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalRecvfrom(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, srcAddr: UInt64, srcLenPtr: UInt64): SysResult {
     let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = srcAddr; let _ = srcLenPtr
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalShutdown(fd: Int32, how: Int32): SysResult {
     let _ = fd; let _ = how
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalClose(fd: Int32): SysResult {
     return sysClose(fd)
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalSetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlen: UInt32): SysResult {
     let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlen
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlenPtr: UInt64): SysResult {
     let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlenPtr
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetSockName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
     let _ = fd; let _ = addrPtr; let _ = addrLenPtr
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetPeerName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
     let _ = fd; let _ = addrPtr; let _ = addrLenPtr
     return SysResult.make(-Int64(SYS_EINVAL))
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
     let _ = fd; let _ = cfgPtr
     return SYS_EINVAL
 }
 
-@When[os == "macOS"]
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalWaitFdReady(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     let _ = fd; let _ = isWrite; let _ = timeoutNs

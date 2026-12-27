@@ -16,6 +16,8 @@ import rt_sys.{
     KernelTimespec,
     SYS_EINTR,
     sysGetPid,
+    sysSchedGetAffinity,
+    sysSysinfo,
     sysGetTid,
     sysClockMonotonicNanos,
     sysNanosleep,
@@ -189,7 +191,7 @@ func apiLiveSlab(): UInt64 {
     // Initialize defaults before publishing via release CAS.
     rawWriteU32(fresh + LOFF_LOG_MIN_LEVEL, UInt32(RTLOG_LEVEL_ERROR))
     rawWriteU32(fresh + LOFF_LOG_FILE_LEVEL, UInt32(RTLOG_LEVEL_ERROR))
-    rawWriteU64(fresh + LOFF_SYSMEM_BYTES, 1024u64 * 1024u64 * 1024u64)
+    rawWriteU64(fresh + LOFF_SYSMEM_BYTES, rtPhysicalMemory())
     futexMutexInit(liveMutexPtr(fresh + LOFF_CMD_LOCK))
     futexMutexInit(liveMutexPtr(fresh + LOFF_TASK_LOCK))
     var i: Int32 = 0i32
@@ -518,7 +520,21 @@ public func rtApiOsInitProcessorCount(): UInt32 {
     }
     let prev = atomicCasValU32(statePtr, 0u32, 1u32)
     if (prev == 0u32) {
-        var count: UInt32 = 1u32
+        var mask = VArray<UInt8, $128>(repeat: 0u8)
+        var count = 0u32
+        let result = sysSchedGetAffinity(0i32, 128u64, unsafe { CPointer<UInt8>(inout mask) })
+        if (result.isOk()) {
+            var i = 0i64
+            while (i < 128i64) {
+                var bits = mask[i]
+                i += 1i64
+                while (bits != 0u8) {
+                    bits = bits & (bits - 1u8)
+                    count += 1u32
+                }
+            }
+        }
+        if (count == 0u32) { count = 1u32 }
         atomicStoreReleaseU32(liveU32Ptr(slab + LOFF_PROC_COUNT), count)
         atomicStoreReleaseU32(statePtr, 2u32)
         return count
@@ -544,9 +560,18 @@ public func rtApiOsInitialProcessorCount(): UInt32 {
     return atomicLoadAcquireU32(liveU32Ptr(slab + LOFF_PROC_COUNT))
 }
 
-// Total RAM is supplied by the host integration when available.  The freestanding
-// PAL deliberately has no `/proc` or Linux `sysinfo` dependency, so retain the
-// documented one-GiB conservative default here.
+// The PAL supplies Linux-compatible sysinfo fields on all native targets.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtPhysicalMemory(): UInt64 {
+    var info = VArray<UInt64, $14>(repeat: 0u64)
+    let result = sysSysinfo(unsafe { CPointer<UInt8>(inout info) })
+    if (result.isOk()) {
+        let bytes = info[4] * UInt64(UInt32(info[13]))
+        if (bytes != 0u64) { return bytes }
+    }
+    return 1u64 << 30u64
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -570,9 +595,11 @@ public func rtApiOsGetLoadAverage(outPtr: UInt64, nelem: Int32): Int32 {
         return 0i32
     }
     let n = if (nelem > 3i32) { 3i32 } else { nelem }
+    var info = VArray<UInt64, $14>(repeat: 0u64)
+    let _ = sysSysinfo(unsafe { CPointer<UInt8>(inout info) })
     var i: Int32 = 0i32
     while (i < n) {
-        unsafe { liveF64Ptr(outPtr + UInt64(i) * 8u64).write(0.0) }
+        unsafe { liveF64Ptr(outPtr + UInt64(i) * 8u64).write(Float64(info[Int64(i) + 1]) / 65536.0) }
         i = i + 1i32
     }
     return n

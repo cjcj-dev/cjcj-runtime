@@ -975,8 +975,9 @@ func popCell(cur: CPointer<UInt32>, freeBits: UInt64): CPointer<UInt8> {
 @NoStackGrow
 @OverflowWrapping
 func allocFast(size: UInt32): CPointer<UInt8> {
+    if (WASM_THREADS) { return CPointer<UInt8>() }
     let remain = g_fastRemain
-    if (remain == 0u32 || g_wasmThreadsActive != 0u8 || size >= CJW_SMALL_MAX) { return CPointer<UInt8>() }
+    if (remain == 0u32 || size >= CJW_SMALL_MAX) { return CPointer<UInt8>() }
     unsafe {
         let cur = CPointer<UInt32>(g_granuleCursor.read(Int64((size + CJW_GRANULE) >> CJW_GRANULE_SHIFT)))
         let cell = cur.read(CUR_CELL)
@@ -1198,7 +1199,7 @@ func allocSlow(size: UInt32, cls: UInt32, cursorPtr: CPointer<CjwAllocCursor>): 
 public func cjw_heap_alloc(reqSize: UInt32): UInt32 {
     let p = allocFast(reqSize)
     if (!p.isNull()) { return UInt32(p.toUIntNative()) }
-    let locked = g_wasmThreadsActive != 0u8
+    let locked = WASM_THREADS
     if (locked) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     var size = reqSize

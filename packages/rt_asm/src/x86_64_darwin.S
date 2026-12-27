@@ -656,6 +656,35 @@ _cj_api_hook_call:
     retq
     .cfi_endproc
 
+    .globl  _cj_call_fn3_with_tls
+_cj_call_fn3_with_tls:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    andq $-16, %rsp
+    pushq %r15
+    .cfi_offset %r15, -24
+    subq $8, %rsp
+    movq %rdi, %rax
+    movq %r8, %r15
+    testq %rax, %rax
+    je 1f
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    callq *%rax
+1:  addq $8, %rsp
+    popq %r15
+    .cfi_restore %r15
+    movq %rbp, %rsp
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    retq
+    .cfi_endproc
+
     .globl _cj_call_fn3
 _cj_call_fn3:
     .cfi_startproc
@@ -711,6 +740,7 @@ _\symName:
     FreestandingPkgInitStubs 5, rt_eh
     FreestandingPkgInitStubs 6, rt_api
     FreestandingPkgInitStubs 7, rt_diag
+    FreestandingPkgInitStubs 6, rt_net
 
 // Baseline-ISA startup CPU gate for Darwin x86_64 (CPUID/XGETBV + libSystem `_write`/`__exit`).
 .macro CJCJ_DARWIN_GATE_CHECK reqbit, reg, mask, name, name_end

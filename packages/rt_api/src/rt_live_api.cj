@@ -1387,10 +1387,7 @@ public func rtApiLiveStopCpuProfiling(fd: Int32): Bool {
     return apiHook(API_HOOK_CPU_PROF, 1u64, UInt64(Int64(fd)), 0u64, 0u64) != 0u64
 }
 
-// Signal delivery is the one part of the legacy C API without a common PAL
-// entrypoint.  Keep the Linux/OHOS syscall path explicitly target-gated and fail
-// closed on targets where signal delivery is owned by the host integration.
-@When[os == "Linux" || env == "ohos"]
+@When[os != "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -1400,7 +1397,7 @@ func rtApiSignalKillPal(pid: Int32, sig: Int32): UInt64 {
     return if (r.isOk()) { 0u64 } else { 1u64 }
 }
 
-@When[os == "macOS" || os == "iOS" || os == "Windows"]
+@When[os == "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -1411,7 +1408,7 @@ func rtApiSignalKillPal(pid: Int32, sig: Int32): UInt64 {
     return 1u64
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os != "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -1421,7 +1418,7 @@ func rtApiSignalRaisePal(sig: Int32): UInt64 {
     return if (r.isOk()) { 0u64 } else { 1u64 }
 }
 
-@When[os == "macOS" || os == "iOS" || os == "Windows"]
+@When[os == "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

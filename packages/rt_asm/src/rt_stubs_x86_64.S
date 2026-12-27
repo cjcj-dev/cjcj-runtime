@@ -1024,7 +1024,9 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub MCC_NewLocalWeakRefObject CJ_MCC_NewLocalWeakRefObject
     CalleeSavedRegistersStub MCC_AddLocalFinalizer CJ_MCC_AddLocalFinalizer
     CalleeSavedRegistersStub MCC_RemoveLocalFinalizer CJ_MCC_RemoveLocalFinalizer
+#ifndef CJCJ_DIRECT_THROW
     CalleeSavedRegistersStub RT_SYM_MCC_ThrowException CJ_MCC_ThrowException
+#endif
     CalleeSavedRegistersStub RT_SYM_MCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
     CalleeSavedRegistersStub MCC_LoadPackage CJ_MCC_LoadPackage
     CalleeSavedRegistersStub MCC_GetSubPackages CJ_MCC_GetSubPackages

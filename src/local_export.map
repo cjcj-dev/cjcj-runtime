@@ -11,12 +11,13 @@ CANGJIE {
           SuspendSchedule;ResumeSchedule;AnyTask;NetPollNotifyAdd;NetPollNotifyDel;FiniCJRuntime;SetCJCommandLineArgs;
           GetTaskRet;GetTaskRetWithTimeout;ReleaseHandle;LoadCJLibrary;FindCJSymbol;UnloadCJLibrary;
           InitCJLibrary;CJThreadKeyCreate;CJThreadSetspecific;
-          CJThreadGetspecific;LoadCJLibraryWithInit;CJ_*;__ccc_personality_v0;
+          CJThreadGetspecific;LoadCJLibraryWithInit;CJ_*;cj_api_set_hooks;cj_sched_set_hooks;cj_sync_set_hooks;__ccc_personality_v0;
           MRT_ProcessFinalizers;
           CreateCJThread;SuspendCJThread;ResumeCJThread;GetCJThreadState;GetCJThreadResult;DestoryCJThread;
-          AddHandlerToSignalStack;RemoveHandlerFromSignalStack;sigaction;signal;sigprocmask;
+          AddHandlerToSignalStack;RemoveHandlerFromSignalStack;signal*;sigprocmask*;
           RegisterStackInfoCallbacks;
           g_cjStoreBarrierBufferCurrentOffset;g_cjStoreBarrierBufferBufferOffset;g_cjStoreBarrierEntrySize;g_cjStoreBarrierEntryPOffset;g_cjStoreBarrierEntryPrevOffset;
+          g_cjHeapStart;g_cjHeapEnd;g_cjLoadGoodMask;g_cjLoadBadMask;g_cjMarkGoodMask;g_cjMarkBadMask;g_cjStoreGoodMask;g_cjStoreBadMask;
           g_cjHeapRangeStart;g_cjHeapRangeEnd;g_cjHeapRangeCount;g_cjLoadShift;g_cjFixedLoadShift16;
           _CN*; _CGP*; _CGP_cjcj_cpu_gate;
   local: *; # Hide everything else.

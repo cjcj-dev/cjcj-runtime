@@ -339,6 +339,7 @@ public func rt_wasm_run_all_tests(): Int32 {
         testGcShadowRootsAndExportHandles()
         testExceptions()
         testTypeInfoSyncAndMath()
+        testTaskDispatch()
         if (g_failCount == 0i64) {
             let _ = putchar(80i32) // 'P'
             let _ = putchar(65i32) // 'A'
@@ -379,3 +380,61 @@ main(): Int64 {
     }
     return 0i64
 }
+
+// The parent deliberately owns the recursive lock when the worker starts.
+// A shared lock depth would let the worker enter the critical section early.
+var workerPhase = 0u32
+var workerRootSlot = 0u32
+var workerContext = 0u32
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func checkWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    unsafe {
+        let phase = CPointer<UInt32>(inout workerPhase)
+        workerRootSlot = cjw_root_top_addr()
+        workerContext = cjw_context()
+        let isolated = !cjw_heap_locked() && cjw_get_root_top() == 0u32
+        ptrAtomicStore<UInt32>(phase, if (isolated) { 1u32 } else { 3u32 }, CJW_MEM_RELEASE)
+        cjw_heap_lock()
+        cjw_heap_unlock()
+        ptrAtomicStore<UInt32>(phase, 2u32, CJW_MEM_RELEASE)
+    }
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func testTaskDispatch(): Unit {
+    unsafe {
+        let phase = CPointer<UInt32>(inout workerPhase)
+        let parent = cjw_context()
+        let root = cjw_root_top_addr()
+        let callback: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit> = checkWorker
+        if (WASM_THREADS) { cjw_heap_lock() }
+        let id = CJ_MCC_NewCJThreadNoReturn(UInt32(CPointer<Unit>(callback).toUIntNative()), 0u32, 0u32, 0u32)
+        check(id != 0u32, 46u32)
+        if (WASM_THREADS) {
+            if (id != 0u32) {
+                while (ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) == 0u32) {}
+                check(ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) == 1u32, 47u32)
+                check(workerRootSlot != root && workerContext != parent, 48u32)
+            }
+            cjw_heap_unlock()
+            if (id != 0u32) {
+                while (ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) != 2u32) {}
+            }
+        } else {
+            check(cjw_sched_drain_one(), 49u32)
+        }
+        check(ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) == 2u32, 50u32)
+        check(cjw_context() == parent && cjw_root_top_addr() == root && !cjw_heap_locked(), 51u32)
+        if (WASM_THREADS) {
+            cjw_set_js_thread_spawn_hook(failWorkerSpawn)
+            let failed = CJ_MCC_NewCJThreadNoReturn(UInt32(CPointer<Unit>(callback).toUIntNative()), 0u32, 0u32, 0u32)
+            check(failed == 0u32, 52u32)
+        }
+    }
+}
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func failWorkerSpawn(_: UInt32): Int32 { return -1i32 }

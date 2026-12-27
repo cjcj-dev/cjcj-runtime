@@ -5,7 +5,7 @@
 // See https://cangjie-lang.cn/pages/LICENSE for license information.
 //
 // Minimal freestanding package lifecycle return stubs (`1-byte retq` on x86_64,
-// `4-byte ret` on AArch64) for all 11 `--freestanding` cjcj-runtime packages
+// `4-byte ret` on AArch64) for all 13 `--freestanding` cjcj-runtime packages
 // linked into libcjcj-runtime-selfhost.a / libcangjie-runtime.{so,a}, plus
 // internal hardware acquire/release atomic helpers and unused non-generic
 // struct `TypeInfo` ABI placeholders (all localized by
@@ -16,7 +16,7 @@
 // to `_CGP<len><pkg>{ii,il,if}Hv` in their package init/literal/fini hooks.
 // Because `--freestanding` prunes package init hooks (freestanding runtime
 // packages use compile-time constants / zero-initialized BSS globals), these
-// return stubs allow any hosted Cangjie package to import all 11 runtime `.cjo`
+// return stubs allow any hosted Cangjie package to import all 13 runtime `.cjo`
 // modules and link directly against `-l:libcangjie-runtime.so` with zero
 // `foreign func`, zero `@C`, and zero extra `.a` archives on both Linux x86_64
 // and Linux AArch64.
@@ -62,6 +62,8 @@
     FreestandingPkgInitStubs 7, rt_sync
     FreestandingPkgInitStubs 5, rt_eh
     FreestandingPkgInitStubs 6, rt_api
+    FreestandingPkgInitStubs 7, rt_diag
+    FreestandingPkgInitStubs 6, rt_net
 
 // Direct compiler-call entrypoints are linked to managed `_CN*` bodies. Keep
 // the historical symbol aliases zero-C++ while restoring the pinned TLS
@@ -73,10 +75,16 @@
     .global \publicName
     .type \publicName, @function
 \publicName:
+    .cfi_startproc
     pushq %r15
+    .cfi_adjust_cfa_offset 8
+    .cfi_offset %r15, -16
     callq \targetName
     popq %r15
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore %r15
     retq
+    .cfi_endproc
     .size \publicName, .-\publicName
     .endm
 #elif defined(__aarch64__)
@@ -86,10 +94,18 @@
     .global \publicName
     .type \publicName, %function
 \publicName:
+    .cfi_startproc
     stp x28, x30, [sp, #-16]!
+    .cfi_adjust_cfa_offset 16
+    .cfi_offset x28, -16
+    .cfi_offset x30, -8
     bl \targetName
     ldp x28, x30, [sp], #16
+    .cfi_adjust_cfa_offset -16
+    .cfi_restore x28
+    .cfi_restore x30
     ret
+    .cfi_endproc
     .size \publicName, .-\publicName
     .endm
 #endif
@@ -114,6 +130,7 @@ PreserveTlsBridge cjcj_wrap_MCC_WriteStaticRef, _CN12rt_zgc_cycle18zMccWriteStat
 PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapField, _CN12rt_zgc_cycle27zMccStoreBarrierOnHeapFieldHm
 PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapFieldNoKeepAlive, _CN12rt_zgc_cycle38zMccStoreBarrierOnHeapFieldNoKeepAliveHm
 
+#if defined(__GLIBC__) || (!defined(__ANDROID__) && !defined(__OHOS__))
 // Hosted executables import these two functions at version CANGJIE.
 // Bind the platform versions explicitly to avoid interposing on ourselves.
 #if defined(__x86_64__)
@@ -149,6 +166,8 @@ sigprocmask:
     b cjcj_glibc_sigprocmask
     .size sigprocmask, .-sigprocmask
 #endif
+
+#endif // glibc
 
 // Internal-only hardware acquire/release atomic helpers matching the
 // `rt_obj/object_header.cj` `@FastNative foreign` atomic surface.
@@ -388,6 +407,7 @@ __atomic_fetch_and_2:
     FreestandingStructTiStub rt_obj:GCTibSlotStream.ti
     FreestandingStructTiStub rt_obj:StackMapTableView.ti
     FreestandingStructTiStub rt_sched:ProcessorRunQueue.ti
+    FreestandingStructTiStub rt_sched:WorkStealDeque.ti
     FreestandingStructTiStub rt_zgc:ZAllocBuffer.ti
     FreestandingStructTiStub rt_zgc:ZColorState.ti
     FreestandingStructTiStub rt_zgc:ZForwarding.ti

@@ -1,0 +1,158 @@
+# Native packages are already archives. Only ELF supports the relocatable
+# link used here. Mach-O and COFF keep the individual archive members.
+set(CJCJ_SYSROOT "${CMAKE_SYSROOT}" CACHE PATH "Native target sysroot")
+set(CJCJ_LINK_OPTIONS "" CACHE STRING "Additional native clang link arguments")
+set(_clang "${_cjcj_clang}" "--target=${_target_triple}")
+if (_platform MATCHES "^darwin-")
+    list(APPEND _clang -mmacosx-version-min=12.0)
+endif()
+if (CJCJ_SYSROOT)
+    list(APPEND _clang "--sysroot=${CJCJ_SYSROOT}")
+elseif (_target_kind STREQUAL "darwin" AND DEFINED ENV{SDKROOT})
+    list(APPEND _clang -isysroot "$ENV{SDKROOT}")
+endif()
+set(_asm_dir "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src")
+set(_src "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set(_runtime_a "${_lib_out}/libcangjie-runtime.a")
+set(_shared "${_lib_out}/libcangjie-runtime${_runtime_suffix}")
+set(_thread_a "${_lib_out}/libcangjie-thread.a")
+set(_aio_a "${_lib_out}/libcangjie-aio.a")
+set(_runtime_outputs "${_runtime_a}" "${_thread_a}" "${_aio_a}" "${_shared}")
+
+function(_assemble output input)
+    add_custom_command(OUTPUT "${output}"
+        COMMAND ${_clang} -c "${input}" ${ARGN} -o "${output}"
+        DEPENDS "${input}" VERBATIM)
+endfunction()
+
+get_filename_component(_asm_name "${_asm_source}" NAME_WE)
+set(_asm_objects "${_out}/${_asm_name}.o")
+_assemble("${_asm_objects}" "${_asm_source}")
+if (_target_kind STREQUAL "elf")
+    set(_stub_defines -DCJCJ_DIRECT_THROW)
+    foreach(_binding IN LISTS _bindings)
+        # lld --defsym does not propagate st_size. Swap the two names
+        # after resolution so the public data symbol has its real ABI size.
+        if (_binding MATCHES "^(g_cj[^=]+|CJ_GGetTlsFunc|CJ_GScheduleManager|CJ_GPageSize)=(.+)$")
+            list(APPEND _data_names "--redefine-sym=${CMAKE_MATCH_1}=${CMAKE_MATCH_2}"
+                "--redefine-sym=${CMAKE_MATCH_2}=${CMAKE_MATCH_1}")
+        endif()
+        if (_binding MATCHES "^MCC_")
+            list(APPEND _stub_defines "-D${_binding}")
+        else()
+            list(APPEND _ld_alias_flags --defsym "${_binding}")
+        endif()
+    endforeach()
+    set(_stub_source "${_asm_dir}/rt_stubs_${_target_arch}.S")
+    foreach(_source IN ITEMS "${_cpu_gate_source}" "${_bridge_source}" "${_stub_source}")
+        get_filename_component(_name "${_source}" NAME_WE)
+        set(_obj "${_out}/${_name}.o")
+        if (_source STREQUAL _stub_source)
+            _assemble("${_obj}" "${_source}" -fPIC ${_stub_defines})
+        else()
+            _assemble("${_obj}" "${_source}" -fPIC)
+        endif()
+        list(APPEND _asm_objects "${_obj}")
+    endforeach()
+    # These belong to each final image, never the runtime DSO.
+    foreach(_name IN ITEMS cjstart cjpgo cjNativeStartAndEnd)
+        set(_file "${_name}_${_target_arch}")
+        if (_name STREQUAL "cjNativeStartAndEnd")
+            set(_file cjnative_bounds)
+        endif()
+        _assemble("${_lib_out}/${_name}.o" "${_asm_dir}/${_file}.S" -fPIC)
+        list(APPEND _startup "${_lib_out}/${_name}.o")
+    endforeach()
+    install(FILES ${_startup} DESTINATION "lib/${_tuple}")
+else()
+    include("${CMAKE_CURRENT_LIST_DIR}/NativeAliases.cmake")
+endif()
+add_custom_target(cjcj-runtime-asm DEPENDS ${_asm_objects} ${_startup})
+add_custom_target(cjcj-runtime-objects ALL DEPENDS ${_all_pkg_archives} ${_all_pkg_cjos} ${_asm_objects} ${_startup})
+if (CJCJ_COMPILE_ONLY)
+    return()
+endif()
+
+set(_link ${_clang} -fuse-ld=lld -nostdlib ${CJCJ_LINK_OPTIONS})
+if (_target_kind STREQUAL "elf")
+    set(_merged_o "${_out}/cjcj-runtime-merged.o")
+    set(_raw "${_out}/runtime.unlocalized.o")
+    add_custom_command(OUTPUT "${_merged_o}" BYPRODUCTS "${_raw}"
+        COMMAND "${_cjcj_ld}" -r ${_ld_alias_flags} --whole-archive ${_all_pkg_archives}
+            --no-whole-archive ${_asm_objects} -o "${_raw}"
+        COMMAND "${_cjcj_objcopy}" ${_data_names} --wildcard --localize-symbol=__atomic_* --localize-symbol=*.ti
+            --localize-symbol=cjcj_wrap_* "${_raw}" "${_merged_o}"
+        DEPENDS ${_all_pkg_archives} ${_asm_objects} VERBATIM)
+    add_custom_target(cjcj-runtime-merged DEPENDS "${_merged_o}")
+    add_custom_command(OUTPUT "${_runtime_a}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_runtime_a}"
+        COMMAND "${_cjcj_ar}" rcs "${_runtime_a}" "${_merged_o}"
+        DEPENDS "${_merged_o}" VERBATIM)
+    set(_libs -lc)
+    if (_platform MATCHES "^(android|ohos)")
+        list(APPEND _libs -ldl)
+    else()
+        list(APPEND _libs -lpthread)
+    endif()
+    add_custom_command(OUTPUT "${_shared}"
+        COMMAND ${_link} -shared -Wl,-z,defs "-Wl,--version-script=${_src}/local_export.map"
+            -Wl,-soname,libcangjie-runtime.so "${_merged_o}" ${_libs} -o "${_shared}"
+        DEPENDS "${_merged_o}" "${_src}/local_export.map" VERBATIM)
+else()
+    # Flatten package archives, then consistently rename references AND
+    # definitions, including data referenced from other packages.
+    set(_raw "${_out}/runtime.unbound.a")
+    add_custom_command(OUTPUT "${_runtime_a}" BYPRODUCTS "${_raw}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_raw}"
+        COMMAND "${_cjcj_ar}" qcL "${_raw}" ${_all_pkg_archives} ${_asm_objects}
+        COMMAND "${_cjcj_objcopy}" "--redefine-syms=${_renames}" "${_raw}" "${_runtime_a}"
+        COMMAND "${_cjcj_ar}" s "${_runtime_a}"
+        DEPENDS ${_all_pkg_archives} ${_asm_objects} "${_renames}" VERBATIM)
+    if (_target_kind STREQUAL "darwin")
+        add_custom_command(OUTPUT "${_shared}"
+            COMMAND ${_link} -dynamiclib -Wl,-all_load -Wl,-undefined,error
+                -Wl,-install_name,@rpath/libcangjie-runtime.dylib "${_runtime_a}" -lSystem -o "${_shared}"
+            DEPENDS "${_runtime_a}" VERBATIM)
+    else()
+        set(_import "${_lib_out}/libcangjie-runtime.dll.a")
+        set(_def "${_src}/windows_x86_64_exports.def")
+        execute_process(COMMAND ${_clang} --print-libgcc-file-name OUTPUT_VARIABLE _builtins
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        # No CRT constructors. The runtime is initialized explicitly by InitCJRuntime.
+        add_custom_command(OUTPUT "${_shared}" "${_import}"
+            COMMAND ${_link} -shared -Wl,--entry,cjcj_dll_entry "-Wl,--out-implib=${_import}"
+                "${_def}" -Wl,--whole-archive "${_runtime_a}" -Wl,--no-whole-archive
+                -lkernel32 -lws2_32 -lsynchronization -lpsapi -lucrt "${_builtins}" -o "${_shared}"
+            DEPENDS "${_runtime_a}" "${_def}" VERBATIM)
+        list(APPEND _runtime_outputs "${_import}")
+        install(FILES "${_import}" DESTINATION "runtime/lib/${_tuple}")
+    endif()
+endif()
+
+# SDK consumers still pass -lcangjie-thread and -lcangjie-aio. Their code
+# and mutable state live exclusively in the runtime. Give each compatibility
+# archive a distinct version marker so even force-loading both is safe.
+foreach(_part IN ITEMS thread aio)
+    set(_obj "${_out}/${_part}.o")
+    _assemble("${_obj}" "${_src}/companion.S" "-DCJCJ_MARKER=cjcj_${_part}_archive_v1")
+    set(_archive "${_lib_out}/libcangjie-${_part}.a")
+    add_custom_command(OUTPUT "${_archive}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_archive}"
+        COMMAND "${_cjcj_ar}" rcs "${_archive}" "${_obj}"
+        DEPENDS "${_obj}" VERBATIM)
+endforeach()
+add_custom_target(cjcj-runtime-artifacts ALL DEPENDS ${_runtime_outputs})
+install(FILES "${_runtime_a}" "${_thread_a}" "${_aio_a}" DESTINATION "lib/${_tuple}")
+install(FILES ${_all_pkg_cjos} DESTINATION "modules/${_tuple}")
+install(FILES "${_shared}" DESTINATION "runtime/lib/${_tuple}")
+
+set(_guard "${CMAKE_CURRENT_LIST_DIR}/CheckNativeSymbols.cmake")
+set(_manifest "${_src}/windows_x86_64_exports.def")
+set(_guard_stamp "${CMAKE_BINARY_DIR}/runtime_symbol_guard.stamp")
+add_custom_command(OUTPUT "${_guard_stamp}"
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${_cjcj_nm}" "-DKIND=${_target_kind}"
+        "-DARTIFACTS=${_runtime_outputs}" "-DMANIFEST=${_manifest}" -P "${_guard}"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${_guard_stamp}"
+    DEPENDS ${_runtime_outputs} "${_guard}" "${_manifest}"
+    COMMENT "Checking native runtime symbols and ABI exports" VERBATIM)
+add_custom_target(cjcj-runtime-symbol-guard ALL DEPENDS "${_guard_stamp}")

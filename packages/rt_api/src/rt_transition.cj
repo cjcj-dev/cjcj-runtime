@@ -4,6 +4,7 @@ package rt_api
 
 import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C}
 import rt_mem.{rawReadU64, rawWriteU64}
+import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_asm.{asmReadSp}
 import rt_sched.{schedLiveHasStableStack, schedLiveSetStackGrow, schedLiveStackBaseAddrGet, schedLiveStackGrow}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncIsCurrentThreadInSaferegion}
@@ -33,7 +34,8 @@ func rtEnterC2N(pc: UInt64, fa: UInt64, tls: UInt64): UInt64 {
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtLeaveC2N(token: UInt64, _: UInt64): UInt64 {
+func rtLeaveC2N(token: UInt64, previousTop: UInt64): UInt64 {
+    rtRestoreUiStack(previousTop)
     syncLeaveSaferegion(token)
     let tls = unsafe { rtCarrierTls() }
     let _ = unsafe { rtDeleteC2N(tls) }
@@ -128,3 +130,68 @@ func rtTakeEntry(): UInt64 {
     rawWriteU64(slot, 0u64)
     return if (value == ENTRY_ARMED) { 0u64 } else { value }
 }
+
+// OHOS switches between UI and managed stacks on nested C2N / N2C calls.
+// The chain belongs to this carrier. A zero head means no separate UI stack.
+@When[env == "ohos"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_GetUIThreadStackTop(): UInt64 {
+    let tls = unsafe { rtCarrierTls() }
+    if (tls == 0u64) { return 0u64 }
+    let node = rawReadU64(tls + 456u64)
+    return if (node == 0u64) { 0u64 } else { rawReadU64(node) }
+}
+
+@When[env == "ohos"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_PushUIThreadStackTop(top: UInt64): UInt64 {
+    let tls = unsafe { rtCarrierTls() }
+    if (tls == 0u64 || top == 0u64) { return 0u64 }
+    let node = vmemCommitAnon(16u64)
+    if (node == 0u64) { unsafe { abort() } }
+    rawWriteU64(node, top)
+    rawWriteU64(node + 8u64, rawReadU64(tls + 456u64))
+    rawWriteU64(tls + 456u64, node)
+    return top
+}
+
+@When[env == "ohos"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_PopUIThreadStackTop(): UInt64 {
+    let tls = unsafe { rtCarrierTls() }
+    if (tls == 0u64) { return 0u64 }
+    let node = rawReadU64(tls + 456u64)
+    if (node == 0u64) { return 0u64 }
+    rawWriteU64(tls + 456u64, rawReadU64(node + 8u64))
+    let _ = vmemRelease(node, 16u64)
+    return 0u64
+}
+
+@When[env == "ohos"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func MRT_UpdateStackTop(top: UInt64): UInt64 {
+    let previous = unsafe { CJ_GetUIThreadStackTop() }
+    if (previous != 0u64) { let _ = unsafe { CJ_PushUIThreadStackTop(top) } }
+    return previous
+}
+
+@When[os == "Windows"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func MRT_GetStubCallerFrameAddress(frame: UInt64): UInt64 {
+    return rawReadU64(frame)
+}
+
+@When[env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRestoreUiStack(previous: UInt64): Unit {
+    if (previous != 0u64) { let _ = unsafe { CJ_PopUIThreadStackTop() } }
+}
+
+@When[env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRestoreUiStack(_: UInt64): Unit {}

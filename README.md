@@ -1,10 +1,10 @@
 # `cjcj-runtime`
 
-Independent pure-Cangjie runtime repository (`https://github.com/cjcj-dev/cjcj-runtime`) for Cangjie (`cjcj`), implementing all 12 runtime packages (11 native freestanding packages + Wasm32 `rt_wasm`) with minimal target assembly and zero C++ source files.
+The runtime builds 13 freestanding native packages and a separate Wasm32 package from Cangjie and target assembly.
 
-## Standalone Build (Requires Only `CANGJIE_HOME`)
+## Standalone build
 
-`cjcj-runtime` builds standalone using any Cangjie `v0.0.8+` SDK (`cjc --freestanding`) pointed to by the standard `CANGJIE_HOME` environment variable (no legacy `CJW_*` or `CJCJ_SELFHOST_CJC` variables):
+Use a Cangjie SDK with `cjc --freestanding` and LLVM tools. Cross-linking also requires the target system libraries. Set `CJCJ_SYSROOT` to the target SDK root when the compiler driver does not already supply it.
 
 ```bash
 export CANGJIE_HOME=/path/to/cangjie-sdk
@@ -19,32 +19,32 @@ cmake --build build --parallel
 cmake --install build --prefix dist
 ```
 
-### Build Outputs
+### Native outputs
 
-| Target | Outputs | Purpose |
-|---|---|---|
-| `cjcj-runtime-selfhost` | `lib/libcjcj-runtime-selfhost.a`, `modules/rt_*.cjo` (all 11 native packages) | Drop-in pure-Cangjie selfhost archive & `.cjo` modules for `cangjie-runtime` (`CJCJ_SELFHOST_RUNTIME=ON`) cutover builds |
-| `cjcj-runtime-wasm` | `lib/librt_wasm.a`, `modules/wasm32/rt_wasm.cjo` | Pure-Cangjie Wasm32 linear-memory allocator & mark-sweep GC (`--target=wasm32-wasi` or `wasm32-js`) |
-| `cjcj-runtime-standalone-static` | `lib/libcangjie-runtime.a` | Standalone pure-Cangjie static runtime archive (all 11 native packages + thin `.S` asm, 0 C++ files) |
-| `cjcj-runtime-standalone-shared` | `lib/libcangjie-runtime.so` | Standalone pure-Cangjie shared runtime library linked with `src/local_export.map` (0 C++ files, `_Z*` = 0, `MCC_*` = 0) |
+Select a platform with `-DCJCJ_TARGET_PLATFORM=linux-x64` or another target listed in `CMakeLists.txt`. Set `-DCJCJ_COMPILE_ONLY=ON` to build the packages and assembly without linking a shared library.
 
-### CMake Options
+| Install directory | Contents |
+|---|---|
+| `lib/<tuple>` | `libcangjie-runtime.a`, `libcangjie-thread.a`, `libcangjie-aio.a` |
+| `lib/<tuple>` on ELF | `cjstart.o`, `cjpgo.o`, `cjNativeStartAndEnd.o` for final images |
+| `runtime/lib/<tuple>` | Runtime shared library and, on Windows, `libcangjie-runtime.dll.a` |
+| `modules/<tuple>` | Package metadata in `.cjo` files |
 
-- `CANGJIE_HOME` (required): Path to Cangjie SDK (`v0.0.8+`) providing `bin/cjc`.
-- `CJCJ_BUILD_NATIVE` (`ON`): Build all 11 native packages (`rt_asm..rt_api`) + `libcjcj-runtime-selfhost.a` + standalone `libcangjie-runtime.{so,a}`.
-- `CJCJ_BUILD_WASM` (`ON`): Build Wasm32 `rt_wasm` (`librt_wasm.a` + `rt_wasm.cjo`).
-- `CJCJ_WASM_TARGET` (`wasm32-wasi`): Target triple for `rt_wasm` (`wasm32-wasi`, `wasm32-js`, etc.).
-- `CJCJ_TARGET_ARCH` (host arch): Native ELF target architecture (`x86_64` or `aarch64`).
+Link the runtime for thread and asynchronous I/O support. The thread and aio archives retain the SDK library names and contain distinct version markers. The runtime owns all code and shared state.
 
-## Full Verification Suite
+### Wasm32
+
+Use `-DCJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `-DCJW_THREADS=ON` for shared memory. CMake pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes `wasm_worker.S` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
+
+## Verification on Linux x86-64
 
 ```bash
-CANGJIE_HOME=/path/to/cangjie-sdk bash scripts/verify_all.sh
+bash scripts/verify_all.sh --sdk "$CANGJIE_HOME"
 ```
 
-Compiles all native runtime packages and `rt_wasm`, enforces the zero-allocation disassembly audit and pure-Cangjie ABI export guard (0 non-bootstrap `@C` wrappers, 17/17 canonical `_CN6rt_obj*` exports, 0 `.c`/`.cpp` files across all native packages), and runs the unit and L0→L4 end-to-end test suites.
+This installs the Linux runtime, checks exported symbols, force-loads all three archives together and compiles the other native targets. It builds both WASI modes and runs the freestanding tests when Wasmtime is available. Run `bash packages/rt_wasm/tests/run_wasm32_test.sh` to require execution of both modes.
 
-## 12-Package Layout
+## Package layout
 
 ```text
 packages/
@@ -59,17 +59,20 @@ packages/
 ├── rt_sync/      # Layer 3b: Live pure-Cangjie Mutex, Monitor, MultiConditionMonitor, Future, and Sleep (futex + saferegion)
 ├── rt_eh/        # Layer 3c: Exception wrapper state, FP/StackMap unwinding, LSDA scan, safepoint SIGSEGV classification
 ├── rt_api/       # Layer 4:  Acyclic ZRuntimeCallbacks wiring + top-level pure-Cangjie runtime entrypoints
+├── rt_diag/      # Runtime diagnostics
+├── rt_net/       # Network and socket operations
 └── rt_wasm/      # Wasm32:   Pure-Cangjie linear-memory allocator, shadow-stack roots, and mark-sweep GC
 ```
 
 Supporting standalone build assets:
 
 ```text
-CMakeLists.txt             # Top-level standalone CMake build (native 11-pkg + rt_wasm + standalone libcangjie-runtime.{so,a})
+CMakeLists.txt             # Target and package selection
+cmake/                     # Native linking, aliases and symbol checks
 src/cjcj_abi_bridge.S      # Minimal freestanding _CGP* package lifecycle return stubs + internal atomic/TI placeholders
 src/local_export.map       # ELF version script closing .dynsym to canonical Cangjie runtime ABI exports
 scripts/build_standalone.sh# Ergonomic build + ABI/hygiene verifier (CANGJIE_HOME-only)
-scripts/verify_all.sh      # Full package compilation, zero-alloc disassembly audit, and runtime test harness
+scripts/verify_all.sh      # Cross-compilation, archive checks and WASI tests
 ```
 
 ## Architecture & Design Documents

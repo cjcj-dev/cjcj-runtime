@@ -12,6 +12,9 @@
 
 package rt_sched
 
+@When[os == "Windows"]
+import rt_sys.{WinPollFd, sysWsaPoll}
+
 import rt_asm.{asmCallFn3}
 import rt_sys.{
     EPOLL_CLOEXEC,
@@ -299,8 +302,7 @@ public func schedLiveSchdpollWait(pd: UInt64, evType: Int32): Bool {
         // A close or deadline changes the waiter word without necessarily
         // making the fd readable. Bound each wait so those changes are seen.
         while (memLdU64(wPtr, MEMORY_ORDER_ACQUIRE) == PD_NOWAIT) {
-            var pfd = fd | (events << 32u64)
-            let rc = unsafe { poll(CPointer<UInt64>(inout pfd), 1u64, 10i32) }
+            let rc = carrierPoll(fd, events)
             if (rc > 0i32) { return memLdU64(wPtr, MEMORY_ORDER_ACQUIRE) != PD_CLOSING }
             if (rc < 0i32) { return false }
         }
@@ -524,6 +526,24 @@ public func schedLiveFreeSchdfdManager(mgr: UInt64): UInt64 {
     return 0u64
 }
 
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func carrierPoll(fd: UInt64, events: UInt64): Int32 {
+    var pfd = WinPollFd()
+    pfd.fd = IntNative(fd)
+    pfd.events = if (events == 1u64) { 0x0100i16 } else { 0x0010i16 }
+    let r = sysWsaPoll(unsafe { CPointer<WinPollFd>(inout pfd) }, 1u32, 10i32)
+    return if (r.isOk()) { Int32(r.valU64()) } else { -1i32 }
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func carrierPoll(fd: UInt64, events: UInt64): Int32 {
+    var pfd = fd | (events << 32u64)
+    return unsafe { poll(CPointer<UInt64>(inout pfd), 1u64, 10i32) }
+}
+
+@When[os != "Windows"]
 @FastNative
 foreign func poll(fds: CPointer<UInt64>, count: UInt64, timeoutMs: Int32): Int32
 

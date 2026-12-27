@@ -1139,7 +1139,9 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub MCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
     CalleeSavedRegistersStub MCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
     CalleeSavedRegistersStub MCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
+#ifndef CJCJ_DIRECT_THROW
     CalleeSavedRegistersStub RT_SYM_MCC_ThrowException CJ_MCC_ThrowException
+#endif
     CalleeSavedRegistersStub RT_SYM_MCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
     LocalRegionStub MCC_StartLocalRegion CJ_MCC_StartLocalRegion
     LocalRegionStub MCC_EndLocalRegion CJ_MCC_EndLocalRegion
@@ -1856,7 +1858,11 @@ Syscall3:
     neg     x0, x0
     str     x0, [sp, #-16]!
     cfi_adjust_cfa_offset(16)
+#if defined(__ANDROID__)
+    bl      __errno
+#else
     bl      __errno_location
+#endif
     ldr     x1, [sp], #16
     cfi_adjust_cfa_offset(-16)
     str     w1, [x0]
@@ -1912,7 +1918,11 @@ Syscall6:
     neg     x0, x0
     str     x0, [sp, #-16]!
     cfi_adjust_cfa_offset(16)
+#if defined(__ANDROID__)
+    bl      __errno
+#else
     bl      __errno_location
+#endif
     ldr     x1, [sp], #16
     cfi_adjust_cfa_offset(-16)
     str     w1, [x0]

@@ -1392,3 +1392,35 @@ func zCarrierPolls(h: UInt64, word: UInt64): Unit {
         i += 1u64
     }
 }
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func MRT_ProcessFinalizers(_: UInt64): UInt64 {
+    var obj = zMccReferenceWaitPending()
+    while (obj != 0u64) {
+        let _ = zMccReferenceInvokeFinalize(obj)
+        obj = zMccReferenceWaitPending()
+    }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MRT_ForceFullGC(): UInt64 { return zMccInvokeGC(true) }
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MRT_FlushGCInfo(): UInt64 {
+    let heap = zRuntimeBoundHeap()
+    if (heap != 0u64) {
+        let m = zRuntimeCurrentMutator(heap)
+        if (m != 0u64) { zMutatorFlush(m) }
+    }
+    return 0u64
+}
+
+// The standalone heap has no external VM graph. Revisit the complete
+// managed graph when the host requests cycle resolution.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func CJ_MRT_RolveCycleRef(): UInt64 { return zMccInvokeGC(true) }

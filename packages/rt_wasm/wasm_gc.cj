@@ -646,6 +646,13 @@ func selectFinalizable(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_finalizers_drain(): Unit {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
+    drainLocked()
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func drainLocked(): Unit {
     if (g_npending == 0u32 || g_inGc != 0u8 || g_draining != 0u8) { return }
     if (unsafe { cjw_in_exclusive_scope() }) { return }
     if (g_pendingHead >= g_npending) {
@@ -901,6 +908,14 @@ public func cjwGcSetPoison(enabled: UInt8): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjwCollectInternal(): UInt64 {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
+    let result = collectLocked()
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return result
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func collectLocked(): UInt64 {
     if (g_collecting == 0u8) { return 0u64 } // I-BOOT: nothing collects before cjw_gc_enable
     if (g_inGc != 0u8) {
         cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)

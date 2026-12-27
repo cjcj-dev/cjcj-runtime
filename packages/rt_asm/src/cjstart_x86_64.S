@@ -92,24 +92,24 @@ __CJMetadataStart:
     .long   0x80000001
     .quad   3 // CJ_HEADER_FLAG_MANAGED_CODE_MAP | CJ_HEADER_FLAG_COMPACT_FUNC_MAP
     CJMETA_RANGE cjmeta_sdk_version, awR
-    CJMETA_RANGE cjmeta_methodinfo, aR
+    CJMETA_RANGE cjmeta_methodinfo, a
     CJMETA_RANGE cjmeta_globalinitfunc, awR
-    CJMETA_RANGE cjmeta_stringpooldict, aR
-    CJMETA_RANGE cjmeta_stringpool, aR
-    CJMETA_RANGE cjmeta_stackmap, aR
-    CJMETA_RANGE cjmeta_gctib, aR
+    CJMETA_RANGE cjmeta_stringpooldict, a
+    CJMETA_RANGE cjmeta_stringpool, a
+    CJMETA_RANGE cjmeta_stackmap, a
+    CJMETA_RANGE cjmeta_gctib, a
     CJMETA_RANGE cjmeta_gcroots, awR
-    CJMETA_RANGE cjmeta_typetemplate, awR
+    CJMETA_RANGE cjmeta_typetemplate, aw
     CJMETA_RANGE cjmeta_typeinfo, awR
-    CJMETA_RANGE cjmeta_type_fields, awR
-    CJMETA_RANGE cjmeta_mtable, awR
-    CJMETA_RANGE cjmeta_innerty_eds, awR
+    CJMETA_RANGE cjmeta_type_fields, aw
+    CJMETA_RANGE cjmeta_mtable, aw
+    CJMETA_RANGE cjmeta_innerty_eds, aw
     CJMETA_RANGE cjmeta_outerty_eds, aR
     CJMETA_RANGE cjmeta_static_generic_ti, aR
     CJMETA_RANGE cjmeta_gcflags, aR
     CJMETA_RANGE cjmeta_reflect_pkginfo, awR
-    CJMETA_RANGE cjmeta_reflect_gv, awR
-    CJMETA_RANGE cjmeta_reflect_generic_ti, awR
+    CJMETA_RANGE cjmeta_reflect_gv, aw
+    CJMETA_RANGE cjmeta_reflect_generic_ti, aw
     CJMETA_RANGE cjmeta_type_ext, awR
     CJMETA_RANGE cjmeta_funcmap, awR
     CJMETA_RANGE cjmeta_funcmap3, aR

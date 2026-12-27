@@ -14,7 +14,6 @@ public const CJW_RC_PKGINIT: Int32 = 136i32
 // =============================================================================
 var g_ehThrowHook: CFunc<(UInt32) -> Unit> = CFunc<(UInt32) -> Unit>(CPointer<Unit>())
 var g_hasEhThrowHook: UInt8 = 0u8
-var g_ehCatchDepth: UInt32 = 0u32
 
 @C
 @NoHeapAlloc
@@ -45,7 +44,7 @@ public func CJ_MCC_ThrowException(exception: UInt32): Unit {
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exception) }
     }
-    if (g_ehCatchDepth == 0u32 && g_abortOnError != 0u8) {
+    if (workerGet(WORKER_CATCH_DEPTH) == 0u32 && g_abortOnError != 0u8) {
         unsafe { _exit(CJW_RC_EXCEPTION) }
     }
 }
@@ -59,7 +58,7 @@ public func CJ_MCC_WasmRethrow(): Unit {
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exc) }
     }
-    if (g_ehCatchDepth == 0u32 && g_abortOnError != 0u8) {
+    if (workerGet(WORKER_CATCH_DEPTH) == 0u32 && g_abortOnError != 0u8) {
         unsafe { _exit(CJW_RC_EXCEPTION) }
     }
 }
@@ -110,9 +109,9 @@ public func cjw_call_with_cleanup(
     cleanup: CFunc<(CPointer<Unit>, Bool) -> Unit>
 ): Unit {
     let prevExc = unsafe { cjwContextPtr().read(0).inFlightException }
-    g_ehCatchDepth += 1u32
+    workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) + 1u32)
     unsafe { call(data) }
-    if (g_ehCatchDepth > 0u32) { g_ehCatchDepth -= 1u32 }
+    if (workerGet(WORKER_CATCH_DEPTH) > 0u32) { workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) - 1u32) }
     let nowExc = unsafe { cjwContextPtr().read(0).inFlightException }
     let unwinding = (nowExc != 0u32) && (nowExc != prevExc)
     unsafe { cleanup(data, unwinding) }
@@ -131,9 +130,9 @@ public func cjw_call_catching(
     let saved = cv.inFlightException
     cv.inFlightException = 0u32
     unsafe { p.write(0, cv) }
-    g_ehCatchDepth += 1u32
+    workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) + 1u32)
     unsafe { call(data) }
-    if (g_ehCatchDepth > 0u32) { g_ehCatchDepth -= 1u32 }
+    if (workerGet(WORKER_CATCH_DEPTH) > 0u32) { workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) - 1u32) }
     let thrown = unsafe { p.read(0).inFlightException }
     var cv2 = unsafe { p.read(0) }
     cv2.inFlightException = saved
@@ -448,7 +447,7 @@ public func CJ_MCC_PackageInitBegin(pkg: UInt32, unit: UInt32, phase: UInt32, ow
         unsafe { cjw_heap_unlock() }
         return CJW_PI_EXECUTE
     }
-    if (g_wasmThreadsActive == 0u8) {
+    if (!WASM_THREADS) {
         unsafe { cjw_heap_unlock() }
         return CJW_PI_REENTRANT
     }
@@ -688,7 +687,7 @@ func initializeImageThunk(data: CPointer<Unit>): Unit {
 func finishImageThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
     let img = unsafe { CPointer<CjwImageInit>(data).read(0) }
     if (unwinding) {
-        g_cjRootTop = img.top
+        workerSet(WORKER_ROOT, img.top)
         unsafe { CJ_MCC_PackageInitFail(img.token, 0u32) }
     } else {
         unsafe { CJ_MCC_PackageInitComplete(img.token) }
@@ -718,7 +717,7 @@ public func cjw_initialize_image(address: UInt32): Unit {
     var image = CjwImageInit()
     image.header = hdr
     image.token = 0u32
-    image.top = g_cjRootTop
+    image.top = workerGet(WORKER_ROOT)
     let unitAddr = UInt32(unsafe { CPointer<UInt8>(inout g_imageUnitMarker).toUIntNative() })
     let tokOutAddr = UInt32(unsafe { CPointer<CjwImageInit>(inout image).toUIntNative() }) + 4u32
     let st = unsafe { CJ_MCC_PackageInitBegin(hdr, unitAddr, 0u32, tokOutAddr) }
@@ -878,7 +877,7 @@ func invokeExportThunk(data: CPointer<Unit>): Unit {
 @OverflowWrapping
 func leaveExportThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
     if (unwinding) {
-        g_cjRootTop = unsafe { CPointer<CjwReactorExport>(data).read(0).top }
+        workerSet(WORKER_ROOT, unsafe { CPointer<CjwReactorExport>(data).read(0).top })
     }
     unsafe { cjw_reactor_leave() }
 }
@@ -891,7 +890,7 @@ func callReactorExport(call: CFunc<(CPointer<Unit>) -> Unit>, arg: CPointer<Unit
     var e = CjwReactorExport()
     e.call = call
     e.arg = arg
-    e.top = g_cjRootTop
+    e.top = workerGet(WORKER_ROOT)
     unsafe { cjw_call_with_cleanup(invokeExportThunk, CPointer<Unit>(inout e), leaveExportThunk) }
 }
 
@@ -984,7 +983,7 @@ func reactorInitThunk(data: CPointer<Unit>): Unit {
 @OverflowWrapping
 func reactorFinishInitThunk(_: CPointer<Unit>, unwinding: Bool): Unit {
     if (unwinding) {
-        g_cjRootTop = 0u32
+        workerSet(WORKER_ROOT, 0u32)
         unsafe { cjw_reactor_fail_initialization() }
     } else {
         let ok = unsafe {
@@ -1171,7 +1170,7 @@ public func cjw_fiber_resume(fiberAddr: UInt32, hostSP: UInt32): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_fiber_destroy(fiberAddr: UInt32, sp: UInt32): Unit {
-    g_cjRootTop = 0u32
+    workerSet(WORKER_ROOT, 0u32)
     checkFiberStack(fiberAddr, sp)
     unsafe { cjw_heap_lock() }
     let fv = unsafe { CPointer<CjwJspiFiber>(wasmMemPtr(fiberAddr)).read(0) }
@@ -1239,11 +1238,11 @@ func jspiEnterSuspend(recAddr: UInt32): Unit {
     let rp = CPointer<CjwJspiSuspension>(wasmMemPtr(recAddr))
     var rv = CjwJspiSuspension()
     rv.owner = ctxAddr
-    rv.rootTop = g_cjRootTop
+    rv.rootTop = workerGet(WORKER_ROOT)
     rv.inFlightException = cv.inFlightException
     rv.next = g_suspendedList
     g_suspendedList = recAddr
-    g_cjRootTop = 0u32
+    workerSet(WORKER_ROOT, 0u32)
     cv.inFlightException = 0u32
     unsafe { cp.write(0, cv) }
     rv.activeDepth = unsafe { cjw_park_activity() }
@@ -1286,7 +1285,7 @@ func jspiExitSuspend(recAddr: UInt32): Unit {
     } else {
         wasmWriteU32(prev, rv.next)
     }
-    g_cjRootTop = rv.rootTop
+    workerSet(WORKER_ROOT, rv.rootTop)
     let cp = ctxPtr(rv.owner)
     var cv = unsafe { cp.read(0) }
     if (cv.inFlightException == 0u32) {
