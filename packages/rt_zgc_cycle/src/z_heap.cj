@@ -7,7 +7,7 @@
 
 package rt_zgc_cycle
 
-import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
+import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease, sysMadvise, VMEM_MADV_HUGEPAGE}
 import rt_mem.{
     rawMemZero, IntrusiveList, FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock,
     atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
@@ -18,6 +18,11 @@ import rt_zgc.{
     zMarkStripeSetDestroy, zMarkTlsCreate, zMarkTlsDestroy, ZMarkStripeSet,
     ZMarkThreadLocalStacks, zGlobalsPublishMasks
 }
+
+@When[os == "Linux"]
+const Z_USE_THP = true
+@When[os != "Linux"]
+const Z_USE_THP = false
 
 // --- scalar words -----------------------------------------------------------
 public const ZH_HEAP_BASE: UInt64 = 0u64
@@ -100,6 +105,10 @@ public const ZH_PINNED_LOCK: UInt64 = 816u64
 public const ZH_GC_THRESHOLD: UInt64 = 896u64
 const ZH_MIN_THRESHOLD: UInt64 = 904u64
 const ZH_MAJOR_THRESHOLD: UInt64 = 912u64
+const ZH_OLD_USED: UInt64 = 920u64
+const ZH_EDEN_PAGES: UInt64 = 928u64
+const ZH_ALLOC_HEADROOM: UInt64 = 936u64
+public const ZH_STAT_PACED_REFILLS: UInt64 = 944u64
 const ZH_LOAD_BAD: UInt64 = 1080u64
 const ZH_STORE_BAD: UInt64 = 1088u64
 const ZH_STORE_GOOD: UInt64 = 1096u64
@@ -487,14 +496,19 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_VIRTUAL_SIZE, vsize)
     zSt(h + ZH_MAX_CAPACITY, zAlign(maxCapacity, Z_GRANULE_SIZE))
     let capacity = zLd(h + ZH_MAX_CAPACITY)
-    // Leave extra room for refills on large heaps without raising the
-    // minimum collection interval for small programs.
+    // The reservation and every page boundary are granule aligned. Give
+    // Linux one hint for the whole range, before faulting in any pages.
+    if (Z_USE_THP && capacity >= 256u64 * 1024u64 * 1024u64) {
+        let _ = sysMadvise(base, vsize, VMEM_MADV_HUGEPAGE)
+    }
+    // Start with a modest nursery. Concurrent allocation during the
+    // first cycle determines how much more space to budget for refills.
     let initial = (capacity >> 3u64) + (capacity >> 5u64)
     let baseline = if (initial < 67108864u64) { 67108864u64 } else { initial }
     let ceiling = capacity - (capacity >> 2u64)
     let threshold = if (baseline < ceiling) { baseline } else { ceiling }
     zSt(h + ZH_MIN_THRESHOLD, threshold)
-    zSt(h + ZH_MAJOR_THRESHOLD, threshold + (threshold >> 1u64))
+    zSt(h + ZH_MAJOR_THRESHOLD, zMajorLimit(capacity))
     zSt(h + ZH_GC_THRESHOLD, threshold)
     zSt(h + ZH_SLOTS, slots)
     zSt(h + ZH_TENURING, tenuringThreshold)
@@ -511,23 +525,37 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_REMSET_0, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_REMSET_1, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_DESC_POOL, vmemCommitAnon(zLd(h + ZH_DESC_MAX) * Z_DESC_BYTES))
-    zSt(h + ZH_YOUNG_MARK_SET, UInt64(zMarkStripeSetCreate(1u64).toUIntNative()))
-    zSt(h + ZH_OLD_MARK_SET, UInt64(zMarkStripeSetCreate(1u64).toUIntNative()))
-    zSt(h + ZH_DRIVER_TLS, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
-    zSt(h + ZH_DRIVER_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zSt(h + ZH_YOUNG_MARK_SET, UInt64(zMarkStripeSetCreate(Z_STRIPES).toUIntNative()))
+    zSt(h + ZH_OLD_MARK_SET, UInt64(zMarkStripeSetCreate(Z_STRIPES).toUIntNative()))
+    zSt(h + ZH_DRIVER_TLS, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
+    zSt(h + ZH_DRIVER_TLS + 8u64, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
     zPageListInit(zListAt(h, ZH_CACHE_LIST))
     zPageListInit(zListAt(h, ZH_VMEM_LIST))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_REQUEST_LOCK)))
     zSetColor(h, ZColorState.create(bits, false))
     zHandshakeInit(h)
     if (!zHeapIsComplete(h)) {
         zHeapDestroy(h)
         return 0u64
     }
+    // These bitmaps are dense across the committed heap. Give their
+    // anonymous mappings the same hint without touching unused ranges.
+    if (Z_USE_THP && capacity >= 256u64 * 1024u64 * 1024u64) {
+        let _ = sysMadvise(zLd(h + ZH_PAGE_INDEX), vsize >> 6u64, VMEM_MADV_HUGEPAGE)
+        let _ = sysMadvise(zLd(h + ZH_LIVE_MAP), vsize >> 6u64, VMEM_MADV_HUGEPAGE)
+        let _ = sysMadvise(zLd(h + ZH_REMSET_0), vsize >> 6u64, VMEM_MADV_HUGEPAGE)
+        let _ = sysMadvise(zLd(h + ZH_REMSET_1), vsize >> 6u64, VMEM_MADV_HUGEPAGE)
+    }
     return h
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMajorLimit(capacity: UInt64): UInt64 {
+    return (capacity >> 1u64) + (capacity >> 4u64)
 }
 
 @OverflowWrapping
@@ -565,14 +593,15 @@ public func zHeapDestroy(h: UInt64): Unit {
     if (h == 0u64) {
         return
     }
+    zStopDriver(h)
     let count = zLd(h + ZH_MUTATOR_COUNT)
     var i: UInt64 = 0u64
     while (i < count) {
         zMutatorDestroy(zLd(h + ZH_MUTATORS + i * 8u64))
         i = i + 1u64
     }
-    zResetRelocationSet(h, true)
-    zResetRelocationSet(h, false)
+    zReleaseForwardings(h, true)
+    zReleaseForwardings(h, false)
     zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS))))
     zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS + 8u64))))
     zMarkStripeSetDestroy(CPointer<ZMarkStripeSet>(zU64ToBytePtr(zLd(h + ZH_YOUNG_MARK_SET))))

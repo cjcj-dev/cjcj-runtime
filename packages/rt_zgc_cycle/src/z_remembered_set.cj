@@ -351,14 +351,17 @@ func zRemsetFlip(h: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zRemsetScan(h: UInt64): Unit {
+    zDispatch(h, Z_JOB_REMSET)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRemsetWorker(h: UInt64, pair: UInt64): Unit {
     let previous = zRemsetPreviousMap(h)
-    var index: UInt64 = 0u64
-    while (index < zGranulesInUse(h)) {
+    while (true) {
+        let index = zClaimPage(h)
+        if (index >= zLd(h + ZH_LIMIT)) { break }
         let d = zPageStartingAt(h, index)
-        if (zIsOldPage(d)) {
-            zRemsetScanPage(h, d, previous)
-        }
-        index = index + 1u64
+        if (zIsOldPage(d)) { zRemsetScanPage(h, d, previous, pair) }
     }
 }
 
@@ -366,15 +369,29 @@ func zRemsetScan(h: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRemsetScanPage(h: UInt64, d: UInt64, previous: UInt64): Unit {
+func zRemsetScanPage(h: UInt64, d: UInt64, previous: UInt64, pair: UInt64): Unit {
     let end = zLdAcq(d + ZP_TOP)
-    var off = zBitNext(previous, zLd(d + ZP_START), end)
-    while (off < end) {
-        zBitClear(previous, off)
-        zAdd(h + ZH_STAT_REMSET_SCANNED, 1u64)
-        zScanRememberedField(h, zAddressOf(h, off))
-        off = zBitNext(previous, off + 8u64, end)
+    // Only this worker owns the page's previous bitmap. Mutators
+    // publish to the current bitmap after the mark-start flip.
+    var pos = previous + (zLd(d + ZP_START) >> 6u64)
+    let limit = previous + (zAlign(end, 512u64) >> 6u64)
+    var scanned = 0u64
+    while (pos < limit) {
+        var bits = zLd(pos)
+        if (bits != 0u64) {
+            zSt(pos, 0u64)
+            let base = (pos - previous) << 6u64
+            while (bits != 0u64) {
+                let off = base + (zxCtz(bits) << 3u64)
+                if (off >= end) { break }
+                zScanRememberedField(h, zAddressOf(h, off), pair)
+                scanned += 1u64
+                bits = bits & (bits - 1u64)
+            }
+        }
+        pos += 8u64
     }
+    if (scanned != 0u64) { zAdd(h + ZH_STAT_REMSET_SCANNED, scanned) }
 }
 
 // Marks through one remembered field and keeps it remembered while its target is young.
@@ -382,8 +399,8 @@ func zRemsetScanPage(h: UInt64, d: UInt64, previous: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zScanRememberedField(h: UInt64, slot: UInt64): Unit {
-    let target = zMarkField(h, slot, h + ZH_DRIVER_TLS)
+func zScanRememberedField(h: UInt64, slot: UInt64, pair: UInt64): Unit {
+    let target = zMarkField(h, slot, pair)
     if (target != 0u64 && zIsYoungPage(zPageOf(h, target))) {
         zRememberUnchecked(h, slot)
     } else {

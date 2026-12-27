@@ -219,6 +219,22 @@ func zReserveNewLocked(h: UInt64, size: UInt64): UInt64 {
 
 // --- pages ------------------------------------------------------------------
 
+// Only the first attempt at a mutator refill can be paced. Keep room
+// for the concurrent evacuators and racing refills until this cycle
+// finishes. zAllocRaw parks only after dropping all allocation locks.
+// Pinned allocations, GC targets and retries can still use the reserve.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zDeferRefill(h: UInt64): Bool {
+    if (zCollectionDue(h) && !zPostProactive(h)) { return true }
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    if (max >= 1024u64 * 1024u64 * 1024u64 &&
+        zLdAcq(h + ZH_USED) >= max - (max >> 5u64) && zLdAcq(h + ZH_ACTIVE) != 0u64) {
+        zAdd(h + ZH_STAT_PACED_REFILLS, 1u64)
+        return true
+    }
+    return false
+}
+
 // Allocates and publishes a page; returns its descriptor or 0 at the capacity limit.
 // Only the never-used suffix of the anonymous reservation is known zero.
 // Cached and recommitted extents must be cleared again.
@@ -227,7 +243,27 @@ func zReserveNewLocked(h: UInt64, size: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UInt64 {
+    return zAllocatePage(h, pageType, size, age, false)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocRegularPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UInt64 {
+    return zAllocatePage(h, pageType, size, age, true)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocatePage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8, regular: Bool): UInt64 {
     zLock(h, ZH_ALLOC_LOCK)
+    // Pinned runtime objects (including Future) have one retry after a
+    // collection. Prevent competing eden refills and evacuation targets
+    // from taking the last granule before that carrier can resume.
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    if (regular && zLdAcq(h + ZH_DRIVER) != 0u64 && max >= 8u64 * Z_PAGE_SIZE_SMALL &&
+        size < max && zLd(h + ZH_USED) + size > max - Z_PAGE_SIZE_SMALL) {
+        zAdd(h + ZH_STAT_ALLOC_FAILED, 1u64)
+        zUnlock(h, ZH_ALLOC_LOCK)
+        return 0u64
+    }
     let virginTop = zLd(h + ZH_VIRTUAL_TOP)
     var needsCommit = false
     var start = zExtentRemove(h, ZH_CACHE_LIST, ZH_CACHE_MAP, size)
@@ -278,6 +314,7 @@ public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
     zSt(d + ZP_ZERO_END, if (start == virginTop) { start + size } else { start })
     zPageInitListNode(zU64ToPagePtr(d))
     let _ = zPageTableOf(h).insert(zU64ToPagePtr(d))
+    if (age == 0u8) { zAdd(h + ZH_EDEN_PAGES, 1u64) }
     return d
 }
 

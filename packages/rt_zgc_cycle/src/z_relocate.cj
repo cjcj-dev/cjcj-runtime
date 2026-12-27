@@ -13,7 +13,7 @@
 //   ZRelocate::flip_age_pages              zRelocate.cpp:1401
 //   ZFragmentationLimit / ZYoungCompactionLimit   z_globals.hpp:40 / :58
 //
-// Object copies are serialized by ZH_RELOC_LOCK; lookups of finished copies are lock-free.
+// Each forwarding owns its source lock. Only target page replacement uses ZH_RELOC_LOCK.
 
 package rt_zgc_cycle
 
@@ -24,13 +24,17 @@ import rt_mem.{cpuPause, rawMemCopy, rawMemMove}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
-    zU64ToPagePtr, zPageAgeNext, zBarrierSelfHealLoadGood,
+    zU64ToPagePtr, zPageAllocObjectAtomic, zPageAgeNext, zBarrierSelfHealLoadGood,
     Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
 }
 
+// Four private sets of small relocation targets, indexed by worker and age.
+const ZH_WORKER_TARGETS = 1536u64
 const Z_FRAGMENTATION_LIMIT: UInt64 = 5u64
 const Z_YOUNG_COMPACTION_LIMIT: UInt64 = 25u64
 const Z_FWD_HEADER_BYTES: UInt64 = 128u64   // ZForwarding, entries follow
+const Z_FWD_LOCK = 80u64 // zero-initialized FutexMutex in the header after ZForwarding
+const ZP_REMAP = 4u64 // ZPage.relocatePromoted, closed page for major remap
 const Z_FWD_DONE: UInt64 = 64u64            // ZForwarding.done
 const Z_SELECT_NONE: UInt64 = 0u64
 const Z_SELECT_FLIP: UInt64 = 1u64
@@ -45,6 +49,7 @@ const Z_SELECT_RELOCATE: UInt64 = 2u64
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 public func zMakeLoadGood(h: UInt64, raw: UInt64, cfg: ZColorState): UInt64 {
     let ptr = ZPointer.make(raw)
     let addr = cfg.uncolorUnsafe(ptr).raw
@@ -87,9 +92,15 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
             let last = f.findAddress(ZAddressUnsafe.make(addr), cfg)[0].raw
             return if (last != 0u64) { last } else { addr }
         }
-        let moved = zRelocateObject(h, fwd, f, addr, cfg, driver)
+        let moved = zRelocateObject(h, fwd, f, addr, cfg, driver, 0u64)
         if (moved != 0u64 || driver) {
             return moved
+        }
+        // Plain local roots are resolved by the stopped driver before
+        // workers start. Finish a full page here instead of waiting on self.
+        if (zLdAcq(h + ZH_LOCAL_REMAP) != 0u64) {
+            zCompactInPlace(h, fwd, f, cfg)
+            continue
         }
         // No target memory: wait for the driver to compact this page in place.
         cpuPause()
@@ -153,21 +164,52 @@ func zTargetSlot(h: UInt64, pageType: UInt64, age: UInt64): UInt64 {
 func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt64 {
     let slot = zTargetSlot(h, pageType, age)
     let base = zLd(h + ZH_HEAP_BASE)
-    let current = zLd(slot)
+    // Targets remain allocated through the entire job. A racing thread
+    // may still reserve the tail of a target after it has been replaced.
+    let current = zLdAcq(slot)
     if (current != 0u64) {
-        // ZH_RELOC_LOCK gives the same exclusive bump as a private eden.
-        let addr = zBumpPage(current, UInt8(pageType), bytes, base)
-        if (addr != 0u64) {
-            return addr
+        let addr = zPageAllocObjectAtomic(zU64ToPagePtr(current), bytes, base)
+        if (addr != 0u64) { return addr }
+    }
+    zLock(h, ZH_RELOC_LOCK)
+    let latest = zLdAcq(slot)
+    var addr = 0u64
+    if (latest != current && latest != 0u64) {
+        addr = zPageAllocObjectAtomic(zU64ToPagePtr(latest), bytes, base)
+    }
+    if (addr == 0u64) {
+        let kind = UInt8(pageType)
+        let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), UInt8(age))
+        if (d != 0u64) {
+            if (zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) { zSt8(d + ZP_REMAP, 1u64) }
+            addr = zBumpPage(d, kind, bytes, base)
+            zStRel(slot, d)
         }
     }
-    let kind = UInt8(pageType)
-    let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), UInt8(age))
-    if (d == 0u64) {
-        return 0u64
+    zUnlock(h, ZH_RELOC_LOCK)
+    return addr
+}
+
+// No other thread bumps this page. A mutator assisting relocation
+// uses the shared target, as do medium objects and small heaps.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocWorkerTarget(h: UInt64, slot: UInt64, kind: UInt8, age: UInt8, bytes: UInt64): UInt64 {
+    let current = zLd(slot)
+    if (current != 0u64) {
+        let addr = zBumpPage(current, kind, bytes, zLd(h + ZH_HEAP_BASE))
+        if (addr != 0u64) { return addr }
     }
+    // Under pressure reuse a shared tail (including one produced by
+    // in-place compaction) before asking the allocator for another page.
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    if (zLdAcq(h + ZH_USED) >= max - (max >> 4u64)) {
+        return zAllocTarget(h, UInt64(kind), UInt64(age), bytes)
+    }
+    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), age)
+    if (d == 0u64) { return 0u64 }
+    if (zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) { zSt8(d + ZP_REMAP, 1u64) }
     zSt(slot, d)
-    return zBumpPage(d, kind, bytes, base)
+    return zBumpPage(d, kind, bytes, zLd(h + ZH_HEAP_BASE))
 }
 
 // Copies one object out of its page. Returns 0 if no target memory is available.
@@ -175,22 +217,28 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: ZColorState, driver: Bool): UInt64 {
-    zLock(h, ZH_RELOC_LOCK)
+func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: ZColorState, driver: Bool, targets: UInt64): UInt64 {
+    zLock(fwd, Z_FWD_LOCK)
     let hit = f.findAddress(ZAddressUnsafe.make(addr), cfg)
     if (hit[0].raw != 0u64) {
-        zUnlock(h, ZH_RELOC_LOCK)
+        zUnlock(fwd, Z_FWD_LOCK)
         return hit[0].raw
     }
     // A miss may have raced the last copy and page retirement. Never
     // interpret a recycled source page as an object from this forwarding.
     if (!driver && zLdAcq(fwd + Z_FWD_DONE) != 0u64) {
-        zUnlock(h, ZH_RELOC_LOCK)
+        zUnlock(fwd, Z_FWD_LOCK)
         return addr
     }
     let from = zPageOf(h, addr)
     let bytes = zObjectSize(addr)
-    let to = zAllocTarget(h, zLd8(from + ZP_TYPE), UInt64(f.toAge), bytes)
+    let kind = zLd8(from + ZP_TYPE)
+    let age = UInt64(f.toAge)
+    let to = if (targets != 0u64 && kind != UInt64(Z_PAGE_TYPE_MEDIUM)) {
+        zAllocWorkerTarget(h, targets + age * 8u64, UInt8(kind), UInt8(age), bytes)
+    } else {
+        zAllocTarget(h, kind, age, bytes)
+    }
     if (to != 0u64) {
         zCopyUp(addr, to, bytes)
         zFinishCopy(h, f, addr, to, bytes, hit[1], cfg)
@@ -198,7 +246,7 @@ func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: 
             zAdd(h + ZH_STAT_MUTATOR_RELOCATED, 1u64)
         }
     }
-    zUnlock(h, ZH_RELOC_LOCK)
+    zUnlock(fwd, Z_FWD_LOCK)
     return to
 }
 
@@ -215,7 +263,6 @@ func zFinishCopy(h: UInt64, f: ZForwarding, from: UInt64, to: UInt64, bytes: UIn
         zRememberPromotedFields(h, to, cfg)
         zAdd(h + ZH_STAT_PROMOTED, 1u64)
     }
-    zAdd(h + ZH_STAT_RELOCATED, 1u64)
     let _ = f.insertAddress(ZAddress.make(from), ZAddress.make(to), cursor, cfg)
 }
 
@@ -272,7 +319,13 @@ func zClearLive(h: UInt64, d: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
-    let limit = if (young) { Z_YOUNG_COMPACTION_LIMIT } else { Z_FRAGMENTATION_LIMIT }
+    // Prefer aging in place when there is ample headroom. Pack more
+    // densely near the heap limit and on small heaps.
+    let spacious = zLd(h + ZH_MAX_CAPACITY) >= 1024u64 * 1024u64 * 1024u64 &&
+        zLdAcq(h + ZH_USED) < zLd(h + ZH_MAX_CAPACITY) - (zLd(h + ZH_MAX_CAPACITY) >> 2u64)
+    let limit = if (spacious) {
+        if (young) { 60u64 } else { 30u64 }
+    } else if (young) { Z_YOUNG_COMPACTION_LIMIT } else { Z_FRAGMENTATION_LIMIT }
     var bytes: UInt64 = 0u64
     var index: UInt64 = 0u64
     while (index < zGranulesInUse(h)) {
@@ -286,14 +339,12 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         }
         let stackPin = zLd(d + ZP_STACK_PIN) != 0u64
         zSt(d + ZP_STACK_PIN, 0u64)
+        zAdd(h + ZH_STAT_MARKED, zLd(d + ZP_LIVE_OBJECTS))
         let live = zLd(d + ZP_LIVE_BYTES)
         let size = zLd(d + ZP_SIZE)
         // A native array borrow can outlive the last managed stack reference.
         let pins = zLdAcq(d + ZP_PINNED)
         if (live == 0u64 && pins < 2u64) {
-            if (pins != 0u64 && d == zLd(h + ZH_PINNED_PAGE)) {
-                zSt(h + ZH_PINNED_PAGE, 0u64)
-            }
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
             zAdd(h + ZH_STAT_GC_FREED_BYTES, size)
@@ -353,20 +404,52 @@ func zInstallForwardings(h: UInt64, young: Bool, block: UInt64): Unit {
     }
 }
 
+// The table spans all granules of each selected page. Remove the whole
+// range before the flip. Workers enumerate this filtered table by start
+// granule, so canceled headers in the backing block are never dispatched.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPruneForwardings(h: UInt64, young: Bool): Unit {
+    let which = if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD }
+    let table = zFwdTableOf(h, which)
+    var index = 0u64
+    while (index < zGranulesInUse(h)) {
+        let d = zPageStartingAt(h, index)
+        index += 1u64
+        if (d == 0u64 || zIsYoungPage(d) != young) { continue }
+        if (young && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) { zSt8(d + ZP_REMAP, 1u64) }
+        if (zLd(d + ZP_STACK_PIN) == 0u64 && zLdAcq(d + ZP_PINNED) == 0u64) { continue }
+        zSt(d + ZP_STACK_PIN, 0u64)
+        let fwd = zForwardingOf(h, which, zAddressOf(h, zLd(d + ZP_START)))
+        if (fwd == 0u64) { continue }
+        let _ = table.remove(zU64ToForwardingPtr(fwd))
+        if (young) {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
+        } else {
+            zClearLive(h, d)
+        }
+    }
+}
+
 // Drops a generation's forwardings. Only inside a pause after that generation's marking
 // has healed every live pointer into them.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zResetRelocationSet(h: UInt64, young: Bool): Unit {
+func zDetachForwardings(h: UInt64, young: Bool): Unit {
+    if (zLd(h + (if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK })) != 0u64) {
+        zZero(zLd(h + (if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD })), zLd(h + ZH_SLOTS) * 8u64)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zReleaseForwardings(h: UInt64, young: Bool): Unit {
     let blockWord = h + (if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK })
     let bytesWord = h + (if (young) { ZH_YOUNG_FWD_BYTES } else { ZH_OLD_FWD_BYTES })
     let block = zLd(blockWord)
     if (block == 0u64) {
         return
     }
-    zZero(zLd(h + (if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD })), zLd(h + ZH_SLOTS) * 8u64)
     let _ = vmemRelease(block, zLd(bytesWord))
     zSt(blockWord, 0u64)
     zSt(bytesWord, 0u64)
@@ -420,9 +503,9 @@ func zFinishFlippedPages(h: UInt64, cfg: ZColorState): Unit {
             var off = zBitNext(live, zLd(d + ZP_START), end)
             while (off < end) {
                 zRememberPromotedFields(h, zAddressOf(h, off), cfg)
-                zAdd(h + ZH_STAT_PROMOTED, 1u64)
                 off = zBitNext(live, off + 8u64, end)
             }
+            zAdd(h + ZH_STAT_PROMOTED, zLd(d + ZP_LIVE_OBJECTS))
         }
         zSt(d + ZP_FLIP_PROMOTED, 0u64)
         zClearLive(h, d)
@@ -437,47 +520,54 @@ func zFinishFlippedPages(h: UInt64, cfg: ZColorState): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zRelocateAll(h: UInt64, young: Bool): Unit {
+    let block = if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }
+    if (zLd(h + block) != 0u64) {
+        zDispatch(h, if (young) { Z_JOB_RELOCATE_YOUNG } else { Z_JOB_RELOCATE_OLD })
+    }
+    if (young) { zFinishFlippedPages(h, zColor(h)) }
+    zZero(h + ZH_TARGET_SMALL, 256u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRelocateWorker(h: UInt64, young: Bool, id: UInt64): Unit {
+    let targets = if (zLd(h + ZH_MAX_CAPACITY) >= 1073741824u64 && zLd(h + ZH_HELPERS) != 0u64) {
+        h + ZH_WORKER_TARGETS + id * 128u64
+    } else { 0u64 }
     let cfg = zColor(h)
-    zLock(h, ZH_RELOC_LOCK)
-    zZero(h + ZH_TARGET_SMALL, 256u64)
-    zUnlock(h, ZH_RELOC_LOCK)
-    var pos = zLd(h + (if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }))
-    let end = pos + zLd(h + (if (young) { ZH_YOUNG_FWD_BYTES } else { ZH_OLD_FWD_BYTES }))
-    while (pos + Z_FWD_HEADER_BYTES <= end) {
-        let f = unsafe { zU64ToForwardingPtr(pos).read() }
-        if (f.capacity == 0u64) {
-            break
-        }
-        zRelocatePage(h, pos, f, cfg)
-        pos = pos + Z_FWD_HEADER_BYTES + f.capacity * 8u64
+    let table = zLd(h + (if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD }))
+    while (true) {
+        let index = zClaimPage(h)
+        if (index >= zLd(h + ZH_LIMIT)) { break }
+        let pos = zLdAcq(table + index * 8u64)
+        if (pos == 0u64 || zLd(pos) != (index << Z_GRANULE_SIZE_SHIFT) ||
+            zLdAcq(pos + Z_FWD_DONE) != 0u64) { continue }
+        zRelocatePage(h, pos, unsafe { zU64ToForwardingPtr(pos).read() }, cfg, targets)
     }
-    if (young) {
-        zFinishFlippedPages(h, cfg)
-    }
-    zLock(h, ZH_RELOC_LOCK)
-    zZero(h + ZH_TARGET_SMALL, 256u64)
-    zUnlock(h, ZH_RELOC_LOCK)
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Unit {
+func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState, targets: UInt64): Unit {
     let live = zLd(h + ZH_LIVE_MAP)
     let end = zLdAcq(zPageOf(h, zAddressOf(h, f.startOffset)) + ZP_TOP)
     var off = zBitNext(live, f.startOffset, end)
     while (off < end) {
-        if (zRelocateObject(h, fwd, f, zAddressOf(h, off), cfg, true) == 0u64) {
+        if (zRelocateObject(h, fwd, f, zAddressOf(h, off), cfg, true, targets) == 0u64) {
             zCompactInPlace(h, fwd, f, cfg)
             return
         }
         off = zBitNext(live, off + 8u64, end)
     }
-    zLock(h, ZH_RELOC_LOCK)
+    zLock(fwd, Z_FWD_LOCK)
+    let d = zPageOf(h, zAddressOf(h, f.startOffset))
+    zAdd(h + ZH_STAT_RELOCATED, zLd(d + ZP_LIVE_OBJECTS))
+    // All previous copies released this same lock. A later miss must
+    // recheck done under it before accessing the source descriptor.
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
-    zUnlock(h, ZH_RELOC_LOCK)
-    zFreePage(h, zPageOf(h, zAddressOf(h, f.startOffset)))
+    zUnlock(fwd, Z_FWD_LOCK)
+    zFreePage(h, d)
     zAdd(h + ZH_STAT_GC_FREED_BYTES, f.regionSize)
 }
 
@@ -488,7 +578,7 @@ func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Un
 @NoStackGrow
 @NoWriteBarrierRec
 func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Unit {
-    zLock(h, ZH_RELOC_LOCK)
+    zLock(fwd, Z_FWD_LOCK)
     zForwardingSetInPlaceAtomic(zU64ToForwardingPtr(fwd))
     let d = zPageOf(h, zAddressOf(h, f.startOffset))
     let live = zLd(h + ZH_LIVE_MAP)
@@ -516,17 +606,21 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     zRemsetClearRange(h, top, end)
     // Sliding compaction produced a dense allocation page.
     zSt(d + ZP_RETAINED, 0u64)
+    zSt8(d + ZP_SHARED_EDEN, 0u64)
+    zAdd(h + ZH_STAT_RELOCATED, zLd(d + ZP_LIVE_OBJECTS))
     zZero(live + (f.startOffset >> 6u64), bitmapBytes)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
     zStRel(d + ZP_TOP, top)
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
-    zSt(zTargetSlot(h, zLd8(d + ZP_TYPE), UInt64(f.toAge)), d)
+    zLock(h, ZH_RELOC_LOCK)
+    zStRel(zTargetSlot(h, zLd8(d + ZP_TYPE), UInt64(f.toAge)), d)
+    zUnlock(h, ZH_RELOC_LOCK)
     zAdd(h + ZH_STAT_IN_PLACE, 1u64)
     if (f.fromAge == Z_PAGE_AGE_OLD) {
         zAdd(h + ZH_STAT_IN_PLACE_OLD, 1u64)
     }
-    zUnlock(h, ZH_RELOC_LOCK)
+    zUnlock(fwd, Z_FWD_LOCK)
 }
 
 @OverflowWrapping
@@ -647,7 +741,7 @@ func zPreparePromotion(h: UInt64, d: UInt64, cfg: ZColorState): Unit {
             // A promoted slot has no recorded store in the new epoch.
             // Keep both remembered bits set until its first mutator write.
             let good = cfg.loadGood(ZAddress.make(addr.raw), ZPointer.make(raw))
-            let _ = atomicCasValU64(zU64ToU64Ptr(slot), raw, good.raw)
+            if (good.raw != raw) { let _ = atomicCasValU64(zU64ToU64Ptr(slot), raw, good.raw) }
             slot = it.next()
         }
         off = zBitNext(live, off + 8u64, end)

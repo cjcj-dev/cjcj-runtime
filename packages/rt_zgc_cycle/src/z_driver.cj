@@ -18,15 +18,15 @@
 // mutator, and then waits until all of them are observed safe. Colors, sequence numbers,
 // remembered-set polarity and page ages change only inside a pause.
 //
-// Deviation from HotSpot: collections are serialized by the calling thread (no minor
-// collection runs inside a major one), and the remapping of possibly young references
-// before an old relocation happens inside the pause.
+// One driver serializes minor and major cycles. Standalone heaps can also
+// drive the same protocol from a non-mutator thread.
 
 package rt_zgc_cycle
 
+
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
-import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY}
+import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_SUPER_OFFSET, isRefTypeKind}
 import rt_zgc.{
     ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
     zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty,
@@ -37,7 +37,236 @@ import rt_sched.{
     executeHandshakeAll, handshakeObservedSafe, schedMonotonicNanos
 }
 
-// --- marking --------------------------------------------------------------------
+@When[os == "Windows"]
+import rt_sys.{sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle, sysWinProcessorCount}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.{sysDarwinCpuCount}
+import rt_sys.{osAddrWait32, osAddrWakeOne32, osAddrWakeAll32, sysSchedGetAffinity}
+import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU64, futexMutexLock, futexMutexUnlock}
+import rt_zgc.{zMarkTlsCreate, zMarkTlsDestroy, zU64ToU64Ptr}
+
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_join(id: UInt64, result: UInt64): Int32
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zThreadStart(fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): UInt64 {
+    var id = 0u64
+    let rc = unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, fn, arg) }
+    return if (rc == 0i32) { id } else { 0u64 }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zThreadStart(fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): UInt64 {
+    return sysOsThreadCreateCrt(UInt64(CPointer<Unit>(fn).toUIntNative()), arg, 0u32, CPointer<UInt32>())
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zThreadJoin(id: UInt64): Unit {
+    if (unsafe { pthread_join(id, 0u64) } != 0i32) { unsafe { abort() } }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zThreadJoin(id: UInt64): Unit {
+    if (sysOsThreadJoin(id, 0xffffffffu32) != 0i32) { unsafe { abort() } }
+    let _ = winCloseHandle(id)
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCpuCount(): UInt64 { return UInt64(sysWinProcessorCount()) }
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCpuCount(): UInt64 { return UInt64(sysDarwinCpuCount()) }
+
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCpuCount(): UInt64 {
+    var mask = VArray<UInt8, $128>(repeat: 0u8)
+    let result = sysSchedGetAffinity(0i32, 128u64, unsafe { CPointer<UInt8>(inout mask) })
+    if (!result.isOk()) { return 0u64 }
+    var count = 0u64
+    var i = 0i64
+    while (i < 128i64) {
+        var bits = mask[i]
+        while (bits != 0u8) {
+            bits = bits & (bits - 1u8)
+            count += 1u64
+        }
+        i += 1
+    }
+    return count
+}
+
+// Heap-owned driver and up to three helpers. The driver participates as worker zero.
+// Only the driver issues jobs. A worker returns its mailbox to zero after publishing
+// all cross-generation mark work. The next job cannot start until every reply arrives.
+const Z_STRIPES = 4u64
+const ZH_REQUEST_LOCK = 1152u64
+const ZH_DRIVER = 1216u64
+const ZH_REQUEST = 1224u64
+const ZH_COMPLETE = 1232u64
+const ZH_ACTIVE = 1240u64
+const ZH_HELPERS = 1248u64
+const ZH_LOCAL_REMAP = 1256u64
+const ZH_CURSOR = 1280u64
+const ZH_LIMIT = 1288u64
+const ZH_WORKERS = 1344u64
+const ZW_SIZE = 64u64
+const ZW_HEAP = 0u64
+const ZW_ID = 8u64
+const ZW_THREAD = 16u64
+const ZW_JOB = 24u64
+const ZW_TLS = 32u64
+const Z_JOB_REMSET = 1u32
+const Z_JOB_MARK_YOUNG = 2u32
+const Z_JOB_MARK_OLD = 3u32
+const Z_JOB_RELOCATE_YOUNG = 4u32
+const Z_JOB_RELOCATE_OLD = 5u32
+const Z_JOB_REMAP = 6u32
+const Z_STOP = 0xffffffffu32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zSignal(word: UInt64, value: UInt32): Unit {
+    atomicStoreReleaseU32(zU32Ptr(word), value)
+    let _ = osAddrWakeOne32(zU32Ptr(word))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAwaitChange(word: UInt64, expected: UInt32): UInt32 {
+    let ptr = zU32Ptr(word)
+    var v = atomicLoadAcquireU32(ptr)
+    while (v == expected) {
+        let _ = osAddrWait32(ptr, expected, 0u64)
+        v = atomicLoadAcquireU32(ptr)
+    }
+    return v
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zClaimPage(h: UInt64): UInt64 {
+    return atomicFetchAddU64(zU64ToU64Ptr(h + ZH_CURSOR), 1u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRunJob(h: UInt64, pair: UInt64, id: UInt64, job: UInt32): Unit {
+    if (job == Z_JOB_REMSET) {
+        zRemsetWorker(h, pair)
+    } else if (job == Z_JOB_MARK_YOUNG || job == Z_JOB_MARK_OLD) {
+        zFollowWorker(h, UInt64(job - Z_JOB_MARK_YOUNG), pair, id)
+    } else if (job == Z_JOB_REMAP) {
+        zRemapYoungReferences(h)
+    } else {
+        zRelocateWorker(h, job == Z_JOB_RELOCATE_YOUNG, id)
+    }
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zWorkerMain(w: UInt64): UInt64 {
+    let h = zLd(w + ZW_HEAP)
+    while (true) {
+        let job = zAwaitChange(w + ZW_JOB, 0u32)
+        if (job == Z_STOP) { break }
+        zRunJob(h, w + ZW_TLS, zLd(w + ZW_ID), job)
+        zFlushMarkStacks(h, w + ZW_TLS)
+        zSignal(w + ZW_JOB, 0u32)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zDispatch(h: UInt64, job: UInt32): Unit {
+    zSt(h + ZH_CURSOR, 0u64)
+    zSt(h + ZH_LIMIT, zGranulesInUse(h))
+    if (job == Z_JOB_MARK_YOUNG || job == Z_JOB_MARK_OLD) {
+        zFlushMarkStacks(h, h + ZH_DRIVER_TLS)
+        if (zMarkStripeSetIsEmpty(zMarkSetOf(h, UInt64(job - Z_JOB_MARK_YOUNG)))) { return }
+    }
+    // A small page walk costs less than waking every helper. The driver
+    // can drain all four mark stripes even with no helpers.
+    let available = zLd(h + ZH_HELPERS)
+    let helpers = if (zLd(h + ZH_LIMIT) < 32u64) {
+        0u64
+    } else if (available > 1u64 && zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64) {
+        1u64
+    } else { available }
+    let end = h + ZH_WORKERS + helpers * ZW_SIZE
+    var w = h + ZH_WORKERS
+    while (w < end) {
+        zSignal(w + ZW_JOB, job)
+        w += ZW_SIZE
+    }
+    zRunJob(h, h + ZH_DRIVER_TLS, 0u64, job)
+    w = h + ZH_WORKERS
+    while (w < end) {
+        let _ = zAwaitChange(w + ZW_JOB, job)
+        w += ZW_SIZE
+    }
+}
+
+// Called under the registry lock when the first polling carrier binds. Embedders
+// without carrier polls use the synchronous entrypoints and explicit root slots.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zStartDriver(h: UInt64): Unit {
+    if (zLdAcq(h + ZH_DRIVER) != 0u64) { return }
+    let driver = zThreadStart(zDriverMain, h)
+    if (driver == 0u64) { return }
+    let n = zCpuCount() >> 2u64
+    let total = if (n < 2u64) { 2u64 } else if (n > 4u64) { 4u64 } else { n }
+    var i = 1u64
+    while (i < total) {
+        let w = h + ZH_WORKERS + (i - 1u64) * ZW_SIZE
+        zSt(w + ZW_HEAP, h)
+        zSt(w + ZW_ID, i)
+        zSt(w + ZW_TLS, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
+        zSt(w + ZW_TLS + 8u64, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
+        var id = 0u64
+        if (zLd(w + ZW_TLS) != 0u64 && zLd(w + ZW_TLS + 8u64) != 0u64) {
+            id = zThreadStart(zWorkerMain, w)
+        }
+        if (id == 0u64) {
+            zMarkTlsDestroy(zTlsOf(w + ZW_TLS, 0u64))
+            zMarkTlsDestroy(zTlsOf(w + ZW_TLS, 1u64))
+            break
+        }
+        zSt(w + ZW_THREAD, id)
+        zSt(h + ZH_HELPERS, i)
+        i += 1u64
+    }
+    zStRel(h + ZH_DRIVER, driver)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zStopDriver(h: UInt64): Unit {
+    if (h == 0u64 || zLdAcq(h + ZH_DRIVER) == 0u64) { return }
+    zLock(h, ZH_REQUEST_LOCK)
+    let id = zLd(h + ZH_DRIVER)
+    zSignal(h + ZH_REQUEST, Z_STOP)
+    zUnlock(h, ZH_REQUEST_LOCK)
+    zThreadJoin(id)
+    var w = h + ZH_WORKERS
+    let end = w + zLd(h + ZH_HELPERS) * ZW_SIZE
+    while (w < end) {
+        zSignal(w + ZW_JOB, Z_STOP)
+        zThreadJoin(zLd(w + ZW_THREAD))
+        zMarkTlsDestroy(zTlsOf(w + ZW_TLS, 0u64))
+        zMarkTlsDestroy(zTlsOf(w + ZW_TLS, 1u64))
+        zZero(w, ZW_SIZE)
+        w += ZW_SIZE
+    }
+    zSt(h + ZH_HELPERS, 0u64)
+    zSt32(h + ZH_REQUEST, 0u64)
+    zStRel(h + ZH_DRIVER, 0u64)
+}
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -86,11 +315,13 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
     let ti = zTypeInfoOf(addr)
     zAdd(d + ZP_LIVE_OBJECTS, 1u64)
     zAdd(d + ZP_LIVE_BYTES, zAlign(zObjectSizeForType(addr, ti), zPageAlign(d)))
-    zAdd(h + ZH_STAT_MARKED, 1u64)
     // Account for leaves, but do not queue an empty slot walk. Arrays
     // derive their reference layout from the component, not the array flag.
-    if (zTypeKind(ti) != TYPE_KIND_RAWARRAY && !zTypeHasRefs(ti)) { return }
-    if (!zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), 0u64,
+    if (zTypeKind(ti) == TYPE_KIND_RAWARRAY) {
+        let component = zLd(ti + UInt64(TI64_SUPER_OFFSET))
+        if (component == 0u64 || (!isRefTypeKind(zTypeKind(component)) && !zTypeHasRefs(component))) { return }
+    } else if (!zTypeHasRefs(ti)) { return }
+    if (!zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), (off >> 13u64) & (Z_STRIPES - 1u64),
         ZMarkStackEntry.forObject(off, true, true, true, false), false)) { unsafe { abort() } }
 }
 
@@ -110,14 +341,23 @@ func zMarkField(h: UInt64, slot: UInt64, pair: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zMarkFollow(h: UInt64, old: UInt64): Unit {
-    let pair = h + ZH_DRIVER_TLS
+    zDispatch(h, if (old == 0u64) { Z_JOB_MARK_YOUNG } else { Z_JOB_MARK_OLD })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
     let tls = zTlsOf(pair, old)
     let stripes = zMarkSetOf(h, old)
-    while (true) {
-        let popped = zMarkTlsPop(tls, stripes, 0u64)
+    var stripe = id
+    var missed = 0u64
+    while (missed < Z_STRIPES) {
+        let popped = zMarkTlsPop(tls, stripes, stripe)
         if (!popped[0]) {
-            return
+            stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
+            missed += 1u64
+            continue
         }
+        missed = 0u64
         let obj = zAddressOf(h, popped[1].objectAddress())
         let ti = zTypeInfoOf(obj)
         let isWeakRef = ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
@@ -173,8 +413,11 @@ func zPauseArrive(_: CPointer<HandshakeTargetMutator>, ctx: CPointer<Unit>): Uni
 @NoStackGrow
 @NoWriteBarrierRec
 func zPauseBegin(h: UInt64): UInt64 {
+    if (h == zRuntimeBoundHeap()) { futexMutexLock(zRegistryLock(zRtStatePeek())) }
     let started = UInt64(schedMonotonicNanos())
     zStRel(h + ZH_PAUSE_ARMED, 1u64)
+    zStRel(h + ZH_CARRIER_PAUSE, 1u64)
+    zCarrierPolls(h, 1u64)
     atomicFenceSeqCst()
     let count = zLdAcq(h + ZH_MUTATOR_COUNT)
     if (count != 0u64) {
@@ -211,6 +454,7 @@ func zPauseBegin(h: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zPauseEnd(h: UInt64, started: UInt64): Unit {
+    zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
     let elapsed = UInt64(schedMonotonicNanos()) - started
     zAdd(h + ZH_STAT_PAUSES, 1u64)
     zAdd(h + ZH_STAT_PAUSE_NS, elapsed)
@@ -218,6 +462,9 @@ func zPauseEnd(h: UInt64, started: UInt64): Unit {
         zSt(h + ZH_STAT_PAUSE_MAX_NS, elapsed)
     }
     zStRel(h + ZH_PAUSE_ARMED, 0u64)
+    zStRel(h + ZH_CARRIER_PAUSE, 0u64)
+    let _ = osAddrWakeAll32(zU32Ptr(h + ZH_CARRIER_PAUSE))
+    if (h == zRuntimeBoundHeap()) { futexMutexUnlock(zRegistryLock(zRtStatePeek())) }
 }
 
 // Pause Mark Start. A major collection starts old marking in the same pause, so young
@@ -239,8 +486,17 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
     zRemsetFlip(h)
     zSt(h + ZH_YOUNG_SEQ, zLd(h + ZH_YOUNG_SEQ) + 1u64)
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
+    zRetireEdens(h)
+    zVisitRoots(h, true)
+    zPauseEnd(h, started)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRetireEdens(h: UInt64): Unit {
     // Retire allocation pages: new objects must land on pages of the new sequence.
     zSt(h + ZH_EDEN_MEDIUM, 0u64)
+    zSt(h + ZH_SHARED_EDEN, 0u64)
+    zSt(h + ZH_SHARED_OVERFLOW, 0u64)
     // Pinned affects relocation only. Newly initialized pinned objects must
     // still be young, since initialization stores can elide the barrier.
     zSt(h + ZH_PINNED_PAGE, 0u64)
@@ -251,8 +507,6 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
         zSt(m + ZM_EDEN, 0u64)
         i = i + 1u64
     }
-    zVisitRoots(h, true)
-    zPauseEnd(h, started)
 }
 
 // Pause Mark End: false if stopped mutators still held unmarked work.
@@ -260,17 +514,31 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zPauseMarkEnd(h: UInt64, old: UInt64): Bool {
+func zPauseMarkEnd(h: UInt64, old: UInt64, processed: Bool): Bool {
     let started = zPauseBegin(h)
-    let complete = zMarkStripeSetIsEmpty(zMarkSetOf(h, old))
-    if (complete) {
-        zStRel(h + ZH_YOUNG_PHASE + (old << 3u64), Z_PHASE_MARK_COMPLETE)
-        zResetRelocationSet(h, old == 0u64)
-    } else {
+    if (!zMarkStripeSetIsEmpty(zMarkSetOf(h, old))) {
         zAdd(h + ZH_STAT_MARK_CONTINUES, 1u64)
+        zPauseEnd(h, started)
+        return false
     }
+    // Weak reads keep their referent alive only in MARK. Linearize clearing
+    // with the last SATB flush so a reader cannot resurrect a cleared edge.
+    let pending = zClearWeakReferences(h, old == 1u64)
+    if (pending && !processed) {
+        // Finish finalizer discovery and transitive marking with the world
+        // running. Retain the previous forwardings through that traversal.
+        zPauseEnd(h, started)
+        zProcessFinalizers(h, old == 1u64)
+        zMarkFollow(h, old)
+        return zPauseMarkEnd(h, old, true)
+    }
+    zStRel(h + ZH_YOUNG_PHASE + (old << 3u64), Z_PHASE_MARK_COMPLETE)
+    // Detach the old table while readers are stopped. The backing storage
+    // is private to the driver from here on, including the OS unmap.
+    zDetachForwardings(h, old == 0u64)
     zPauseEnd(h, started)
-    return complete
+    zReleaseForwardings(h, old == 0u64)
+    return true
 }
 
 @OverflowWrapping
@@ -280,8 +548,22 @@ func zPauseMarkEnd(h: UInt64, old: UInt64): Bool {
 func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
     let started = zPauseBegin(h)
     if (old == 1u64) {
-        zRemapYoungReferences(h)
+        zVisitRoots(h, false)
+    } else if (zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
+        // Close pre-flip allocation pages before the concurrent remap walk.
+        zRetireEdens(h)
     }
+    // With no forwarding block no stack word can veto a move. A
+    // major still has to tag closed young pages for its remap walk.
+    let block = if (old == 0u64) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }
+    if (zLd(h + block) != 0u64) {
+        zPinCarrierStacks(h, old)
+        zPruneForwardings(h, old == 0u64)
+    } else if (old == 0u64 && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
+        zPruneForwardings(h, true)
+    }
+    zZero(h + ZH_TARGET_SMALL, 256u64)
+    zZero(h + ZH_WORKER_TARGETS, Z_STRIPES * 128u64)
     var cfg = zColor(h)
     if (old == 1u64) {
         cfg.flipOldRelocateStart()
@@ -291,6 +573,13 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
     }
     zSetColor(h, cfg)
     zStRel(h + ZH_YOUNG_PHASE + (old << 3u64), Z_PHASE_RELOCATE)
+    // Plain local slots lack color bits. Resolve them exactly once before
+    // their owners resume. Colored roots can be healed lazily.
+    if (h == zRuntimeBoundHeap()) {
+        zStRel(h + ZH_LOCAL_REMAP, 1u64)
+        zVisitLocalRoots(h, false)
+        zStRel(h + ZH_LOCAL_REMAP, 0u64)
+    }
     zPauseEnd(h, started)
 }
 
@@ -302,18 +591,18 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zRemapYoungReferences(h: UInt64): Unit {
-    zVisitRoots(h, false)
     let remset = zRemsetCurrentMap(h)
-    var index: UInt64 = 0u64
-    while (index < zGranulesInUse(h)) {
+    while (true) {
+        let index = zClaimPage(h)
+        if (index >= zLd(h + ZH_LIMIT)) { break }
         let d = zPageStartingAt(h, index)
-        index = index + 1u64
         if (d == 0u64) {
             continue
         }
-        if (zIsYoungPage(d) || zIsAllocatingPage(h, d)) {
+        if (zLd8(d + ZP_REMAP) != 0u64 || (zIsOldPage(d) && zIsAllocatingPage(h, d))) {
             zHealPageFields(h, d)
-        } else {
+            zSt8(d + ZP_REMAP, 0u64)
+        } else if (zIsOldPage(d)) {
             let end = zLdAcq(d + ZP_TOP)
             var off = zBitNext(remset, zLd(d + ZP_START), end)
             while (off < end) {
@@ -336,8 +625,13 @@ func zHealPageFields(h: UInt64, d: UInt64): Unit {
     let sparse = zLd(d + ZP_RETAINED) != 0u64 || (zLd(d + ZP_PINNED) & 1u64) != 0u64
     let live = zLd(h + ZH_PAGE_INDEX)
     let align = zPageAlign(d)
+    let shared = !sparse && zLd8(d + ZP_SHARED_EDEN) != 0u64
     var off = if (sparse) { zBitNext(live, start, end) } else { start }
     while (off < end) {
+        if (shared && off >= zLd(zSliceEndSlot(h, off))) {
+            off = zSliceStart(off) + Z_SHARED_SLICE
+            continue
+        }
         let obj = zAddressOf(h, off)
         let ti = zTypeInfoOf(obj)
         var it = ZSlotIter.forType(obj, ti)
@@ -362,14 +656,13 @@ func zCollectYoung(h: UInt64, major: Bool): Bool {
     zPauseMarkStart(h, major)
     zRemsetScan(h)
     zMarkFollow(h, 0u64)
-    while (!zPauseMarkEnd(h, 0u64)) {
+    while (!zPauseMarkEnd(h, 0u64, false)) {
         zMarkFollow(h, 0u64)
     }
-    zProcessWeakAndFinalizers(h, false)
     let selected = zSelectRelocationSet(h, true)
     zPauseRelocateStart(h, 0u64)
     zRelocateAll(h, true)
-    zVisitRoots(h, false)
+    if (major) { zDispatch(h, Z_JOB_REMAP) }
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_IDLE)
     return selected
 }
@@ -380,14 +673,12 @@ func zCollectYoung(h: UInt64, major: Bool): Bool {
 @NoWriteBarrierRec
 func zCollectOld(h: UInt64): Bool {
     zMarkFollow(h, 1u64)
-    while (!zPauseMarkEnd(h, 1u64)) {
+    while (!zPauseMarkEnd(h, 1u64, false)) {
         zMarkFollow(h, 1u64)
     }
-    zProcessWeakAndFinalizers(h, true)
     let selected = zSelectRelocationSet(h, false)
     zPauseRelocateStart(h, 1u64)
     zRelocateAll(h, false)
-    zVisitRoots(h, false)
     zStRel(h + ZH_OLD_PHASE, Z_PHASE_IDLE)
     return selected
 }

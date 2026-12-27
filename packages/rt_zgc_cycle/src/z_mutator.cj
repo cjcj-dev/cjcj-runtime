@@ -26,6 +26,13 @@ import rt_sched.{
     handshakeObservedSafe, handshakeLeaveSafe
 }
 
+const ZH_SHARED_EDEN = 1264u64
+const ZH_SHARED_OVERFLOW = 1272u64
+// Eight 256 KiB private reservations exhaust a whole page at every
+// handshake. Use 32 KiB on small heaps, with a separate bump pointer
+// for objects larger than a slice.
+const Z_SHARED_SLICE = 32768u64
+const ZP_SHARED_EDEN = 5u64 // descriptor padding, cleared on page initialization
 const ZM_HEAP: UInt64 = 0u64
 const ZM_EDEN: UInt64 = 8u64          // private small eden page
 const ZM_ROOT_COUNT: UInt64 = 16u64
@@ -120,8 +127,8 @@ public func zMutatorCreate(h: UInt64, roots: UInt64): UInt64 {
     }
     zSt(m + ZM_HEAP, h)
     zSt(m + ZM_ROOT_COUNT, roots)
-    zSt(m + ZM_TLS, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
-    zSt(m + ZM_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
+    zSt(m + ZM_TLS, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
+    zSt(m + ZM_TLS + 8u64, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
     zStoreBarrierBufferClear(zMutatorBuffer(m))
     zMutatorPublishMasks(m)
     let target = CPointer<HandshakeTargetMutator>(zU64ToBytePtr(m + ZM_TARGET))
@@ -164,8 +171,7 @@ func zMutatorDestroy(m: UInt64): Unit {
 func zWaitDisarmed(h: UInt64): Unit {
     while (zLdAcq(h + ZH_PAUSE_ARMED) != 0u64 || zLdAcq(h + ZH_CARRIER_PAUSE) != 0u64) {
         if (zLdAcq(h + ZH_CARRIER_PAUSE) != 0u64) {
-            // The runtime holds this gate through relocation. A value-checked
-            // wait closes the race with the release and wake at cycle end.
+            // Value checking closes the race with release at pause end.
             let _ = osAddrWait32(zU32Ptr(h + ZH_CARRIER_PAUSE), 1u32, 0u64)
         } else {
             cpuPause()
@@ -381,11 +387,56 @@ func zRetireTLAB(m: UInt64, gc: Bool): Unit {
     let d = zLd(m + ZM_EDEN)
     let used = b.tlabUsed()
     let ready = zOffsetOf(zLd(m + ZM_HEAP), b.bounds.end)
+    let start = b.bounds.start
     let waste = b.retire(gc)
     unsafe { ptr.write(b) }
     zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + used)
+    if (zLd8(d + ZP_SHARED_EDEN) != 0u64) {
+        // The next reservation can already belong to another carrier. Keep
+        // the true end beside this slice's first checkpoint instead of
+        // returning its unused tail to the shared bump pointer.
+        let h = zLd(m + ZM_HEAP)
+        let off = zOffsetOf(h, start)
+        zSt(zSliceEndSlot(h, off), off + used)
+        zSt(m + ZM_EDEN, 0u64)
+        return
+    }
     zSt(d + ZP_ZERO_END, ready)
     zStRel(d + ZP_TOP, zLd(d + ZP_TOP) - waste)
+}
+
+// TLAB slices on small heaps are fixed size and aligned. The second
+// word of each checkpoint bucket is unused until zClearLive replaces
+// checkpoints with the exact survivor bitmap.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zSliceStart(off: UInt64): UInt64 {
+    return off & !(Z_SHARED_SLICE - 1u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zSliceEndSlot(h: UInt64, off: UInt64): UInt64 {
+    return zLd(h + ZH_PAGE_INDEX) + (zSliceStart(off) >> 6u64) + 8u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zReserveSharedTLAB(h: UInt64, m: UInt64, proactive: Bool): UInt64 {
+    if (proactive && zDeferRefill(h)) { return 0u64 }
+    zLock(h, ZH_MEDIUM_LOCK)
+    var d = zLd(h + ZH_SHARED_EDEN)
+    if (d == 0u64 || zLd(d + ZP_TOP) == zLd(d + ZP_START) + zLd(d + ZP_SIZE)) {
+        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zPageSizeFor(Z_PAGE_TYPE_SMALL, 0u64), 0u8)
+        if (d == 0u64) {
+            zUnlock(h, ZH_MEDIUM_LOCK)
+            return 0u64
+        }
+        zSt8(d + ZP_SHARED_EDEN, 1u64)
+        zSt(h + ZH_SHARED_EDEN, d)
+    }
+    zSt(m + ZM_EDEN, d)
+    let top = zLd(d + ZP_TOP)
+    zStRel(d + ZP_TOP, top + Z_SHARED_SLICE)
+    zUnlock(h, ZH_MEDIUM_LOCK)
+    return zAddressOf(h, top)
 }
 
 // All small carrier allocations share the compiler's buffer, including
@@ -393,10 +444,22 @@ func zRetireTLAB(m: UInt64, gc: Bool): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     zRetireTLAB(m, false)
+    if (zLd(h + ZH_MAX_CAPACITY) <= 128u64 * 1024u64 * 1024u64) {
+        if (bytes > Z_SHARED_SLICE) {
+            zLock(h, ZH_MEDIUM_LOCK)
+            let addr = zAllocFromSlot(h, h + ZH_SHARED_OVERFLOW, Z_PAGE_TYPE_SMALL, bytes, proactive)
+            zUnlock(h, ZH_MEDIUM_LOCK)
+            if (addr != 0u64) { zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes) }
+            return addr
+        }
+        let start = zReserveSharedTLAB(h, m, proactive)
+        if (start == 0u64) { return 0u64 }
+        return zFillSlice(h, buf, zOffsetOf(h, start), Z_SHARED_SLICE, bytes)
+    }
     var d = zLd(m + ZM_EDEN)
     if (d == 0u64 || zLd(d + ZP_START) + zLd(d + ZP_SIZE) - zLd(d + ZP_TOP) < bytes) {
-        if (proactive && zCollectionDue(h)) { return 0u64 }
-        d = zAllocPage(h, Z_PAGE_TYPE_SMALL, zPageSizeFor(Z_PAGE_TYPE_SMALL, bytes), 0u8)
+        if (proactive && zDeferRefill(h)) { return 0u64 }
+        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zPageSizeFor(Z_PAGE_TYPE_SMALL, bytes), 0u8)
         if (d == 0u64) { return 0u64 }
         zSt(m + ZM_EDEN, d)
     }
@@ -404,6 +467,11 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
     let free = zLd(d + ZP_START) + zLd(d + ZP_SIZE) - top
     let size = if (free < Z_OBJECT_SIZE_LIMIT_SMALL) { free } else { Z_OBJECT_SIZE_LIMIT_SMALL }
     zStRel(d + ZP_TOP, top + size)
+    return zFillSlice(h, buf, top, size, bytes)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFillSlice(h: UInt64, buf: UInt64, top: UInt64, size: UInt64, bytes: UInt64): UInt64 {
     let ptr = CPointer<ZAllocBuffer>(zU64ToBytePtr(buf))
     var b = unsafe { ptr.read() }
     zRecordCheckpoint(h, top)
@@ -418,6 +486,31 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
 @NoStackGrow
 @NoWriteBarrierRec
 func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
+    let addr = zTryAllocRaw(m, bytes, proactive)
+    if (addr != 0u64 || !proactive) { return addr }
+    let h = zLd(m + ZM_HEAP)
+    if (zLdAcq(h + ZH_DRIVER) == 0u64 || bytes > zLd(h + ZH_MAX_CAPACITY)) { return 0u64 }
+    // Other stalled carriers can consume all reclaimed memory before this
+    // carrier gets CPU time. Continue while collections make progress.
+    var first = true
+    while (true) {
+        let before = zLdAcq(h + ZH_EDEN_PAGES)
+        zMutatorPark(m)
+        zRuntimeCollect(h, !first)
+        zMutatorResume(m)
+        let retry = zTryAllocRaw(m, bytes, false)
+        if (retry != 0u64) { return retry }
+        // Stop when a full cycle and retry couldn't yield space. Large
+        // requests can be unsatisfiable even if small pages cycle freely.
+        let after = zLdAcq(h + ZH_EDEN_PAGES)
+        if (!first && (after == before || bytes > Z_OBJECT_SIZE_LIMIT_SMALL)) { return 0u64 }
+        first = false
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zTryAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     let h = zLd(m + ZM_HEAP)
     let base = zLd(h + ZH_HEAP_BASE)
     let kind = zPageTypeFor(bytes)
@@ -449,8 +542,8 @@ func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
         zUnlock(h, ZH_MEDIUM_LOCK)
         return addr
     }
-    if (proactive && zCollectionDue(h)) { return 0u64 }
-    let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    if (proactive && zDeferRefill(h)) { return 0u64 }
+    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
     return if (d == 0u64) { 0u64 } else { zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
 }
 
@@ -503,8 +596,8 @@ func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proacti
             return addr
         }
     }
-    if (proactive && zCollectionDue(h)) { return 0u64 }
-    let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    if (proactive && zDeferRefill(h)) { return 0u64 }
+    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
     if (d == 0u64) {
         return 0u64
     }
@@ -624,6 +717,7 @@ public func zBindCarrierStack(m: UInt64, base: UInt64, threadSlot: UInt64, poll:
     zSt(m + ZM_STACK_BASE, base)
     // Owner is parked, with the runtime registry locked until resume.
     zStRel(m + ZM_CARRIER_POLL, poll)
+    if (poll != 0u64 && base != 0u64) { zStartDriver(zLd(m + ZM_HEAP)) }
 }
 
 // At most one known object boundary per 8 KiB. Keep the first one
@@ -644,7 +738,9 @@ func zVerifiedRoot(h: UInt64, d: UInt64, off: UInt64): Bool {
     if (zLd(d + ZP_RETAINED) != 0u64 || (zLd(d + ZP_PINNED) & 1u64) != 0u64) {
         return zBitTest(index, off)
     }
-    let start = zLd(d + ZP_START)
+    let shared = zLd8(d + ZP_SHARED_EDEN) != 0u64
+    if (shared && off >= zLd(zSliceEndSlot(h, off))) { return false }
+    let start = if (shared) { zSliceStart(off) } else { zLd(d + ZP_START) }
     let align = zPageAlign(d)
     var pos = start
     var bucket = off >> 13u64
@@ -717,4 +813,39 @@ func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
     zScanWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64)
     let low = zLd(m + ZM_STACK_LOW)
     if (low != 0u64) { zScanWords(h, low, base) }
+}
+
+// A mutator may have loaded a raw base or derived pointer since mark start.
+// At relocate start even an interior hit vetoes evacuation. No object parsing
+// is needed here, in particular on pages with outstanding TLAB reservations.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRepinWords(h: UInt64, low: UInt64, high: UInt64, old: UInt64): Unit {
+    let base = zLd(h + ZH_HEAP_BASE)
+    let size = zLd(h + ZH_VIRTUAL_SIZE)
+    var p = low
+    while (p < high) {
+        let word = zLd(p)
+        let addr = if (word - base < size) { word } else { word >> 16u64 }
+        if (addr - base < size) {
+            let d = zPageOf(h, addr)
+            if (d != 0u64 && zLd8(d + ZP_GEN) == old) { zSt(d + ZP_STACK_PIN, 1u64) }
+        }
+        p += 8u64
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPinCarrierStacks(h: UInt64, old: UInt64): Unit {
+    var i = 0u64
+    while (i < zLd(h + ZH_MUTATOR_COUNT)) {
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        i += 1u64
+        let base = zLd(m + ZM_STACK_BASE)
+        if (base == 0u64) { continue }
+        let slot = zLd(m + ZM_THREAD_SLOT)
+        if (slot != 0u64) { zRepinWords(h, slot, slot + 8u64, old) }
+        zRepinWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64, old)
+        let low = zLd(m + ZM_STACK_LOW)
+        if (low != 0u64) { zRepinWords(h, low, base, old) }
+    }
 }

@@ -22,7 +22,7 @@ import rt_sys.{
 import rt_mem.{
     rawMemCopy,
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFenceSeqCst, atomicCasValU64,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU64,
     FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock
 }
 import rt_obj.{
@@ -32,7 +32,7 @@ import rt_obj.{
 import rt_zgc.{
     ZAddress, ZPointer, zU64ToBytePtr,
     zGlobalsPublishMasks, zGlobalsPublishHeapRange, zGlobalsClearHeapRanges,
-    zGlobalsIsHeapAddress
+    zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapStart, g_cjHeapEnd
 }
 
 // Default standalone ZGC heap sizing when lazily initialized on first allocation.
@@ -252,7 +252,19 @@ public func zRuntimeHeapInit(maxCapacity: UInt64, virtualSize: UInt64, tenuringT
     zMutatorResume(m)
     let base = zLd(h + ZH_HEAP_BASE)
     let vsize = zLd(h + ZH_VIRTUAL_SIZE)
-    zGlobalsPublishHeapRange(base, base + vsize)
+    // Generated load/store barriers check range zero inline and call a
+    // helper for ranges 1..n. The bootstrap arena can be registered before
+    // the live heap. Preserve it, but put the mutator heap first while
+    // still under the initialization lock, before publishing ZRS_HEAP.
+    if (g_cjHeapRangeCount == 1u64 && g_cjHeapStart != base) {
+        let start = g_cjHeapStart
+        let end = g_cjHeapEnd
+        zGlobalsClearHeapRanges()
+        zGlobalsPublishHeapRange(base, base + vsize)
+        zGlobalsPublishHeapRange(start, end)
+    } else {
+        zGlobalsPublishHeapRange(base, base + vsize)
+    }
     zGlobalsPublishMasks(zColor(h))
     let tid = UInt64(Int64(sysGetTid()))
     zSt(s + ZRS_TID_MAP, tid)
@@ -320,6 +332,7 @@ var g_zImageRoots = 0u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zRuntimeInstallHooks(tlsGetter: UInt64, imageRoots: UInt64): Unit {
+    if (tlsGetter == 0u64) { zStopDriver(zRuntimeBoundHeap()) }
     sysInstallCarrierTlsGetter(tlsGetter)
     g_zImageRoots = imageRoots
 }
@@ -407,6 +420,12 @@ public func zRuntimeHeapShutdown(): UInt64 {
     }
     atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
     let _ = osAddrWakeAll32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX)))
+    let heap = zLdAcq(s + ZRS_HEAP)
+    if (heap != 0u64 && zLdAcq(heap + ZH_DRIVER) != 0u64) {
+        let m = zRuntimeCurrentMutator(heap)
+        if (m != 0u64 && !zMutatorIsParked(m)) { zMutatorPark(m) }
+        zStopDriver(heap)
+    }
     zLocalAllocatorShutdown()
 
     let expTbl = zLd(s + ZRS_EXPORT_TABLE)
@@ -927,7 +946,12 @@ public func zMccReferenceWaitPending(): UInt64 {
         if (atomicLoadAcquireU32(runPtr) == 0u32) {
             return 0u64
         }
+        let tls = sysCarrierTls()
+        let m = if (tls == 0u64) { 0u64 } else { zLd(tls + TLD_OFFSET_MUTATOR) }
+        let park = m != 0u64 && !zMutatorIsParked(m)
+        if (park) { zMutatorPark(m) }
         let _ = osAddrWait32(futexPtr, epoch, 0u64)
+        if (park) { zMutatorResume(m) }
     }
     return 0u64
 }
@@ -1079,6 +1103,10 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
             }
         } else if (eHash == hash && zLd(eRef + 8u64) == len &&
                    zBytesEqual(eRef + UInt64(ARRAY_HEADER_SIZE), dataPtr, len)) {
+            if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
+                let m = zRuntimeCurrentMutator(h)
+                if (m != 0u64) { zMarkObject(h, eRef, m + ZM_TLS) }
+            }
             zRtUnlock(s, ZRS_DEDUP_LOCK)
             return eRef
         }
@@ -1217,20 +1245,18 @@ func zIsStronglyLive(h: UInt64, addr: UInt64, oldGenCycle: Bool): Bool {
     return zBitTest(zLd(h + ZH_LIVE_MAP), zOffsetOf(h, addr))
 }
 
-// Called after mark termination (before relocation set selection) in `z_driver.cj`.
-// Clears dead weak-reference referents, clears dead string-dedup entries, and moves
-// unreachable finalizable objects to the pending queue (resurrecting their subgraphs).
+// Called with mutators stopped at strong mark termination. Report whether
+// the driver needs to process the finalizer table after releasing the pause.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zProcessWeakAndFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
+func zClearWeakReferences(h: UInt64, oldGenCycle: Bool): Bool {
     let s = zRtStatePeek()
     if (s == 0u64 || zLdAcq(s + ZRS_HEAP) != h) {
-        return
+        return false
     }
     let cfg = zColor(h)
-    let genIndex: UInt64 = if (oldGenCycle) { 1u64 } else { 0u64 }
 
     zRtLock(s, ZRS_REF_LOCK)
     // 1. Weak references: clear referent field (at +8, first field after StateWord) if dead.
@@ -1282,12 +1308,22 @@ func zProcessWeakAndFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
 
     zRtUnlock(s, ZRS_DEDUP_LOCK)
 
-    // 3. Finalizer objects: unreachable objects are resurrected and enqueued for finalization.
+    let pending = zLd(s + ZRS_FINALIZER_COUNT) != 0u64
+    zRtUnlock(s, ZRS_REF_LOCK)
+    return pending
+}
+
+// The weak cut is complete. Keep the SATB barriers active until the next
+// mark-end handshake, including while a consumer takes a pending object.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zProcessFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
+    let s = zRtStatePeek()
+    let cfg = zColor(h)
+    zRtLock(s, ZRS_REF_LOCK)
     let finTbl = zLd(s + ZRS_FINALIZER_TABLE)
     if (finTbl != 0u64) {
         let count = zLd(s + ZRS_FINALIZER_COUNT)
         var writeIdx: UInt64 = 0u64
-        var resurrected = false
         var i: UInt64 = 0u64
         while (i < count) {
             let slot = finTbl + i * 8u64
@@ -1297,20 +1333,14 @@ func zProcessWeakAndFinalizers(h: UInt64, oldGenCycle: Bool): Unit {
                     zStRel(finTbl + writeIdx * 8u64, cfg.storeGood(ZAddress.make(obj)).raw)
                     writeIdx = writeIdx + 1u64
                 } else {
-                    // Resurrect: temporarily reopen mark phase on driver so subgraph is marked.
-                    zStRel(h + ZH_YOUNG_PHASE + (genIndex << 3u64), Z_PHASE_MARK)
+                    // The driver drains any newly reachable graph concurrently.
                     zMarkObject(h, obj, h + ZH_DRIVER_TLS)
-                    resurrected = true
                     zPendingPushLocked(s, cfg.storeGood(ZAddress.make(obj)).raw)
                 }
             }
             i = i + 1u64
         }
         zSt(s + ZRS_FINALIZER_COUNT, writeIdx)
-        if (resurrected) {
-            zMarkFollow(h, genIndex)
-            zStRel(h + ZH_YOUNG_PHASE + (genIndex << 3u64), Z_PHASE_MARK_COMPLETE)
-        }
     }
     zRtUnlock(s, ZRS_REF_LOCK)
 }
@@ -1508,64 +1538,145 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
 }
 
 
-// The driver requires one collector and a stable mutator registry. A
-// standalone carrier has conservative roots, so it must remain parked until
-// relocation is complete. Registry changes use the same lock, always parked.
+// Request, active cycle and completion number are serialized independently of
+// registration. A forced collection targets a cycle that starts after its request.
+// Allocation stalls can share an already active cycle before retrying allocation.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zDriverMain(h: UInt64): UInt64 {
+    while (true) {
+        let _ = zAwaitChange(h + ZH_REQUEST, 0u32)
+        zLock(h, ZH_REQUEST_LOCK)
+        let request = atomicLoadAcquireU32(zU32Ptr(h + ZH_REQUEST))
+        if (request == Z_STOP) {
+            zUnlock(h, ZH_REQUEST_LOCK)
+            break
+        }
+        atomicStoreReleaseU32(zU32Ptr(h + ZH_REQUEST), 0u32)
+        zStRel(h + ZH_ACTIVE, UInt64(request))
+        zUnlock(h, ZH_REQUEST_LOCK)
+        zRunCollection(h, request == 2u32)
+        zLock(h, ZH_REQUEST_LOCK)
+        let epoch = zU32Ptr(h + ZH_COMPLETE)
+        atomicStoreReleaseU32(epoch, atomicLoadAcquireU32(epoch) + 1u32)
+        zStRel(h + ZH_ACTIVE, 0u64)
+        zUnlock(h, ZH_REQUEST_LOCK)
+        let _ = osAddrWakeAll32(epoch)
+    }
+    return 0u64
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRuntimeCollect(h: UInt64, major: Bool): Unit {
-    let s = zRtState()
-    futexMutexLock(zRegistryLock(s))
-    zCollectLocked(h, major)
-    futexMutexUnlock(zRegistryLock(s))
+    zLock(h, ZH_REQUEST_LOCK)
+    if (zLdAcq(h + ZH_DRIVER) == 0u64) {
+        zRunCollection(h, major)
+        zUnlock(h, ZH_REQUEST_LOCK)
+        return
+    }
+    let epoch = h + ZH_COMPLETE
+    let before = atomicLoadAcquireU32(zU32Ptr(epoch))
+    let busy = zLd(h + ZH_ACTIVE) != 0u64
+    if (major || !busy) {
+        let request = if (major) { 2u32 } else { 1u32 }
+        if (atomicLoadAcquireU32(zU32Ptr(h + ZH_REQUEST)) < request) {
+            zSignal(h + ZH_REQUEST, request)
+        }
+    }
+    zUnlock(h, ZH_REQUEST_LOCK)
+    let after = zAwaitChange(epoch, before)
+    if (major && busy && after == before + 1u32) {
+        let _ = zAwaitChange(epoch, after)
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectionDue(h: UInt64): Bool {
-    return zLdAcq(h + ZH_USED) >= zLdAcq(h + ZH_GC_THRESHOLD) &&
-        zLdAcq(h + ZH_STAT_GC_RUNNING) == 0u64
+    let threshold = zLdAcq(h + ZH_GC_THRESHOLD)
+    return zLdAcq(h + ZH_USED) >= threshold &&
+        zLdAcq(h + ZH_ACTIVE) == 0u64 && zLdAcq(h + ZH_STAT_GC_RUNNING) == 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zNeedsMajor(h: UInt64): Bool {
+    // Young allocation bursts can fill the heap while the driver runs.
+    // A major is useful only when there is old space to reclaim.
+    return zLdAcq(h + ZH_OLD_USED) >= zLdAcq(h + ZH_MAJOR_THRESHOLD)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPostProactive(h: UInt64): Bool {
+    if (zLdAcq(h + ZH_DRIVER) == 0u64) { return false }
+    zLock(h, ZH_REQUEST_LOCK)
+    if (zCollectionDue(h) && atomicLoadAcquireU32(zU32Ptr(h + ZH_REQUEST)) == 0u32) {
+        zSignal(h + ZH_REQUEST, if (zNeedsMajor(h)) { 2u32 } else { 1u32 })
+    }
+    zUnlock(h, ZH_REQUEST_LOCK)
+    return true
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectIfDue(h: UInt64): Unit {
-    let s = zRtState()
-    futexMutexLock(zRegistryLock(s))
-    // Another parked carrier may already have relieved the pressure.
-    if (zCollectionDue(h)) {
-        let used = zLd(h + ZH_USED)
-        let max = zLd(h + ZH_MAX_CAPACITY)
-        zCollectLocked(h, used >= max - (max >> 2u64) || used >= zLd(h + ZH_MAJOR_THRESHOLD))
-    }
-    futexMutexUnlock(zRegistryLock(s))
+    if (zCollectionDue(h) && !zPostProactive(h)) { zRuntimeCollect(h, zNeedsMajor(h)) }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zCollectLocked(h: UInt64, major: Bool): Unit {
-    zStRel(h + ZH_CARRIER_PAUSE, 1u64)
-    atomicFenceSeqCst()
-    zCarrierPolls(h, 1u64)
+func zRunCollection(h: UInt64, major: Bool): Unit {
     if (major) {
         let _ = zDriverCollectMajor(h)
     } else {
         let _ = zDriverCollectMinor(h)
     }
-    let live = zLdAcq(h + ZH_USED)
-    let floor = zLd(h + ZH_MIN_THRESHOLD)
     let max = zLd(h + ZH_MAX_CAPACITY)
-    // Escalate when survivors have pushed the next cycle well above
-    // baseline. Allow another half baseline of growth after a major.
-    if (major) {
-        let high = if (live * 2u64 > floor) { live * 2u64 } else { floor }
-        zSt(h + ZH_MAJOR_THRESHOLD, high + (floor >> 1u64))
+    var old = 0u64
+    var survivors = 0u64
+    let end = zGranulesInUse(h)
+    var i = 0u64
+    while (i < end) {
+        let d = zPageStartingAt(h, i)
+        if (zIsOldPage(d)) {
+            old += zLd(d + ZP_SIZE)
+        } else if (d != 0u64 && zLd8(d + ZP_AGE) != 0u64) {
+            survivors += zLd(d + ZP_SIZE)
+        }
+        i += 1u64
     }
-    // Allow at least three quarters of the baseline for new allocations when the
-    // survivor set approaches the initial threshold.
-    let minGrowth = floor - (floor >> 2u64)
-    let growth = if (live < minGrowth) { minGrowth } else { live }
-    let next = if (live + growth < floor) { floor } else { live + growth }
-    zStRel(h + ZH_GC_THRESHOLD, if (next < max) { next } else { max })
-    zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
-    zStRel(h + ZH_CARRIER_PAUSE, 0u64)
-    let _ = osAddrWakeAll32(zU32Ptr(h + ZH_CARRIER_PAUSE))
+    zStRel(h + ZH_OLD_USED, old)
+    let floor = zLd(h + ZH_MIN_THRESHOLD)
+    if (major) {
+        // Do not keep collecting a stable old generation. Leave room
+        // for promotion, even when the old live set is large.
+        let room = (max - old) >> 1u64
+        let growth = if (room < floor) { room } else { floor }
+        let high = zMajorLimit(max)
+        zStRel(h + ZH_MAJOR_THRESHOLD, if (old + growth > high) { old + growth } else { high })
+    }
+    let live = old + survivors
+    let used = zLdAcq(h + ZH_USED)
+    // All edens were retired at mark start. New eden bytes measure the
+    // allocation rate times cycle duration, including page rounding and
+    // refill waste. React to bursts immediately and decay over later GCs.
+    let allocated = if (used > live) { used - live } else { 0u64 }
+    let previous = zLd(h + ZH_ALLOC_HEADROOM)
+    let decay = previous - (previous >> 2u64)
+    let demand = if (allocated > decay) { allocated } else { decay }
+    zSt(h + ZH_ALLOC_HEADROOM, demand)
+
+    // Charge headroom against free space, never against retained pages.
+    // A busy heap can grow its nursery while there is still room for
+    // another cycle's allocations plus evacuation targets.
+    let free = max - live
+    let reserve = demand + (max >> 3u64)
+    let room = if (reserve < free) { free - reserve } else { 0u64 }
+    // With at most two registered carriers the nursery can usually
+    // recycle its existing pages without adding a full cycle of slack.
+    let budget = if (zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64 && max >= 1073741824u64) {
+        floor
+    } else { floor + demand }
+    let growth = if (budget < room) { budget } else { room }
+    let minimum = free >> 3u64
+    let next = live + (if (growth > minimum) { growth } else { minimum })
+    zStRel(h + ZH_GC_THRESHOLD, next)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

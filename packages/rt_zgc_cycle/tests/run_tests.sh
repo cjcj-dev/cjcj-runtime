@@ -24,9 +24,12 @@ build_engine() {
     mkdir -p "$2"
     (cd "$2"
      "${CJC}" -p "$1" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
+     # Keep the simulated heap and TLS hooks private to the test executable.
+     # A pure-CJ host runtime exports the same symbols as these test archives.
      "${CJC}" "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" --import-path "$2" --import-path "${B}" \
          "$2/librt_zgc_cycle.a" "${B}/librt_sched.a" "${B}/librt_zgc.a" "${B}/librt_obj.a" \
          "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" "${B}/cpu_gate_x86_64.o" \
+         --link-option=--exclude-libs=librt_zgc_cycle.a:librt_zgc.a:librt_sys.a:librt_obj.a:librt_mem.a:librt_asm.a:librt_sched.a \
          -latomic -o "$2/rt_zgc_cycle_test" -O2 -Woff all)
 }
 

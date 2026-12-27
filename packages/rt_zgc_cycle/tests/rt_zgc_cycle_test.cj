@@ -4,7 +4,8 @@
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2, TLD_OFFSET_MUTATOR, TLD_OFFSET_TID}
 import rt_zgc.{
     Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET, zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
-    g_cjHeapRangeCount, g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
+    g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, zGlobalsPublishHeapRange,
+    g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
 }
 import rt_zgc_cycle.*
 
@@ -1138,6 +1139,19 @@ func testMccAlloc(): Unit {
     let _ = vmemRelease(cjArrBuf, 4096u64)
     let _ = vmemRelease(blk, 4096u64)
     let _ = zRuntimeHeapShutdown()
+
+    // The native runtime registers a bootstrap arena before starting ZGC.
+    // Generated code checks only the first range before calling a helper.
+    let arena = vmemCommitAnon(4096u64)
+    zGlobalsPublishHeapRange(arena, arena + 4096u64)
+    let heap = zRuntimeHeapInit(64u64 * MIB, 128u64 * MIB, 2u64)
+    let base = zLd(heap + ZH_HEAP_BASE)
+    eq(g_cjHeapRangeCount, 2u64, "both arenas registered")
+    eq(g_cjHeapRangeStart.slots[0], base, "mutator heap checked inline")
+    eq(g_cjHeapRangeEnd.slots[0], base + 128u64 * MIB, "full virtual range checked inline")
+    check(zGlobalsIsHeapAddress(arena) && !zGlobalsIsHeapAddress(arena + 4096u64), "bootstrap bounds preserved")
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(arena, 4096u64)
 }
 
 func testMccBarriers(): Unit {
