@@ -1245,6 +1245,21 @@ func smVarIntBitLen(base: CPointer<UInt8>, bitCursor: UInt64): UInt64 {
     return 36u64
 }
 
+// Decodes the `frameSize` varint from `FramePrologue` (`StackMapTable.h:227-234`).
+// On Windows x86_64, LLVM sets `%rbp = %rsp + FrameOffset` inside the frame, so the
+// canonical FrameAddress (`[saved_rbp, return_pc]`) sits at `winRbp + frameSize`
+// (`os/Windows/UnwindWin.cpp:105,163`).
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+public unsafe func rtStackMapDecodeFrameSize(stackMapPtr: CPointer<UInt8>): UInt32 {
+    if (stackMapPtr.isNull()) {
+        return 0u32
+    }
+    return smVarIntValue(stackMapPtr, 0u64)
+}
+
 // Decodes `FramePrologue` (`StackMapTable.h:227-269`, `EhFrameInfo.h:117-121`)
 // directly into caller stack arrays `outRegIdx[0..n)` and `outSlotOff[0..n)`
 // without allocating `std::vector<uint32_t>` during exception stack unwinding.

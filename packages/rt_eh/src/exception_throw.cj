@@ -75,6 +75,9 @@ const SR_IS_CAUGHT: UInt64 = 16u64
 @NoStackGrow
 @NoWriteBarrierRec
 func ehHook2(tbl: UInt64, slot: UInt64, arg0: UInt64, arg1: UInt64): UInt64 {
+    if (tbl == 0u64) { return 0u64 }
+    let fnAddr = rawReadU64(tbl + slot)
+    if (fnAddr == 0u64) { return 0u64 }
     let fn = unsafe { CPointer<EhHookFn>(CPointer<UInt8>() + Int64(tbl + slot)).read() }
     let sp = (asmReadSp() - 128u64) & (!15u64)
     return asmStackPivotCall(sp, fn, arg0, arg1)
@@ -332,6 +335,9 @@ public func ehThrowSlot(exceptionSlot: UInt64): UInt64 {
 public func ehThrowPending(unused: UInt64): UInt64 {
     let _ = unused
     let tbl = ehFrameTable()
+    if (tbl == 0u64) {
+        return 0u64
+    }
     let wrapper = ehHook(tbl, FT_FN_PENDING_WRAPPER, 0u64)
     if (wrapper == 0u64 || rawReadU64(wrapper + EW_EXCEPTION_REF) == 0u64) {
         return 0u64

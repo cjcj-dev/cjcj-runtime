@@ -19,7 +19,7 @@
 package rt_eh
 
 import rt_sys.sysCarrierTls
-import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
+import rt_obj.{rtStackMapDecodeFrameSize, rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
 import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
@@ -494,6 +494,18 @@ func ehUnwindPrologueFrame(fp: UInt64, map: UInt64, context: UInt64): Bool {
     return true
 }
 
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehFrameAnchor(fp: UInt64, map: UInt64): UInt64 {
+    return fp + UInt64(unsafe { rtStackMapDecodeFrameSize(CPointer<UInt8>() + Int64(map)) })
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehFrameAnchor(fp: UInt64, _: UInt64): UInt64 {
+    return fp
+}
+
 // The throw entry captures the caller's PC, SP, FP, then the callee-saves
 // in StackMap register order. Walk only managed frames. The saved SP for a
 // landing pad is the caller SP at its call site, before any runtime frames.
@@ -540,19 +552,21 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
             }
             return UInt64(res.landingPad)
         }
+        let map = funcDescStackMap(desc)
+        if (map == 0u64) { return 0u64 }
+        let fa = ehFrameAnchor(fp, map)
         if (n == 0u64 && skipPrologue0) {
             // StackOverflowError fired in prologue before callee-saved registers
             // were spilled; live registers in `context` already belong to caller.
-            rawWriteU64(context + 8u64, fp + 16u64)
+            rawWriteU64(context + 8u64, fa + 16u64)
         } else {
-            let map = funcDescStackMap(desc)
-            if (map == 0u64 || !ehUnwindPrologueFrame(fp, map, context)) { return 0u64 }
+            if (!ehUnwindPrologueFrame(fa, map, context)) { return 0u64 }
         }
-        let next = rawReadU64(fp)
-        if (next <= fp || next - fp > UNWIND_MAX_FRAME_STRIDE || (next & 7u64) != 0u64) {
+        let next = rawReadU64(fa)
+        if (next <= fa || next - fa > UNWIND_MAX_FRAME_STRIDE || (next & 7u64) != 0u64) {
             return 0u64
         }
-        pc = rawReadU64(fp + 8u64)
+        pc = rawReadU64(fa + 8u64)
         fp = next
         n += 1u64
     }

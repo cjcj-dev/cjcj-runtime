@@ -112,6 +112,9 @@ func ehFrameTable(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehHook(tbl: UInt64, slot: UInt64, arg: UInt64): UInt64 {
+    if (tbl == 0u64) { return 0u64 }
+    let fnAddr = rawReadU64(tbl + slot)
+    if (fnAddr == 0u64) { return 0u64 }
     let fn = unsafe { CPointer<EhHookFn>(CPointer<UInt8>() + Int64(tbl + slot)).read() }
     let sp = (asmReadSp() - 128u64) & (!15u64)
     return asmStackPivotCall(sp, fn, arg, 0u64)

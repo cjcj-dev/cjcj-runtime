@@ -331,8 +331,10 @@ func futexSemWait(semAddr: UInt64): Unit {
 // 6. Exact Layout Offsets for CJThread, Thread, Processor, Schedule, Manager
 // =============================================================================
 
-@When[arch == "x86_64"]
+@When[arch == "x86_64" && os != "Windows"]
 const CJT_CTX_SIZE: UInt64 = 72u64
+@When[arch == "x86_64" && os == "Windows"]
+const CJT_CTX_SIZE: UInt64 = 272u64
 @When[arch == "aarch64"]
 const CJT_CTX_SIZE: UInt64 = 192u64
 
@@ -425,8 +427,8 @@ const THR_OFF_STATE: UInt64 = 112u64              // UInt32 atomic
 const THR_OFF_SEM: UInt64 = 116u64                // UInt32 futex semaphore
 const THR_OFF_SEARCHING: UInt64 = 120u64          // UInt32
 const THR_OFF_EXIT_BLOCKED: UInt64 = 124u64       // UInt32
-public const THR_OFF_CONTEXT: UInt64 = 128u64     // CJT_CTX_SIZE (72 or 192 bytes)
-const THR_TOTAL_ALLOC: UInt64 = 128u64 + 208u64   // 336 bytes
+public const THR_OFF_CONTEXT: UInt64 = 128u64     // CJT_CTX_SIZE (72 SysV x64, 272 Win64, 192 AArch64)
+const THR_TOTAL_ALLOC: UInt64 = THR_OFF_CONTEXT + CJT_CTX_SIZE + 16u64
 
 // `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`).
 // The pure-Cangjie scheduler owns this processor record.  Its single-slot LIFO

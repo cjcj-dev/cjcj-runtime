@@ -15,7 +15,7 @@
 
 package rt_zgc_cycle
 
-import rt_asm.{asmCallFn3}
+import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite, osAddrWait32, osAddrWakeAll32
 }
@@ -329,6 +329,23 @@ public func zRuntimeDetach(m: UInt64): Unit {
 // Supplied by rt_api after pthread key creation. Standalone users keep
 // the TID map and do not need to link the image loader or pthreads.
 var g_zImageRoots = 0u64
+var g_zFinalizerStarter = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeSetFinalizerStarter(starter: UInt64): Unit {
+    g_zFinalizerStarter = starter
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeSignalReferenceStop(): Unit {
+    let s = zRtStatePeek()
+    if (s == 0u64) { return }
+    atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
+    let futexPtr = CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX))
+    let cur = atomicLoadAcquireU32(futexPtr)
+    atomicStoreReleaseU32(futexPtr, cur + 1u32)
+    let _ = osAddrWakeAll32(futexPtr)
+}
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zRuntimeInstallHooks(tlsGetter: UInt64, imageRoots: UInt64): Unit {
@@ -830,6 +847,10 @@ public func zMccOnFinalizerCreated(ref: UInt64): UInt64 {
     zStRel(tbl + count * 8u64, colored)
     zSt(s + ZRS_FINALIZER_COUNT, count + 1u64)
     zRtUnlock(s, ZRS_REF_LOCK)
+    let starter = g_zFinalizerStarter
+    if (starter != 0u64) {
+        let _ = asmCallFn3(starter, 0u64, 0u64, 0u64)
+    }
     return ref
 }
 
@@ -987,7 +1008,12 @@ public func zMccReferenceInvokeFinalize(obj: UInt64): UInt64 {
     let ti = zTypeInfoOf(obj)
     let method = zTypeFinalizeMethod(ti)
     if (method != 0u64) {
-        let _ = asmCallFn3(method, obj, ti, 0u64)
+        let tls = sysCarrierTls()
+        if (tls != 0u64) {
+            let _ = asmCallFn3WithTls(method, obj, ti, 0u64, tls)
+        } else {
+            let _ = asmCallFn3(method, obj, ti, 0u64)
+        }
     }
     return 0u64
 }

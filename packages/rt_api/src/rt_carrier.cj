@@ -4,7 +4,7 @@
 package rt_api
 
 @When[os == "Windows"]
-import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, winCloseHandle}
+import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle}
 @When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sys.{sysNativeCarrierTls}
 import rt_asm.{asmReadFp, asmCallFn3}
@@ -25,7 +25,9 @@ import rt_sched.{
 import rt_zgc_cycle.{
     zMccReadRefField, zRuntimeEnsureHeap, zRuntimeAttach, zMccCreateExportHandle, zMccGetExportedRef,
     zMccRemoveExportedRef, Z_INVALID_EXPORT_HANDLE, zRuntimeDetach, zRootSet, zMutatorPark,
-    zMutatorResume, zMutatorPoll, zMutatorMasks, zRuntimeInstallHooks, zVisitStaticTableAddr
+    zMutatorResume, zMutatorPoll, zMutatorMasks, zRuntimeInstallHooks, zVisitStaticTableAddr,
+    zRuntimeSetFinalizerStarter, zRuntimeSignalReferenceStop, zMccReferenceWaitPending,
+    zMccReferenceInvokeFinalize
 }
 
 @When[os != "Windows"]
@@ -34,6 +36,9 @@ foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UI
 @When[os != "Windows"]
 @FastNative
 foreign func pthread_detach(id: UInt64): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_join(id: UInt64, result: UInt64): Int32
 
 @FastNative
 foreign func ExecuteCangjieStub(a0: UInt64, a1: UInt64, a2: UInt64, fn: UInt64, tls: UInt64, sret: UInt64): UInt64
@@ -69,6 +74,14 @@ func pthread_create(id: CPointer<UInt64>, _: UInt64, start: CFunc<(UInt64) -> UI
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func pthread_detach(id: UInt64): Bool { return winCloseHandle(id) }
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pthread_join(id: UInt64, _: UInt64): Int32 {
+    let rc = sysOsThreadJoin(id, 0xffffffffu32)
+    let _ = winCloseHandle(id)
+    return rc
+}
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -148,6 +161,8 @@ func rtInstallCarrier(tls: UInt64): Bool {
     }
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, zVisitStaticTableAddr())
     zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), loaderVisitStaticRootsAddr())
+    let finStarter: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtEnsureFinalizerCarrier
+    zRuntimeSetFinalizerStarter(UInt64(CPointer<Unit>(finStarter).toUIntNative()))
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 1u32)
     return true
 }
@@ -244,6 +259,78 @@ func rtSpawnCarrier(fn: UInt64, obj: UInt64, ti: UInt64): UInt64 {
     // Thread.setRuntimeCJThreadHandle reads the CJThread layout from
     // this handle. Future.execute waits for the parent to publish its id.
     return if (atomicLoadAcquireU32(ready) == CARRIER_STARTED) { tls + CARRIER_THREAD } else { 0u64 }
+}
+
+var g_finalizerStarted: UInt32 = 0u32
+var g_finalizerThread: UInt64 = 0u64
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtFinalizerCarrierMain(tls: UInt64): UInt64 {
+    let ready = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(rawReadU64(tls + CARRIER_READY))) }
+    if (!rtAttachCarrier(tls)) {
+        let _ = vmemRelease(tls, CARRIER_BYTES)
+        rtSignalStart(ready, CARRIER_FAILED)
+        return 0u64
+    }
+    let m = rawReadU64(tls + 8u64)
+    rtSignalStart(ready, CARRIER_STARTED)
+    var obj = zMccReferenceWaitPending()
+    while (obj != 0u64) {
+        zRootSet(m, 0u64, obj)
+        let _ = zMccReferenceInvokeFinalize(obj)
+        zRootSet(m, 0u64, 0u64)
+        obj = zMccReferenceWaitPending()
+    }
+    rtDetachCarrier(tls)
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtEnsureFinalizerCarrier(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let startedPtr = unsafe { CPointer<UInt32>(inout g_finalizerStarted) }
+    if (atomicLoadAcquireU32(startedPtr) != 0u32) { return 0u64 }
+    if (atomicCasValU32(startedPtr, 0u32, 1u32) != 0u32) { return 0u64 }
+    let tls = vmemCommitAnon(CARRIER_BYTES)
+    if (tls == 0u64) {
+        atomicStoreReleaseU32(startedPtr, 0u32)
+        return 0u64
+    }
+    var started = 0u32
+    let ready = unsafe { CPointer<UInt32>(inout started) }
+    rawWriteU64(tls + CARRIER_READY, UInt64(ready.toUIntNative()))
+    var id = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, rtFinalizerCarrierMain, tls) } != 0i32) {
+        let _ = vmemRelease(tls, CARRIER_BYTES)
+        atomicStoreReleaseU32(startedPtr, 0u32)
+        return 0u64
+    }
+    let token = syncEnterSaferegion()
+    while (atomicLoadAcquireU32(ready) == 0u32) { let _ = osAddrWait32(ready, 0u32, 0u64) }
+    while (atomicLoadAcquireU32(ready) == CARRIER_WAKING) { cpuPause() }
+    syncLeaveSaferegion(token)
+    if (atomicLoadAcquireU32(ready) == CARRIER_STARTED) {
+        g_finalizerThread = id
+    } else {
+        let _ = unsafe { pthread_join(id, 0u64) }
+        atomicStoreReleaseU32(startedPtr, 0u32)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtStopFinalizerCarrier(): Unit {
+    zRuntimeSetFinalizerStarter(0u64)
+    let id = g_finalizerThread
+    if (id != 0u64) {
+        zRuntimeSignalReferenceStop()
+        let token = syncEnterSaferegion()
+        let _ = unsafe { pthread_join(id, 0u64) }
+        syncLeaveSaferegion(token)
+        g_finalizerThread = 0u64
+    }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_finalizerStarted) }, 0u32)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -427,6 +514,7 @@ func rtDetachCarrier(tls: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUninstallCarrier(): Unit {
+    rtStopFinalizerCarrier()
     // The bootstrap TLS lives in the API control slab. Unregister its
     // poll and stack before shutdown releases that slab. Before main is
     // prepared the slot still points at the API handshake placeholder.
