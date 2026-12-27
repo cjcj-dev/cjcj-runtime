@@ -592,6 +592,13 @@ public func loaderPackageInitAbort(
         let packed = (UInt64(phase) << 32u64) | UInt64(beginResult)
         return loaderCallHook3(LOADER_HOOK_ABORT, packageEntry, unitEntry, packed)
     }
+    loaderReportInitFailure()
+    piExitProcess(70)
+    return 70u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderReportInitFailure(): Unit {
     // Emit "package init failed\n" directly to stderr (fd=2) without libc or heap.
     let buf = loaderArenaAlloc(32u64)
     if (buf != 0u64) {
@@ -601,8 +608,6 @@ public func loaderPackageInitAbort(
         rawWriteU32(buf + 16u64, 0x0A64656Cu32)         // "led\n"
         let _ = sysWrite(2i32, unsafe { CPointer<UInt8>() + Int64(buf) }, 20u64)
     }
-    piExitProcess(70)
-    return 70u64
 }
 
 // `CJ_MRT_PreInitializePackage(address)`: checks SDK compatibility for the

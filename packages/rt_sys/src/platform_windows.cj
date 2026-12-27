@@ -152,8 +152,11 @@ foreign {
     func GlobalMemoryStatusEx(lpBuffer: CPointer<WinMemoryStatusEx>): Bool
 
     // Dynamic Modules (Kernel32 / Psapi)
+    @FastNative
     func LoadLibraryA(lpLibFileName: CPointer<UInt8>): UInt64
+    @FastNative
     func GetProcAddress(hModule: UInt64, lpProcName: CPointer<UInt8>): UInt64
+    @FastNative
     func FreeLibrary(hLibModule: UInt64): Bool
     func GetModuleHandleA(lpModuleName: CPointer<UInt8>): UInt64
     func GetModuleFileNameA(hModule: UInt64, lpFilename: CPointer<UInt8>, nSize: UInt32): UInt32

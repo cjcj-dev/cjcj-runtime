@@ -181,9 +181,6 @@ public struct ArkTSInteropCallbacks {
 
 @When[env == "ohos"]
 foreign {
-    func dlopen(filename: CPointer<UInt8>, flags: Int32): CPointer<Unit>
-    func dlsym(handle: CPointer<Unit>, symbol: CPointer<UInt8>): CPointer<Unit>
-    func dlclose(handle: CPointer<Unit>): Int32
     @FastNative
     func cj_atomic_cas_u32(ptr: CPointer<UInt32>, expected: UInt32, desired: UInt32): UInt32
     @FastNative
@@ -253,7 +250,7 @@ func resolveArkTSCallbacksLocked(): Bool {
         46u8, 115u8, 111u8, 0u8, 0u8, 0u8, 0u8, 0u8
     ]
     let handle = unsafe { dlopen(inout libName, MOBILE_RTLD_NOW | MOBILE_RTLD_GLOBAL) }
-    if (handle.isNull()) { return false }
+    if (handle == 0u64) { return false }
 
     // "ARKTS_CreateEngine\0" (19 bytes)
     var sCreate: VArray<UInt8, $24> = [
@@ -277,14 +274,14 @@ func resolveArkTSCallbacksLocked(): Bool {
     let pCreate = unsafe { dlsym(handle, inout sCreate) }
     let pUpdate = unsafe { dlsym(handle, inout sUpdate) }
     let pGetCtx = unsafe { dlsym(handle, inout sGetCtx) }
-    if (pCreate.isNull() || pUpdate.isNull() || pGetCtx.isNull()) {
+    if (pCreate == 0u64 || pUpdate == 0u64 || pGetCtx == 0u64) {
         unsafe { let _ = dlclose(handle) }
         return false
     }
     var cb = ArkTSInteropCallbacks()
-    cb.createEngine = CFunc<() -> CPointer<Unit>>(pCreate)
-    cb.updateStackInfo = CFunc<(UInt64, CPointer<Unit>, UInt32) -> Unit>(pUpdate)
-    cb.getContext = CFunc<(CPointer<Unit>) -> UInt64>(pGetCtx)
+    cb.createEngine = CFunc<() -> CPointer<Unit>>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pCreate)) })
+    cb.updateStackInfo = CFunc<(UInt64, CPointer<Unit>, UInt32) -> Unit>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pUpdate)) })
+    cb.getContext = CFunc<(CPointer<Unit>) -> UInt64>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pGetCtx)) })
     g_arktsCallbacks = cb
     g_arktsReady = 1u8
     return true

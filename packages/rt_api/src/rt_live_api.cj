@@ -15,6 +15,9 @@
 
 package rt_api
 
+import rt_loader.{
+    loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
+}
 import rt_sys.{
     SYS_ETIMEDOUT,
     sysGetPid,
@@ -67,7 +70,6 @@ const API_HOOK_CJTHREAD_OP: UInt64 = 13u64          // (subOp, co, 0, 0) -> resu
 const API_HOOK_SCHED_CTRL: UInt64 = 14u64           // (subOp, a0, a1, a2) -> result
 const API_HOOK_NETPOLL_ADD: UInt64 = 15u64          // (fd, events, func, arg) -> handle
 const API_HOOK_NETPOLL_DEL: UInt64 = 16u64          // (fd, pd, 0, 0) -> rc
-const API_HOOK_LOADER_OP: UInt64 = 17u64            // (subOp, a0, a1, 0) -> result
 const API_HOOK_REG_STACK_CB: UInt64 = 18u64         // (uFunc, 0, 0, 0) -> 0
 const API_HOOK_REG_ARKVM: UInt64 = 19u64            // (vm, 0, 0, 0) -> 0
 const API_HOOK_TSD_OP: UInt64 = 20u64               // (subOp, a0, a1, 0) -> result
@@ -83,7 +85,6 @@ const API_HOOK_DUMP_LOG: UInt64 = 29u64             // (message, 0, 0, 0) -> 0
 const API_HOOK_SIGNAL_C_OP: UInt64 = 30u64          // (subOp, a0, a1, a2) -> result
 const API_HOOK_SEM_WAIT: UInt64 = 31u64             // (semPtr, 0, 0, 0) -> 0
 const API_HOOK_SEM_TRYWAIT: UInt64 = 32u64          // (semPtr, 0, 0, 0) -> 0/1
-const API_HOOK_INIT_CJ_LIB_FN: UInt64 = 33u64       // (0, 0, 0, 0) -> &MRT_CJLibInit
 const API_HOOK_INIT_INTERPRETER: UInt64 = 34u64     // (paramPtr, 0, 0, 0) -> RTErrorCode
 
 // Error codes matching `enum RTErrorCode` (`Cangjie.h:187`)
@@ -110,10 +111,6 @@ const ERR_NOT_INITED_TASK: UInt64 = 13u64
 const ERR_FINISHED_TASK: UInt64 = 14u64
 const ERR_NULL_SCHEDULE: UInt64 = 15u64
 const ERR_TASK_ALLOC_FAIL: UInt64 = 16u64
-const ERR_NULL_LIBNAME: UInt64 = 17u64
-const ERR_LOAD_LIB_FAIL: UInt64 = 18u64
-const ERR_INIT_LIB_NOT_INITED: UInt64 = 19u64
-const ERR_INIT_LIB_TASK_FAIL: UInt64 = 20u64
 const ERR_ZERO_GC_THRESHOLD: UInt64 = 21u64
 
 // Exact byte offsets of `struct RuntimeParam` (168 bytes, verified on LP64 x86_64 & aarch64)
@@ -1131,16 +1128,7 @@ public func rtApiLiveNetPollNotifyDel(fd: Int32, pd: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveLoadCJLibrary(libName: UInt64): Int32 {
-    if (libName == 0u64) {
-        let _ = apiHook(API_HOOK_LOG_ERROR, ERR_NULL_LIBNAME, 0u64, 0u64, 0u64)
-        return RT_E_ARGS
-    }
-    let h = apiHook(API_HOOK_LOADER_OP, 0u64, libName, 0u64, 0u64)
-    if (h == 0u64) {
-        let _ = apiHook(API_HOOK_LOG_ERROR, ERR_LOAD_LIB_FAIL, 0u64, 0u64, 0u64)
-        return RT_E_ARGS
-    }
-    return RT_E_OK
+    return loaderLoadCJLibrary(libName)
 }
 
 @OverflowWrapping
@@ -1148,34 +1136,7 @@ public func rtApiLiveLoadCJLibrary(libName: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveInitCJLibrary(libName: UInt64): Int32 {
-    let slab = apiLiveSlab()
-    if (slab == 0u64 || !isLiveInited(slab)) {
-        let _ = apiHook(API_HOOK_LOG_ERROR, ERR_INIT_LIB_NOT_INITED, 0u64, 0u64, 0u64)
-        return RT_E_ARGS
-    }
-    if (libName == 0u64) {
-        return RT_E_ARGS
-    }
-    let initFn = apiHook(API_HOOK_INIT_CJ_LIB_FN, 0u64, 0u64, 0u64, 0u64)
-    if (initFn == 0u64) {
-        return RT_E_ARGS
-    }
-    let future = rtApiLiveRunCJTask(initFn, libName)
-    if (future == 0u64) {
-        let _ = apiHook(API_HOOK_LOG_ERROR, ERR_INIT_LIB_TASK_FAIL, 0u64, 0u64, 0u64)
-        return RT_E_ARGS
-    }
-    let outBuf = apiScratchAcquire(slab)
-    if (outBuf == 0u64) {
-        let _ = rtApiLiveReleaseHandle(future)
-        return RT_E_ARGS
-    }
-    rawWriteU64(outBuf, 0u64)
-    let _ = rtApiLiveGetTaskRet(future, outBuf)
-    let retBool = (rawReadU64(outBuf) & 0xFFu64) != 0u64
-    apiScratchRelease(slab, outBuf)
-    let _ = rtApiLiveReleaseHandle(future)
-    return if (retBool) { RT_E_OK } else { RT_E_ARGS }
+    return rtInitializeLibrary(libName, false)
 }
 
 @OverflowWrapping
@@ -1183,14 +1144,18 @@ public func rtApiLiveInitCJLibrary(libName: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveLoadCJLibraryWithInit(libName: UInt64): Int32 {
-    if (rtApiLiveLoadCJLibrary(libName) != RT_E_OK) {
-        return RT_E_ARGS
-    }
-    if (rtApiLiveInitCJLibrary(libName) != RT_E_OK) {
-        let _ = apiHook(API_HOOK_LOADER_OP, 2u64, libName, 0u64, 0u64)
-        return RT_E_ARGS
-    }
-    return RT_E_OK
+    return rtInitializeLibrary(libName, true)
+}
+
+// Attach before the loader records the owner so a recursive call sees the
+// same CJThread, including when a native embedder starts on a new pthread.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtInitializeLibrary(libName: UInt64, load: Bool): Int32 {
+    if (!rtApiIsInitialized() || libName == 0u64) { return RT_E_ARGS }
+    let attached = unsafe { rtAttachForeign() }
+    let result = if (load) { loaderLoadCJLibraryWithInit(libName) } else { loaderInitCJLibrary(libName) }
+    if (attached != 0u64) { let _ = unsafe { rtDetachForeign() } }
+    return result
 }
 
 @OverflowWrapping
@@ -1198,10 +1163,7 @@ public func rtApiLiveLoadCJLibraryWithInit(libName: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveFindCJSymbol(libName: UInt64, symName: UInt64): UInt64 {
-    if (libName == 0u64 || symName == 0u64) {
-        return 0u64
-    }
-    return apiHook(API_HOOK_LOADER_OP, 1u64, libName, symName, 0u64)
+    return loaderFindCJSymbol(libName, symName)
 }
 
 @OverflowWrapping
@@ -1209,11 +1171,7 @@ public func rtApiLiveFindCJSymbol(libName: UInt64, symName: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveUnloadCJLibrary(libName: UInt64): Int32 {
-    if (libName == 0u64) {
-        return RT_E_ARGS
-    }
-    let r = apiHook(API_HOOK_LOADER_OP, 2u64, libName, 0u64, 0u64)
-    return if (r == 0u64) { RT_E_OK } else { RT_E_ARGS }
+    return loaderUnloadCJLibrary(libName)
 }
 
 @OverflowWrapping

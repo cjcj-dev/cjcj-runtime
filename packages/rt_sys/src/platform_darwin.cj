@@ -159,9 +159,6 @@ foreign {
     func getloadavg(loadavg: CPointer<Float64>, nelem: Int32): Int32
 
     // Dynamic linker & dyld image registry
-    func dlopen(path: CPointer<UInt8>, mode: Int32): UInt64
-    func dlsym(handle: UInt64, symbol: CPointer<UInt8>): UInt64
-    func dlclose(handle: UInt64): Int32
     func dladdr(addr: UInt64, info: CPointer<DarwinDlInfo>): Int32
     func _dyld_image_count(): UInt32
     func _dyld_get_image_header(imageIndex: UInt32): UInt64

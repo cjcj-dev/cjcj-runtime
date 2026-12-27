@@ -78,18 +78,18 @@ public const LOADER_HOOK_ALLOC_OBJECT: UInt64 = 0u64      // (ti, size, flags) -
 public const LOADER_HOOK_ALLOC_ARRAY: UInt64 = 1u64       // (rawArrayTi, elemCnt, elemBytes) -> rawArrAddr
 public const LOADER_HOOK_OOP_LOAD: UInt64 = 2u64          // (obj, fieldAddr, 0) -> refAddr
 public const LOADER_HOOK_OOP_STORE: UInt64 = 3u64         // (obj, fieldAddr, newVal) -> 0
-public const LOADER_HOOK_VALUE_COPY: UInt64 = 4u64        // (dst, src, bytes) -> 0
+public const LOADER_HOOK_VALUE_COPY: UInt64 = 4u64        // (dst, src, valueTi) -> 0
 public const LOADER_HOOK_DLOPEN: UInt64 = 5u64            // (pathAddr, flags, 0) -> handle
 public const LOADER_HOOK_DLSYM: UInt64 = 6u64             // (handle, symNameAddr, 0) -> symAddr
 public const LOADER_HOOK_DLCLOSE: UInt64 = 7u64           // (handle, 0, 0) -> rc
 public const LOADER_HOOK_CURRENT_THREAD: UInt64 = 8u64    // (0, 0, 0) -> logicalThreadId
-public const LOADER_HOOK_EXEC_INIT_FUNC: UInt64 = 9u64    // (initFn, arg0, arg1) -> errCode (0=ok)
+public const LOADER_HOOK_EXEC_INIT_FUNC: UInt64 = 9u64    // (initFn, imageHeader, index) -> errCode (0=ok)
 public const LOADER_HOOK_EXEC_ANNOT_FUNC: UInt64 = 10u64  // (annotFn, sretBuf, 0) -> errCode (0=ok)
 public const LOADER_HOOK_PIN_ARRAY: UInt64 = 11u64        // (arrayAddr, enter1Exit0, 0) -> 0
-public const LOADER_HOOK_THROW_EXCEPTION: UInt64 = 12u64  // (kind, msgAddr, 0) -> 0
+public const LOADER_HOOK_THROW_EXCEPTION: UInt64 = 12u64  // (kind, imageHeader, gcStatus) -> 0
 public const LOADER_HOOK_IS_HEAP_ADDR: UInt64 = 13u64     // (addr, 0, 0) -> 0/1
 public const LOADER_HOOK_EXEC_GENERIC_FN: UInt64 = 14u64  // (fnAddr, argSize, argsPtr) -> result
-public const LOADER_HOOK_ABORT: UInt64 = 15u64            // (pkg, unit, (phase<<16)|res) -> 0
+public const LOADER_HOOK_ABORT: UInt64 = 15u64            // (pkg, unit, (phase<<32)|res) -> 0
 public const LOADER_HOOK_COUNT: UInt64 = 16u64
 
 // Slot-table header fields (0..511).

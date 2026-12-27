@@ -9,7 +9,7 @@
 
 package rt_zgc_cycle
 
-import rt_mem.{rawMemCopy}
+import rt_mem.{rawMemCopy, atomicCasValU64}
 import rt_obj.{
     initObjectHeaderRelease, isRefTypeKind,
     OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, MAX_MANAGED_ARRAY_BYTES,
@@ -26,7 +26,7 @@ import rt_obj.{
     TYPE_KIND_VARRAY, TYPE_KIND_TUPLE, TYPE_KIND_STRUCT, TYPE_KIND_ENUM
 }
 import rt_zgc.{
-    zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE
+    zU64ToPagePtr, zU64ToU64Ptr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE
 }
 
 // =============================================================================
@@ -444,4 +444,25 @@ public func zMccNewAndInitEnumTupleObject(ti: UInt64, args: UInt64): UInt64 {
         i = i + 1u64
     }
     return obj
+}
+
+// A page can have several outstanding native array borrows. Bit zero is
+// reserved for permanently pinned allocations on the same page.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimePinArray(array: UInt64, enter: Bool): Unit {
+    let heap = zRuntimeBoundHeap()
+    if (heap == 0u64) { return }
+    let page = zPageOf(heap, array)
+    if (page == 0u64) { return }
+    if (enter) {
+        zAdd(page + ZP_PINNED, 2u64)
+    } else {
+        let slot = zU64ToU64Ptr(page + ZP_PINNED)
+        var pins = zLdAcq(page + ZP_PINNED)
+        while (pins >= 2u64) {
+            let old = atomicCasValU64(slot, pins, pins - 2u64)
+            if (old == pins) { return }
+            pins = old
+        }
+    }
 }

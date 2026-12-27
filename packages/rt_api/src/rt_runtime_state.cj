@@ -517,6 +517,7 @@ public func rtApiStateInit(): Bool {
     atomicStoreU64(rtApiCounterPtr(CNT_HANDSHAKES_DONE), 0u64, MEMORY_ORDER_RELAXED)
     atomicStoreU64(rtApiCounterPtr(CNT_STORE_FLUSHES), 0u64, MEMORY_ORDER_RELAXED)
     atomicStoreU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 0u64, MEMORY_ORDER_RELAXED)
+    if (!rtInstallLoaderHooks()) { return false }
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 1u64, MEMORY_ORDER_RELEASE)
     return true
 }
@@ -535,6 +536,7 @@ public func rtApiStateShutdown(): Bool {
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
     zRuntimeCallbacksReset(rtApiCallbacksPtr())
+    rtUninstallLoaderHooks()
     rtUninstallCarrier()
     syncUseNativeCarriers(false)
     g_rtBootstrapTlsAddr = 0u64

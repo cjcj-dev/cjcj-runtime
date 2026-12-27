@@ -37,6 +37,7 @@ public const EH_SLOT_OFF_FATAL: UInt64 = 48u64
 public const EH_SLOT_OFF_TOP_MANAGED_PC: UInt64 = 56u64
 public const EH_SLOT_OFF_THROW_COUNT: UInt64 = 64u64
 public const EH_SLOT_OFF_TRACE_COUNT: UInt64 = 72u64
+const EH_SLOT_OFF_INIT_RETURN: UInt64 = 80u64
 public const EH_SLOT_OFF_TRACE_PCS: UInt64 = 128u64
 const EH_SAVED_CONTEXT: UInt64 = 640u64
 public const EH_SLOT_BYTES: UInt64 = 832u64

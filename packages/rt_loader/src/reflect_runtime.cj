@@ -71,13 +71,14 @@ func refWriteOop(obj: UInt64, slotAddr: UInt64, newVal: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func refValueCopy(dst: UInt64, src: UInt64, bytes: UInt64): Unit {
+func refValueCopy(dst: UInt64, src: UInt64, ti: UInt64): Unit {
+    let bytes = UInt64(rawReadU32(ti + TI_OFF_INSTANCE_SIZE))
     if (bytes == 0u64 || dst == 0u64 || src == 0u64) {
         return
     }
     let hook = loaderGetRuntimeHook(LOADER_HOOK_VALUE_COPY)
     if (hook != 0u64) {
-        let _ = asmCallFn3(hook, dst, src, bytes)
+        let _ = asmCallFn3(hook, dst, src, ti)
         return
     }
     timCopyBytes(dst, src, bytes)
@@ -117,20 +118,19 @@ func loaderBuildAnnotations(annotMethod: UInt64, arrayTi: UInt64): UInt64 {
     if (annotMethod == 0u64) {
         return obj
     }
-    let sretCap = if (payloadSize > 24u64) { payloadSize } else { 24u64 }
-    let sretBuf = loaderArenaAlloc(sretCap)
-    if (sretBuf == 0u64) {
-        return obj
-    }
-    rawMemZero(sretBuf, sretCap)
+    // Array<Object> is a raw array reference, start and length. Keep this
+    // temporary off the permanent loader arena and visible on the carrier.
+    var result = VArray<UInt64, $3>(repeat: 0u64)
+    if (payloadSize > 24u64) { return 0u64 }
+    let sretBuf = UInt64(unsafe { CPointer<UInt64>(inout result).toUIntNative() })
     let annotHook = loaderGetRuntimeHook(LOADER_HOOK_EXEC_ANNOT_FUNC)
     if (annotHook != 0u64) {
-        let _ = asmCallFn3(annotHook, annotMethod, sretBuf, 0u64)
+        if (asmCallFn3(annotHook, annotMethod, sretBuf, 0u64) != 0u64) { return 0u64 }
     } else {
         let _ = asmCallFn3(annotMethod, sretBuf, 0u64, 0u64)
     }
     if (payloadSize > 0u64) {
-        refValueCopy(obj + 8u64, sretBuf, payloadSize)
+        refValueCopy(obj + 8u64, sretBuf, arrayTi)
     }
     return obj
 }
@@ -256,7 +256,7 @@ func loaderBoxFieldValue(obj: UInt64, fieldTi: UInt64, fieldAddr: UInt64): UInt6
         return box
     }
     if (kind == FI_KIND_STRUCT_LIKE || (kind == FI_KIND_VARRAY && tlHasRefField(fieldTi))) {
-        refValueCopy(box + 8u64, fieldAddr, fieldSize)
+        refValueCopy(box + 8u64, fieldAddr, fieldTi)
     } else {
         timCopyBytes(box + 8u64, fieldAddr, fieldSize)
     }
@@ -282,7 +282,7 @@ func loaderUnboxToField(obj: UInt64, fieldTi: UInt64, fieldAddr: UInt64, newValu
     }
     let src = newValue + 8u64
     if (kind == FI_KIND_STRUCT_LIKE || (kind == FI_KIND_VARRAY && tlHasRefField(fieldTi))) {
-        refValueCopy(fieldAddr, src, fieldSize)
+        refValueCopy(fieldAddr, src, fieldTi)
     } else {
         timCopyBytes(fieldAddr, src, fieldSize)
     }

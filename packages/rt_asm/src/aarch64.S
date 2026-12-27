@@ -293,9 +293,16 @@ cj_call_fn3_with_tls:
     stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
     str x28, [sp, #-16]!; .cfi_def_cfa_offset 32; .cfi_offset x28, -32
     cbz x0, 1f; mov x9, x0; mov x28, x4; mov x0, x1; mov x1, x2; mov x2, x3; blr x9
+.Ltls_call_return:
 1:  ldr x28, [sp], #16; .cfi_restore x28; .cfi_def_cfa_offset 16
     ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; .cfi_restore x29; .cfi_restore x30; ret
     .cfi_endproc
+
+    // Exact managed-to-native boundary for an escaping initializer exception.
+    .globl cj_tls_call_return_pc
+cj_tls_call_return_pc:
+    adr x0, .Ltls_call_return
+    ret
 
     .globl  cj_api_set_hooks
 cj_api_set_hooks: adrp x9, g_cj_api_hooks; str x0, [x9, :lo12:g_cj_api_hooks]; ret

@@ -279,14 +279,16 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         zSt(d + ZP_STACK_PIN, 0u64)
         let live = zLd(d + ZP_LIVE_BYTES)
         let size = zLd(d + ZP_SIZE)
-        if (live == 0u64) {
-            if (zLd(d + ZP_PINNED) != 0u64 && d == zLd(h + ZH_PINNED_PAGE)) {
+        // A native array borrow can outlive the last managed stack reference.
+        let pins = zLdAcq(d + ZP_PINNED)
+        if (live == 0u64 && pins < 2u64) {
+            if (pins != 0u64 && d == zLd(h + ZH_PINNED_PAGE)) {
                 zSt(h + ZH_PINNED_PAGE, 0u64)
             }
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
             zAdd(h + ZH_STAT_GC_FREED_BYTES, size)
-        } else if (stackPin || zLd(d + ZP_PINNED) != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
+        } else if (stackPin || pins != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
             } else {

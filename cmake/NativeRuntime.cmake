@@ -88,10 +88,8 @@ if (_target_kind STREQUAL "elf")
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${_runtime_a}"
         COMMAND "${_cjcj_ar}" rcs "${_runtime_a}" "${_merged_o}"
         DEPENDS "${_merged_o}" VERBATIM)
-    set(_libs -lc)
-    if (_platform MATCHES "^(android|ohos)")
-        list(APPEND _libs -ldl)
-    else()
+    set(_libs -lc -ldl)
+    if (NOT _platform MATCHES "^(android|ohos)")
         list(APPEND _libs -lpthread)
     endif()
     add_custom_command(OUTPUT "${_shared}"

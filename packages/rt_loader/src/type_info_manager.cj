@@ -1199,13 +1199,25 @@ func edTargetMatchesTi(ed: UInt64, ti: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func timSameType(a: UInt64, b: UInt64): Bool {
+    if (a == 0u64 || b == 0u64) { return false }
+    if (a == b) { return true }
+    let uuid = rawReadU32(a + TI_OFF_UUID)
+    if (uuid != 0u32 && uuid == rawReadU32(b + TI_OFF_UUID)) { return true }
+    // Separately linked images emit private copies of closed generic
+    // specializations. Their local UUIDs differ even for the same template.
+    let tt = rawReadU64(a + TI_OFF_SOURCE_GENERIC)
+    return tt != 0u64 && tt == rawReadU64(b + TI_OFF_SOURCE_GENERIC) &&
+        typeInfoNameSame(rawReadU64(a + TI_OFF_NAME), rawReadU64(b + TI_OFF_NAME))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
     // Fast direct hierarchy lookup first.
     let direct = findExtensionDataInHierarchy(ti, itf)
     if (direct != 0u64) {
         return direct
     }
-    let itfUuid = if (itf != 0u64) { rawReadU32(itf + TI_OFF_UUID) } else { 0u32 }
     // Check dynamic/generic ExtensionData entries on hierarchy `vExtensionDataStart`.
     var cur = ti
     var hops = 0u64
@@ -1221,15 +1233,23 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
             }
             if (edMatchesWhere(ed, cur)) {
                 let edItf = edResolveInterface(ed, cur)
-                if (edItf == itf || (itfUuid != 0u32 && edItf != 0u64 && rawReadU32(edItf + TI_OFF_UUID) == itfUuid)) {
+                if (timSameType(edItf, itf)) {
                     return ed
                 }
             }
             i = i + 1u64
         }
+        let outer = timFindOuterExtension(cur, itf)
+        if (outer != 0u64) { return outer }
         cur = rawReadU64(cur + TI_OFF_SUPER)
         hops = hops + 1u64
     }
+    return 0u64
+}
+
+// An outer extension on a base class applies to its subclasses too.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timFindOuterExtension(ti: UInt64, itf: UInt64): UInt64 {
     // Check outer extensions registered from loaded images.
     let mgr = timManagerPeek()
     if (mgr != 0u64) {
@@ -1240,7 +1260,7 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
             let ed = rawReadU64(list + i * OEXT_BYTES + OEXT_OFF_ED)
             if (ed != 0u64 && edTargetMatchesTi(ed, ti) && edMatchesWhere(ed, ti)) {
                 let edItf = edResolveInterface(ed, ti)
-                if (edItf == itf || (itfUuid != 0u32 && edItf != 0u64 && rawReadU32(edItf + TI_OFF_UUID) == itfUuid)) {
+                if (timSameType(edItf, itf)) {
                     return ed
                 }
             }
@@ -1447,6 +1467,7 @@ public func loaderIsSubType(ti: UInt64, target: UInt64): Bool {
     if (ti == 0u64 || target == 0u64) {
         return false
     }
+    if (!tiIsGeneric(ti) && !tiIsGeneric(target) && timSameType(ti, target)) { return true }
     if (tiIsInterface(target)) {
         return timFindExtensionDataAny(ti, target) != 0u64
     }

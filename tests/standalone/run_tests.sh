@@ -8,6 +8,9 @@ tests="$(cd "$(dirname "$0")" && pwd)"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 
+"$CANGJIE_HOME/bin/cjc" "${1:--O0}" --output-type=dylib "$tests/fixtures/broken.cj" -o "$build/libbroken.so"
+export LD_LIBRARY_PATH="$build:$LD_LIBRARY_PATH"
+
 for source in "$tests"/*.cj; do
     name="$(basename "$source" .cj)"
     echo "== $name"

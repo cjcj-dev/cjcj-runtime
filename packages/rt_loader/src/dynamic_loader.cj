@@ -17,7 +17,9 @@
 package rt_loader
 
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
+import rt_sys.{osAddrWait32, osAddrWakeAll32}
 import rt_mem.{
+    atomicLoadAcquireU32, atomicStoreReleaseU32,
     FutexMutex,
     futexMutexInit,
     futexMutexLock,
@@ -91,8 +93,9 @@ const DYN_L_FULL_PATH: UInt64 = 8u64
 const DYN_L_HANDLE: UInt64 = 16u64
 const DYN_L_IMAGE_HDR: UInt64 = 24u64
 const DYN_L_FLAGS: UInt64 = 32u64 // bit 0=closing, bit 1=retained, bit 2=initialized, bit 3=failed, bit 4=pkgLoaded
-const DYN_L_GEN: UInt64 = 40u64
+const DYN_L_INIT_OWNER: UInt64 = 40u64
 const DYN_L_PKG_CNT: UInt64 = 48u64
+const DYN_L_INIT_BUSY: UInt64 = 56u64
 
 const DYN_LIB_FLAG_CLOSING: UInt64 = 1u64
 const DYN_LIB_FLAG_RETAINED: UInt64 = 2u64
@@ -387,7 +390,11 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     }
     let _ = loaderIndexImageMetadata(address)
     let pkgCnt = dynIndexImagePackages(address, 0u64)
-    g_pendingInitHdr = address
+    // Only the startup image belongs to rtPrepareMain. dlopen may run
+    // several dependency constructors before the requested image.
+    if (loaderGetRuntimeHook(LOADER_HOOK_DLOPEN) == 0u64) {
+        g_pendingInitHdr = address
+    }
     let slot = loaderImageSlot(address)
     if (slot != 0u64) {
         rawWriteU64(slot + SLOT_OFF_PKG_COUNT, pkgCnt)
@@ -489,6 +496,7 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     if ((rawReadU64(slot + SLOT_OFF_FLAGS) & SLOT_FLAG_RETAINED) != 0u64) {
         return 0u64
     }
+    if (g_pendingInitHdr == address) { g_pendingInitHdr = 0u64 }
     let r1 = dynRemovePackagesForImage(address)
     let r2 = loaderPurgeImageMetadata(address)
     let r3 = loaderPackageInitPurgeImage(address)
@@ -554,7 +562,9 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
     }
     futexMutexUnlock(lock)
     if (hdr != 0u64) {
-        let _ = loaderLibraryOnLoad(hdr, 1u32)
+        if (loaderImageSlot(hdr) == 0u64) {
+            let _ = loaderLibraryOnLoad(hdr, 1u32)
+        }
         // Associate image's packages with this library's basename.
         let bnCopy = rawReadU64(entry + DYN_L_BASE_NAME)
         let pkgCnt = dynAttachPackagesToLib(hdr, bnCopy)
@@ -672,8 +682,13 @@ public func loaderLoadCJLibrary(libName: UInt64): Int32 {
     if (handle == 0u64) {
         return LOADER_E_ARGS
     }
-    // Check if an image was bound/registered by constructor during dlopen, else bind handle.
-    let entry = loaderBindLibraryImage(libName, handle, 0u64)
+    // cjstart exports _CJMetadataStart at the same address it passed to
+    // MRT_LibraryOnLoad. Look it up on this handle after constructors return.
+    var symbol: VArray<UInt8, $17> = [95, 67, 74, 77, 101, 116, 97, 100, 97, 116, 97, 83, 116, 97, 114, 116, 0]
+    let name = UInt64(unsafe { CPointer<UInt8>(inout symbol).toUIntNative() })
+    let meta = loaderCallHook3(LOADER_HOOK_DLSYM, handle, name, 0u64)
+    let hdr = if (meta != 0u64 && loaderImageSlot(meta) != 0u64) { meta } else { 0u64 }
+    let entry = loaderBindLibraryImage(libName, handle, hdr)
     if (entry == 0u64) {
         let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
         if (dlcloseHook != 0u64) {
@@ -715,8 +730,23 @@ public func loaderInitCJLibrary(libName: UInt64): Int32 {
         futexMutexUnlock(lock)
         return LOADER_E_ARGS
     }
+    let owner = piCurrentThreadId()
+    let busy = piU32Ptr(entry + DYN_L_INIT_BUSY)
+    while (atomicLoadAcquireU32(busy) != 0u32) {
+        if (rawReadU64(entry + DYN_L_INIT_OWNER) == owner) {
+            futexMutexUnlock(lock)
+            return LOADER_E_ARGS
+        }
+        futexMutexUnlock(lock)
+        let _ = osAddrWait32(busy, 1u32, 0u64)
+        futexMutexLock(lock)
+        if (dynFindLibByBaseNameLocked(cat, bn) != entry) {
+            futexMutexUnlock(lock)
+            return LOADER_E_ARGS
+        }
+    }
     let flags = rawReadU64(entry + DYN_L_FLAGS)
-    if ((flags & DYN_LIB_FLAG_FAILED) != 0u64 || (flags & DYN_LIB_FLAG_CLOSING) != 0u64) {
+    if ((flags & (DYN_LIB_FLAG_FAILED | DYN_LIB_FLAG_CLOSING)) != 0u64) {
         futexMutexUnlock(lock)
         return LOADER_E_ARGS
     }
@@ -725,47 +755,52 @@ public func loaderInitCJLibrary(libName: UInt64): Int32 {
         return LOADER_E_OK
     }
     let hdr = rawReadU64(entry + DYN_L_IMAGE_HDR)
+    rawWriteU64(entry + DYN_L_INIT_OWNER, owner)
+    atomicStoreReleaseU32(busy, 1u32)
     futexMutexUnlock(lock)
 
-    if (hdr != 0u64 && cjHeaderIsValid(hdr)) {
-        let count = cjImageGlobalInitCount(hdr)
-        let execHook = loaderGetRuntimeHook(LOADER_HOOK_EXEC_INIT_FUNC)
-        var i = 0u64
-        while (i < count) {
-            let fnAddr = cjImageGlobalInitFunc(hdr, i)
-            if (fnAddr != 0u64) {
-                let err = if (execHook != 0u64) {
-                    asmCallFn3(execHook, fnAddr, hdr, i)
-                } else {
-                    asmCallFn3(fnAddr, 0u64, 0u64, 0u64)
-                }
-                if (err != 0u64) {
-                    // Mark failed & withdraw discovery (`MarkImageFailed`).
-                    futexMutexLock(lock)
-                    rawWriteU64(entry + DYN_L_FLAGS, rawReadU64(entry + DYN_L_FLAGS) | DYN_LIB_FLAG_FAILED)
-                    futexMutexUnlock(lock)
-                    let slot = loaderImageSlot(hdr)
-                    if (slot != 0u64) {
-                        rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_LOAD_FAILED)
-                    }
-                    let _ = dynRemovePackagesForImage(hdr)
-                    let _ = loaderPurgeImageMetadata(hdr)
-                    return LOADER_E_ARGS
-                }
-            }
-            i = i + 1u64
-        }
-    }
-    futexMutexLock(lock)
-    rawWriteU64(entry + DYN_L_FLAGS, rawReadU64(entry + DYN_L_FLAGS) | DYN_LIB_FLAG_INITIALIZED)
-    futexMutexUnlock(lock)
+    let ok = dynRunInitializers(hdr)
     if (hdr != 0u64) {
         let slot = loaderImageSlot(hdr)
         if (slot != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_INITIALIZED)
+            let status = if (ok) { SLOT_FLAG_INITIALIZED } else { SLOT_FLAG_LOAD_FAILED }
+            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | status)
+        }
+        if (!ok) {
+            let _ = dynRemovePackagesForImage(hdr)
+            let _ = loaderPurgeImageMetadata(hdr)
         }
     }
-    return LOADER_E_OK
+    futexMutexLock(lock)
+    let status = if (ok) { DYN_LIB_FLAG_INITIALIZED } else { DYN_LIB_FLAG_FAILED }
+    rawWriteU64(entry + DYN_L_FLAGS, rawReadU64(entry + DYN_L_FLAGS) | status)
+    rawWriteU64(entry + DYN_L_INIT_OWNER, 0u64)
+    atomicStoreReleaseU32(busy, 0u32)
+    futexMutexUnlock(lock)
+    let _ = osAddrWakeAll32(busy)
+    return if (ok) { LOADER_E_OK } else { LOADER_E_ARGS }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dynRunInitializers(hdr: UInt64): Bool {
+    if (hdr == 0u64) { return true }
+    if (!cjHeaderIsValid(hdr)) { return false }
+    let count = cjImageGlobalInitCount(hdr)
+    let execHook = loaderGetRuntimeHook(LOADER_HOOK_EXEC_INIT_FUNC)
+    var i = 0u64
+    while (i < count) {
+        let fnAddr = cjImageGlobalInitFunc(hdr, i)
+        if (fnAddr != 0u64) {
+            let err = if (execHook != 0u64) {
+                asmCallFn3(execHook, fnAddr, hdr, i)
+            } else {
+                asmCallFn3(fnAddr, 0u64, 0u64, 0u64)
+            }
+            if (err != 0u64) { return false }
+        }
+        i = i + 1u64
+    }
+    return true
 }
 
 // `LoadCJLibraryWithInit(libName)` (`CangjieRuntimeApi.cpp:827-840`)
@@ -855,7 +890,7 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
         return LOADER_E_ARGS
     }
     let flags = rawReadU64(entry + DYN_L_FLAGS)
-    if ((flags & DYN_LIB_FLAG_CLOSING) != 0u64) {
+    if ((flags & DYN_LIB_FLAG_CLOSING) != 0u64 || rawReadU64(entry + DYN_L_INIT_OWNER) != 0u64) {
         futexMutexUnlock(lock)
         return LOADER_E_ARGS
     }

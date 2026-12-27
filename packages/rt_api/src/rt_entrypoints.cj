@@ -847,7 +847,7 @@ foreign func exit(status: Int32): Unit
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtPrepareMain(): Bool {
     // Initializers can publish native roots before the first managed allocation.
-    if (!rtBindMutator(g_rtBootstrapTlsAddr)) { return false }
+    if (!rtEnsureMutator(g_rtBootstrapTlsAddr)) { return false }
     let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
     let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
     return asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) != 0u64
@@ -866,9 +866,18 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
     }
 
     if (!requireSchedule && schedulePtr == 0u64) {
-        if (!rtPrepareMain()) { return 0u64 }
-        let result = asmCallFn3WithTls(funcPtr, argsPtr, 0u64, 0u64, g_rtBootstrapTlsAddr)
-        return if (result != 0u64) { result } else { 1u64 }
+        let attached = unsafe { rtAttachForeign() }
+        let tls = unsafe { rtCarrierTls() }
+        var slot = 0u64
+        if (tls != g_rtBootstrapTlsAddr || rtPrepareMain()) {
+            slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)
+            if (slot != 0u64) {
+                let result = asmCallFn3WithTls(funcPtr, argsPtr, 0u64, 0u64, tls)
+                let _ = rtApiTaskSlotComplete(slot, result)
+            }
+        }
+        if (attached != 0u64) { let _ = unsafe { rtDetachForeign() } }
+        return slot
     }
 
     let slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)

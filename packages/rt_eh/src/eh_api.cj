@@ -19,7 +19,7 @@
 package rt_eh
 
 import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP}
-import rt_asm.{asmReadFp, asmCallFn3}
+import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
     atomicLoadAcquireU64,
@@ -348,6 +348,36 @@ const EH_SLOT_STEP: UInt64 = 8u64
 @When[arch != "aarch64"]
 const EH_SLOT_STEP: UInt64 = 0xffff_ffff_ffff_fff8u64
 
+// ELF uses direct landing-pad transfer. A pending exception may return
+// through the TLS trampoline only while a package initializer is active.
+@When[os == "Linux" || env == "ohos"]
+@FastNative
+foreign func cj_tls_call_return_pc(): UInt64
+
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehInitReturnPc(): UInt64 { return unsafe { cj_tls_call_return_pc() } }
+
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehInitReturnPc(): UInt64 { return 0u64 }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64 || rawReadU64(wrapper + EH_SLOT_OFF_EX_REF) != 0u64) { return 1u64 }
+    let previous = rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN)
+    rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, ehInitReturnPc())
+    // Unit has no defined return register. Only an escaping exception is failure.
+    let _ = asmCallFn3WithTls(fn, 0u64, 0u64, 0u64, tls)
+    rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, previous)
+    if (rawReadU64(wrapper + EH_SLOT_OFF_EX_REF) != 0u64) {
+        ehClearWrapper(wrapper)
+        return 1u64
+    }
+    return 0u64
+}
+
 // The throw entry captures the caller's PC, SP, FP, then the callee-saves
 // in StackMap register order. Walk only managed frames. The saved SP for a
 // landing pad is the caller SP at its call site, before any runtime frames.
@@ -366,6 +396,10 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
     rawWriteU64(wrapper + EH_SLOT_OFF_TOP_MANAGED_PC, pc - 1u64)
     var n = 0u64
     while (pc != 0u64 && fp != 0u64 && n < UInt64(UNWIND_MAX_RAW_STEPS)) {
+        if (pc == rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN)) {
+            rawWriteU64(context + 16u64, fp)
+            return pc
+        }
         let desc = loaderFindFuncDesc(pc - 1u64)
         if (desc == 0u64) { return 0u64 }
         if (n < UInt64(EH_MAX_TRACE_FRAMES)) {
