@@ -42,7 +42,7 @@ public func zObjectSize(obj: UInt64): UInt64 {
     let ti = zTypeInfoOf(obj)
     let unit = zLd32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
     if (zTypeKind(ti) == TYPE_KIND_RAWARRAY) {
-        return zAlign(UInt64(ARRAY_HEADER_SIZE) + zLd(obj + 8u64) * unit, 8u64)
+        return zAlign(UInt64(ARRAY_HEADER_SIZE) + zLd(obj + 8u64) * zArrayElemWidth(ti), 8u64)
     }
     return zAlign(UInt64(OBJECT_HEADER_SIZE) + unit, 8u64)
 }
@@ -78,11 +78,12 @@ public struct ZSlotIter {
             return it
         }
         let first = obj + UInt64(ARRAY_HEADER_SIZE)
-        it.stride = zLd32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
         if (isRefTypeKind(zTypeKind(component))) {
             it.refArray = true
+            it.stride = 8u64
         } else if (zTypeHasRefs(component)) {
             it.elementGctib = zLd(component + UInt64(TI64_GCTIB_OFFSET))
+            it.stride = zLd32(component + UInt64(TI64_INSTANCE_SIZE_OFFSET))
         } else {
             return it
         }

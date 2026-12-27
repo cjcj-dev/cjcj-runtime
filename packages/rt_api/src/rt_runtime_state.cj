@@ -63,7 +63,9 @@ import rt_zgc.{
     zStoreBarrierBufferDestroy,
     zGlobalsPublishHeapRange
 }
+import rt_sync.{syncUseNativeCarriers}
 import rt_sched.{
+    schedAttachCarrier,
     TLS_DISARMED_POLL_WORD,
     HANDSHAKE_DEFAULT_QUEUE_CAPACITY,
     HandshakePollRegistry,
@@ -115,6 +117,8 @@ const OFF_FWD_ENTRIES: UInt64 = 6144u64       // UInt64[256] (2048B)
 const OFF_PAGE_TABLE_BUF: UInt64 = 8192u64    // UInt64[8] (64B)
 const OFF_YOUNG_FWD_BUF: UInt64 = 8320u64     // UInt64[8] (64B)
 const OFF_OLD_FWD_BUF: UInt64 = 8448u64       // UInt64[8] (64B)
+const OFF_MAIN_TLS: UInt64 = 9216u64          // ThreadLocalData
+const OFF_MAIN_THREAD: UInt64 = 9728u64       // CJThread + inline argument area
 const OFF_NODE_POOLS: UInt64 = 16384u64       // HandshakeQueueNode[4 * 32] (~4096B)
 const OFF_COUNTERS: UInt64 = 24576u64         // Atomic UInt64 telemetry counters
 
@@ -419,9 +423,13 @@ public func rtApiStateInit(): Bool {
     let _ = tlab.fillProgressive(tlabStartAddr, RT_API_TLAB_SLICE_BYTES)
     unsafe { rtApiTlabPtr().write(tlab) }
 
-    g_rtBootstrapTlsAddr = g_ctrlSlabAddr + 768u64
+    g_rtBootstrapTlsAddr = g_ctrlSlabAddr + OFF_MAIN_TLS
     rawWriteU64(g_rtBootstrapTlsAddr, UInt64(unsafe { rtApiTlabPtr().toUIntNative() }))
     rawWriteU64(g_rtBootstrapTlsAddr + 56u64, UInt64(sysGetTid()))
+    let mainThread = g_ctrlSlabAddr + OFF_MAIN_THREAD
+    syncUseNativeCarriers(true)
+    schedAttachCarrier(g_rtBootstrapTlsAddr, mainThread, UInt64(sysGetTid()))
+    if (!rtInstallCarrier(g_rtBootstrapTlsAddr)) { return false }
 
     g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
     if (g_storeBarrierBuf.isNull()) {
@@ -527,6 +535,9 @@ public func rtApiStateShutdown(): Bool {
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
     zRuntimeCallbacksReset(rtApiCallbacksPtr())
+    rtUninstallCarrier()
+    syncUseNativeCarriers(false)
+    g_rtBootstrapTlsAddr = 0u64
 
     if (!g_storeBarrierBuf.isNull()) {
         zStoreBarrierBufferDestroy(g_storeBarrierBuf)

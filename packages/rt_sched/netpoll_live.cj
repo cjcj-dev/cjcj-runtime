@@ -228,7 +228,13 @@ public func schedLiveSchdpollInit(): UInt64 {
 public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
     var sch = tlsGetSchedule()
     if (sch == 0u64) { sch = g_schedManagerAbi.words[1] }
-    if (sch == 0u64) { return 0u64 }
+    if (sch == 0u64) {
+        // A standalone pthread has no scheduler event loop. Preserve the
+        // PollDesc waiter protocol while waiting directly on the file.
+        let pd = schedCalloc(PD_SIZE)
+        if (pd != 0u64) { rawWriteU32(pd + PD_OFF_CB_FD, UInt32(fd)) }
+        return pd
+    }
     let npfd = ensureSchNetpoll(sch)
     if (npfd == 0u64) { return 0u64 }
     let pd = schedCalloc(PD_SIZE)
@@ -246,7 +252,11 @@ public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSchdpollDel(schArg: UInt64, fd: Int32, pd: UInt64, netpollState: Int32): Int32 {
     let sch = if (schArg != 0u64) { schArg } else { tlsGetSchedule() }
-    if (sch == 0u64) { return ERRNO_SCHD_INVALID }
+    if (sch == 0u64 || sch == schedGetTls() + CARRIER_SCHEDULE) {
+        // Schdfd drops its last reference before unregistering.
+        schedFree(pd)
+        return 0i32
+    }
     if (netpollState == NETPOLL_ADDED) {
         let npfd = rawReadU64(sch + SCH_OFF_NP_FD)
         let ret = schedLiveNetpollDel(npfd, fd)
@@ -282,6 +292,19 @@ public func schedLiveSchdpollWait(pd: UInt64, evType: Int32): Bool {
     }
     if (st == PD_CLOSING) {
         return false
+    }
+    if (tlsGetSchedule() == 0u64) {
+        let fd = UInt64(rawReadU32(pd + PD_OFF_CB_FD))
+        let events = if (evType == SCHDPOLL_READ) { 1u64 } else { 4u64 }
+        // A close or deadline changes the waiter word without necessarily
+        // making the fd readable. Bound each wait so those changes are seen.
+        while (memLdU64(wPtr, MEMORY_ORDER_ACQUIRE) == PD_NOWAIT) {
+            var pfd = fd | (events << 32u64)
+            let rc = unsafe { poll(CPointer<UInt64>(inout pfd), 1u64, 10i32) }
+            if (rc > 0i32) { return memLdU64(wPtr, MEMORY_ORDER_ACQUIRE) != PD_CLOSING }
+            if (rc < 0i32) { return false }
+        }
+        return memCasU64(wPtr, PD_READY, PD_NOWAIT) == PD_READY
     }
     let parkFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampPollWaitPark
     let _ = schedLiveCJThreadPark(UInt64(CPointer<Unit>(parkFn).toUIntNative()), 0u32, waiterAddr)
@@ -499,4 +522,15 @@ public func schedLiveFreeSchdfdManager(mgr: UInt64): UInt64 {
     let _ = rtHook(SCHED_HOOK_PTHREAD_MUTEX_DESTROY, mgr, 0u64, 0u64, 0u64)
     schedFree(mgr)
     return 0u64
+}
+
+@FastNative
+foreign func poll(fds: CPointer<UInt64>, count: UInt64, timeoutMs: Int32): Int32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedInstallCarrierIO(): Bool {
+    if (g_schedManagerAbi.words[52] == 0u64) {
+        g_schedManagerAbi.words[52] = schedLiveSchdfdManagerInit()
+    }
+    return g_schedManagerAbi.words[52] != 0u64
 }

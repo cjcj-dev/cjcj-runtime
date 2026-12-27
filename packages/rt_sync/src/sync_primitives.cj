@@ -388,7 +388,7 @@ public func syncMutexLockSlowPath(mutexAddr: UInt64): Unit {
     if (mutexAddr == 0u64) {
         return
     }
-    syncMutexLockSlowCount(mutexAddr, 1u64, currentTidU64())
+    syncMutexLockCount(mutexAddr, 1u64)
 }
 
 @OverflowWrapping
@@ -625,7 +625,7 @@ public func syncMonitorWait(monitorAddr: UInt64, timeoutNs: Int64): Bool {
     if (monitorAddr == 0u64 || timeoutNs <= 0) {
         return false
     }
-    let mutexAddr = rawReadU64(monitorAddr + CJ_MONITOR_OFF_MUTEX_PTR)
+    let mutexAddr = syncResolveObjHandle(monitorAddr + CJ_MONITOR_OFF_MUTEX_PTR)
     let node = syncGetOrAllocNode(monitorAddr + CJ_MONITOR_OFF_WAIT_NATIVE)
     return condWaitOnNode(mutexAddr, node, timeoutNs)
 }
@@ -662,7 +662,7 @@ public func syncMultiConditionMonitorWait(mcmAddr: UInt64, wqAddr: UInt64, timeo
     if (mcmAddr == 0u64 || wqAddr == 0u64 || timeoutNs <= 0) {
         return false
     }
-    let mutexAddr = rawReadU64(mcmAddr + CJ_MCM_OFF_MUTEX_PTR)
+    let mutexAddr = syncResolveObjHandle(mcmAddr + CJ_MCM_OFF_MUTEX_PTR)
     let node = syncGetOrAllocNode(wqAddr + CJ_WQ_OFF_WAIT_NATIVE)
     return condWaitOnNode(mutexAddr, node, timeoutNs)
 }

@@ -13,7 +13,7 @@
 package rt_loader
 
 import rt_asm.{asmCallFn3}
-import rt_sys.{sysSchedYield}
+import rt_sys.{sysSchedYield, sysGetTid}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
@@ -59,13 +59,13 @@ const ED_FLAG_LOCK_BIT: UInt32 = 0x0000_0400u32       // bit 2 of byte@5 = bit 1
 const ED_FLAG_UPDATED_BITS: UInt32 = 0x0000_0600u32   // bits 1&2 of byte@5 = bits 9&10 of u32@4
 
 // `CJFuture::SYNC_OBJECT_SIZE - 8` (`TypeInfoManager.cpp:1787`)
-const TIM_SYNC_PAYLOAD_BYTES: UInt32 = 64u32
+const TIM_SYNC_PAYLOAD_BYTES: UInt32 = 160u32
 
 // Power-of-two capacities for off-heap TypeInfoManager tables.
-const TIM_FAST_MAP_CAP: UInt64 = 1024u64
+const TIM_FAST_MAP_CAP: UInt64 = 16384u64
 const TIM_DESC_BUCKETS: UInt64 = 256u64
 const TIM_MAX_DESCS: UInt64 = 4096u64
-const TIM_MAX_STATIC_TIS: UInt64 = 8192u64
+const TIM_MAX_STATIC_TIS: UInt64 = 32768u64
 const TIM_MAX_TTS: UInt64 = 2048u64
 const TIM_MAX_OUTER_EXTS: UInt64 = 4096u64
 
@@ -85,6 +85,7 @@ const TIM_OFF_TT_LIST: UInt64 = 104u64
 const TIM_OFF_TT_COUNT: UInt64 = 112u64
 const TIM_OFF_EXT_LIST: UInt64 = 120u64
 const TIM_OFF_EXT_COUNT: UInt64 = 128u64
+const TIM_OFF_BUILD_OWNER: UInt64 = 136u64
 const TIM_HDR_BYTES: UInt64 = 160u64
 
 // Off-heap `GenericTiDesc` record (64B).
@@ -111,46 +112,6 @@ const CAT_BYTES: UInt64 = 16u64
 
 // Fast-map `Entry` size (`type_info_fast_map.cj`: 56B).
 const TIM_FAST_ENTRY_BYTES: UInt64 = 56u64
-
-var g_bootstrapMTable: UInt64 = 0u64
-
-@C
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func bootstrapMTableEntry(receiver: UInt64, _: UInt64, _: UInt64): UInt64 {
-    // Bootstrap metadata occasionally asks for an interface entry before its
-    // extension table has been materialized.  Preserve the receiver as the
-    // conservative outer-type result instead of manufacturing a null object.
-    return receiver
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func bootstrapMTable(): UInt64 {
-    if (g_bootstrapMTable != 0u64) {
-        return g_bootstrapMTable
-    }
-    // Call sites index the returned dispatch table by method number.  Keep a
-    // complete bootstrap span so an early metadata lookup cannot read beyond
-    // the one fallback entry before the image extension table is available.
-    let table = loaderArenaAlloc(64u64 * 8u64)
-    if (table == 0u64) {
-        return 0u64
-    }
-    let fn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = bootstrapMTableEntry
-    let fnAddr = UInt64(CPointer<Unit>(fn).toUIntNative())
-    var i = 0u64
-    while (i < 64u64) {
-        rawWriteU64(table + i * 8u64, fnAddr)
-        i = i + 1u64
-    }
-    g_bootstrapMTable = table
-    return table
-}
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -331,6 +292,14 @@ func timExecGenericFn(fnAddr: UInt64, argSize: UInt32, args: UInt64): UInt64 {
 func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
     if (ti == 0u64) {
         return
+    }
+    // Compiled dispatch reads vExtensionDataStart directly, including on
+    // frontend specializations of generic types (CjFileLoader::ParseTypeInfo).
+    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    let kind = rawReadU8(ti + TI_OFF_TYPE)
+    if (source != 0u64 && (tiTypeArgCount(ti) > 0u64 || kind == XM_KIND_RAWARRAY ||
+        kind == XM_KIND_VARRAY || kind == XM_KIND_CPOINTER)) {
+        rawWriteU64(ti + TI_OFF_VEXT, rawReadU64(source + TT_OFF_VEXT))
     }
     let _ = timEnsureTiUuid(mgr, ti)
     if (rawReadU64(mgr + TIM_OFF_ANY_TI) == 0u64 && tiIsAny(ti)) {
@@ -911,6 +880,16 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
 
     let lock = timLockPtr(mgr)
     futexMutexLock(lock)
+    // A recursive layout callback may use its own unfinished shell. Other
+    // threads must wait for the entire graph (including mutual recursion)
+    // before reading instance sizes, field offsets or GC bitmaps.
+    let tid = UInt64(sysGetTid())
+    while (rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != 0u64 && rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != tid) {
+        futexMutexUnlock(lock)
+        let _ = sysSchedYield()
+        futexMutexLock(lock)
+    }
+    let nested = rawReadU64(mgr + TIM_OFF_BUILD_OWNER) == tid
     let ttUuid = timGetOrAssignTtUuid(mgr, tt)
     let uuidsBuf = if (argSize > 0u32) { loaderArenaAlloc(UInt64(argSize) * 4u64) } else { 0u64 }
     var i = 0u32
@@ -938,10 +917,37 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
         }
         dIdx = dIdx + 1u64
     }
+    // An image may already own the specialization. Preserve its identity
+    // across compiler callbacks, subtype checks and direct dispatch.
     var resultTi = 0u64
+    if (foundDesc == 0u64 && argSize != 0u32) {
+        let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
+        let count = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+        var idx = 0u64
+        while (idx < count && resultTi == 0u64) {
+            let e = list + idx * CAT_BYTES
+            let ti = rawReadU64(e + CAT_OFF_PTR)
+            if (ti != 0u64 && rawReadU64(ti + TI_OFF_SOURCE_GENERIC) == tt &&
+                tiTypeArgCount(ti) == UInt64(argSize) && rawReadU64(ti + TI_OFF_TYPE_ARGS) != 0u64) {
+                var k = 0u64
+                while (k < UInt64(argSize) && tiTypeArg(ti, k) == rawReadU64(typeArgs + k * 8u64)) {
+                    k += 1u64
+                }
+                if (k == UInt64(argSize)) {
+                    resultTi = ti
+                    foundDesc = loaderArenaAlloc(GTD_BYTES)
+                    if (foundDesc != 0u64) {
+                        rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, ti)
+                        rawWriteU64(foundDesc + GTD_OFF_IMAGE_HDR, rawReadU64(e + CAT_OFF_HDR))
+                    }
+                }
+            }
+            idx += 1u64
+        }
+    }
     if (foundDesc != 0u64) {
         resultTi = rawReadU64(foundDesc + GTD_OFF_TYPE_INFO)
-    } else if (descCnt < TIM_MAX_DESCS) {
+    } else if (resultTi == 0u64 && descCnt < TIM_MAX_DESCS) {
         // Type-info construction can recursively request another generic
         // descriptor through the compiler callback.  Do not hold the manager
         // mutex across that callback: publish an initializing descriptor before
@@ -962,9 +968,11 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
         rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, shell)
         rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
         rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
+        rawWriteU64(mgr + TIM_OFF_BUILD_OWNER, tid)
         futexMutexUnlock(lock)
         resultTi = timBuildNewTypeInfo(mgr, tt, argSize, typeArgs, shell)
         futexMutexLock(lock)
+        if (!nested) { rawWriteU64(mgr + TIM_OFF_BUILD_OWNER, 0u64) }
         if (resultTi != 0u64) {
             rawWriteU32(foundDesc + GTD_OFF_STATUS, 2u32)
             rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, resultTi)
@@ -977,7 +985,7 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
     }
 
     // Populate lock-free fast map if space available and generation matches.
-    if (foundDesc != 0u64 && resultTi != 0u64 && argSize <= TFM_MAX_INLINE_ARGS) {
+    if (!nested && foundDesc != 0u64 && resultTi != 0u64 && argSize <= TFM_MAX_INLINE_ARGS) {
         let fastMap = mgr + TIM_OFF_FAST_MAP
         let table = rawReadU64(fastMap + TFM_MAP_OFF_ACTIVE_TABLE)
         let sz = rawReadU64(table + TFM_TABLE_OFF_SIZE)
@@ -1203,11 +1211,12 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
     var hops = 0u64
     while (cur != 0u64 && hops < 65536u64) {
         let entries = tiVExtensionDataStart(cur)
-        let count = tiValidInheritNum(cur)
+        // validInheritNum bounds the superclass prefix only. Interface
+        // records follow it until the target changes (ResolveInnerExtensionDefs).
         var i = 0u64
-        while (entries != 0u64 && i < count && i < 65536u64) {
+        while (entries != 0u64) {
             let ed = rawReadU64(entries + i * 8u64)
-            if (ed == 0u64) {
+            if (ed == 0u64 || !edTargetMatchesTi(ed, cur)) {
                 break
             }
             if (edMatchesWhere(ed, cur)) {
@@ -1354,13 +1363,12 @@ public func loaderGetMTable(ti: UInt64, itf: UInt64): UInt64 {
     }
     let ed = timFindExtensionDataAny(ti, itf)
     if (ed == 0u64) {
-        return bootstrapMTable()
+        return 0u64
     }
     if (!edIsUpdated(ed)) {
         let _ = loaderUpdateVMT(ti, itf, ed)
     }
-    let table = rawReadU64(ed + ED_OFF_FUNC_TABLE)
-    return if (table != 0u64) { table } else { bootstrapMTable() }
+    return rawReadU64(ed + ED_OFF_FUNC_TABLE)
 }
 
 // `CJ_MCC_GetMethodOuterTI(ti, itf, index) -> TypeInfo*`
@@ -1377,7 +1385,7 @@ public func loaderGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt
         return 0u64
     }
     let ed = timFindExtensionDataAny(ti, itf)
-    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8) {
+    if (ed == 0u64) {
         return 0u64
     }
     if (!edIsUpdated(ed)) {
@@ -1391,9 +1399,21 @@ public func loaderGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt
     if (ft == 0u64) {
         return 0u64
     }
-    let entry = rawReadU64(ft + ftSize * 8u64 + index * 8u64)
+    let entry = if ((rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) != 0u8) {
+        rawReadU64(ft + ftSize * 8u64 + index * 8u64)
+    } else { 0u64 }
     if (entry == 0u64) {
-        return 0u64
+        let sup = rawReadU64(ti + TI_OFF_SUPER)
+        if (sup != 0u64 && sup != ti) {
+            let inherited = timFindExtensionDataAny(sup, itf)
+            if (inherited != 0u64 && index < UInt64(readU16LE(inherited + ED_OFF_FUNC_TABLE_SIZE))) {
+                let parentFt = rawReadU64(inherited + ED_OFF_FUNC_TABLE)
+                if (parentFt != 0u64 && rawReadU64(parentFt + index * 8u64) == rawReadU64(ft + index * 8u64)) {
+                    return loaderGetMethodOuterTI(sup, itf, index)
+                }
+            }
+        }
+        return ti
     }
     if (!tiIsGeneric(ti) && tiTypeArgCount(ti) == 0u64) {
         return entry

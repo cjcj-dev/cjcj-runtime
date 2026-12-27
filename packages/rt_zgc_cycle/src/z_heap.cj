@@ -57,6 +57,8 @@ public const ZH_YOUNG_MARK_SET: UInt64 = 264u64
 public const ZH_OLD_MARK_SET: UInt64 = 272u64
 public const ZH_DRIVER_TLS: UInt64 = 280u64   // {young, old} ZMarkThreadLocalStacks*
 
+const ZH_OBJECT_STARTS: UInt64 = 296u64 // one bit per aligned managed object
+
 // --- statistics -------------------------------------------------------------
 public const ZH_STAT_CACHE_HITS: UInt64 = 304u64
 public const ZH_STAT_CACHE_MISSES: UInt64 = 312u64
@@ -132,6 +134,7 @@ public const ZP_LIVE_BYTES: UInt64 = 56u64
 public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (no copy)
 public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan
 public const ZP_PINNED: UInt64 = 96u64          // non-zero => pinned page, never relocated
+const ZP_STACK_PIN: UInt64 = 104u64
 public const ZP_FREE_NEXT: UInt64 = 120u64
 public const Z_DESC_BYTES: UInt64 = 128u64
 public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -286,6 +289,11 @@ func zSetColor(h: UInt64, cfg: ZColorState): Unit {
     zSt(c + 48u64, cfg.remembered)
     if (h == zRuntimeBoundHeap()) {
         zGlobalsPublishMasks(cfg)
+        var i = 0u64
+        while (i < zLdAcq(h + ZH_MUTATOR_COUNT)) {
+            zMutatorPublishMasks(zLd(h + ZH_MUTATORS + i * 8u64))
+            i += 1u64
+        }
     }
 }
 
@@ -454,6 +462,7 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_VMEM_MAP, vmemCommitAnon(zMapBytes(slots)))
     zSt(h + ZH_YOUNG_FWD, vmemCommitAnon(zMapBytes(slots)))
     zSt(h + ZH_OLD_FWD, vmemCommitAnon(zMapBytes(slots)))
+    zSt(h + ZH_OBJECT_STARTS, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_LIVE_MAP, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_REMSET_0, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_REMSET_1, vmemCommitAnon(vsize >> 6u64))
@@ -490,6 +499,7 @@ func zMapBytes(slots: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zHeapIsComplete(h: UInt64): Bool {
+    if (zLd(h + ZH_OBJECT_STARTS) == 0u64) { return false }
     var p = h + ZH_PAGE_TABLE
     while (p <= h + ZH_REMSET_1) {
         if (zLd(p) == 0u64) {
@@ -529,6 +539,7 @@ public func zHeapDestroy(h: UInt64): Unit {
         let _ = vmemRelease(zLd(p), zMapBytes(zLd(h + ZH_SLOTS)))
         p = p + 8u64
     }
+    let _ = vmemRelease(zLd(h + ZH_OBJECT_STARTS), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_LIVE_MAP), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_REMSET_0), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_REMSET_1), vsize >> 6u64)

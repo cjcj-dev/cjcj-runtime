@@ -211,6 +211,7 @@ public const SCHD_TYPE_UI: Int32 = 2i32
 public const SCHD_TYPE_EXCLUSIVE: Int32 = 3i32
 
 public const SCHD_STATE_INIT: UInt32 = 0u32
+const CARRIER_SCHEDULE: UInt64 = 256u64
 public const SCHD_STATE_RUNNING: UInt32 = 1u32
 public const SCHD_STATE_EXITING: UInt32 = 2u32
 public const SCHD_STATE_SUSPENDING: UInt32 = 3u32
@@ -614,7 +615,10 @@ func tlsCJThreadSlotAddr(): UInt64 {
 func tlsGetSchedule(): UInt64 {
     let tls = schedGetTls()
     if (tls == 0u64) { return 0u64 }
-    return rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET))
+    let schedule = rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET))
+    // A standalone carrier publishes only the native Schedule prefix. It
+    // does not own a cooperative scheduler or any of its internal queues.
+    return if (schedule == tls + CARRIER_SCHEDULE) { 0u64 } else { schedule }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
@@ -1064,7 +1068,7 @@ public func schedLiveStackGuardGet(): UInt64 {
     if (tls == 0u64) { return 0u64 }
     let cjt = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
     if (cjt == 0u64) { return 0u64 }
-    let sch = rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET))
+    let sch = tlsGetSchedule()
     if (sch != 0u64 && Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_EXCLUSIVE) {
         return 0u64
     }
@@ -3877,7 +3881,7 @@ public func schedLiveMicros(): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveGetTlsHookRegister(fnPtr: UInt64): Int32 {
-    if (g_getTlsFunc != 0u64) { return ERRNO_SCHD_HOOK_REGISTED }
+    if (fnPtr != 0u64 && g_getTlsFunc != 0u64) { return ERRNO_SCHD_HOOK_REGISTED }
     g_getTlsFunc = fnPtr
     return 0i32
 }
@@ -5428,4 +5432,22 @@ public func schedLiveMccGetAllThreadSnapshot(
         return 1u64
     }
     return count
+}
+
+// Native carriers use their OS TID for both the compiler's inline mutex
+// acquire and the futex slow path. Keep the same CJThread layout as M:N.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedAttachCarrier(tls: UInt64, cjt: UInt64, tid: UInt64): Unit {
+    // schedule_impl.h: native socket operations consult processorNum and
+    // freeNum at +24/+28. Each carrier has a single busy OS thread.
+    let schedule = tls + CARRIER_SCHEDULE
+    rawWriteU32(schedule, SCHD_STATE_RUNNING)
+    rawWriteU32(schedule + 24u64, 1u32)
+    rawWriteU32(schedule + 28u64, 0u32)
+    rawWriteU32(schedule + 40u64, UInt32(SCHD_TYPE_FOREIGN))
+    rawWriteU64(tls + UInt64(TLD_SCHEDULE_OFFSET), schedule)
+    rawWriteU64(cjt + CJT_OFF_ID, tid)
+    rawWriteU64(cjt + CJT_OFF_ARG_START, cjt + CJT_OFF_ARG_BUF)
+    memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    rawWriteU64(tls + UInt64(TLD_CJTHREAD_OFFSET), cjt)
 }

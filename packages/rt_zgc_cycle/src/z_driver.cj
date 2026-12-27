@@ -145,6 +145,7 @@ func zVisitRoots(h: UInt64, mark: Bool): Unit {
     var i: UInt64 = 0u64
     while (i < zLd(h + ZH_MUTATOR_COUNT)) {
         let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        if (mark) { zMarkCarrierStack(h, m) }
         var r: UInt64 = 0u64
         while (r < zLd(m + ZM_ROOT_COUNT)) {
             if (mark) {
@@ -243,6 +244,9 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
     // Retire allocation pages: new objects must land on pages of the new sequence.
     zSt(h + ZH_EDEN_MEDIUM, 0u64)
+    // Pinned affects relocation only. Newly initialized pinned objects must
+    // still be young, since initialization stores can elide the barrier.
+    zSt(h + ZH_PINNED_PAGE, 0u64)
     var i: UInt64 = 0u64
     while (i < zLd(h + ZH_MUTATOR_COUNT)) {
         zSt(zLd(h + ZH_MUTATORS + i * 8u64) + ZM_EDEN, 0u64)

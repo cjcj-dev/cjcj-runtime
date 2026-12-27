@@ -288,6 +288,10 @@ endif()
 set(_cjc_cmd
     "${CMAKE_COMMAND}" -E env "CANGJIE_HOME=${CANGJIE_HOME}" "LD_LIBRARY_PATH=${_cjcj_library_path}"
     "${CJCJ_CJC}" --freestanding "--target=${_target_triple}" -O2 -Woff unused)
+set(CJCJ_CJC_JOBS "" CACHE STRING "Optional per-package compiler parallelism")
+if (CJCJ_CJC_JOBS)
+    list(APPEND _cjc_cmd "-j${CJCJ_CJC_JOBS}")
+endif()
 if (_is_wasm AND CJW_THREADS)
     list(APPEND _cjc_cmd --wasm-threads)
 endif()
@@ -479,12 +483,12 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MCC_MonitorNotify=_CN7rt_sync21syncLiveMonitorNotifyHm"
         "MCC_MonitorNotifyAll=_CN7rt_sync24syncLiveMonitorNotifyAllHm"
         "CJ_MCC_MonitorNotifyAll=_CN7rt_sync24syncLiveMonitorNotifyAllHm"
-        "MCC_MultiConditionMonitorWait=_CN7rt_sync29syncMultiConditionMonitorWaitHmml"
-        "CJ_MCC_MultiConditionMonitorWait=_CN7rt_sync29syncMultiConditionMonitorWaitHmml"
-        "MCC_MultiConditionMonitorNotify=_CN7rt_sync31syncMultiConditionMonitorNotifyHmm"
-        "CJ_MCC_MultiConditionMonitorNotify=_CN7rt_sync31syncMultiConditionMonitorNotifyHmm"
-        "MCC_MultiConditionMonitorNotifyAll=_CN7rt_sync34syncMultiConditionMonitorNotifyAllHmm"
-        "CJ_MCC_MultiConditionMonitorNotifyAll=_CN7rt_sync34syncMultiConditionMonitorNotifyAllHmm"
+        "MCC_MultiConditionMonitorWait=_CN7rt_sync24syncLiveMultiMonitorWaitHmml"
+        "CJ_MCC_MultiConditionMonitorWait=_CN7rt_sync24syncLiveMultiMonitorWaitHmml"
+        "MCC_MultiConditionMonitorNotify=_CN7rt_sync26syncLiveMultiMonitorNotifyHmm"
+        "CJ_MCC_MultiConditionMonitorNotify=_CN7rt_sync26syncLiveMultiMonitorNotifyHmm"
+        "MCC_MultiConditionMonitorNotifyAll=_CN7rt_sync29syncLiveMultiMonitorNotifyAllHmm"
+        "CJ_MCC_MultiConditionMonitorNotifyAll=_CN7rt_sync29syncLiveMultiMonitorNotifyAllHmm"
         "MRT_Sleep=_CN7rt_sync13syncLiveSleepHl"
         "CJCJ_SyncFutureNodeIsComplete=_CN7rt_sync28syncLiveFutureNodeIsCompleteHm"
         "CJCJ_SyncMutexFullyUnlock=_CN7rt_sync24syncLiveMutexFullyUnlockHm"
@@ -500,7 +504,7 @@ if (CJCJ_BUILD_NATIVE)
         "ExclusiveRestore=_CN8rt_sched25schedLiveExclusiveRestoreHmmmm"
         "MCC_NewExclusiveCJThread=_CN8rt_sched32schedLiveMccNewExclusiveCJThreadHmmm"
         "MCC_ThrowException=_CN5rt_eh19ehMccThrowExceptionHm"
-        "CJ_MCC_ThrowException=_CN5rt_eh19ehMccThrowExceptionHm"
+        "CJ_MCC_ThrowException=cjcj_throw"
         "MCC_ThrowStackOverflowError=_CN5rt_eh20ehThrowStackOverflowHj"
         "MCC_StartCpuProfiling=_CN6rt_api26rtApiLiveStartCpuProfilingHv"
         "CJ_MCC_StartCpuProfiling=_CN6rt_api26rtApiLiveStartCpuProfilingHv"
@@ -586,8 +590,8 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MCC_PackageInitAbort=_CN9rt_loader22loaderPackageInitAbortHmmjj"
         "MRT_PreInitializePackage=_CN9rt_loader26loaderPreInitializePackageHm"
         "CJ_MRT_PreInitializePackage=_CN9rt_loader26loaderPreInitializePackageHm"
-        "MCC_DecodeStackTraceImpl=_CN5rt_eh24ehMccDecodeStackTraceRawHmmmmlmlmlm"
-        "MCC_FillInStackTraceImpl=_CN5rt_eh24ehMccFillInStackTraceRawHml"
+        "MCC_DecodeStackTraceImpl=rtDecodeTrace"
+        "MCC_FillInStackTraceImpl=_CN6rt_api11rtFillTraceHmm"
         "MCC_GetAllThreadSnapshotImpl=_CN8rt_sched32schedLiveMccGetAllThreadSnapshotHmmml"
         "MCC_GetCurrentThreadSnapshotImpl=_CN8rt_sched36schedLiveMccGetCurrentThreadSnapshotHmml"
         "MCC_GetMethodAnnotations=_CN9rt_loader26loaderGetMethodAnnotationsHmm"
@@ -599,49 +603,49 @@ if (CJCJ_BUILD_NATIVE)
         "MCC_GetStaticFieldValue=_CN9rt_loader25loaderGetStaticFieldValueHm"
         "MCC_GetAssociatedValues=_CN9rt_loader25loaderGetAssociatedValuesHmm"
         "MCC_GetSubPackages=_CN9rt_loader20loaderGetSubPackagesHmm"
-        "MCC_NewCJThread=_CN8rt_sched23schedLiveMccNewCJThreadHmmm"
-        "MCC_NewCJThreadNoReturn=_CN8rt_sched31schedLiveMccNewCJThreadNoReturnHmmmm"
+        "MCC_NewCJThread=_CN6rt_api7rtSpawnHmmm"
+        "MCC_NewCJThreadNoReturn=_CN6rt_api14rtSpawnClosureHmmmm"
         "MRT_ThreadWait=_CN7rt_sync18syncLiveThreadWaitHv"
         "MRT_ThreadResumeAndWait=_CN7rt_sync27syncLiveThreadResumeAndWaitHm"
         "MRT_ThreadReady=_CN7rt_sync19syncLiveThreadReadyHm"
         "MRT_GetTopManagedPC=_CN5rt_eh14ehTopManagedPcHv"
         "MRT_ThrowPendingException=_CN5rt_eh14ehThrowPendingHm"
         "MRT_EnterSaferegion=_CN7rt_sync19syncEnterSaferegionHv"
-        "MRT_LeaveSaferegion=_CN7rt_sync19syncLeaveSaferegionHm"
-        # The hosted compiler enters Cangjie through the assembly C2N frame.
-        # Its three arguments are (pc, frame-address, ThreadLocalData*), not
-        # the unwind-context layout consumed by ehContextEnterNative.  There
-        # is no managed carrier to publish in the standalone bootstrap path,
-        # so keep the transition as an ABI-preserving no-op until a scheduler
-        # installs a real ThreadLocalData object.
-        "MRT_C2N_Enter=_CN6rt_asm15legacyNoopHv"
-        "MRT_C2N_Leave=_CN6rt_asm22returnManagedTlsHv"
-        "MRT_GetThreadLocalData=_CN6rt_sys24sysManagedThreadLocalPtrHv"
-        "MRT_StackGrow=_CN8rt_sched18schedLiveStackGrowHm"
-        "MRT_NewForeignCJThread=_CN6rt_asm15legacyNoopHv"
-        "MRT_EndForeignCJThread=_CN6rt_asm15legacyNoopHv"
-        "MRT_SaveC2NContext=_CN6rt_asm15legacyNoopHv"
-        "MRT_DeleteC2NContext=_CN6rt_asm15legacyNoopHv"
-        "MRT_SaveTopManagedContextToN2CStub=_CN6rt_asm15legacyNoopHv"
-        "MRT_RestoreTopManagedContextFromN2CStub=_CN6rt_asm15legacyNoopHv"
-        "MRT_SetNativeStackPin=_CN6rt_asm15legacyNoopHv"
-        "MRT_LeaveNative=_CN6rt_asm15legacyNoopHv"
-        "MRT_RestoreContext=_CN5rt_eh15ehContextUnwindHmm"
-        "MRT_ArmEntryStackGrow=_CN6rt_asm15legacyNoopHv"
-        "MRT_EntryStackGrow=_CN6rt_asm15legacyNoopHv"
-        "MRT_TakeEntryStackGrowRequest=_CN6rt_asm15legacyNoopHv"
-        "MRT_UpdateUwContext=_CN6rt_asm15legacyNoopHv"
-        "MRT_FreeOldStack=_CN6rt_asm15legacyNoopHv"
-        "HandleSafepoint=_CN6rt_asm15legacyNoopHv"
-        "HandleReturnSafepoint=_CN6rt_asm15legacyNoopHv"
-        "MCC_ApplyCJInstanceMethod=_CN6rt_asm15legacyNoopHv"
-        "MCC_ApplyCJStaticMethod=_CN6rt_asm15legacyNoopHv"
-        "MCC_ApplyCJGenericInstanceMethod=_CN6rt_asm15legacyNoopHv"
-        "MCC_ApplyCJGenericStaticMethod=_CN6rt_asm15legacyNoopHv"
+        "MRT_LeaveSaferegion=rtLeaveNative"
+        "MRT_C2N_Enter=rtEnterC2N"
+        "MRT_C2N_Leave=rtLeaveC2N"
+        "MRT_GetThreadLocalData=rtCarrierTls"
+        "MRT_StackGrow=rtStackGrow"
+        "MRT_NewForeignCJThread=rtAttachForeign"
+        "MRT_EndForeignCJThread=rtDetachForeign"
+        "MRT_SaveC2NContext=rtSaveC2N"
+        "MRT_DeleteC2NContext=rtDeleteC2N"
+        "MRT_SaveTopManagedContextToN2CStub=rtSaveN2C"
+        "MRT_RestoreTopManagedContextFromN2CStub=rtRestoreN2C"
+        "MRT_SetNativeStackPin=rtPinNativeStack"
+        "MRT_LeaveNative=rtLeaveNative"
+        "MRT_RestoreContext=rtRestoreContext"
+        "MRT_ArmEntryStackGrow=rtArmEntry"
+        "MRT_EntryStackGrow=rtEntryGrow"
+        "MRT_TakeEntryStackGrowRequest=rtTakeEntry"
+        "MRT_UpdateUwContext=rtUpdateUw"
+        "MRT_FreeOldStack=rtFreeOldStack"
+        "HandleSafepoint=rtSafepoint"
+        "HandleReturnSafepoint=rtSafepoint"
+        "MCC_ApplyCJInstanceMethod=rtApplyInstance"
+        "MCC_ApplyCJStaticMethod=rtApplyStatic"
+        "MCC_ApplyCJGenericInstanceMethod=rtApplyGenericInstance"
+        "MCC_ApplyCJGenericStaticMethod=rtApplyGenericStatic"
+        "CJ_SchdpollAdd=_CN8rt_sched20schedLiveSchdpollAddHi"
+        "CJ_SchdpollDel=_CN8rt_sched20schedLiveSchdpollDelHmimi"
+        "CJ_SchdpollWait=rtWaitIO"
+        "CJ_SchdpollReady=_CN8rt_sched22schedLiveSchdpollReadyHmib"
+        "CJ_ProcessorLocalWrite=_CN8rt_sched28schedLiveProcessorLocalWriteHmb"
+        "CJ_ProcessorWake=_CN8rt_sched22schedLiveProcessorWakeHmm"
         "CJ_CJThreadResched=_CN8rt_sched16schedLiveReschedHv"
         "CJ_GGetTlsFunc=_CN8rt_sched12g_getTlsFuncE"
         "CJ_GPageSize=_CN8rt_sched10g_pageSizeE"
-        "CJ_GScheduleManager=_CN8rt_sched13g_schedMgrPtrE"
+        "CJ_GScheduleManager=_CN8rt_sched17g_schedManagerAbiE"
         "CJ_LogInfoWritable=_CN8rt_sched24schedLiveLogInfoWritableHv"
         "CJ_LogWrite=_CN8rt_sched17schedLiveLogWriteHijmtm"
         "CJ_MCC_AddSignalHandler=_CN8rt_sched28schedLiveMccAddSignalHandlerHim"
@@ -695,7 +699,7 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_MCC_GetRealHeapSize=_CN12rt_zgc_cycle19zMccGetRealHeapSizeHv"
         "CJ_MCC_GetRelatedPackageInfo=_CN9rt_loader27loaderGetRelatedPackageInfoHm"
         "CJ_MCC_GetTypeTemplate=_CN9rt_loader21loaderGetTypeTemplateHm"
-        "CJ_MCC_IsSubType=_CN6rt_api14rtApiIsSubTypeHPRN6rt_obj11TypeInfoRawEY2_"
+        "CJ_MCC_IsSubType=_CN9rt_loader15loaderIsSubTypeHmm"
         "CJ_MCC_IsThreadObjectInited=_CN7rt_sync28syncLiveIsThreadObjectInitedHv"
         "CJ_MCC_IsTupleTypeOf=_CN9rt_loader19loaderIsTupleTypeOfHmmm"
         "CJ_MCC_LoadBarrierOnOopFieldPreloaded=cjcj_wrap_MCC_LoadBarrierOnOopFieldPreloaded"
@@ -758,7 +762,12 @@ if (CJCJ_BUILD_NATIVE)
 
     set(_ld_alias_flags)
     foreach(_binding IN LISTS _defsym_bindings)
-        list(APPEND _ld_alias_flags --defsym "${_binding}")
+        # Bind internal calls at assembly time. Only CJ_MCC_* is public.
+        if (_binding MATCHES "^MCC_")
+            list(APPEND _stub_defines "-D${_binding}")
+        else()
+            list(APPEND _ld_alias_flags --defsym "${_binding}")
+        endif()
     endforeach()
 
     set(_asm_objects)
@@ -773,11 +782,15 @@ if (CJCJ_BUILD_NATIVE)
     endif()
     foreach(_asm_input IN ITEMS "${_asm_source}" "${_cpu_gate_source}" "${_bridge_source}" "${_stub_source}")
         if (NOT "${_asm_input}" STREQUAL "")
+            set(_asm_defines)
+            if ("${_asm_input}" STREQUAL "${_stub_source}")
+                set(_asm_defines ${_stub_defines})
+            endif()
             get_filename_component(_asm_name "${_asm_input}" NAME_WE)
             set(_asm_output "${_out}/${_asm_name}.o")
             add_custom_command(
                 OUTPUT "${_asm_output}"
-                COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fPIC -c "${_asm_input}" -o "${_asm_output}"
+                COMMAND "${_cjcj_clang}" "--target=${_target_triple}" -fPIC ${_asm_defines} -c "${_asm_input}" -o "${_asm_output}"
                 DEPENDS "${_asm_input}"
                 COMMENT "Assembling ${_asm_name} (${_target_triple})"
                 VERBATIM)
@@ -803,7 +816,7 @@ if (CJCJ_BUILD_NATIVE)
             OUTPUT "${_runtime_a}"
             COMMAND "${CMAKE_COMMAND}" -E rm -f "${_runtime_a}"
             COMMAND "${_cjcj_ar}" rcs "${_runtime_a}" "${_merged_o}"
-            DEPENDS cjcj-runtime-merged
+            DEPENDS "${_merged_o}"
             COMMENT "Archiving libcangjie-runtime.a (${_tuple})"
             VERBATIM)
 

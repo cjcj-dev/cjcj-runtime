@@ -540,5 +540,38 @@ public func ehBeginCatch(unused: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func ehTopManagedPc(): UInt64 {
+    if (ehFrameTable() == 0u64) {
+        let w = ehGetThreadWrapper()
+        return if (w == 0u64) { 0u64 } else { rawReadU64(w + EH_SLOT_OFF_TOP_MANAGED_PC) }
+    }
     return rawReadU64(ehHook(ehFrameTable(), FT_FN_EXCEPTION_WRAPPER, 0u64) + EW_TOP_MANAGED_PC)
+}
+
+// UnwindCApi.cpp saves N2CSlotData immediately below the SysV frame
+// pointer or immediately above the AArch64 frame record.
+@When[arch == "aarch64"]
+const N2C_SLOT_DELTA: UInt64 = 16u64
+@When[arch != "aarch64"]
+const N2C_SLOT_DELTA: UInt64 = 0xffff_ffff_ffff_ffe8u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehUpdateContext(ctx: UInt64, pc: UInt64, fa: UInt64, status: UInt32): UInt64 {
+    let frame = ctx + UC_INFO + FI_FRAME
+    rawWriteU64(frame + MF_IP, pc)
+    rawWriteU64(frame + MF_FA, fa)
+    rawWriteU32(ctx + UC_STATUS, status)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehExchangeN2C(ctx: UInt64, fa: UInt64, save: Bool): UInt64 {
+    let slot = fa + N2C_SLOT_DELTA
+    if (save) {
+        let frame = ctx + UC_INFO + FI_FRAME
+        rawWriteU64(slot + N2C_PC, rawReadU64(frame + MF_IP))
+        rawWriteU64(slot + N2C_FA, rawReadU64(frame + MF_FA))
+        rawWriteU32(slot + N2C_STATUS, rawReadU32(ctx + UC_STATUS))
+        return ehContextEnterManaged(ctx)
+    }
+    return ehUpdateContext(ctx, rawReadU64(slot + N2C_PC), rawReadU64(slot + N2C_FA), rawReadU32(slot + N2C_STATUS))
 }

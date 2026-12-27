@@ -38,7 +38,8 @@ public const EH_SLOT_OFF_TOP_MANAGED_PC: UInt64 = 56u64
 public const EH_SLOT_OFF_THROW_COUNT: UInt64 = 64u64
 public const EH_SLOT_OFF_TRACE_COUNT: UInt64 = 72u64
 public const EH_SLOT_OFF_TRACE_PCS: UInt64 = 128u64
-public const EH_SLOT_BYTES: UInt64 = 640u64
+const EH_SAVED_CONTEXT: UInt64 = 640u64
+public const EH_SLOT_BYTES: UInt64 = 832u64
 
 const EH_TABLE_HDR_BYTES: UInt64 = 64u64
 const EH_TABLE_OFF_LOCK: UInt64 = 0u64
@@ -195,4 +196,23 @@ public func ehEndCatch(): Unit {}
 @Frozen
 public func ehPersonalityV0(): Int32 {
     return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehDetachCarrier(): Unit {
+    let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
+    if (tbl == 0u64) { return }
+    let tid = UInt64(sysGetTid())
+    let lock = ehTableLock(tbl)
+    futexMutexLock(lock)
+    var i = 0i64
+    while (i < EH_MAX_THREADS) {
+        let slot = tbl + EH_TABLE_HDR_BYTES + UInt64(i) * EH_SLOT_BYTES
+        if (rawReadU64(slot + EH_SLOT_OFF_TID) == tid) {
+            rawWriteU64(slot + EH_SLOT_OFF_TID, 0u64)
+            break
+        }
+        i += 1
+    }
+    futexMutexUnlock(lock)
 }

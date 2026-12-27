@@ -3,7 +3,7 @@
 
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2}
 import rt_zgc.{
-    zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
+    Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET, zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
     g_cjHeapRangeCount, g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
 }
 import rt_zgc_cycle.*
@@ -934,7 +934,7 @@ func testMccAlloc(): Unit {
     check(h != 0u64, "runtime heap initialized")
     eq(g_cjHeapRangeCount, 1u64, "g_cjHeapRangeCount published")
     eq(UInt64(g_cjFixedLoadShift16), 16u64, "g_cjFixedLoadShift16 is 16")
-    eq(g_cjStoreBarrierBufferCurrentOffset, 512u64, "g_cjStoreBarrierBufferCurrentOffset is 512")
+    eq(g_cjStoreBarrierBufferCurrentOffset, UInt64(Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET), "store barrier cursor")
 
     let blk = makeMccTypes()
     let nodeClass = blk + 0u64

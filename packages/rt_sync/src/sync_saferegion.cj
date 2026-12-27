@@ -74,6 +74,7 @@ foreign func cj_stack_pivot_call(
 // Off-heap saferegion region: 128B header + 512 x 64B cache-line-padded thread slots
 // = 32,896 bytes (allocated as 9 * 4096 = 36,864 bytes anonymous mmap).
 const SR_REGION_BYTES: UInt64 = 36864u64
+const SR_RETIRED: UInt64 = 0xffff_ffff_ffff_ffffu64
 const SR_MAX_THREADS: UInt64 = 512u64
 const SR_THREAD_STRIDE: UInt64 = 64u64
 const SR_TABLE_OFFSET: UInt64 = 128u64
@@ -226,9 +227,9 @@ func srGetOrClaimThreadSlot(ctrl: UInt64, tid: UInt64): UInt64 {
         if (curTid == tid) {
             return slot
         }
-        if (curTid == 0u64) {
-            let prev = atomicCasValU64(tidPtr, 0u64, tid)
-            if (prev == 0u64 || prev == tid) {
+        if (curTid == 0u64 || curTid == SR_RETIRED) {
+            let prev = atomicCasValU64(tidPtr, curTid, tid)
+            if (prev == curTid || prev == tid) {
                 return slot
             }
         }
@@ -644,4 +645,17 @@ public func syncResolveObjHandle(handleSlotAddr: UInt64): UInt64 {
         }
     }
     return atomicLoadAcquireU64(syncAddrToU64Ptr(handleSlotAddr))
+}
+
+// Tombstones preserve probe chains when short-lived native carriers retire.
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func syncReleaseCarrier(): Unit {
+    let slot = srFindThreadSlot(syncSaferegionCtrlPeek(), syncCurrentTid())
+    if (slot == 0u64) { return }
+    rawWriteU64(slot + SR_THR_OFF_HOOK_CTX, 0u64)
+    rawWriteU64(slot + SR_THR_OFF_HANDSHAKE_SAFE_PTR, 0u64)
+    rawWriteU32(slot + SR_THR_OFF_ENTERS, 0u32)
+    rawWriteU32(slot + SR_THR_OFF_LEAVES, 0u32)
+    atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_TID), SR_RETIRED)
 }

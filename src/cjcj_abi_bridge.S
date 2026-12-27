@@ -94,108 +94,6 @@
     .endm
 #endif
 
-#if defined(__x86_64__)
-    .macro ArrayWidthBridge, publicName, width
-    .text
-    .p2align 4
-    .global \publicName
-    .type \publicName, @function
-\publicName:
-    pushq %r15
-    movl $\width, %edx
-    callq _CN6rt_api13rtApiNewArrayHPRN6rt_obj11TypeInfoRawElj
-    popq %r15
-    retq
-    .size \publicName, .-\publicName
-    .endm
-    .macro ReadRefAbiBridge, publicName
-    .text
-    .p2align 4
-    .global \publicName
-    .type \publicName, @function
-\publicName:
-    pushq %r15
-    movq %rsi, %rdi
-    callq _CN6rt_api17rtApiReadRefFieldHm
-    popq %r15
-    retq
-    .size \publicName, .-\publicName
-    .endm
-    .macro WriteRefAbiBridge, publicName
-    .text
-    .p2align 4
-    .global \publicName
-    .type \publicName, @function
-\publicName:
-    pushq %r15
-    testq %rdi, %rdi
-    je 1f
-    movq %rdi, %rax
-    shlq $16, %rax
-    movq _CN6rt_zgc17g_cjStoreGoodMaskE@GOTPCREL(%rip), %rcx
-    orq (%rcx), %rax
-    movq %rax, (%rdx)
-    jmp 2f
-1:
-    movq $0, (%rdx)
-2:
-    xorl %eax, %eax
-    popq %r15
-    retq
-    .size \publicName, .-\publicName
-    .endm
-#elif defined(__aarch64__)
-    .macro ArrayWidthBridge, publicName, width
-    .text
-    .p2align 2
-    .global \publicName
-    .type \publicName, %function
-\publicName:
-    stp x28, x30, [sp, #-16]!
-    mov w2, #\width
-    bl _CN6rt_api13rtApiNewArrayHPRN6rt_obj11TypeInfoRawElj
-    ldp x28, x30, [sp], #16
-    ret
-    .size \publicName, .-\publicName
-    .endm
-    .macro ReadRefAbiBridge, publicName
-    .text
-    .p2align 2
-    .global \publicName
-    .type \publicName, %function
-\publicName:
-    stp x28, x30, [sp, #-16]!
-    mov x0, x1
-    bl _CN6rt_api17rtApiReadRefFieldHm
-    ldp x28, x30, [sp], #16
-    ret
-    .size \publicName, .-\publicName
-    .endm
-    .macro WriteRefAbiBridge, publicName
-    .text
-    .p2align 2
-    .global \publicName
-    .type \publicName, %function
-\publicName:
-    stp x28, x30, [sp, #-16]!
-    cbz x0, 1f
-    lsl x3, x0, #16
-    adrp x4, :got:_CN6rt_zgc17g_cjStoreGoodMaskE
-    ldr x4, [x4, :got_lo12:_CN6rt_zgc17g_cjStoreGoodMaskE]
-    ldr x5, [x4]
-    orr x3, x3, x5
-    str x3, [x2]
-    b 2f
-1:
-    str xzr, [x2]
-2:
-    mov x0, xzr
-    ldp x28, x30, [sp], #16
-    ret
-    .size \publicName, .-\publicName
-    .endm
-#endif
-
 PreserveTlsBridge cjcj_wrap_MCC_NewObject, _CN12rt_zgc_cycle13zMccNewObjectHmj
 PreserveTlsBridge cjcj_wrap_MCC_NewArray8, _CN12rt_zgc_cycle13zMccNewArray8Hml
 PreserveTlsBridge cjcj_wrap_MCC_NewArray16, _CN12rt_zgc_cycle14zMccNewArray16Hml
@@ -206,37 +104,21 @@ PreserveTlsBridge cjcj_wrap_MCC_NewArrayGeneric, _CN12rt_zgc_cycle19zMccNewArray
 PreserveTlsBridge cjcj_wrap_MCC_NewArray, _CN12rt_zgc_cycle12zMccNewArrayHml
 PreserveTlsBridge cjcj_wrap_MCC_NewPinnedObject, _CN12rt_zgc_cycle19zMccNewPinnedObjectHmj
 PreserveTlsBridge cjcj_wrap_MCC_NewWeakRefObject, _CN12rt_zgc_cycle20zMccNewWeakRefObjectHmj
-PreserveTlsBridge cjcj_wrap_MCC_LoadBarrierOnOopFieldPreloaded, _CN6rt_api25rtApiLoadBarrierPreloadedHmm
-ReadRefAbiBridge cjcj_wrap_MCC_ReadRefField
-PreserveTlsBridge cjcj_wrap_MCC_ReadStaticRef, _CN6rt_api18rtApiReadStaticRefHm
-WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField
-WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField_Strong
-WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField_Weak
-PreserveTlsBridge cjcj_wrap_MCC_WriteStaticRef, _CN6rt_api19rtApiWriteStaticRefHmm
-PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapField, _CN6rt_api28rtApiStoreBarrierOnHeapFieldHm
-PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapFieldNoKeepAlive, _CN6rt_api28rtApiStoreBarrierOnHeapFieldHm
+PreserveTlsBridge cjcj_wrap_MCC_LoadBarrierOnOopFieldPreloaded, _CN12rt_zgc_cycle34zMccLoadBarrierOnOopFieldPreloadedHmm
+PreserveTlsBridge cjcj_wrap_MCC_ReadRefField, _CN12rt_zgc_cycle16zMccReadRefFieldHmm
+PreserveTlsBridge cjcj_wrap_MCC_ReadStaticRef, _CN12rt_zgc_cycle17zMccReadStaticRefHm
+PreserveTlsBridge cjcj_wrap_MCC_WriteRefField, _CN12rt_zgc_cycle17zMccWriteRefFieldHmmm
+PreserveTlsBridge cjcj_wrap_MCC_WriteRefField_Strong, _CN12rt_zgc_cycle23zMccWriteRefFieldStrongHmmm
+PreserveTlsBridge cjcj_wrap_MCC_WriteRefField_Weak, _CN12rt_zgc_cycle21zMccWriteRefFieldWeakHmmm
+PreserveTlsBridge cjcj_wrap_MCC_WriteStaticRef, _CN12rt_zgc_cycle18zMccWriteStaticRefHmm
+PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapField, _CN12rt_zgc_cycle27zMccStoreBarrierOnHeapFieldHm
+PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapFieldNoKeepAlive, _CN12rt_zgc_cycle38zMccStoreBarrierOnHeapFieldNoKeepAliveHm
 
-// A few historical assembly entry points have no separate runtime operation
-// in the pure-Cangjie substrate.  Keep their ABI targets as `_CN*` symbols so
-// the relocatable link can bind them with `--defsym`; callers that need the
-// real operation use the package implementations above.
+// Hosted executables import these two functions at version CANGJIE.
+// Bind the platform versions explicitly to avoid interposing on ourselves.
 #if defined(__x86_64__)
     .text
     .p2align 4
-    .global _CN6rt_asm15legacyNoopHv
-    .type _CN6rt_asm15legacyNoopHv, @function
-_CN6rt_asm15legacyNoopHv:
-    xorl %eax, %eax
-    retq
-    .size _CN6rt_asm15legacyNoopHv, .-_CN6rt_asm15legacyNoopHv
-
-    .global _CN6rt_asm22returnManagedTlsHv
-    .type _CN6rt_asm22returnManagedTlsHv, @function
-_CN6rt_asm22returnManagedTlsHv:
-    movq %r15, %rax
-    retq
-    .size _CN6rt_asm22returnManagedTlsHv, .-_CN6rt_asm22returnManagedTlsHv
-
     .globl signal
     .type signal, @function
     .symver cjcj_glibc_signal, signal@GLIBC_2.2.5
@@ -253,20 +135,6 @@ sigprocmask:
 #elif defined(__aarch64__)
     .text
     .p2align 2
-    .global _CN6rt_asm15legacyNoopHv
-    .type _CN6rt_asm15legacyNoopHv, %function
-_CN6rt_asm15legacyNoopHv:
-    mov w0, wzr
-    ret
-    .size _CN6rt_asm15legacyNoopHv, .-_CN6rt_asm15legacyNoopHv
-
-    .global _CN6rt_asm22returnManagedTlsHv
-    .type _CN6rt_asm22returnManagedTlsHv, %function
-_CN6rt_asm22returnManagedTlsHv:
-    mov x0, x28
-    ret
-    .size _CN6rt_asm22returnManagedTlsHv, .-_CN6rt_asm22returnManagedTlsHv
-
     .globl signal
     .type signal, %function
     .symver cjcj_glibc_signal, signal@GLIBC_2.17
@@ -529,3 +397,73 @@ __atomic_fetch_and_2:
     FreestandingStructTiStub rt_zgc_cycle:ZSlotIter.ti
 
     .section .note.GNU-stack,"",%progbits
+
+// Capture the throw-site context before a managed prologue can reuse any
+// nonvolatile register. ehPrepareTransfer unwinds the register image in place.
+    .text
+    .p2align 4
+    .global cjcj_throw
+    .type cjcj_throw, %function
+cjcj_throw:
+    .cfi_startproc
+#if defined(__x86_64__)
+    subq $72, %rsp
+    .cfi_adjust_cfa_offset 72
+    movq 72(%rsp), %rax
+    movq %rax, (%rsp)
+    leaq 80(%rsp), %rax
+    movq %rax, 8(%rsp)
+    movq %rbp, 16(%rsp)
+    movq %rbx, 24(%rsp)
+    movq %r12, 32(%rsp)
+    movq %r13, 40(%rsp)
+    movq %r14, 48(%rsp)
+    movq %r15, 56(%rsp)
+    movq %rsp, %rsi
+    callq _CN5rt_eh17ehPrepareTransferHmm
+    testq %rax, %rax
+    je 1f
+    movq 16(%rsp), %rbp
+    movq 24(%rsp), %rbx
+    movq 32(%rsp), %r12
+    movq 40(%rsp), %r13
+    movq 48(%rsp), %r14
+    movq 56(%rsp), %r15
+    movq 8(%rsp), %rsp
+    jmp *%rax
+1:  callq abort@PLT
+#elif defined(__aarch64__)
+    mov x2, sp
+    sub sp, sp, #192
+    .cfi_adjust_cfa_offset 192
+    stp x30, x2, [sp]
+    .cfi_offset x30, -192
+    str x29, [sp, #16]
+    stp x19, x20, [sp, #24]
+    stp x21, x22, [sp, #40]
+    stp x23, x24, [sp, #56]
+    stp x25, x26, [sp, #72]
+    stp x27, x28, [sp, #88]
+    stp d8, d9, [sp, #120]
+    stp d10, d11, [sp, #136]
+    stp d12, d13, [sp, #152]
+    stp d14, d15, [sp, #168]
+    mov x1, sp
+    bl _CN5rt_eh17ehPrepareTransferHmm
+    cbz x0, 1f
+    ldp x2, x29, [sp, #8]
+    ldp x19, x20, [sp, #24]
+    ldp x21, x22, [sp, #40]
+    ldp x23, x24, [sp, #56]
+    ldp x25, x26, [sp, #72]
+    ldp x27, x28, [sp, #88]
+    ldp d8, d9, [sp, #120]
+    ldp d10, d11, [sp, #136]
+    ldp d12, d13, [sp, #152]
+    ldp d14, d15, [sp, #168]
+    mov sp, x2
+    br x0
+1:  bl abort
+#endif
+    .cfi_endproc
+    .size cjcj_throw, .-cjcj_throw

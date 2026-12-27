@@ -14,7 +14,7 @@ import rt_obj.{
     TI64_INSTANCE_SIZE_OFFSET
 }
 import rt_zgc.{
-    ZAddress, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
+    ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
     zStoreBarrierBufferPending, zBarrierStoreFastOnHeapOopField, zU64ToU64Ptr, zU64ToBytePtr,
     zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM,
     ZMarkThreadLocalStacks, zMarkTlsCreate, zMarkTlsDestroy
@@ -30,6 +30,12 @@ const ZM_EDEN: UInt64 = 8u64          // private small eden page
 const ZM_ROOT_COUNT: UInt64 = 16u64
 const ZM_POLL_WORD: UInt64 = 24u64
 const ZM_TLS: UInt64 = 32u64          // {young, old} mark stacks for SATB entries
+const ZM_STACK_BASE: UInt64 = 48u64
+const ZM_STACK_LOW: UInt64 = 56u64
+const ZM_THREAD_SLOT: UInt64 = 64u64
+const ZM_CARRIER_POLL: UInt64 = 72u64
+const ZH_CARRIER_PAUSE: UInt64 = 2368u64
+const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
 const ZM_STATE: UInt64 = 512u64       // HandshakeState
 const ZM_BUFFER: UInt64 = 1024u64     // ZStoreBarrierBuffer
@@ -73,6 +79,18 @@ func zHandshakeInit(h: UInt64): Unit {
     zSt(h + ZH_HS_POLL_SLOTS + (Z_MAX_MUTATORS - 1u64) * 8u64, h + ZH_HS_DRIVER_POLL)
 }
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zMutatorMasks(m: UInt64): UInt64 {
+    return m + ZM_MASKS
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMutatorPublishMasks(m: UInt64): Unit {
+    let dst = zMutatorMasks(m)
+    zColor(zLd(m + ZM_HEAP)).publishToThreadMasks(CPointer<ThreadGCDataMasks>(zU64ToBytePtr(dst)))
+    zSt(dst + 40u64, m + ZM_BUFFER)
+}
+
 // Registers a mutator with `roots` root slots; it starts parked. Must not run concurrently
 // with a collection or another registration. Returns its handle, or 0.
 @OverflowWrapping
@@ -93,6 +111,7 @@ public func zMutatorCreate(h: UInt64, roots: UInt64): UInt64 {
     zSt(m + ZM_TLS, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
     zSt(m + ZM_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
     zStoreBarrierBufferClear(zMutatorBuffer(m))
+    zMutatorPublishMasks(m)
     let target = CPointer<HandshakeTargetMutator>(zU64ToBytePtr(m + ZM_TARGET))
     targetMutatorInit(target, id, 1u64, zU64ToU64Ptr(m + ZM_POLL_WORD))
     let ready = handshakeStateInit(zMutatorState(m), target,
@@ -131,7 +150,7 @@ func zMutatorDestroy(m: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zWaitDisarmed(h: UInt64): Unit {
-    while (zLdAcq(h + ZH_PAUSE_ARMED) != 0u64) {
+    while (zLdAcq(h + ZH_PAUSE_ARMED) != 0u64 || zLdAcq(h + ZH_CARRIER_PAUSE) != 0u64) {
         cpuPause()
         let _ = sysSchedYield()
     }
@@ -149,7 +168,7 @@ public func zMutatorResume(m: UInt64): Unit {
         zWaitDisarmed(h)
         let _ = handshakeLeaveSafe(zMutatorState(m))
         atomicFenceSeqCst()
-        if (zLdAcq(h + ZH_PAUSE_ARMED) == 0u64) {
+        if (zLdAcq(h + ZH_PAUSE_ARMED) == 0u64 && zLdAcq(h + ZH_CARRIER_PAUSE) == 0u64) {
             return
         }
         let _ = handshakeEnterSafe(zMutatorState(m))
@@ -162,6 +181,8 @@ public func zMutatorResume(m: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMutatorPark(m: UInt64): Unit {
+    var anchor = 0u64
+    zSt(m + ZM_STACK_LOW, UInt64(unsafe { CPointer<UInt64>(inout anchor).toUIntNative() }))
     let _ = handshakeEnterSafe(zMutatorState(m))
 }
 
@@ -174,7 +195,8 @@ public func zMutatorPoll(m: UInt64): Unit {
     if (handshakeHasOperation(s)) {
         let _ = handshakeProcessBySelf(s)
     }
-    if (zLdAcq(zLd(m + ZM_HEAP) + ZH_PAUSE_ARMED) != 0u64) {
+    let heap = zLd(m + ZM_HEAP)
+    if (zLdAcq(heap + ZH_PAUSE_ARMED) != 0u64 || zLdAcq(heap + ZH_CARRIER_PAUSE) != 0u64) {
         zMutatorPark(m)
         zMutatorResume(m)
     }
@@ -407,4 +429,49 @@ public func zMutatorLiveCompactRunning(mutators: UInt64, count: UInt64, stateOff
         i = i + 1u64
     }
     return remaining
+}
+
+// The standalone carrier crosses native frames without managed stack maps.
+// Bound conservative scanning by its entry frame and last safe transition.
+// Never rewrite an ambiguous word. Only accept known object starts, and
+// pin their pages for this collection while tracing the objects normally.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zBindCarrierStack(m: UInt64, base: UInt64, threadSlot: UInt64, poll: UInt64): Unit {
+    zSt(m + ZM_THREAD_SLOT, threadSlot)
+    zSt(m + ZM_STACK_BASE, base)
+    // A collection can arm the existing carriers between registration
+    // and publication of this thread's poll word. Recheck after publishing.
+    zStRel(m + ZM_CARRIER_POLL, poll)
+    atomicFenceSeqCst()
+    zMutatorPoll(m)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
+    let base = zLd(m + ZM_STACK_BASE)
+    var slot = zLd(m + ZM_STACK_LOW)
+    if (slot == 0u64 || slot >= base) { return }
+    let threadSlot = zLd(m + ZM_THREAD_SLOT)
+    if (threadSlot != 0u64) {
+        let thread = zLdAcq(threadSlot)
+        let page = zPageOf(h, thread)
+        if (page != 0u64) {
+            zSt(page + ZP_STACK_PIN, 1u64)
+            zMarkObject(h, thread, h + ZH_DRIVER_TLS)
+        }
+    }
+    let starts = zLd(h + ZH_OBJECT_STARTS)
+    while (slot < base) {
+        let word = zLd(slot)
+        let addr = if (zOffsetOf(h, word) < zLd(h + ZH_VIRTUAL_SIZE)) { word } else { word >> 16u64 }
+        let off = zOffsetOf(h, addr)
+        if (off < zLd(h + ZH_VIRTUAL_SIZE) && (off & 7u64) == 0u64 && zBitTest(starts, off)) {
+            let d = zPageOf(h, addr)
+            if (d != 0u64) {
+                zSt(d + ZP_STACK_PIN, 1u64)
+                zMarkObject(h, addr, h + ZH_DRIVER_TLS)
+            }
+        }
+        slot += 8u64
+    }
 }

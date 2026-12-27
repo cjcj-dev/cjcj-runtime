@@ -273,6 +273,7 @@ public func zFreePage(h: UInt64, d: UInt64): Unit {
     let start = zLd(d + ZP_START)
     let size = zLd(d + ZP_SIZE)
     let _ = zPageTableOf(h).remove(zU64ToPagePtr(d))
+    zZero(zLd(h + ZH_OBJECT_STARTS) + (start >> 6u64), size >> 6u64)
     zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), size >> 6u64)
     zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), size >> 6u64)
     zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), size >> 6u64)

@@ -21,7 +21,7 @@ import rt_sys.{
 }
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicLoadAcquireU32, atomicStoreReleaseU32
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFenceSeqCst
 }
 import rt_obj.{
     OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, TI64_TYPE_ARGS_NUM_OFFSET,
@@ -36,7 +36,7 @@ import rt_zgc.{
 // Default standalone ZGC heap sizing when lazily initialized on first allocation.
 const ZRT_DEFAULT_MAX_CAPACITY: UInt64 = 256u64 * 1024u64 * 1024u64
 const ZRT_DEFAULT_VIRTUAL_SIZE: UInt64 = 512u64 * 1024u64 * 1024u64
-const ZRT_DEFAULT_TENURING: UInt64 = 2u64
+public const ZRT_DEFAULT_TENURING: UInt64 = 2u64
 
 // Off-heap runtime state slab (16 KiB) holding locks, thread-mutator map,
 // reference callbacks, finalizer/weakref/export/static-root/dedup table pointers.
@@ -277,6 +277,31 @@ public func zRuntimeEnsureHeap(): UInt64 {
     return zRuntimeHeapInit(ZRT_DEFAULT_MAX_CAPACITY, ZRT_DEFAULT_VIRTUAL_SIZE, ZRT_DEFAULT_TENURING)
 }
 
+// Retired carriers remain in the heap handshake registry in the safe
+// state. Reuse their private mutator only after the old owner has parked.
+const ZRT_RETIRED_TID: UInt64 = 0xffff_ffff_ffff_ffffu64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeDetach(m: UInt64): Unit {
+    if (m == 0u64) { return }
+    let s = zRtState()
+    zSt(m + ZM_STACK_BASE, 0u64)
+    zMutatorFlush(m)
+    zMutatorPark(m)
+    zRtLock(s, ZRS_INIT_LOCK)
+    var i = 0u64
+    while (i < ZRT_TID_SLOTS) {
+        let e = s + ZRS_TID_MAP + i * 16u64
+        if (zLd(e + 8u64) == m) {
+            zStRel(m + ZM_CARRIER_POLL, 0u64)
+            zStRel(e, ZRT_RETIRED_TID)
+            break
+        }
+        i += 1u64
+    }
+    zRtUnlock(s, ZRS_INIT_LOCK)
+}
+
 // Returns the ZGC mutator handle for the current OS thread, creating one if needed.
 @OverflowWrapping
 @NoHeapAlloc
@@ -310,8 +335,8 @@ public func zRuntimeCurrentMutator(h: UInt64): UInt64 {
             zRtUnlock(s, ZRS_INIT_LOCK)
             return m
         }
-        if (etid == 0u64) {
-            let m = zMutatorCreate(h, 64u64)
+        if (etid == 0u64 || etid == ZRT_RETIRED_TID) {
+            let m = if (etid == 0u64) { zMutatorCreate(h, 64u64) } else { zLd(entry + 8u64) }
             if (m != 0u64) {
                 zMutatorResume(m)
                 zStRel(entry + 8u64, m)
@@ -323,9 +348,8 @@ public func zRuntimeCurrentMutator(h: UInt64): UInt64 {
         }
         i = i + 1u64
     }
-    let fallback = zLdAcq(s + ZRS_DEFAULT_MUTATOR)
     zRtUnlock(s, ZRS_INIT_LOCK)
-    return fallback
+    return 0u64
 }
 
 // Cleanly tears down runtime tables and destroys owned heap (for tests & shutdown).
@@ -1192,7 +1216,7 @@ public func zMccInvokeGC(_: Bool): UInt64 {
     if (m != 0u64) {
         zMutatorPark(m)
     }
-    let _ = zDriverCollectMajor(h)
+    zRuntimeCollect(h, true)
     if (m != 0u64) {
         zMutatorResume(m)
     }
@@ -1335,4 +1359,36 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
     let wr = sysWrite(fd, zU64ToBytePtr(buf), totalBytes)
     let _ = vmemRelease(buf, 4096u64)
     return wr.isOk() && wr.valU64() == totalBytes
+}
+
+
+// The driver requires one collector and a stable mutator registry. A
+// standalone carrier has conservative roots, so it must remain parked until
+// relocation is complete. Registry changes use the same lock, always parked.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRuntimeCollect(h: UInt64, major: Bool): Unit {
+    let s = zRtState()
+    zRtLock(s, ZRS_INIT_LOCK)
+    zStRel(h + ZH_CARRIER_PAUSE, 1u64)
+    atomicFenceSeqCst()
+    zCarrierPolls(h, 1u64)
+    if (major) {
+        let _ = zDriverCollectMajor(h)
+    } else {
+        let _ = zDriverCollectMinor(h)
+    }
+    zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
+    zStRel(h + ZH_CARRIER_PAUSE, 0u64)
+    zRtUnlock(s, ZRS_INIT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCarrierPolls(h: UInt64, word: UInt64): Unit {
+    var i = 0u64
+    while (i < zLdAcq(h + ZH_MUTATOR_COUNT)) {
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        let poll = zLdAcq(m + ZM_CARRIER_POLL)
+        if (poll != 0u64) { zStRel(poll, word) }
+        i += 1u64
+    }
 }

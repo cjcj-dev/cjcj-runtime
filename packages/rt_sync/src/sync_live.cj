@@ -55,6 +55,15 @@ import rt_sched.{
 @FastNative
 foreign func cj_sync_hook_call(op: UInt64, arg0: UInt64, arg1: UInt64, arg2: UInt64): UInt64
 
+// Standalone POSIX carriers use the OS-thread primitives. Both the CJ_MCC
+// aliases and direct compiler calls to syncLive* must see the same owner.
+var g_nativeCarriers: Bool = false
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func syncUseNativeCarriers(enabled: Bool): Unit {
+    g_nativeCarriers = enabled
+}
+
 // Hook indexes. `Sync.cpp` and `SyncGcGlue.cpp` build `g_syncHooks` in the same
 // order.
 const HOOK_THREAD_ID: UInt64 = 0u64
@@ -284,6 +293,9 @@ func liveStore64(addr: UInt64, value: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexInit(mutex: UInt64): Int32 {
+    if (g_nativeCarriers) {
+        return syncMutexInit(mutex)
+    }
     rawWriteU64(mutex + LM_WAIT_NATIVE, 0u64)
     rawWriteU8(mutex + LM_SEMA_INIT, 1u8)
     rawWriteU64(mutex + LM_OWNER, LIVE_NO_OWNER)
@@ -412,6 +424,10 @@ func liveMutexLock(mutex: UInt64, count: UInt64, knownOwner: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexLock(mutex: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMutexLock(mutex)
+        return 0u64
+    }
     let _ = liveMutexLock(mutex, 1u64, LIVE_NO_OWNER)
     return 0u64
 }
@@ -421,6 +437,10 @@ public func syncLiveMutexLock(mutex: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexLockSlowPath(mutex: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMutexLockSlowPath(mutex)
+        return 0u64
+    }
     let _ = liveMutexLockSlow(mutex, 1u64)
     return 0u64
 }
@@ -430,6 +450,9 @@ public func syncLiveMutexLockSlowPath(mutex: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexTryLock(mutex: UInt64): Bool {
+    if (g_nativeCarriers) {
+        return syncMutexTryLock(mutex)
+    }
     let self = liveThreadId()
     let owner = liveLoad64(mutex + LM_OWNER)
     if (owner == self) {
@@ -455,6 +478,9 @@ public func syncLiveMutexTryLock(mutex: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexCheckStatus(mutex: UInt64): Bool {
+    if (g_nativeCarriers) {
+        return syncMutexCheckStatus(mutex)
+    }
     return liveLoad64(mutex + LM_OWNER) == liveThreadId()
 }
 
@@ -493,6 +519,10 @@ func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexUnlock(mutex: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMutexUnlock(mutex)
+        return 0u64
+    }
     liveMutexUnlock(mutex, 1u64)
     return 0u64
 }
@@ -516,6 +546,10 @@ public func syncLiveMutexFullyUnlock(mutex: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveFutureInit(future: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncFutureInit(future)
+        return 0u64
+    }
     rawWriteU8(future + LF_COMPLETE, 0u8)
     atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), 0u32)
     liveStore64(future + LF_WAIT_NATIVE, 0u64)
@@ -527,6 +561,9 @@ public func syncLiveFutureInit(future: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveFutureIsComplete(future: UInt64): Bool {
+    if (g_nativeCarriers) {
+        return syncFutureIsComplete(future)
+    }
     return (atomicLoadAcquireU32(syncAddrToU32Ptr(future + LF_COMPLETE)) & 0xFFu32) != 0u32
 }
 
@@ -584,6 +621,10 @@ func liveFutureQueueRelease(node: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
+    if (g_nativeCarriers) {
+        syncFutureWait(future, timeoutNs)
+        return 0u64
+    }
     var node = 0u64
     var tries: Int64 = 0
     while (node == 0u64 && tries < LIVE_FUTURE_TRIES) {
@@ -619,6 +660,10 @@ public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveFutureNotifyAll(future: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncFutureNotifyAll(future)
+        return 0u64
+    }
     rawWriteU8(future + LF_COMPLETE, 1u8)
     atomicFenceSeqCst()
     if (atomicLoadAcquireU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE)) == 0u32) {
@@ -656,6 +701,9 @@ public func syncLiveWaitQueueForMonitorInit(monitor: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveWaitQueueInit(queue: UInt64): Int32 {
+    if (g_nativeCarriers) {
+        return syncWaitQueueInit(queue)
+    }
     let node = liveNodeAlloc(queue)
     rawWriteU64(queue + LQ_WAIT_NATIVE, node)
     if (node == 0u64) {
@@ -672,6 +720,9 @@ public func syncLiveWaitQueueInit(queue: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): Bool {
+    if (g_nativeCarriers) {
+        return condWaitOnNode(mutex, node, timeoutNs)
+    }
     if (timeoutNs <= 0) {
         return false
     }
@@ -691,6 +742,9 @@ public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): 
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
+    if (g_nativeCarriers) {
+        return syncMonitorWait(monitor, timeoutNs)
+    }
     if (timeoutNs <= 0) {
         return false
     }
@@ -723,6 +777,10 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMonitorNotify(monitor: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMonitorNotify(monitor)
+        return 0u64
+    }
     let node = liveLoad64(monitor + LN_WAIT_NATIVE)
     if (node != 0u64 && liveWaiters(node) != 0u64) {
         liveWakeOne(node)
@@ -735,6 +793,10 @@ public func syncLiveMonitorNotify(monitor: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMonitorNotifyAll(monitor: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMonitorNotifyAll(monitor)
+        return 0u64
+    }
     let node = liveLoad64(monitor + LN_WAIT_NATIVE)
     if (node != 0u64 && liveWaiters(node) != 0u64) {
         liveWakeAll(node, 0u64)
@@ -747,6 +809,9 @@ public func syncLiveMonitorNotifyAll(monitor: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: Int64): Bool {
+    if (g_nativeCarriers) {
+        return syncMultiConditionMonitorWait(monitor, queue, timeoutNs)
+    }
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
     return syncLiveMonitorPark(mutex, rawReadU64(queue + LQ_WAIT_NATIVE), timeoutNs)
 }
@@ -756,6 +821,10 @@ public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: 
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorNotify(_: UInt64, queue: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMultiConditionMonitorNotify(0u64, queue)
+        return 0u64
+    }
     liveWakeOne(rawReadU64(queue + LQ_WAIT_NATIVE))
     return 0u64
 }
@@ -765,6 +834,10 @@ public func syncLiveMultiMonitorNotify(_: UInt64, queue: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMultiMonitorNotifyAll(_: UInt64, queue: UInt64): UInt64 {
+    if (g_nativeCarriers) {
+        syncMultiConditionMonitorNotifyAll(0u64, queue)
+        return 0u64
+    }
     liveWakeAll(rawReadU64(queue + LQ_WAIT_NATIVE), 0u64)
     return 0u64
 }

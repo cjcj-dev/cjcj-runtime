@@ -18,6 +18,7 @@
 
 package rt_eh
 
+import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP}
 import rt_asm.{asmReadFp, asmCallFn3}
 import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
@@ -336,4 +337,99 @@ public func ehMccDecodeStackTraceRaw(
         rawWriteU64(outMeta + 24u64, fLen)
     }
     return true
+}
+
+@When[arch == "aarch64"]
+const EH_REG_COUNT: UInt32 = 20u32
+@When[arch != "aarch64"]
+const EH_REG_COUNT: UInt32 = 5u32
+@When[arch == "aarch64"]
+const EH_SLOT_STEP: UInt64 = 8u64
+@When[arch != "aarch64"]
+const EH_SLOT_STEP: UInt64 = 0xffff_ffff_ffff_fff8u64
+
+// The throw entry captures the caller's PC, SP, FP, then the callee-saves
+// in StackMap register order. Walk only managed frames. The saved SP for a
+// landing pad is the caller SP at its call site, before any runtime frames.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64 || ex == 0u64) { return 0u64 }
+    let thrownTi = stateWordBitsTypeInfoAddr(rawReadU64(ex))
+    rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, ex)
+    rawWriteU64(wrapper + EH_SLOT_OFF_THROW_COUNT, rawReadU64(wrapper + EH_SLOT_OFF_THROW_COUNT) + 1u64)
+    var pc = rawReadU64(context)
+    var fp = rawReadU64(context + 16u64)
+    rawWriteU64(wrapper + EH_SLOT_OFF_TOP_MANAGED_PC, pc - 1u64)
+    var n = 0u64
+    while (pc != 0u64 && fp != 0u64 && n < UInt64(UNWIND_MAX_RAW_STEPS)) {
+        let desc = loaderFindFuncDesc(pc - 1u64)
+        if (desc == 0u64) { return 0u64 }
+        if (n < UInt64(EH_MAX_TRACE_FRAMES)) {
+            rawWriteU64(wrapper + EH_SLOT_OFF_TRACE_PCS + n * 8u64, pc - 1u64)
+            rawWriteU64(wrapper + EH_SLOT_OFF_TRACE_COUNT, n + 1u64)
+        }
+        let res = ehLookupLandingPad(pc - 1u64, thrownTi)
+        if (res.hasLandingPad) {
+            rawWriteU64(wrapper + EH_SLOT_OFF_LANDING_PAD, UInt64(res.landingPad))
+            rawWriteU64(wrapper + EH_SLOT_OFF_TYPE_INDEX, res.typeIndex)
+            rawWriteU64(wrapper + EH_SLOT_OFF_IS_CAUGHT, if (res.isCaught) { 1u64 } else { 0u64 })
+            rawWriteU64(context + 16u64, fp)
+            rawMemCopy(wrapper + EH_SAVED_CONTEXT, context, 24u64 + UInt64(EH_REG_COUNT) * 8u64)
+            return UInt64(res.landingPad)
+        }
+        let map = funcDescStackMap(desc)
+        if (map == 0u64) { return 0u64 }
+        var ids = VArray<UInt32, $20>(repeat: 0u32)
+        var offsets = VArray<UInt32, $20>(repeat: 0u32)
+        var above = 0u32
+        unsafe {
+            let idPtr = CPointer<UInt32>(inout ids)
+            let offPtr = CPointer<UInt32>(inout offsets)
+            let count = rtStackMapDecodePrologue(CPointer<UInt8>() + Int64(map), idPtr, offPtr, EH_REG_COUNT)
+            var i = 0i64
+            while (i < Int64(count)) {
+                let reg = idPtr.read(i)
+                let off = offPtr.read(i)
+                if (reg >= EH_REG_COUNT) { return 0u64 }
+                if (off > 1u32) { above += 1u32 }
+                let slot = fp + UInt64(off) * EH_SLOT_STEP
+                rawWriteU64(context + 24u64 + UInt64(reg) * 8u64, rawReadU64(slot))
+                i += 1
+            }
+        }
+        let sp = aarch64ManagedCallerSP(UIntNative(fp), above, EH_SLOT_STEP != 8u64)
+        rawWriteU64(context + 8u64, UInt64(sp))
+        let next = rawReadU64(fp)
+        if (next <= fp || next - fp > UNWIND_MAX_FRAME_STRIDE || (next & 7u64) != 0u64) {
+            return 0u64
+        }
+        pc = rawReadU64(fp + 8u64)
+        fp = next
+        n += 1u64
+    }
+    return 0u64
+}
+
+// RestoreContextForEH uses a register block followed by FP and SP on x64.
+// AArch64 includes FP and LR in the block and places SP after d15.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRestoreContext(dst: UInt64): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64) { return 0u64 }
+    let src = wrapper + EH_SAVED_CONTEXT
+    let n = UInt64(EH_REG_COUNT) * 8u64
+    rawMemCopy(dst, src + 24u64, n)
+    if (EH_REG_COUNT == 5u32) {
+        rawWriteU64(dst + 40u64, rawReadU64(src + 16u64))
+        rawWriteU64(dst + 48u64, rawReadU64(src + 8u64))
+    } else {
+        rawWriteU64(dst + 80u64, rawReadU64(src + 16u64))
+        rawWriteU64(dst + 160u64, rawReadU64(src + 8u64))
+    }
+    return rawReadU64(wrapper + EH_SLOT_OFF_LANDING_PAD)
 }

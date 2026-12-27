@@ -98,7 +98,7 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     }
     // Allocation stall: park mutator, collect minor, retry; then major, retry.
     zMutatorPark(m)
-    let _ = zDriverCollectMinor(h)
+    zRuntimeCollect(h, false)
     zMutatorResume(m)
     addr = zAllocRaw(m, bytes)
     if (addr != 0u64) {
@@ -106,7 +106,7 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
         return addr
     }
     zMutatorPark(m)
-    let _ = zDriverCollectMajor(h)
+    zRuntimeCollect(h, true)
     zMutatorResume(m)
     addr = zAllocRaw(m, bytes)
     if (addr != 0u64) {
@@ -154,7 +154,7 @@ func zAllocPinnedBytes(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     zUnlock(h, ZH_PINNED_LOCK)
     if (addr == 0u64 && m != 0u64) {
         zMutatorPark(m)
-        let _ = zDriverCollectMajor(h)
+        zRuntimeCollect(h, true)
         zMutatorResume(m)
         zLock(h, ZH_PINNED_LOCK)
         d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
@@ -197,6 +197,7 @@ public func zMccNewObject(klass: UInt64, size: UInt32): UInt64 {
     }
     zZero(addr, bytes)
     unsafe { initObjectHeaderRelease(UIntNative(addr), klass, false) }
+    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
     return addr
 }
 
@@ -231,6 +232,7 @@ public func zMccNewPinnedObject(klass: UInt64, size: UInt32): UInt64 {
     }
     zZero(addr, bytes)
     unsafe { initObjectHeaderRelease(UIntNative(addr), klass, false) }
+    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
     return addr
 }
 
@@ -268,6 +270,7 @@ func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): 
     zZero(addr, bytes)
     zSt(addr + 8u64, UInt64(nElems))
     unsafe { initObjectHeaderRelease(UIntNative(addr), arrayInfo, false) }
+    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
     return addr
 }
 

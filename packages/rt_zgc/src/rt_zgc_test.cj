@@ -632,11 +632,10 @@ public class RtZgcTest {
         @Expect(cfg.isLoadGood(healedSlot), true)
         @Expect(cfg.uncolor(healedSlot).raw, dstAddr.raw)
 
-        // Store barrier fast path & Stage-C store barrier buffer (current @ offset 512)
+        // Store barrier fast path and the compiler-visible byte cursor
         let sbbPtr = zStoreBarrierBufferCreate(cfg.storeGoodMask)
-        // Verify Stage-C ABI: initial current at offset 512 == 512 bytes
-        let currentAt512 = unsafe { CPointer<UInt64>(CPointer<UInt8>(sbbPtr) + 512).read() }
-        @Expect(currentAt512, 512u64)
+        let initialCursor = unsafe { CPointer<UInt64>(CPointer<UInt8>(sbbPtr) + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET).read() }
+        @Expect(initialCursor, 512u64)
 
         // Healed slot is load-good but store-bad (remembered bits both set) -> store barrier buffers it!
         @Expect(cfg.isStoreBad(healedSlot), true)
@@ -920,7 +919,7 @@ public class RtZgcTest {
         @Expect(UInt64(sizeOf<ZForwarding>()), 80u64)
         @Expect(UInt64(sizeOf<ZTLABBounds>()), 32u64)
         @Expect(UInt64(sizeOf<ZStoreBarrierEntry>()), 16u64)
-        @Expect(UInt64(sizeOf<ZStoreBarrierBuffer>()), 536u64)
+        @Expect(UInt64(sizeOf<ZStoreBarrierBuffer>()), UInt64(Z_STORE_BARRIER_BUFFER_STRUCT_BYTES))
         @Expect(UInt64(sizeOf<ZMarkStripeStack>()), 16u64)
         @Expect(UInt64(sizeOf<ZMarkStackListNode>()), 16u64)
         @Expect(UInt64(sizeOf<ZMarkStripeStackList>()), 24u64)
@@ -1303,7 +1302,7 @@ public class RtZgcTest {
     func testCompilerVisibleZgcGlobalsAndHeapRanges(): Unit {
         @Expect(g_cjLoadShift, 16u64)
         @Expect(g_cjFixedLoadShift16, 16u32)
-        @Expect(g_cjStoreBarrierBufferCurrentOffset, 512u64)
+        @Expect(g_cjStoreBarrierBufferCurrentOffset, UInt64(Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET))
         @Expect(g_cjStoreBarrierBufferBufferOffset, 0u64)
         @Expect(g_cjStoreBarrierEntrySize, 16u64)
         @Expect(g_cjStoreBarrierEntryPOffset, 0u64)

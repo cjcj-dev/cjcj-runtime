@@ -17,6 +17,8 @@
 
 package rt_zgc_cycle
 
+import rt_mem.{atomicCasValU64}
+
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
 import rt_mem.{cpuPause, rawMemCopy}
 import rt_zgc.{
@@ -199,6 +201,7 @@ func zFinishCopy(h: UInt64, f: ZForwarding, from: UInt64, to: UInt64, bytes: UIn
         zRememberPromotedFields(h, to, cfg)
         zAdd(h + ZH_STAT_PROMOTED, 1u64)
     }
+    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, to))
     zAdd(h + ZH_STAT_RELOCATED, 1u64)
     let _ = f.insertAddress(ZAddress.make(from), ZAddress.make(to), cursor, cfg)
 }
@@ -237,6 +240,17 @@ func zToAge(h: UInt64, d: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zClearLive(h: UInt64, d: UInt64): Unit {
+    // Retained pages contain holes. Preserve only starts that survived this
+    // mark, otherwise later conservative scans could resurrect dead objects.
+    let start = zLd(d + ZP_START) >> 6u64
+    let size = zLd(d + ZP_SIZE) >> 6u64
+    let starts = zLd(h + ZH_OBJECT_STARTS) + start
+    let live = zLd(h + ZH_LIVE_MAP) + start
+    var i = 0u64
+    while (i < size) {
+        zSt(starts + i, zLd(starts + i) & zLd(live + i))
+        i += 8u64
+    }
     zZero(zLd(h + ZH_LIVE_MAP) + (zLd(d + ZP_START) >> 6u64), zLd(d + ZP_SIZE) >> 6u64)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
@@ -258,6 +272,11 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         if (d == 0u64 || zIsYoungPage(d) != young || zIsAllocatingPage(h, d)) {
             continue
         }
+        if (young && zToAge(h, d) == UInt64(Z_PAGE_AGE_OLD)) {
+            zPreparePromotion(h, d, zColor(h))
+        }
+        let stackPin = zLd(d + ZP_STACK_PIN) != 0u64
+        zSt(d + ZP_STACK_PIN, 0u64)
         let live = zLd(d + ZP_LIVE_BYTES)
         let size = zLd(d + ZP_SIZE)
         if (live == 0u64) {
@@ -267,7 +286,7 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
             zAdd(h + ZH_STAT_GC_FREED_BYTES, size)
-        } else if (zLd(d + ZP_PINNED) != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
+        } else if (stackPin || zLd(d + ZP_PINNED) != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
             } else {
@@ -458,6 +477,7 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     let live = zLd(h + ZH_LIVE_MAP)
     let align = zPageAlign(d)
     let end = f.startOffset + f.regionSize
+    zZero(zLd(h + ZH_OBJECT_STARTS) + (f.startOffset >> 6u64), f.regionSize >> 6u64)
     var top = f.startOffset
     zSetPageAge(h, d, UInt64(f.toAge)) // before any mutator can store into a moved object
     var off = zBitNext(live, f.startOffset, end)
@@ -476,7 +496,10 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
         }
     }
     zRemsetClearRange(h, top, end)
-    zClearLive(h, d)
+    // The start bitmap was rebuilt at the destination addresses above.
+    zZero(live + (f.startOffset >> 6u64), f.regionSize >> 6u64)
+    zSt(d + ZP_LIVE_OBJECTS, 0u64)
+    zSt(d + ZP_LIVE_BYTES, 0u64)
     zStRel(d + ZP_TOP, top)
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
     zSt(zTargetSlot(h, zLd8(d + ZP_TYPE), UInt64(f.toAge)), d)
@@ -586,4 +609,26 @@ public func zRelocateLiveToAge(fromAge: UInt64, tenuringThreshold: UInt64): UInt
 @NoWriteBarrierRec
 public func zRelocateLiveDroppedAge(fromAge: UInt64): UInt64 {
     return if (fromAge < Z_LIVE_AGE_SURVIVOR14) { fromAge + 1u64 } else { Z_LIVE_AGE_SURVIVOR14 }
+}
+
+// ZGeneration::flip_age_pages / promote_barrier_on_young_oop_field.
+// Compiled initializers may leave raw nulls. Color every live field before
+// the relocate flip so its next store cannot bypass remembered-set insertion.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPreparePromotion(h: UInt64, d: UInt64, cfg: ZColorState): Unit {
+    let live = zLd(h + ZH_LIVE_MAP)
+    let end = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+    var off = zBitNext(live, zLd(d + ZP_START), end)
+    while (off < end) {
+        var it = ZSlotIter.of(zAddressOf(h, off))
+        var slot = it.next()
+        while (slot != 0u64) {
+            let raw = zLdAcq(slot)
+            let addr = cfg.uncolorUnsafe(ZPointer.make(raw))
+            let good = cfg.storeGood(ZAddress.make(addr.raw))
+            let _ = atomicCasValU64(zU64ToU64Ptr(slot), raw, good.raw)
+            slot = it.next()
+        }
+        off = zBitNext(live, off + 8u64, end)
+    }
 }

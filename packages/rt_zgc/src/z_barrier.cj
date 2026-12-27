@@ -21,11 +21,17 @@ package rt_zgc
 import rt_mem.*
 
 // =============================================================================
-// Store Barrier Buffer (Stage-C Clean Layout: current @ offset 512)
-// Matches #371 & zStoreBarrierBuffer.hpp:22-77: moves `current` to target-independent
-// offset 512 (ahead of lastProcessedColor/lastInstalledColor/basePointers) and drops
-// the platform-dependent C++ std::mutex from the compiler-visible prefix.
+// CJBarrierLowering embeds the byte cursor displacement in generated code.
+// Reserve the platform ABI's lock area even though synchronization in this
+// runtime uses the mutator handshake. Each entry consists of {slot, previous}.
 // =============================================================================
+
+@When[arch != "aarch64"]
+public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 824
+@When[arch == "aarch64" && os != "macOS" && os != "iOS"]
+public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 832
+@When[arch == "aarch64" && (os == "macOS" || os == "iOS")]
+public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 848
 
 public const Z_STORE_BARRIER_BUFFER_LENGTH: UInt64 = 32u64
 public const Z_STORE_BARRIER_ENTRY_SIZE: UInt64 = 16u64
@@ -55,10 +61,16 @@ public struct ZStoreBarrierBuffer {
         ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(),
         ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry(), ZStoreBarrierEntry()
     ]
-    // offset 512: byte cursor growing downwards from 512 to 0 (zStoreBarrierBuffer.hpp:67-68)
-    public var current: UInt64 = Z_STORE_BARRIER_BUFFER_BYTES
     public var lastProcessedColor: UInt64 = 0u64
     public var lastInstalledColor: UInt64 = 0u64
+    @When[arch != "aarch64"]
+    public var reservedLock: VArray<UInt64, $5> = VArray<UInt64, $5>(repeat: 0u64)
+    @When[arch == "aarch64" && os != "macOS" && os != "iOS"]
+    public var reservedLock: VArray<UInt64, $6> = VArray<UInt64, $6>(repeat: 0u64)
+    @When[arch == "aarch64" && (os == "macOS" || os == "iOS")]
+    public var reservedLock: VArray<UInt64, $8> = VArray<UInt64, $8>(repeat: 0u64)
+    public var basePointers: VArray<UInt64, $32> = VArray<UInt64, $32>(repeat: 0u64)
+    public var current: UInt64 = Z_STORE_BARRIER_BUFFER_BYTES
 
     @OverflowWrapping
     @NoHeapAlloc
@@ -105,17 +117,17 @@ public struct ZStoreBarrierBuffer {
     }
 }
 
-// Off-heap CPointer<ZStoreBarrierBuffer> operations: directly index @C layout
-// (entries @ offset 0, current @ offset 512) without copying the 536B struct or
-// triggering VArray bounds-check exception allocation inside @NoHeapAlloc.
-
-public const Z_STORE_BARRIER_BUFFER_STRUCT_BYTES: UInt64 = 536u64
-public const Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET: Int64 = 512
+public const Z_STORE_BARRIER_BUFFER_STRUCT_BYTES: Int64 = Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET + 8
 
 // Compiler-visible StoreBarrierBuffer ABI layout globals (CompilerCalls.cpp:102-106).
 // Literal initializers keep every non-zero global in `.data` under `--freestanding`
 // (which prunes package-init hooks).
-public var g_cjStoreBarrierBufferCurrentOffset: UInt64 = 512u64
+@When[arch != "aarch64"]
+public var g_cjStoreBarrierBufferCurrentOffset: UInt64 = 824u64
+@When[arch == "aarch64" && os != "macOS" && os != "iOS"]
+public var g_cjStoreBarrierBufferCurrentOffset: UInt64 = 832u64
+@When[arch == "aarch64" && (os == "macOS" || os == "iOS")]
+public var g_cjStoreBarrierBufferCurrentOffset: UInt64 = 848u64
 public var g_cjStoreBarrierBufferBufferOffset: UInt64 = 0u64
 public var g_cjStoreBarrierEntrySize: UInt64 = 16u64
 public var g_cjStoreBarrierEntryPOffset: UInt64 = 0u64
@@ -126,15 +138,15 @@ public var g_cjStoreBarrierEntryPrevOffset: UInt64 = 8u64
 @NoStackGrow
 @NoWriteBarrierRec
 public func zStoreBarrierBufferCreate(initialColor: UInt64): CPointer<ZStoreBarrierBuffer> {
-    let raw = zRawCallocBytes(1u64, Z_STORE_BARRIER_BUFFER_STRUCT_BYTES)
+    let raw = zRawCallocBytes(1u64, UInt64(Z_STORE_BARRIER_BUFFER_STRUCT_BYTES))
     if (raw.isNull()) {
         return CPointer<ZStoreBarrierBuffer>()
     }
-    let metaPtr = CPointer<UInt64>(unsafe { raw + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET })
+    let metaPtr = CPointer<UInt64>(unsafe { raw + 512 })
     unsafe {
-        metaPtr.write(0, Z_STORE_BARRIER_BUFFER_BYTES)
+        metaPtr.write(0, initialColor)
         metaPtr.write(1, initialColor)
-        metaPtr.write(2, initialColor)
+        CPointer<UInt64>(raw + Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET).write(Z_STORE_BARRIER_BUFFER_BYTES)
     }
     return CPointer<ZStoreBarrierBuffer>(raw)
 }
@@ -237,11 +249,8 @@ public func zStoreBarrierBufferClear(bufPtr: CPointer<ZStoreBarrierBuffer>): Uni
     unsafe { curPtr.write(0, Z_STORE_BARRIER_BUFFER_BYTES) }
 }
 
-// Native C++ StoreBarrierBuffer layout. The entry array is still at offset 0,
-// but `current` follows std::mutex and basePointers at offset 824. Keep this
-// boundary scalar so the compact pure-Cangjie test layout cannot alias a live
-// C++ object incorrectly.
-public const Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET: Int64 = 824
+// Scalar access for callers holding a raw buffer pointer.
+public const Z_NATIVE_STORE_BARRIER_CURRENT_OFFSET: Int64 = Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET
 public const Z_NATIVE_STORE_BARRIER_BUFFER_BYTES: UInt64 = 512u64
 
 @OverflowWrapping

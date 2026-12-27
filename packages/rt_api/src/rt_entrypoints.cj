@@ -15,6 +15,8 @@
 
 package rt_api
 
+import rt_zgc_cycle.{zRuntimeHeapInit, ZRT_DEFAULT_TENURING}
+
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{
@@ -837,6 +839,20 @@ func rtApiInitWithConfig(paramPtr: UInt64): Int32 {
     return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
 }
 
+// Only the executable entry owns the process exit code. RunCJTask
+// returns a task handle and must not terminate its native caller.
+@FastNative
+foreign func exit(status: Int32): Unit
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtPrepareMain(): Bool {
+    // Initializers can publish native roots before the first managed allocation.
+    if (!rtBindMutator(g_rtBootstrapTlsAddr)) { return false }
+    let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
+    let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
+    return asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) != 0u64
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -849,16 +865,8 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
         return 0u64
     }
 
-    // The standalone runtime has no carrier thread until the scheduler is
-    // explicitly bound.  Execute the requested entry directly in that mode;
-    // otherwise the task would only be placed in an unserviced queue and the
-    // caller (notably cjc) would return without doing any work.
     if (!requireSchedule && schedulePtr == 0u64) {
-        let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
-        let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
-        if (asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) == 0u64) {
-            return 0u64
-        }
+        if (!rtPrepareMain()) { return 0u64 }
         let result = asmCallFn3WithTls(funcPtr, argsPtr, 0u64, 0u64, g_rtBootstrapTlsAddr)
         return if (result != 0u64) { result } else { 1u64 }
     }
@@ -897,22 +905,41 @@ public func CJ_MRT_CjRuntimeInit(): Int32 {
     return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
 }
 
+@FastNative
+foreign func getenv(name: UInt64): UInt64
+
 @C
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64): Int32 {
-    // The pure runtime currently consumes RuntimeParam directly.  Preserve the
-    // V1 embedder ABI and validate the table boundary while the scheduler/GC
-    // configuration entries remain owned by the host integration layer.
-    if (count > 0u64 && entriesPtr == 0u64) {
+    if ((count > 0u64 && entriesPtr == 0u64) || count > RT_API_CMD_ARGS_MAX) {
         return RT_E_ARGS
     }
-    if (count > RT_API_CMD_ARGS_MAX) {
-        return RT_E_ARGS
+    // RuntimeConfigEntryV1 is a pair of NUL-terminated strings. The
+    // environment takes precedence over the executable's embedded value.
+    var key: VArray<UInt8, $11> = [99, 106, 72, 101, 97, 112, 83, 105, 122, 101, 0] // cjHeapSize
+    let name = UInt64(unsafe { CPointer<UInt8>(inout key).toUIntNative() })
+    var value = unsafe { getenv(name) }
+    var i = 0u64
+    while (value == 0u64 && i < count) {
+        let entry = entriesPtr + i * 16u64
+        let k = rawReadU64(entry)
+        if (rtApiCStrLen(k) == 10u64 && rtApiCStrFindSubstr(k, 10u64, name, 0u64) == 0) {
+            value = rawReadU64(entry + 8u64)
+        }
+        i += 1u64
     }
-    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+    let kb = rtApiParseSizeFromEnv(value)
+    if (value != 0u64 && (kb < 2048u64 || kb > (1u64 << 31u64))) { return RT_E_ARGS }
+    if (!rtApiInit()) { return RT_E_FAILED }
+    // Reserve two address ranges' worth of space for relocation. Pages
+    // are committed on demand, as in zRuntimeEnsureHeap.
+    if (kb != 0u64 && zRuntimeHeapInit(kb << 10u64, kb << 11u64, ZRT_DEFAULT_TENURING) == 0u64) {
+        return RT_E_FAILED
+    }
+    return RT_E_OK
 }
 
 @C
@@ -927,11 +954,11 @@ public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
     if (executePtr == 0u64) {
         return RT_E_OK
     }
-    return if (rtApiRunTaskPure(executePtr, 0u64, 0u64, false) != 0u64) {
-        RT_E_OK
-    } else {
-        RT_E_FAILED
-    }
+    if (!rtPrepareMain()) { return RT_E_FAILED }
+    let result = Int32(asmCallFn3WithTls(executePtr, 0u64, 0u64, 0u64, g_rtBootstrapTlsAddr))
+    // CjScheduler::WrapperOfMain accepts only process statuses in [0,255].
+    unsafe { exit(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 }) }
+    return RT_E_FAILED
 }
 
 @C
