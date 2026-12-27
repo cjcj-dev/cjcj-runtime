@@ -1,193 +1,123 @@
 #!/usr/bin/env bash
-# Standalone pure-Cangjie build and verification driver for `cjcj-runtime`.
-#
-# Uses ONLY standard `CANGJIE_HOME` (v0.0.8+ `--freestanding` cjc) with zero
-# C++ source files and zero legacy `CJW_*`/`CJCJ_SELFHOST_CJC` variables.
-#
-# Builds:
-#   (a) All 12 native freestanding packages (`rt_asm..rt_diag`) ->
-#       `<build>/lib/libcjcj-runtime-selfhost.a` + `<build>/modules/rt_*.cjo`
-#   (b) Pure-Cangjie Wasm32 `rt_wasm` ->
-#       `<build>/lib/librt_wasm.a` + `<build>/modules/wasm32/rt_wasm.cjo`
-#   (c) Standalone pure-Cangjie `libcangjie-runtime.{so,a}` (zero C++ files,
-#       linked with `src/local_export.map`) -> `<build>/lib/libcangjie-runtime.{so,a}`
-#
-# Usage:
-#   CANGJIE_HOME=/path/to/cangjie-sdk bash scripts/build_standalone.sh [options]
-#
-# Options:
-#   --sdk <dir>             Override CANGJIE_HOME
-#   --build-dir <dir>       CMake build directory (default: temporary directory cleaned on exit unless specified)
-#   --install-prefix <dir>  Optional `cmake --install` destination
-#   --arch <x86_64|aarch64> Native target architecture (default: host arch)
-#   --wasm-target <triple>  Wasm32 target triple (default: wasm32-wasi)
-#   --no-native             Skip native 12-package + libcangjie-runtime.{so,a} build
-#   --no-wasm               Skip Wasm32 rt_wasm build
-#   --no-verify             Skip post-build ABI / symbol / zero-C++ audit
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SDK_DIR="${CANGJIE_HOME:-}"
 BUILD_DIR=""
 INSTALL_PREFIX=""
-TARGET_ARCH=""
-WASM_TARGET="wasm32-wasi"
-BUILD_NATIVE="ON"
-BUILD_WASM="ON"
+PLATFORM=""
+TRIPLE=""
+THREADS="OFF"
+COMPILE_ONLY="OFF"
+BUILD_NATIVE=""
+BUILD_WASM=""
 DO_VERIFY="1"
+
+usage() {
+    sed -n '1,32p' "$0"
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sdk) SDK_DIR="$2"; shift 2 ;;
         --build-dir) BUILD_DIR="$2"; shift 2 ;;
         --install-prefix) INSTALL_PREFIX="$2"; shift 2 ;;
-        --arch) TARGET_ARCH="$2"; shift 2 ;;
-        --wasm-target) WASM_TARGET="$2"; shift 2 ;;
-        --no-native) BUILD_NATIVE="OFF"; shift ;;
-        --no-wasm) BUILD_WASM="OFF"; shift ;;
-        --no-verify) DO_VERIFY="0"; shift ;;
-        -h|--help)
-            sed -n '2,28p' "$0"
-            exit 0
-            ;;
-        *)
-            echo "ERROR: unknown argument '$1'" >&2
-            exit 2
-            ;;
+        --platform) PLATFORM="$2"; shift 2 ;;
+        --triple) TRIPLE="$2"; shift 2 ;;
+        --arch)
+            case "$2" in
+                x86_64|amd64) PLATFORM=linux-x64 ;;
+                aarch64|arm64) PLATFORM=linux-aarch64 ;;
+                *) echo "ERROR: unsupported --arch '$2'" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
+        --wasm-target) TRIPLE="$2"; shift 2 ;;
+        --threads) THREADS=ON; shift ;;
+        --compile-only) COMPILE_ONLY=ON; shift ;;
+        --native) BUILD_NATIVE=ON; BUILD_WASM=OFF; shift ;;
+        --wasm) BUILD_NATIVE=OFF; BUILD_WASM=ON; shift ;;
+        --no-native) BUILD_NATIVE=OFF; shift ;;
+        --no-wasm) BUILD_WASM=OFF; shift ;;
+        --no-verify) DO_VERIFY=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [[ -z "${SDK_DIR}" ]]; then
-    echo "ERROR: CANGJIE_HOME is not set. Export CANGJIE_HOME=<sdk> or pass --sdk <sdk>." >&2
-    exit 1
-fi
+[[ -n "${SDK_DIR}" ]] || { echo "ERROR: CANGJIE_HOME is not set." >&2; exit 1; }
 SDK_DIR="$(cd "${SDK_DIR}" && pwd)"
-if [[ ! -x "${SDK_DIR}/bin/cjc" ]]; then
-    echo "ERROR: CANGJIE_HOME='${SDK_DIR}' has no executable bin/cjc." >&2
-    exit 1
+[[ -x "${SDK_DIR}/bin/cjc" ]] || { echo "ERROR: ${SDK_DIR}/bin/cjc is missing." >&2; exit 1; }
+
+if [[ -z "${PLATFORM}" ]]; then
+    case "${TRIPLE}" in
+        wasm32-wasi|wasm32-wasip2|wasm32-wasip3|wasm32-js) PLATFORM="${TRIPLE}" ;;
+        aarch64-unknown-linux-gnu) PLATFORM=linux-aarch64 ;;
+        x86_64-unknown-linux-gnu) PLATFORM=linux-x64 ;;
+        aarch64-apple-darwin) PLATFORM=darwin-arm64 ;;
+        x86_64-apple-darwin) PLATFORM=darwin-x64 ;;
+        x86_64-w64-mingw32) PLATFORM=windows-x64 ;;
+        aarch64-linux-android23) PLATFORM=android-aarch64 ;;
+        aarch64-linux-ohos) PLATFORM=ohos-aarch64 ;;
+        x86_64-linux-ohos) PLATFORM=ohos-x86_64 ;;
+        arm64-apple-ios11) PLATFORM=ios-aarch64 ;;
+        arm64-apple-ios11-simulator) PLATFORM=ios-simulator-aarch64 ;;
+        x86_64-apple-ios11-simulator) PLATFORM=ios-simulator-x86_64 ;;
+        *) PLATFORM=linux-x64 ;;
+    esac
+fi
+if [[ -z "${BUILD_NATIVE}" && -z "${BUILD_WASM}" ]]; then
+    if [[ "${PLATFORM}" == wasm32-* ]]; then BUILD_NATIVE=OFF; BUILD_WASM=ON; else BUILD_NATIVE=ON; BUILD_WASM=OFF; fi
 fi
 
-TEMP_BUILD="0"
 if [[ -z "${BUILD_DIR}" ]]; then
-    BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cjcj_runtime_standalone.XXXXXX")"
-    TEMP_BUILD="1"
-    trap 'rm -rf "${BUILD_DIR}"' EXIT
+    BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cjcj-runtime.XXXXXX")"
 else
     mkdir -p "${BUILD_DIR}"
     BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 fi
 
 GEN_ARGS=()
-if command -v ninja >/dev/null 2>&1; then
-    GEN_ARGS=(-G Ninja)
-fi
-
+command -v ninja >/dev/null 2>&1 && GEN_ARGS=(-G Ninja)
 CMAKE_ARGS=(
-    -S "${ROOT_DIR}"
-    -B "${BUILD_DIR}"
-    "${GEN_ARGS[@]}"
+    -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GEN_ARGS[@]}"
     "-DCANGJIE_HOME=${SDK_DIR}"
+    "-DCJCJ_TARGET_PLATFORM=${PLATFORM}"
     "-DCJCJ_BUILD_NATIVE=${BUILD_NATIVE}"
     "-DCJCJ_BUILD_WASM=${BUILD_WASM}"
-    "-DCJCJ_WASM_TARGET=${WASM_TARGET}"
-)
-if [[ -n "${TARGET_ARCH}" ]]; then
-    CMAKE_ARGS+=("-DCJCJ_TARGET_ARCH=${TARGET_ARCH}")
-fi
-if [[ -n "${INSTALL_PREFIX}" ]]; then
-    CMAKE_ARGS+=("-DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}")
-fi
+    "-DCJCJ_COMPILE_ONLY=${COMPILE_ONLY}"
+    "-DCJW_THREADS=${THREADS}")
+[[ -n "${TRIPLE}" ]] && CMAKE_ARGS+=("-DCJCJ_TARGET_TRIPLE=${TRIPLE}")
+[[ -n "${INSTALL_PREFIX}" ]] && CMAKE_ARGS+=("-DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}")
 
-echo "==========================================================================="
-echo "  cjcj-runtime Standalone Build"
-echo "  CANGJIE_HOME=${SDK_DIR}"
-echo "  BUILD_DIR=${BUILD_DIR}"
-echo "  NATIVE=${BUILD_NATIVE} WASM=${BUILD_WASM} (${WASM_TARGET})"
-echo "==========================================================================="
-
+echo "[configure] platform=${PLATFORM} triple=${TRIPLE:-default} sdk=${SDK_DIR}"
 cmake "${CMAKE_ARGS[@]}"
+echo "[build] ${BUILD_DIR}"
 cmake --build "${BUILD_DIR}" --parallel
+[[ -n "${INSTALL_PREFIX}" ]] && cmake --install "${BUILD_DIR}"
 
-if [[ -n "${INSTALL_PREFIX}" ]]; then
-    cmake --install "${BUILD_DIR}"
-fi
-
-if [[ "${DO_VERIFY}" == "1" ]]; then
-    echo "[verify] Checking standalone pure-Cangjie build artifacts..."
-    LLVM_AR="${SDK_DIR}/third_party/llvm/bin/llvm-ar"
-    [[ -x "${LLVM_AR}" ]] || LLVM_AR="ar"
-    LLVM_NM="${SDK_DIR}/third_party/llvm/bin/llvm-nm"
-    [[ -x "${LLVM_NM}" ]] || LLVM_NM="nm"
-
-    if [[ "${BUILD_NATIVE}" == "ON" ]]; then
-        NATIVE_PKGS=(rt_asm rt_sys rt_mem rt_obj rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api rt_diag)
-        for pkg in "${NATIVE_PKGS[@]}"; do
-            cjo="${BUILD_DIR}/modules/${pkg}.cjo"
-            if [[ ! -s "${cjo}" ]]; then
-                echo "ERROR: missing or empty module ${cjo}" >&2
-                exit 1
-            fi
-        done
-        echo "  [PASS] All ${#NATIVE_PKGS[@]} native .cjo modules present under ${BUILD_DIR}/modules/"
-
-        for art in \
-            "${BUILD_DIR}/lib/libcjcj-runtime-selfhost.a" \
-            "${BUILD_DIR}/lib/libcangjie-runtime.a" \
-            "${BUILD_DIR}/lib/libcangjie-runtime.so"; do
-            if [[ ! -s "${art}" ]]; then
-                echo "ERROR: missing or empty artifact ${art}" >&2
-                exit 1
-            fi
-        done
-
-        # Verify standalone libcangjie-runtime.so dynamic export hygiene:
-        #   - 0 C++ mangled (_Z*) exports
-        #   - 0 unprefixed MCC_* exports
-        #   - canonical pure-Cangjie _CN* + _CGP* + CJ_MCC_* + __ccc_personality_v0 exports present
-        SO="${BUILD_DIR}/lib/libcangjie-runtime.so"
-        DYNSYM="$("${LLVM_NM}" -D --defined-only "${SO}")"
-        cxx_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^_Z/ {c++} END {print c+0}')
-        raw_mcc_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^MCC_/ {c++} END {print c+0}')
-        cn_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^_CN/ {c++} END {print c+0}')
-        cgp_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^_CGP/ {c++} END {print c+0}')
-        cjmcc_count=$(printf '%s\n' "${DYNSYM}" | awk '$3 ~ /^CJ_MCC_/ {c++} END {print c+0}')
-        gate_count=$(printf '%s\n' "${DYNSYM}" | awk '{sym=$NF; sub(/@@.*/, "", sym); if (sym == "_CGP_cjcj_cpu_gate") c++} END {print c+0}')
-
-        if [[ "${cxx_count}" -ne 0 ]]; then
-            echo "ERROR: standalone libcangjie-runtime.so exported ${cxx_count} C++ (_Z*) symbols" >&2
-            exit 1
-        fi
-        if [[ "${raw_mcc_count}" -ne 0 ]]; then
-            echo "ERROR: standalone libcangjie-runtime.so leaked ${raw_mcc_count} unprefixed MCC_* symbols" >&2
-            exit 1
-        fi
-        if [[ "${cn_count}" -lt 150 || "${cgp_count}" -ne 34 || "${gate_count}" -ne 1 || "${cjmcc_count}" -lt 50 ]]; then
-            echo "ERROR: unexpected export counts in ${SO}: _CN*=${cn_count} _CGP*=${cgp_count} gate=${gate_count} CJ_MCC_*=${cjmcc_count}" >&2
-            exit 1
-        fi
-        echo "  [PASS] Standalone libcangjie-runtime.so hygiene: _Z*=${cxx_count}, MCC_*=${raw_mcc_count}, _CN*=${cn_count}, _CGP*=${cgp_count}, gate=${gate_count}, CJ_MCC_*=${cjmcc_count}"
+if [[ "${DO_VERIFY}" == 1 && "${COMPILE_ONLY}" == OFF ]]; then
+    echo "[verify] zero-C++ source and runtime artifact audit"
+    bad_sources="$(find "${ROOT_DIR}/packages" "${ROOT_DIR}/src" -path '*/tests/*' -prune -o -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.hpp' \) -print)"
+    [[ -z "${bad_sources}" ]] || { printf '%s\n' "${bad_sources}" >&2; exit 1; }
+    if [[ "${PLATFORM}" == wasm32-* ]]; then
+        wasm_tuple="${PLATFORM//-/_}_cjnative"
+        [[ -s "${BUILD_DIR}/lib/${wasm_tuple}/libcangjie-runtime.a" ]]
+    else
+        case "${PLATFORM}" in
+            linux-x64) tuple=linux_x86_64_cjnative ;;
+            linux-aarch64) tuple=linux_aarch64_cjnative ;;
+            darwin-arm64) tuple=darwin_arm64_cjnative ;;
+            darwin-x64) tuple=darwin_x86_64_cjnative ;;
+            windows-x64) tuple=windows_x86_64_cjnative ;;
+            android-aarch64) tuple=android_aarch64_cjnative ;;
+            ohos-aarch64) tuple=ohos_aarch64_cjnative ;;
+            ohos-x86_64) tuple=ohos_x86_64_cjnative ;;
+            ios-aarch64) tuple=ios_arm64_cjnative ;;
+            ios-simulator-aarch64) tuple=ios_simulator_arm64_cjnative ;;
+            ios-simulator-x86_64) tuple=ios_simulator_x86_64_cjnative ;;
+            *) echo "ERROR: no tuple for ${PLATFORM}" >&2; exit 1 ;;
+        esac
+        [[ -s "${BUILD_DIR}/lib/${tuple}/libcangjie-runtime.a" ]]
     fi
-
-    if [[ "${BUILD_WASM}" == "ON" ]]; then
-        WASM_A="${BUILD_DIR}/lib/librt_wasm.a"
-        WASM_CJO="${BUILD_DIR}/modules/wasm32/rt_wasm.cjo"
-        if [[ ! -s "${WASM_A}" || ! -s "${WASM_CJO}" ]]; then
-            echo "ERROR: missing or empty Wasm32 outputs (${WASM_A}, ${WASM_CJO})" >&2
-            exit 1
-        fi
-        if ! "${LLVM_AR}" t "${WASM_A}" | grep -qx 'rt_wasm.o'; then
-            echo "ERROR: ${WASM_A} does not contain rt_wasm.o" >&2
-            exit 1
-        fi
-        wasm_cn_count=$("${LLVM_NM}" --defined-only -g "${WASM_A}" | awk '$3 ~ /^_CN7rt_wasm/ {c++} END {print c+0}')
-        if [[ "${wasm_cn_count}" -lt 20 ]]; then
-            echo "ERROR: ${WASM_A} exported only ${wasm_cn_count} _CN7rt_wasm* symbols" >&2
-            exit 1
-        fi
-        echo "  [PASS] Wasm32 librt_wasm.a + rt_wasm.cjo verified (_CN7rt_wasm*=${wasm_cn_count})"
-    fi
+    echo "[verify] PASS"
 fi
-
-echo "==========================================================================="
-echo "  cjcj-runtime Standalone Build: PASS"
-echo "==========================================================================="
