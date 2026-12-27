@@ -1357,8 +1357,9 @@ func timSameType(a: UInt64, b: UInt64): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timFindExtensionDataAny(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>): UInt64 {
     if (ti == 0u64 || itf == 0u64) { return 0u64 }
-    // Fast direct hierarchy lookup first.
-    let direct = findExtensionDataInHierarchy(ti, itf)
+    // Fast direct lookup on `ti` itself first (never walk into superclasses
+    // before checking conditional/dynamic/outer extensions on `ti`).
+    let direct = findDirectExtensionData(ti, itf)
     if (direct != 0u64 || tiIsGeneric(ti)) {
         return direct
     }
@@ -1375,9 +1376,13 @@ func timFindExtensionDataAny(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>
             if (ed == 0u64 || !edTargetMatchesTi(ed, cur)) {
                 break
             }
+            let fixed = extensionInterfaceType(ed)
+            if (fixed != 0u64 && fixed != itf && !timSameType(fixed, itf)) {
+                i = i + 1u64
+                continue
+            }
             if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
             if (edMatchesWhere(ed, cur)) {
-                let fixed = extensionInterfaceType(ed)
                 let edItf = if (fixed != 0u64) { fixed } else { edResolveInterface(ed, cur) }
                 if (edItf == itf || timSameType(edItf, itf)) {
                     return ed
@@ -1405,10 +1410,15 @@ func timFindOuterExtension(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>):
         while (i < cnt) {
             let ed = atomicLoadAcquireU64(timU64Ptr(list + i * OEXT_BYTES + OEXT_OFF_ED))
             if (ed != 0u64 && edTargetMatchesTi(ed, ti)) {
+                let fixed = extensionInterfaceType(ed)
+                if (fixed != 0u64 && fixed != itf && !timSameType(fixed, itf)) {
+                    i += 1u64
+                    continue
+                }
                 if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
                 if (!edMatchesWhere(ed, ti)) { i += 1u64; continue }
-                let edItf = edResolveInterface(ed, ti)
-                if (timSameType(edItf, itf)) {
+                let edItf = if (fixed != 0u64) { fixed } else { edResolveInterface(ed, ti) }
+                if (edItf == itf || timSameType(edItf, itf)) {
                     return ed
                 }
             }
@@ -1590,11 +1600,34 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64, unstable: CP
         }
         return ti
     }
-    if (!tiIsGeneric(ti) && tiTypeArgCount(ti) == 0u64) {
+    // Concrete ExtensionData (`argNum == 0`, `TargetIsTypeInfo()`) stores a
+    // TypeInfo* or SentinelI8Ptr (0x1), never an `outerTiFunc` callback
+    // (`ExtensionData.h:84-103`, `InterfaceExtensionDef.cj:446-515`).
+    if (rawReadU32(ed + ED_OFF_ARG_NUM) == 0u32) {
+        return entry
+    }
+    // Generic ExtensionData (`argNum > 0`): resolve the superTi matching `ed`'s
+    // target TypeTemplate before invoking `outerTiFunc(childTi)` (`ExtensionData.h:84-93`).
+    var child = ti
+    if (!edTargetMatchesTi(ed, child)) {
+        var cur = rawReadU64(child + TI_OFF_SUPER)
+        var hops = 0u64
+        while (cur != 0u64 && cur != child && hops < 64u64) {
+            if (edTargetMatchesTi(ed, cur) && edMatchesWhere(ed, cur)) {
+                child = cur
+                break
+            }
+            let next = rawReadU64(cur + TI_OFF_SUPER)
+            if (next == cur) { break }
+            cur = next
+            hops += 1u64
+        }
+    }
+    if (!tiIsGeneric(child) && tiTypeArgCount(child) == 0u64) {
         return entry
     }
     // Generic receiver: `OuterTiUnion.outerTiFunc(childTi)` (`ExtensionData.h:98`).
-    return asmCallFn3(entry, ti, 0u64, 0u64)
+    return asmCallFn3(entry, child, 0u64, 0u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

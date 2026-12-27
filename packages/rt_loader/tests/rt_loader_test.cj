@@ -2118,6 +2118,59 @@ func testTypeInfoManagerAndVmt(): Unit {
     g_testOuterTiResult = boxBase1
     checkEqU64("GetMethodOuterTI generic outerTiFunc", loaderGetMethodOuterTI(boxBase1, itf1Ti, 0u64), boxBase1)
 
+    // Regression: generic subclass inheriting concrete superclass (`argNum == 0`)
+    // with SentinelI8Ptr (0x1) in outerTypes[0] must NOT call 0x1 as an outerTiFunc,
+    // and a conditional subclass override must NOT be shadowed by the superclass ExtensionData.
+    let concreteBaseEd = page + 0x1300u64
+    let concreteBaseFt = page + 0x1360u64
+    let concreteBaseVext = page + 0x13A0u64
+    rawWriteU64(concreteBaseFt, 0x5001u64)
+    rawWriteU64(concreteBaseFt + 8u64, 1u64) // SentinelI8Ptr (0x1)
+    rawWriteU8(concreteBaseEd + 4u64, 1u8)   // fixed interface/class TypeInfo
+    rawWriteU8(concreteBaseEd + 5u64, 7u8)   // updated + outerTiFastPath
+    rawWriteU8(concreteBaseEd + 6u64, 1u8)   // funcTableSize = 1
+    rawWriteU32(concreteBaseEd + 0u64, 0u32) // concrete target (argNum == 0)
+    rawWriteU64(concreteBaseEd + 8u64, baseTi)
+    rawWriteU64(concreteBaseEd + 16u64, baseTi)
+    rawWriteU64(concreteBaseEd + 32u64, concreteBaseFt)
+    rawWriteU64(concreteBaseVext, concreteBaseEd)
+    rawWriteU64(baseTi + TI_OFF_VEXT, concreteBaseVext)
+    rawWriteU8(baseTi + TI_OFF_VALID_INHERIT_NUM, 1u8)
+    // boxBase1 (`demo:Box<demo:Base>`) inherits concrete `baseTi` and has no override yet:
+    // outerTI must return SentinelI8Ptr (0x1) directly without jumping to 0x1.
+    let sentinelOut = page + 0x13E0u64
+    let baseTbl = loaderGetMTableAndOuterTI(boxBase1, baseTi, 0u64, sentinelOut)
+    checkEqU64("concrete super ExtensionData mtable for generic subclass", baseTbl, concreteBaseFt)
+    checkEqU64("concrete super ExtensionData sentinel outerTI not invoked", rawReadU64(sentinelOut), 1u64)
+
+    // Now test a distinct generic subclass `Box<Sub>` with a conditional ExtensionData
+    // overriding `baseTi`: `findExtensionDataInHierarchy` / `timFindExtensionDataAny`
+    // must pick it instead of `baseTi`'s concrete superclass ExtensionData.
+    rawWriteU64(argsBuf, subTi)
+    let boxSub1 = loaderGetOrCreateTypeInfo(boxTt, 1u32, argsBuf)
+    let condSubEd = page + 0x1400u64
+    let condSubFt = page + 0x1460u64
+    let condSubVext = page + 0x14A0u64
+    rawWriteU64(condSubFt, 0x6001u64)
+    rawWriteU64(condSubFt + 8u64, fnAddrOf(testOuterTiFn))
+    rawWriteU8(condSubEd + 4u64, 1u8)
+    rawWriteU8(condSubEd + 5u64, 7u8)
+    rawWriteU8(condSubEd + 6u64, 1u8)
+    rawWriteU32(condSubEd + 0u64, 1u32) // generic target
+    rawWriteU64(condSubEd + 8u64, boxTt)
+    rawWriteU64(condSubEd + 16u64, baseTi)
+    rawWriteU64(condSubEd + 24u64, fnAddrOf(testWhereFn))
+    rawWriteU64(condSubEd + 32u64, condSubFt)
+    rawWriteU64(condSubVext, condSubEd)
+    rawWriteU64(boxSub1 + TI_OFF_VEXT, condSubVext)
+    rawWriteU8(boxSub1 + TI_OFF_VALID_INHERIT_NUM, 1u8)
+    g_testWhereResult = 1u64
+    g_testOuterTiResult = boxSub1
+    let subOut = page + 0x14E0u64
+    let subTbl = loaderGetMTableAndOuterTI(boxSub1, baseTi, 0u64, subOut)
+    checkEqU64("conditional subclass override not shadowed by concrete super", subTbl, condSubFt)
+    checkEqU64("conditional subclass override outerTI", rawReadU64(subOut), boxSub1)
+
     let _ = sysMunmap(page, 65536u64)
 }
 

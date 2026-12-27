@@ -213,6 +213,23 @@ func findExtensionDataInHierarchy(ti: UInt64, itf: UInt64): UInt64 {
         if (ed != 0u64) {
             return ed
         }
+        // Do not walk into a superclass when `cur` itself has generic/conditional
+        // extensions that `findDirectExtensionData` skips; otherwise a superclass
+        // extension would shadow a matching conditional subclass override.
+        if (tiTypeArgCount(cur) != 0u64) {
+            return 0u64
+        }
+        let entries = tiVExtensionDataStart(cur)
+        let n = tiValidInheritNum(cur)
+        var i = 0u64
+        while (entries != 0u64 && i < n && i < 65536u64) {
+            let e = rawReadU64(entries + i * 8u64)
+            if (e == 0u64) { break }
+            if (rawReadU64(e + ED_OFF_WHERE_COND_FN) != 0u64 || extensionInterfaceType(e) == 0u64) {
+                return 0u64
+            }
+            i += 1u64
+        }
         cur = rawReadU64(cur + TI_OFF_SUPER)
         count += 1u64
     }
