@@ -1084,6 +1084,31 @@ func testMccAlloc(): Unit {
     eq(zMccReadRefField(tup, tup + 8u64), child, "tuple ref field initialized")
     eq(zLd(tup + 16u64), 0x12345678u64, "tuple primitive field initialized")
 
+    // A reused mutator retains its allocation history but no managed
+    // roots, local mappings, or poll address from the previous owner.
+    let m = zRuntimeCurrentMutator(h)
+    let before = zDriverStat(h, ZH_STAT_ALLOCATED_BYTES)
+    let _ = zMccNewObject(nodeClass, 32u32)
+    zRootSet(m, 0u64, child)
+    let _ = zMccStartLocalRegion(1u64)
+    let localObj = zMccNewLocalObject(nodeClass, 32u32)
+    check(zIsLocalAddress(localObj), "local object before detach")
+    zRuntimeDetach(m)
+    let reused = zRuntimeAttach(h, 0u64, 0u64, cjArrBuf)
+    eq(reused, m, "retired mutator reused")
+    eq(zRootGet(reused, 0u64), 0u64, "retired root reset")
+    check(!zIsLocalAddress(localObj), "retired local mapping released")
+    eq(zDriverStat(h, ZH_STAT_ALLOCATED_BYTES), before + 32u64, "allocation count survives reuse")
+    zRuntimeDetach(reused)
+    zSt(cjArrBuf, 123u64)
+    let _ = zRuntimeCurrentMutator(h)
+    // Fill all three handshake arrays up to the reserved driver slot.
+    var count = zLd(h + ZH_MUTATOR_COUNT)
+    while (count < Z_MAX_MUTATORS - 1u64 && zMutatorCreate(h, 1u64) != 0u64) { count++ }
+    eq(count, Z_MAX_MUTATORS - 1u64, "full mutator capacity")
+    eq(zMutatorCreate(h, 1u64), 0u64, "driver slot reserved")
+    let _ = zMccInvokeGC(true)
+    eq(zLd(cjArrBuf), 123u64, "GC never arms a detached poll")
     let _ = vmemRelease(cjArrBuf, 4096u64)
     let _ = vmemRelease(blk, 4096u64)
     let _ = zRuntimeHeapShutdown()

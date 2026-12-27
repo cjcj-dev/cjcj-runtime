@@ -263,7 +263,7 @@ public func zRememberedSetLiveCopyAndClear(current: CPointer<UInt64>, previous: 
 @NoWriteBarrierRec
 func zBitSet(map: UInt64, off: UInt64): Bool {
     let bit = 1u64 << ((off >> 3u64) & 63u64)
-    let old = atomicFetchOrU64(zU64ToU64Ptr(map + ((off >> 9u64) << 3u64)), bit)
+    let old = zxSetBits(zU64ToU64Ptr(map + ((off >> 9u64) << 3u64)), bit)
     return (old & bit) == 0u64
 }
 
@@ -292,14 +292,11 @@ func zBitTest(map: UInt64, off: UInt64): Bool {
 func zBitNext(map: UInt64, off: UInt64, end: UInt64): UInt64 {
     var o = off
     while (o < end) {
-        var word = zLdAcq(map + ((o >> 9u64) << 3u64)) >> ((o >> 3u64) & 63u64)
+        let word = zLdAcq(map + ((o >> 9u64) << 3u64)) >> ((o >> 3u64) & 63u64)
         if (word == 0u64) {
             o = ((o >> 9u64) + 1u64) << 9u64
         } else {
-            while ((word & 1u64) == 0u64) {
-                word = word >> 1u64
-                o = o + 8u64
-            }
+            o += zxCtz(word) << 3u64
             return if (o < end) { o } else { end }
         }
     }
@@ -374,7 +371,7 @@ func zRemsetScan(h: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zRemsetScanPage(h: UInt64, d: UInt64, previous: UInt64): Unit {
-    let end = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+    let end = zLdAcq(d + ZP_TOP)
     var off = zBitNext(previous, zLd(d + ZP_START), end)
     while (off < end) {
         zBitClear(previous, off)

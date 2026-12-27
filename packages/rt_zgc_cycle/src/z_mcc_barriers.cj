@@ -174,21 +174,7 @@ public func zMccStoreBarrierOnHeapField(slot: UInt64): UInt64 {
     if (h == 0u64) {
         return 0u64
     }
-    let m = zRuntimeCurrentMutator(h)
-    if (m != 0u64) {
-        zPreStore(h, m, slot)
-        return 0u64
-    }
-    let cfg = zColor(h)
-    let prev = zLdAcq(slot)
-    let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
-    if (marking) {
-        let prevAddr = zMakeLoadGood(h, prev, cfg)
-        if (prevAddr != 0u64) {
-            zMarkObject(h, prevAddr, h + ZH_DRIVER_TLS)
-        }
-    }
-    zRemember(h, slot)
+    zPreStore(h, 0u64, slot)
     return 0u64
 }
 
@@ -320,15 +306,8 @@ func zWriteHeapSlot(h: UInt64, field: UInt64, ref: UInt64): Unit {
         zStRel(field, ref)
         return
     }
-    let m = zRuntimeCurrentMutator(h)
-    if (m != 0u64) {
-        zFieldStore(m, field, ref)
-        return
-    }
-    let _ = zMccStoreBarrierOnHeapField(field)
-    let cfg = zColor(h)
-    let colored = if (ref == 0u64) { cfg.colorNull().raw } else { cfg.storeGood(ZAddress.make(ref)).raw }
-    zStRel(field, colored)
+    zPreStore(h, 0u64, field)
+    zStoreColored(h, field, ref)
 }
 
 // MCC_WriteRefField_Strong(ref, obj, field) -> void (returns 0u64)
@@ -387,10 +366,9 @@ public func zMccWriteRefField(ref: UInt64, obj: UInt64, field: UInt64): UInt64 {
     if (field == 0u64) {
         return 0u64
     }
-    if (obj != 0u64 && zGlobalsIsHeapAddress(obj) && zGlobalsIsHeapAddress(field)) {
+    if (obj != 0u64 && field == obj + UInt64(OBJECT_HEADER_SIZE) && zGlobalsIsHeapAddress(obj)) {
         let ti = zTypeInfoOf(obj)
-        if (ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS &&
-            field == obj + UInt64(OBJECT_HEADER_SIZE)) {
+        if (ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS) {
             return zMccWriteRefFieldWeak(ref, obj, field)
         }
     }
@@ -627,12 +605,12 @@ public func zMccWriteGeneric(obj: UInt64, fieldPtr: UInt64, src: UInt64, size: U
     if (src == 0u64 || size == 0u64 || fieldPtr == 0u64) {
         return 0u64
     }
-    if (zIsLocalAddress(fieldPtr) || zIsLocalAddress(src)) {
-        return zMccMaybeLocalWriteGeneric(obj, fieldPtr, src, UInt32(size & 0xFFFF_FFFFu64))
-    }
     let srcPayload = src + UInt64(OBJECT_HEADER_SIZE)
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let dstKind = zClassifyFieldKind(obj, fieldPtr)
+    if ((dstKind != ZVK_HEAP && zIsLocalAddress(fieldPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(src))) {
+        return zMccMaybeLocalWriteGeneric(obj, fieldPtr, src, UInt32(size & 0xFFFF_FFFFu64))
+    }
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }
     let srcTi = zTypeInfoOf(src)
     let gctib = if (srcTi != 0u64 && zTypeHasRefs(srcTi)) { zLd(srcTi + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
@@ -652,12 +630,12 @@ public func zMccReadGeneric(dstPtr: UInt64, obj: UInt64, fieldPtr: UInt64, size:
     let dstPayload = dstPtr + UInt64(OBJECT_HEADER_SIZE)
     let dstTi = zTypeInfoOf(dstPtr)
     let gctib = if (dstTi != 0u64 && zTypeHasRefs(dstTi)) { zLd(dstTi + UInt64(TI64_GCTIB_OFFSET)) } else { 0u64 }
-    if (zIsLocalAddress(dstPtr) || zIsLocalAddress(fieldPtr)) {
+    let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
+    let srcKind = zClassifyFieldKind(obj, fieldPtr)
+    if ((dstKind != ZVK_HEAP && zIsLocalAddress(dstPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(fieldPtr))) {
         zCopyMaybeLocalStructImpl(dstPtr, dstPayload, size, obj, fieldPtr, size, gctib)
         return 0u64
     }
-    let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
-    let srcKind = zClassifyFieldKind(obj, fieldPtr)
     let cleanSrc = if (srcKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }
     zValueCopyGuided(dstPayload, dstKind, cleanSrc, srcKind, size, gctib, dstPayload)
     return 0u64

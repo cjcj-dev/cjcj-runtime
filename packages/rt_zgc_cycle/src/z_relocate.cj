@@ -24,7 +24,7 @@ import rt_mem.{cpuPause, rawMemCopy}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
-    zU64ToPagePtr, zPageAllocObjectAtomic, zPageAgeNext, zBarrierSelfHealLoadGood,
+    zU64ToPagePtr, zPageAgeNext, zBarrierSelfHealLoadGood,
     Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
 }
 
@@ -87,7 +87,7 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
             let last = f.findAddress(ZAddressUnsafe.make(addr), cfg)[0].raw
             return if (last != 0u64) { last } else { addr }
         }
-        let moved = zRelocateObject(h, f, addr, cfg, driver)
+        let moved = zRelocateObject(h, fwd, f, addr, cfg, driver)
         if (moved != 0u64 || driver) {
             return moved
         }
@@ -149,7 +149,8 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
     let base = zLd(h + ZH_HEAP_BASE)
     let current = zLd(slot)
     if (current != 0u64) {
-        let addr = zPageAllocObjectAtomic(zU64ToPagePtr(current), bytes, base)
+        // ZH_RELOC_LOCK gives the same exclusive bump as a private eden.
+        let addr = zBumpPage(current, UInt8(pageType), bytes, base)
         if (addr != 0u64) {
             return addr
         }
@@ -160,7 +161,7 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
         return 0u64
     }
     zSt(slot, d)
-    return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
+    return zBumpPage(d, kind, bytes, base)
 }
 
 // Copies one object out of its page. Returns 0 if no target memory is available.
@@ -168,12 +169,18 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRelocateObject(h: UInt64, f: ZForwarding, addr: UInt64, cfg: ZColorState, driver: Bool): UInt64 {
+func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: ZColorState, driver: Bool): UInt64 {
     zLock(h, ZH_RELOC_LOCK)
     let hit = f.findAddress(ZAddressUnsafe.make(addr), cfg)
     if (hit[0].raw != 0u64) {
         zUnlock(h, ZH_RELOC_LOCK)
         return hit[0].raw
+    }
+    // A miss may have raced the last copy and page retirement. Never
+    // interpret a recycled source page as an object from this forwarding.
+    if (!driver && zLdAcq(fwd + Z_FWD_DONE) != 0u64) {
+        zUnlock(h, ZH_RELOC_LOCK)
+        return addr
     }
     let from = zPageOf(h, addr)
     let bytes = zObjectSize(addr)
@@ -244,15 +251,15 @@ func zClearLive(h: UInt64, d: UInt64): Unit {
     // Retained pages contain holes. Preserve only starts that survived this
     // mark, otherwise later conservative scans could resurrect dead objects.
     let start = zLd(d + ZP_START) >> 6u64
-    let size = zLd(d + ZP_SIZE) >> 6u64
+    let size = zUsedBitmapBytes(d)
     let starts = zLd(h + ZH_OBJECT_STARTS) + start
     let live = zLd(h + ZH_LIVE_MAP) + start
     var i = 0u64
     while (i < size) {
         zSt(starts + i, zLd(starts + i) & zLd(live + i))
+        zSt(live + i, 0u64)
         i += 8u64
     }
-    zZero(zLd(h + ZH_LIVE_MAP) + (zLd(d + ZP_START) >> 6u64), zLd(d + ZP_SIZE) >> 6u64)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
 }
@@ -408,7 +415,7 @@ func zFinishFlippedPages(h: UInt64, cfg: ZColorState): Unit {
             continue
         }
         if (zIsOldPage(d)) {
-            let end = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+            let end = zLdAcq(d + ZP_TOP)
             var off = zBitNext(live, zLd(d + ZP_START), end)
             while (off < end) {
                 zRememberPromotedFields(h, zAddressOf(h, off), cfg)
@@ -430,7 +437,9 @@ func zFinishFlippedPages(h: UInt64, cfg: ZColorState): Unit {
 @NoWriteBarrierRec
 func zRelocateAll(h: UInt64, young: Bool): Unit {
     let cfg = zColor(h)
+    zLock(h, ZH_RELOC_LOCK)
     zZero(h + ZH_TARGET_SMALL, 256u64)
+    zUnlock(h, ZH_RELOC_LOCK)
     var pos = zLd(h + (if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }))
     let end = pos + zLd(h + (if (young) { ZH_YOUNG_FWD_BYTES } else { ZH_OLD_FWD_BYTES }))
     while (pos + Z_FWD_HEADER_BYTES <= end) {
@@ -444,7 +453,9 @@ func zRelocateAll(h: UInt64, young: Bool): Unit {
     if (young) {
         zFinishFlippedPages(h, cfg)
     }
+    zLock(h, ZH_RELOC_LOCK)
     zZero(h + ZH_TARGET_SMALL, 256u64)
+    zUnlock(h, ZH_RELOC_LOCK)
 }
 
 @OverflowWrapping
@@ -453,16 +464,18 @@ func zRelocateAll(h: UInt64, young: Bool): Unit {
 @NoWriteBarrierRec
 func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Unit {
     let live = zLd(h + ZH_LIVE_MAP)
-    let end = f.startOffset + f.regionSize
+    let end = zLdAcq(zPageOf(h, zAddressOf(h, f.startOffset)) + ZP_TOP)
     var off = zBitNext(live, f.startOffset, end)
     while (off < end) {
-        if (zRelocateObject(h, f, zAddressOf(h, off), cfg, true) == 0u64) {
+        if (zRelocateObject(h, fwd, f, zAddressOf(h, off), cfg, true) == 0u64) {
             zCompactInPlace(h, fwd, f, cfg)
             return
         }
         off = zBitNext(live, off + 8u64, end)
     }
+    zLock(h, ZH_RELOC_LOCK)
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
+    zUnlock(h, ZH_RELOC_LOCK)
     zFreePage(h, zPageOf(h, zAddressOf(h, f.startOffset)))
     zAdd(h + ZH_STAT_GC_FREED_BYTES, f.regionSize)
 }
@@ -479,8 +492,9 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     let d = zPageOf(h, zAddressOf(h, f.startOffset))
     let live = zLd(h + ZH_LIVE_MAP)
     let align = zPageAlign(d)
-    let end = f.startOffset + f.regionSize
-    zZero(zLd(h + ZH_OBJECT_STARTS) + (f.startOffset >> 6u64), f.regionSize >> 6u64)
+    let end = zLdAcq(d + ZP_TOP)
+    let bitmapBytes = zUsedBitmapBytes(d)
+    zZero(zLd(h + ZH_OBJECT_STARTS) + (f.startOffset >> 6u64), bitmapBytes)
     var top = f.startOffset
     zSetPageAge(h, d, UInt64(f.toAge)) // before any mutator can store into a moved object
     var off = zBitNext(live, f.startOffset, end)
@@ -500,7 +514,7 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     }
     zRemsetClearRange(h, top, end)
     // The start bitmap was rebuilt at the destination addresses above.
-    zZero(live + (f.startOffset >> 6u64), f.regionSize >> 6u64)
+    zZero(live + (f.startOffset >> 6u64), bitmapBytes)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
     zStRel(d + ZP_TOP, top)
@@ -620,7 +634,7 @@ public func zRelocateLiveDroppedAge(fromAge: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zPreparePromotion(h: UInt64, d: UInt64, cfg: ZColorState): Unit {
     let live = zLd(h + ZH_LIVE_MAP)
-    let end = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+    let end = zLdAcq(d + ZP_TOP)
     var off = zBitNext(live, zLd(d + ZP_START), end)
     while (off < end) {
         var it = ZSlotIter.of(zAddressOf(h, off))

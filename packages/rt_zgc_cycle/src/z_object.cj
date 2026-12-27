@@ -14,7 +14,8 @@ import rt_obj.{
 @NoStackGrow
 @NoWriteBarrierRec
 public func zTypeInfoOf(obj: UInt64): UInt64 {
-    return unsafe { loadStateWordAcquire(UIntNative(obj)) }.typeInfoAddr()
+    let state = unsafe { loadStateWordAcquire(UIntNative(obj)) }
+    return state.typeInfoAddr()
 }
 
 @OverflowWrapping
@@ -39,7 +40,11 @@ func zTypeHasRefs(ti: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zObjectSize(obj: UInt64): UInt64 {
-    let ti = zTypeInfoOf(obj)
+    return zObjectSizeForType(obj, zTypeInfoOf(obj))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zObjectSizeForType(obj: UInt64, ti: UInt64): UInt64 {
     let unit = zLd32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
     if (zTypeKind(ti) == TYPE_KIND_RAWARRAY) {
         return zAlign(UInt64(ARRAY_HEADER_SIZE) + zLd(obj + 8u64) * zArrayElemWidth(ti), 8u64)
@@ -62,8 +67,12 @@ public struct ZSlotIter {
     @NoStackGrow
     @NoWriteBarrierRec
     public static func of(obj: UInt64): ZSlotIter {
+        return forType(obj, zTypeInfoOf(obj))
+    }
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    static func forType(obj: UInt64, ti: UInt64): ZSlotIter {
         var it = ZSlotIter()
-        let ti = zTypeInfoOf(obj)
         if (zTypeKind(ti) != TYPE_KIND_RAWARRAY) {
             if (zTypeHasRefs(ti)) {
                 it.stream = unsafe {

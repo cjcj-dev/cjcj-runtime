@@ -381,6 +381,16 @@ func testSaferegionNestedAndGcPauseGate(): Unit {
     check("left saferegion after outer leave", !syncIsCurrentThreadInSaferegion())
     check("activeInSafe == 0 when idle", syncSaferegionActiveCount() == 0u32)
     check("totalEnters == totalLeaves when idle", syncSaferegionTotalEnters() == syncSaferegionTotalLeaves())
+
+    // A native exit can retire the slot without a matching leave.
+    let _ = syncEnterSaferegion()
+    let _ = syncEnterSaferegion()
+    syncReleaseCarrier()
+    check("retiring a nested carrier balances the outer entry", syncSaferegionActiveCount() == 0u32)
+    let fresh = syncEnterSaferegion()
+    check("reclaimed slot starts at depth zero", fresh != 0u64)
+    syncLeaveSaferegion(fresh)
+    check("reclaimed slot resumes", !syncIsCurrentThreadInSaferegion())
 }
 
 // Proves that threads blocked in `syncSleepNanosSaferegion`, `syncMutexLockSlowCount`,

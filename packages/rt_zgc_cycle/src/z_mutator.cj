@@ -6,7 +6,7 @@
 package rt_zgc_cycle
 
 import rt_asm.{asmReadSp, asmReadFp}
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
     atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
@@ -23,7 +23,7 @@ import rt_zgc.{
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
     handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
-    handshakeLeaveSafe
+    handshakeObservedSafe, handshakeLeaveSafe
 }
 
 const ZM_HEAP: UInt64 = 0u64
@@ -35,6 +35,7 @@ const ZM_STACK_BASE: UInt64 = 48u64
 const ZM_STACK_LOW: UInt64 = 56u64
 const ZM_THREAD_SLOT: UInt64 = 64u64
 const ZM_CARRIER_POLL: UInt64 = 72u64
+const ZM_ALLOCATED: UInt64 = 80u64   // cumulative, including previous owners
 const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
@@ -161,8 +162,14 @@ func zMutatorDestroy(m: UInt64): Unit {
 @NoWriteBarrierRec
 func zWaitDisarmed(h: UInt64): Unit {
     while (zLdAcq(h + ZH_PAUSE_ARMED) != 0u64 || zLdAcq(h + ZH_CARRIER_PAUSE) != 0u64) {
-        cpuPause()
-        let _ = sysSchedYield()
+        if (zLdAcq(h + ZH_CARRIER_PAUSE) != 0u64) {
+            // The runtime holds this gate through relocation. A value-checked
+            // wait closes the race with the release and wake at cycle end.
+            let _ = osAddrWait32(zU32Ptr(h + ZH_CARRIER_PAUSE), 1u32, 0u64)
+        } else {
+            cpuPause()
+            let _ = sysSchedYield()
+        }
     }
 }
 
@@ -183,6 +190,11 @@ public func zMutatorResume(m: UInt64): Unit {
         }
         let _ = handshakeEnterSafe(zMutatorState(m))
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMutatorIsParked(m: UInt64): Bool {
+    return handshakeObservedSafe(zMutatorState(m))
 }
 
 // Stops running managed code; pauses proceed without this thread.
@@ -273,6 +285,11 @@ public func zFieldLoad(m: UInt64, slot: UInt64): UInt64 {
 public func zFieldStore(m: UInt64, slot: UInt64, value: UInt64): Unit {
     let h = zLd(m + ZM_HEAP)
     zPreStore(h, m, slot)
+    zStoreColored(h, slot, value)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zStoreColored(h: UInt64, slot: UInt64, value: UInt64): Unit {
     let colored = if (value == 0u64) { zLd(h + ZH_COLOR_NULL) } else {
         (value << 16u64) | zLd(h + ZH_STORE_GOOD)
     }
@@ -286,9 +303,19 @@ func zPreStore(h: UInt64, m: UInt64, slot: UInt64): Unit {
     // A first store in young space has neither an SATB predecessor nor
     // an old-to-young edge. Old zero slots still need remembering.
     if (prev == 0u64 && zIsYoungPage(zPageOf(h, slot))) { return }
-    let buffer = zMutatorBuffer(m)
+    // Compiler barriers normally finish above without resolving carrier TLS.
+    let owner = if (m == 0u64) { zRuntimeCurrentMutator(h) } else { m }
+    if (owner == 0u64) {
+        if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
+            let addr = zMakeLoadGood(h, prev, zColor(h))
+            if (addr != 0u64) { zMarkObject(h, addr, h + ZH_DRIVER_TLS) }
+        }
+        zRemember(h, slot)
+        return
+    }
+    let buffer = zMutatorBuffer(owner)
     if (!zStoreBarrierBufferTryPush(buffer, slot, ZPointer.make(prev))) {
-        zMutatorFlush(m)
+        zMutatorFlush(owner)
         let _ = zStoreBarrierBufferTryPush(buffer, slot, ZPointer.make(prev))
     }
 }
@@ -351,10 +378,10 @@ func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
 @NoWriteBarrierRec
 func zBumpPage(d: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64 {
     if (kind != Z_PAGE_TYPE_SMALL) { return zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
-    // Only the owning carrier allocates here. All callers pass aligned sizes.
+    // Small pages have one owner (carrier or locked relocator) and aligned sizes.
     let top = zLd(d + ZP_TOP)
     if (top + bytes > zLd(d + ZP_START) + zLd(d + ZP_SIZE)) { return 0u64 }
-    zSt(d + ZP_TOP, top + bytes)
+    zStRel(d + ZP_TOP, top + bytes)
     return base + top
 }
 
@@ -488,11 +515,8 @@ public func zMutatorLiveCompactRunning(mutators: UInt64, count: UInt64, stateOff
 public func zBindCarrierStack(m: UInt64, base: UInt64, threadSlot: UInt64, poll: UInt64): Unit {
     zSt(m + ZM_THREAD_SLOT, threadSlot)
     zSt(m + ZM_STACK_BASE, base)
-    // A collection can arm the existing carriers between registration
-    // and publication of this thread's poll word. Recheck after publishing.
+    // Owner is parked, with the runtime registry locked until resume.
     zStRel(m + ZM_CARRIER_POLL, poll)
-    atomicFenceSeqCst()
-    zMutatorPoll(m)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

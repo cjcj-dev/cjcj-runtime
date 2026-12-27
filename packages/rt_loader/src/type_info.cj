@@ -72,7 +72,6 @@ const ED_OFF_WHERE_COND_FN: UInt64 = 24u64
 const ED_OFF_FUNC_TABLE: UInt64 = 32u64
 
 const ED_FLAG_OUTER_TI_FAST_PATH: UInt8 = 1u8
-const ED_FLAG_FUNC_TABLE_UPDATED: UInt8 = 6u8
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -173,12 +172,11 @@ func extensionInterfaceType(ed: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
-    let entries = tiVExtensionDataStart(ti)
-    if (entries == 0u64) {
-        return 0u64
-    }
     let generic = tiIsGeneric(ti)
     let count = tiValidInheritNum(ti)
+    if (!generic && count == 0u64) { return 0u64 }
+    let entries = tiVExtensionDataStart(ti)
+    if (entries == 0u64) { return 0u64 }
     let genericTarget = if (generic) { rawReadU64(ti + GTI_OFF_SOURCE_GENERIC) } else { 0u64 }
     var i = 0u64
     // `vExtensionDataStart` points at a contiguous ExtensionData* array. The
@@ -206,6 +204,7 @@ func findDirectExtensionData(ti: UInt64, itf: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func findExtensionDataInHierarchy(ti: UInt64, itf: UInt64): UInt64 {
+    if (ti == 0u64 || itf == 0u64) { return 0u64 }
     if (tiIsGeneric(ti)) {
         return findDirectExtensionData(ti, itf)
     }
@@ -399,8 +398,8 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
         }
         return 0u32
     }
-    let targetUuid = rawReadU32(target + TI_OFF_UUID)
-    let tiUuid = rawReadU32(ti + TI_OFF_UUID)
+    let targetUuid = timTiUuid(target)
+    let tiUuid = timTiUuid(ti)
     if (targetUuid != 0u32 && tiUuid != 0u32 && targetUuid == tiUuid) {
         return 1u32
     }
@@ -473,7 +472,7 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
         if (curSuper == target) {
             return 1u32
         }
-        let curUuid = rawReadU32(curSuper + TI_OFF_UUID)
+        let curUuid = timTiUuid(curSuper)
         if (targetUuid != 0u32 && curUuid != 0u32 && curUuid == targetUuid) {
             return 1u32
         }
@@ -493,7 +492,7 @@ public func loaderTypeInfoIsSubType(ti: UInt64, target: UInt64): UInt32 {
 @Frozen
 public func loaderTypeInfoGetMTable(ti: UInt64, itf: UInt64): UInt64 {
     let ed = findExtensionDataInHierarchy(ti, itf)
-    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_FUNC_TABLE_UPDATED) != ED_FLAG_FUNC_TABLE_UPDATED) {
+    if (ed == 0u64 || !edIsUpdated(ed)) {
         return 0u64
     }
     return rawReadU64(ed + ED_OFF_FUNC_TABLE)
@@ -512,15 +511,15 @@ public func loaderTypeInfoGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt6
         return ti
     }
     if (!tiIsGeneric(ti) && !tiIsGeneric(itf)) {
-        let tiUuid = rawReadU32(ti + TI_OFF_UUID)
-        let itfUuid = rawReadU32(itf + TI_OFF_UUID)
+        let tiUuid = timTiUuid(ti)
+        let itfUuid = timTiUuid(itf)
         if (tiUuid != 0u32 && tiUuid == itfUuid) {
             return ti
         }
     }
     let ed = findExtensionDataInHierarchy(ti, itf)
-    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8 ||
-        (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_FUNC_TABLE_UPDATED) != ED_FLAG_FUNC_TABLE_UPDATED) {
+    if (ed == 0u64 || !edIsUpdated(ed) ||
+        (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8) {
         return 0u64
     }
     let size = UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE)) |

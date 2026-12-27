@@ -263,6 +263,13 @@ public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
     return d
 }
 
+// One 64-bit bitmap word covers 512 heap bytes. The suffix above top
+// was never allocated, or was explicitly cleared by in-place compaction.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zUsedBitmapBytes(d: UInt64): UInt64 {
+    return zAlign(zLdAcq(d + ZP_TOP) - zLd(d + ZP_START), 512u64) >> 6u64
+}
+
 // Unpublishes a page and caches its memory. Restores the invariant that livemap and both
 // remembered-set bitmaps are zero for memory outside pages. Driver only.
 @OverflowWrapping
@@ -272,11 +279,12 @@ public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
 public func zFreePage(h: UInt64, d: UInt64): Unit {
     let start = zLd(d + ZP_START)
     let size = zLd(d + ZP_SIZE)
+    let bitmapBytes = zUsedBitmapBytes(d)
     let _ = zPageTableOf(h).remove(zU64ToPagePtr(d))
-    zZero(zLd(h + ZH_OBJECT_STARTS) + (start >> 6u64), size >> 6u64)
-    zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), size >> 6u64)
-    zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), size >> 6u64)
-    zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), size >> 6u64)
+    zZero(zLd(h + ZH_OBJECT_STARTS) + (start >> 6u64), bitmapBytes)
+    zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), bitmapBytes)
+    zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), bitmapBytes)
+    zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), bitmapBytes)
     zLock(h, ZH_ALLOC_LOCK)
     zSub(h + ZH_USED, size)
     zAdd(h + ZH_CACHED, size)

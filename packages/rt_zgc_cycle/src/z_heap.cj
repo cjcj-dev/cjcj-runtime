@@ -9,7 +9,7 @@ package rt_zgc_cycle
 
 import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
 import rt_mem.{
-    IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease, atomicLoadAcquireU64,
+    IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
 }
 import rt_zgc.{
@@ -116,11 +116,12 @@ public const ZH_HS_REGISTRY: UInt64 = 2688u64
 public const ZH_HS_DRIVER: UInt64 = 2752u64
 public const ZH_HS_DRIVER_POLL: UInt64 = 2880u64
 public const ZH_HS_POLL_SLOTS: UInt64 = 3072u64
-public const ZH_HS_STATES: UInt64 = 3584u64
-public const ZH_HS_SCRATCH: UInt64 = 4096u64
-public const ZH_MUTATORS: UInt64 = 4608u64
-public const ZH_BLOCK_BYTES: UInt64 = 8192u64
-public const Z_MAX_MUTATORS: UInt64 = 64u64
+// One entry per mutator in each array. The last poll slot belongs to the driver.
+public const Z_MAX_MUTATORS: UInt64 = 256u64
+public const ZH_HS_STATES: UInt64 = ZH_HS_POLL_SLOTS + Z_MAX_MUTATORS * 8u64
+public const ZH_HS_SCRATCH: UInt64 = ZH_HS_STATES + Z_MAX_MUTATORS * 8u64
+public const ZH_MUTATORS: UInt64 = ZH_HS_SCRATCH + Z_MAX_MUTATORS * 8u64
+public const ZH_BLOCK_BYTES: UInt64 = 12288u64
 
 // Generation phases (zGeneration.hpp `Phase`)
 public const Z_PHASE_IDLE: UInt64 = 0u64
@@ -200,13 +201,19 @@ public func zSt8(addr: UInt64, value: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zLdAcq(addr: UInt64): UInt64 {
-    return atomicLoadAcquireU64(zU64ToU64Ptr(addr))
+    return zxLoadU64(zU64ToU64Ptr(addr))
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+// x86 TSO supplies release ordering. The memory clobber prevents compiler
+// reordering, as for zxLoadU64. Other architectures use rt_mem (stlr on ARM).
+@When[arch == "x86_64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zStRel(addr: UInt64, value: UInt64): Unit {
+    unsafe { asm!("mov [{ptr}], {value}", ptr = in("reg") addr, value = in("reg") value, options(nostack)) }
+}
+
+@When[arch != "x86_64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zStRel(addr: UInt64, value: UInt64): Unit {
     atomicStoreReleaseU64(zU64ToU64Ptr(addr), value)
 }
@@ -234,6 +241,13 @@ public func zSub(addr: UInt64, delta: UInt64): Unit {
 public func zZero(addr: UInt64, bytes: UInt64): Unit {
     var p = addr
     let end = addr + bytes
+    while (p + 32u64 <= end) {
+        zSt(p, 0u64)
+        zSt(p + 8u64, 0u64)
+        zSt(p + 16u64, 0u64)
+        zSt(p + 24u64, 0u64)
+        p += 32u64
+    }
     while (p < end) {
         zSt(p, 0u64)
         p = p + 8u64
@@ -465,7 +479,10 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_VIRTUAL_SIZE, vsize)
     zSt(h + ZH_MAX_CAPACITY, zAlign(maxCapacity, Z_GRANULE_SIZE))
     let capacity = zLd(h + ZH_MAX_CAPACITY)
-    let baseline = if ((capacity >> 3u64) < 67108864u64) { 67108864u64 } else { capacity >> 3u64 }
+    // Leave extra room for refills on large heaps without raising the
+    // minimum collection interval for small programs.
+    let initial = (capacity >> 3u64) + (capacity >> 5u64)
+    let baseline = if (initial < 67108864u64) { 67108864u64 } else { initial }
     let ceiling = capacity - (capacity >> 2u64)
     let threshold = if (baseline < ceiling) { baseline } else { ceiling }
     zSt(h + ZH_MIN_THRESHOLD, threshold)

@@ -6,8 +6,8 @@ package rt_api
 @When[os == "Windows"]
 import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, winCloseHandle}
 import rt_asm.{asmReadFp, asmCallFn3}
-import rt_mem.{atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, rawReadU64, rawWriteU64, atomicLoadAcquireU64, atomicStoreReleaseU64}
-import rt_sys.{sysGetTid, sysSchedYield, vmemCommitAnon, vmemRelease}
+import rt_mem.{atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, rawReadU64, rawWriteU64, cpuPause}
+import rt_sys.{sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
@@ -21,9 +21,9 @@ import rt_sched.{
     schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD
 }
 import rt_zgc_cycle.{
-    zMccReadRefField, zRuntimeEnsureHeap, zRuntimeCurrentMutator, zMccCreateExportHandle, zMccGetExportedRef,
+    zMccReadRefField, zRuntimeEnsureHeap, zRuntimeAttach, zMccCreateExportHandle, zMccGetExportedRef,
     zMccRemoveExportedRef, Z_INVALID_EXPORT_HANDLE, zRuntimeDetach, zRootSet, zMutatorPark,
-    zMutatorResume, zMutatorPoll, zMutatorMasks, zBindCarrierStack, zRuntimeInstallHooks, zVisitStaticTableAddr
+    zMutatorResume, zMutatorPoll, zMutatorMasks, zRuntimeInstallHooks, zVisitStaticTableAddr
 }
 
 @When[os != "Windows"]
@@ -139,14 +139,27 @@ const CARRIER_READY: UInt64 = 344u64
 const CARRIER_THREAD: UInt64 = 512u64
 const CARRIER_BYTES: UInt64 = 4096u64
 
+// Wake before publishing the final result. The parent can discard this
+// stack word as soon as it observes success or failure.
+const CARRIER_WAKING: UInt32 = 1u32
+const CARRIER_STARTED: UInt32 = 2u32
+const CARRIER_FAILED: UInt32 = 3u32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSignalStart(ready: CPointer<UInt32>, result: UInt32): Unit {
+    atomicStoreReleaseU32(ready, CARRIER_WAKING)
+    let _ = osAddrWakeOne32(ready)
+    atomicStoreReleaseU32(ready, result)
+}
+
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCarrierStart(tls: UInt64): UInt64 {
-    let ready = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(rawReadU64(tls + CARRIER_READY))) }
+    let ready = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(rawReadU64(tls + CARRIER_READY))) }
     if (!rtAttachCarrier(tls)) {
-        atomicStoreReleaseU64(ready, 2u64)
         let _ = zMccRemoveExportedRef(rawReadU64(tls + CARRIER_OBJ))
         let _ = vmemRelease(tls, CARRIER_BYTES)
+        rtSignalStart(ready, CARRIER_FAILED)
         return 0u64
     }
     let m = rawReadU64(tls + 8u64)
@@ -155,7 +168,7 @@ func rtCarrierStart(tls: UInt64): UInt64 {
     let ti = rawReadU64(tls + CARRIER_TI)
     zRootSet(m, 0u64, obj)
     let _ = zMccRemoveExportedRef(handle)
-    atomicStoreReleaseU64(ready, 1u64)
+    rtSignalStart(ready, CARRIER_STARTED)
     // Managed Unit has an indirect result argument on SysV x86-64.
     var result = 0u64
     let out = UInt64(unsafe { CPointer<UInt64>(inout result).toUIntNative() })
@@ -182,8 +195,8 @@ func rtSpawnCarrier(fn: UInt64, obj: UInt64, ti: UInt64): UInt64 {
     rawWriteU64(tls + CARRIER_TI, ti)
     // Do not publish a Future that cannot run (e.g. mutator table full).
     // The child releases our stack slot before entering managed code.
-    var started = 0u64
-    let ready = unsafe { CPointer<UInt64>(inout started) }
+    var started = 0u32
+    let ready = unsafe { CPointer<UInt32>(inout started) }
     rawWriteU64(tls + CARRIER_READY, UInt64(ready.toUIntNative()))
     var id = 0u64
     if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, rtCarrierStart, tls) } != 0i32) {
@@ -193,11 +206,12 @@ func rtSpawnCarrier(fn: UInt64, obj: UInt64, ti: UInt64): UInt64 {
     }
     let _ = unsafe { pthread_detach(id) }
     let token = syncEnterSaferegion()
-    while (atomicLoadAcquireU64(ready) == 0u64) { let _ = sysSchedYield() }
+    while (atomicLoadAcquireU32(ready) == 0u32) { let _ = osAddrWait32(ready, 0u32, 0u64) }
+    while (atomicLoadAcquireU32(ready) == CARRIER_WAKING) { cpuPause() }
     syncLeaveSaferegion(token)
     // Thread.setRuntimeCJThreadHandle reads the CJThread layout from
     // this handle. Future.execute waits for the parent to publish its id.
-    return if (atomicLoadAcquireU64(ready) == 1u64) { tls + CARRIER_THREAD } else { 0u64 }
+    return if (atomicLoadAcquireU32(ready) == CARRIER_STARTED) { tls + CARRIER_THREAD } else { 0u64 }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -251,9 +265,11 @@ func rtCarrierStackTop(): UInt64 { return asmReadFp() }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtBindMutator(tls: UInt64): Bool {
-    let m = zRuntimeCurrentMutator(zRuntimeEnsureHeap())
+    let args = schedLiveCJThreadGetArg()
+    var slot = 0u64
+    if (args != 0u64) { slot = args + LWT_DATA_OFF_THREAD_OBJ }
+    let m = zRuntimeAttach(zRuntimeEnsureHeap(), rtCarrierStackTop(), slot, tls + 48u64)
     if (m == 0u64) { return false }
-    zBindCarrierStack(m, rtCarrierStackTop(), schedLiveCJThreadGetArg() + LWT_DATA_OFF_THREAD_OBJ, tls + 48u64)
     rawWriteU64(tls, tls + CARRIER_BUFFER)
     rawWriteU64(tls + 8u64, m)
     rawWriteU64(tls + 96u64, zMutatorMasks(m))
@@ -313,15 +329,30 @@ func rtAttachCarrier(tls: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtDetachCarrier(tls: UInt64): Unit {
-    zRuntimeDetach(rawReadU64(tls + 8u64))
+    // Drop per-thread tokens while this carrier still owns its mutator.
     syncReleaseCarrier()
     ehDetachCarrier()
+    zRuntimeDetach(rawReadU64(tls + 8u64))
+    rawWriteU64(tls + 8u64, 0u64)
     let _ = unsafe { pthread_setspecific(g_carrierKey, 0u64) }
     let _ = vmemRelease(tls, CARRIER_BYTES)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUninstallCarrier(): Unit {
+    // The bootstrap TLS lives in the API control slab. Unregister its
+    // poll and stack before shutdown releases that slab. Before main is
+    // prepared the slot still points at the API handshake placeholder.
+    let tls = g_rtBootstrapTlsAddr
+    if (tls != 0u64) {
+        let m = rawReadU64(tls + 8u64)
+        if (m != 0u64 && m != UInt64(rtApiMutatorPtr(0u64).toUIntNative())) {
+            syncReleaseCarrier()
+            ehDetachCarrier()
+            zRuntimeDetach(m)
+            rawWriteU64(tls + 8u64, 0u64)
+        }
+    }
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
     zRuntimeInstallHooks(0u64, 0u64)
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)

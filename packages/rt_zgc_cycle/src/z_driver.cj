@@ -26,7 +26,7 @@ package rt_zgc_cycle
 
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
-import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS}
+import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY}
 import rt_zgc.{
     ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
     zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty,
@@ -83,9 +83,13 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
     if (!zBitSet(zLd(h + ZH_LIVE_MAP), off)) {
         return
     }
+    let ti = zTypeInfoOf(addr)
     zAdd(d + ZP_LIVE_OBJECTS, 1u64)
-    zAdd(d + ZP_LIVE_BYTES, zAlign(zObjectSize(addr), zPageAlign(d)))
+    zAdd(d + ZP_LIVE_BYTES, zAlign(zObjectSizeForType(addr, ti), zPageAlign(d)))
     zAdd(h + ZH_STAT_MARKED, 1u64)
+    // Account for leaves, but do not queue an empty slot walk. Arrays
+    // derive their reference layout from the component, not the array flag.
+    if (zTypeKind(ti) != TYPE_KIND_RAWARRAY && !zTypeHasRefs(ti)) { return }
     if (!zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), 0u64,
         ZMarkStackEntry.forObject(off, true, true, true, false), false)) { unsafe { abort() } }
 }
@@ -107,8 +111,10 @@ func zMarkField(h: UInt64, slot: UInt64, pair: UInt64): UInt64 {
 @NoWriteBarrierRec
 func zMarkFollow(h: UInt64, old: UInt64): Unit {
     let pair = h + ZH_DRIVER_TLS
+    let tls = zTlsOf(pair, old)
+    let stripes = zMarkSetOf(h, old)
     while (true) {
-        let popped = zMarkTlsPop(zTlsOf(pair, old), zMarkSetOf(h, old), 0u64)
+        let popped = zMarkTlsPop(tls, stripes, 0u64)
         if (!popped[0]) {
             return
         }
@@ -116,7 +122,7 @@ func zMarkFollow(h: UInt64, old: UInt64): Unit {
         let ti = zTypeInfoOf(obj)
         let isWeakRef = ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
         let referentSlot = obj + UInt64(OBJECT_HEADER_SIZE)
-        var it = ZSlotIter.of(obj)
+        var it = ZSlotIter.forType(obj, ti)
         var slot = it.next()
         while (slot != 0u64) {
             if (!isWeakRef || slot != referentSlot) {
@@ -306,7 +312,7 @@ func zRemapYoungReferences(h: UInt64): Unit {
         if (zIsYoungPage(d) || zIsAllocatingPage(h, d)) {
             zHealPageFields(h, d)
         } else {
-            let end = zLd(d + ZP_START) + zLd(d + ZP_SIZE)
+            let end = zLdAcq(d + ZP_TOP)
             var off = zBitNext(remset, zLd(d + ZP_START), end)
             while (off < end) {
                 let _ = zLoadBarrier(h, zAddressOf(h, off))
@@ -428,7 +434,7 @@ public struct ZDriver {
     @NoStackGrow
     @NoWriteBarrierRec
     public func stat(which: UInt64): UInt64 {
-        return zLdAcq(h + which)
+        return zDriverStat(h, which)
     }
 }
 
@@ -471,5 +477,14 @@ public func zDriverCollectMajor(heap: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zDriverStat(heap: UInt64, which: UInt64): UInt64 {
-    return zLdAcq(heap + which)
+    var value = zLdAcq(heap + which)
+    if (which == ZH_STAT_ALLOCATED_BYTES) {
+        let n = zLdAcq(heap + ZH_MUTATOR_COUNT)
+        var i = 0u64
+        while (i < n) {
+            value += zLdAcq(zLd(heap + ZH_MUTATORS + i * 8u64) + ZM_ALLOCATED)
+            i += 1u64
+        }
+    }
+    return value
 }

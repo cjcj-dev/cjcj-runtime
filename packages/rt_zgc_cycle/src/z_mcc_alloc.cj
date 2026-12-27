@@ -91,6 +91,22 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     if (h == 0u64 || m == 0u64 || bytes == 0u64) {
         return 0u64
     }
+    // No shared read-modify-write on each bump. Only the owner writes
+    // this monotonic counter, and zDriverStat sums it across the registry.
+    let arena = zLd(m + ZM_EDEN)
+    if (arena != 0u64 && zPageTypeFor(bytes) == Z_PAGE_TYPE_SMALL) {
+        let top = zLd(arena + ZP_TOP)
+        if (top + bytes <= zLd(arena + ZP_START) + zLd(arena + ZP_SIZE)) {
+            zStRel(arena + ZP_TOP, top + bytes)
+            zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
+            return zLd(h + ZH_HEAP_BASE) + top
+        }
+    }
+    return zAllocRefill(h, m, bytes)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocRefill(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     // The page slow path signals pressure only. All allocation locks
     // (including the shared medium page lock) are released before parking.
     var addr = zAllocRaw(m, bytes, true)

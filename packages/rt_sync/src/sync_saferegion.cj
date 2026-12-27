@@ -227,6 +227,12 @@ func srGetOrClaimThreadSlot(ctrl: UInt64, tid: UInt64): UInt64 {
         if (curTid == tid) {
             return slot
         }
+        // A colliding owner can retire between two nested enters. Its
+        // tombstone must not hide our existing depth and resume token.
+        if (curTid == SR_RETIRED) {
+            let existing = srFindThreadSlot(ctrl, tid)
+            if (existing != 0u64) { return existing }
+        }
         if (curTid == 0u64 || curTid == SR_RETIRED) {
             let prev = atomicCasValU64(tidPtr, curTid, tid)
             if (prev == curTid || prev == tid) {
@@ -651,8 +657,18 @@ public func syncResolveObjHandle(handleSlotAddr: UInt64): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncReleaseCarrier(): Unit {
-    let slot = srFindThreadSlot(syncSaferegionCtrlPeek(), syncCurrentTid())
+    let ctrl = syncSaferegionCtrlPeek()
+    let slot = srFindThreadSlot(ctrl, syncCurrentTid())
     if (slot == 0u64) { return }
+    // A foreign thread may exit while still in native code. Balance its
+    // outer entry without invoking a resume hook on a retired mutator.
+    if (rawReadU32(slot + SR_THR_OFF_DEPTH) != 0u32) {
+        rawWriteU32(slot + SR_THR_OFF_DEPTH, 0u32)
+        atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_IN_SAFE), SYNC_SAFEREGION_FALSE)
+        let _ = atomicFetchSubU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_ACTIVE_IN_SAFE), 1u32)
+        let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_LEAVES), 1u64)
+    }
+    rawWriteU64(slot + SR_THR_OFF_HOOK_TOKEN, 0u64)
     rawWriteU64(slot + SR_THR_OFF_HOOK_CTX, 0u64)
     rawWriteU64(slot + SR_THR_OFF_HANDSHAKE_SAFE_PTR, 0u64)
     rawWriteU32(slot + SR_THR_OFF_ENTERS, 0u32)

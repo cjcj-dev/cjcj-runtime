@@ -14,7 +14,7 @@ package rt_zgc_cycle
 import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicFetchSubU64, rawMemCopy
+    atomicFetchSubU64, atomicCasValU64, rawMemCopy
 }
 import rt_obj.{
     initObjectHeaderRelease, GCTibSlotStream,
@@ -25,8 +25,8 @@ import rt_zgc.{zU64ToU64Ptr, zU64ToBytePtr, zGlobalsIsHeapAddress}
 
 const ZLOC_DEFAULT_BUDGET: UInt64 = 256u64 * 1024u64 * 1024u64 // 256 MiB
 const ZLOC_DEFAULT_CHUNK_SIZE: UInt64 = 4096u64
-const ZLOC_STATE_BYTES: UInt64 = 16384u64
-const ZLOC_MAX_THREADS: UInt64 = 64u64
+const ZLOC_STATE_BYTES: UInt64 = 20480u64
+const ZLOC_MAX_THREADS: UInt64 = Z_MAX_MUTATORS
 const ZLOC_MAX_FRAMES_PER_THREAD: UInt64 = 128u64
 const ZLOC_MAX_FIN_NODES: UInt64 = 4096u64
 const ZLOC_MAX_ROOT_NODES: UInt64 = 8192u64
@@ -36,7 +36,7 @@ const ZLS_LOCK: UInt64 = 0u64           // SpinLock
 const ZLS_BUDGET_LIMIT: UInt64 = 64u64
 const ZLS_BUDGET_USED: UInt64 = 72u64
 const ZLS_ALLOC_BYTES: UInt64 = 80u64   // exact allocated bytes across active local regions
-const ZLS_THREAD_TABLE: UInt64 = 128u64 // ZLOC_MAX_THREADS * 64B = 4096B (128..4224)
+const ZLS_THREAD_TABLE: UInt64 = 128u64 // ZLOC_MAX_THREADS x ZLT_SIZE
 
 // Per-thread LocalMutatorData (64 bytes):
 //   +0  tid (UInt64)
@@ -99,12 +99,17 @@ const ZLROOT_ENTRY_BYTES: UInt64 = 16u64
 
 var g_zLocalState: UInt64 = 0u64
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zLocalPeek(): UInt64 {
+    return zxLoadU64(unsafe { CPointer<UInt64>(inout g_zLocalState) })
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zLocalState(): UInt64 {
-    let cur = g_zLocalState
+    let cur = zLocalPeek()
     if (cur != 0u64) {
         return cur
     }
@@ -116,7 +121,11 @@ func zLocalState(): UInt64 {
     zSt(s + ZLS_BUDGET_LIMIT, ZLOC_DEFAULT_BUDGET)
     zSt(s + ZLS_BUDGET_USED, 0u64)
     zSt(s + ZLS_ALLOC_BYTES, 0u64)
-    g_zLocalState = s
+    let winner = atomicCasValU64(unsafe { CPointer<UInt64>(inout g_zLocalState) }, 0u64, s)
+    if (winner != 0u64) {
+        let _ = vmemRelease(s, ZLOC_STATE_BYTES)
+        return winner
+    }
     return s
 }
 
@@ -141,7 +150,7 @@ func zLocalUnlock(s: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zLocalThreadData(create: Bool): UInt64 {
-    let s = if (create) { zLocalState() } else { g_zLocalState }
+    let s = if (create) { zLocalState() } else { zLocalPeek() }
     if (s == 0u64) {
         return 0u64
     }
@@ -170,7 +179,7 @@ func zLocalThreadData(create: Bool): UInt64 {
             zLocalUnlock(s)
             return td
         }
-        if (t == 0u64) {
+        if (t == 0u64 || t == ZRT_RETIRED_TID) {
             let frames = vmemCommitAnon(zAlign(ZLOC_MAX_FRAMES_PER_THREAD * ZLF_SIZE, 4096u64))
             let fins = vmemCommitAnon(zAlign(ZLOC_MAX_FIN_NODES * ZLFIN_ENTRY_BYTES, 4096u64))
             let roots = vmemCommitAnon(zAlign(ZLROOT_HDR_BYTES + ZLOC_MAX_ROOT_NODES * ZLROOT_ENTRY_BYTES, 4096u64))
@@ -204,11 +213,25 @@ func zLocalThreadData(create: Bool): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zLocalShutdownThread(_: UInt64, td: UInt64): Unit {
+func zLocalDetach(): Unit {
+    let s = zLocalPeek()
+    if (s == 0u64) { return }
+    let td = zLocalThreadData(false)
+    if (td == 0u64) { return }
+    // The registry excludes root visitors, the local lock excludes classifiers.
+    zLocalLock(s)
+    zLocalShutdownThread(s, td)
+    zLocalUnlock(s)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zLocalShutdownThread(s: UInt64, td: UInt64): Unit {
     var chunk = zLd(td + ZLT_HEAD_CHUNK)
     while (chunk != 0u64) {
         let next = zLd(chunk + ZLC_NEXT)
         let total = zLd(chunk + ZLC_TOTAL)
+        zSub(s + ZLS_ALLOC_BYTES, zLd(chunk + ZLC_TOP) - zLd(chunk + ZLC_BASE))
+        zSub(s + ZLS_BUDGET_USED, total)
         let _ = vmemRelease(chunk, total)
         chunk = next
     }
@@ -224,7 +247,8 @@ func zLocalShutdownThread(_: UInt64, td: UInt64): Unit {
     if (roots != 0u64) {
         let _ = vmemRelease(roots, zAlign(ZLROOT_HDR_BYTES + zLd(roots + 8u64) * ZLROOT_ENTRY_BYTES, 4096u64))
     }
-    zZero(td, ZLT_SIZE)
+    zZero(td + 8u64, ZLT_SIZE - 8u64)
+    zStRel(td + ZLT_TID, ZRT_RETIRED_TID)
 }
 
 @OverflowWrapping
@@ -232,7 +256,7 @@ func zLocalShutdownThread(_: UInt64, td: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zLocalAllocatorShutdown(): Unit {
-    let s = g_zLocalState
+    let s = zLocalPeek()
     if (s == 0u64) {
         return
     }
@@ -257,10 +281,20 @@ public func zIsLocalAddress(addr: UInt64): Bool {
     if (addr == 0u64) {
         return false
     }
-    let s = g_zLocalState
-    if (s == 0u64) {
+    let s = zLocalPeek()
+    if (s == 0u64 || zLdAcq(s + ZLS_BUDGET_USED) == 0u64 || zGlobalsIsHeapAddress(addr)) {
         return false
     }
+    // An acquire load of the head alone cannot keep the mapping alive.
+    // Unlink under this same lock before releasing a region's chunks.
+    zLocalLock(s)
+    let found = zFindLocalLocked(s, addr)
+    zLocalUnlock(s)
+    return found
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFindLocalLocked(s: UInt64, addr: UInt64): Bool {
     var i: UInt64 = 0u64
     while (i < ZLOC_MAX_THREADS) {
         let td = s + ZLS_THREAD_TABLE + i * ZLT_SIZE
@@ -288,7 +322,7 @@ public func zIsLocalAddress(addr: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func zVisitLocalRoots(h: UInt64, mark: Bool): Unit {
-    let s = g_zLocalState
+    let s = zLocalPeek()
     if (s == 0u64) {
         return
     }
@@ -375,13 +409,13 @@ func zLocalAllocChunk(s: UInt64, minPayload: UInt64): UInt64 {
     let needed = zAlign(ZLC_HDR_BYTES + minPayload, 4096u64)
     let want = if (needed > ZLOC_DEFAULT_CHUNK_SIZE) { needed } else { ZLOC_DEFAULT_CHUNK_SIZE }
     zLocalLock(s)
-    let used = zLd(s + ZLS_BUDGET_USED)
+    let used = zLdAcq(s + ZLS_BUDGET_USED)
     let limit = zLd(s + ZLS_BUDGET_LIMIT)
     if (used > limit || want > limit - used) {
         zLocalUnlock(s)
         return 0u64
     }
-    zSt(s + ZLS_BUDGET_USED, used + want)
+    zAdd(s + ZLS_BUDGET_USED, want)
     zLocalUnlock(s)
 
     let chunk = vmemCommitAnon(want)
@@ -440,12 +474,14 @@ func zLocalAllocBytes(sizeBytes: UInt64): UInt64 {
     if (fresh == 0u64) {
         return 0u64
     }
+    zLocalLock(s)
     if (cur == 0u64) {
         zStRel(td + ZLT_HEAD_CHUNK, fresh)
     } else {
         zSt(fresh + ZLC_PREV, cur)
         zStRel(cur + ZLC_NEXT, fresh)
     }
+    zLocalUnlock(s)
     zSt(td + ZLT_CUR_CHUNK, fresh)
     let base = zLd(fresh + ZLC_BASE)
     zSt(fresh + ZLC_TOP, base + aligned)
@@ -519,7 +555,7 @@ func zRunFinalizersFrom(td: UInt64, fromIdx: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
-    let s = g_zLocalState
+    let s = zLocalPeek()
     let td = zLocalThreadData(false)
     if (s == 0u64 || td == 0u64) {
         return 0u64
@@ -546,6 +582,7 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
     let snapTop = zLd(frame + ZLF_SNAP_TOP)
     var reclaimedBytes: UInt64 = 0u64
     var detach: UInt64 = 0u64
+    zLocalLock(s)
     if (snapChunk == 0u64) {
         detach = zLd(td + ZLT_HEAD_CHUNK)
         zStRel(td + ZLT_HEAD_CHUNK, 0u64)
@@ -560,6 +597,7 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
         zStRel(snapChunk + ZLC_NEXT, 0u64)
         zSt(td + ZLT_CUR_CHUNK, snapChunk)
     }
+    zLocalUnlock(s)
     while (detach != 0u64) {
         let next = zLd(detach + ZLC_NEXT)
         let usedInChunk = zLd(detach + ZLC_TOP) - zLd(detach + ZLC_BASE)
@@ -569,12 +607,7 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
         let _ = atomicFetchSubU64(zU64ToU64Ptr(s + ZLS_BUDGET_USED), total)
         detach = next
     }
-    let curAlloc = zLdAcq(s + ZLS_ALLOC_BYTES)
-    if (reclaimedBytes >= curAlloc) {
-        zStRel(s + ZLS_ALLOC_BYTES, 0u64)
-    } else {
-        zSub(s + ZLS_ALLOC_BYTES, reclaimedBytes)
-    }
+    zSub(s + ZLS_ALLOC_BYTES, reclaimedBytes)
     zSt(td + ZLT_FRAME_DEPTH, depth - 1u64)
     return 0u64
 }
@@ -638,7 +671,7 @@ public func zMccRemoveLocalFinalizer(obj: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMccGetAllocatedLocalObjectSize(): UInt64 {
-    let s = g_zLocalState
+    let s = zLocalPeek()
     if (s == 0u64) {
         return 0u64
     }
@@ -813,6 +846,10 @@ public func zMccDemodeWriteRef(value: UInt64, owner: UInt64, field: UInt64): UIn
 @NoWriteBarrierRec
 func zRawMemMove(dst: UInt64, src: UInt64, len: UInt64): Unit {
     if (len == 0u64 || dst == src) {
+        return
+    }
+    if (len == 8u64 && ((dst | src) & 7u64) == 0u64) {
+        zSt(dst, zLd(src))
         return
     }
     if (dst > src && dst - src < len) {
