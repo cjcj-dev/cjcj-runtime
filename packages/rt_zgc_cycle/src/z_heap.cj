@@ -9,7 +9,7 @@ package rt_zgc_cycle
 
 import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease}
 import rt_mem.{
-    rawMemZero, IntrusiveList, SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
+    rawMemZero, IntrusiveList, FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock,
     atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
 }
 import rt_zgc.{
@@ -57,7 +57,9 @@ public const ZH_YOUNG_MARK_SET: UInt64 = 264u64
 public const ZH_OLD_MARK_SET: UInt64 = 272u64
 public const ZH_DRIVER_TLS: UInt64 = 280u64   // {young, old} ZMarkThreadLocalStacks*
 
-const ZH_OBJECT_STARTS: UInt64 = 296u64 // one bit per aligned managed object
+// Dense pages use sparse parse checkpoints. On retained pages this
+// storage holds the last completed live map, including its holes.
+const ZH_PAGE_INDEX: UInt64 = 296u64
 
 // --- statistics -------------------------------------------------------------
 public const ZH_STAT_CACHE_HITS: UInt64 = 304u64
@@ -145,6 +147,8 @@ public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fiel
 public const ZP_PINNED: UInt64 = 96u64          // non-zero => pinned page, never relocated
 const ZP_STACK_PIN: UInt64 = 104u64
 const ZP_ZERO_END: UInt64 = 112u64 // exclusive offset cleared for private eden bumps
+// Active descriptors never use the free list link.
+const ZP_RETAINED: UInt64 = 120u64
 public const ZP_FREE_NEXT: UInt64 = 120u64
 public const Z_DESC_BYTES: UInt64 = 128u64
 public const Z_NO_OFFSET: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -258,7 +262,7 @@ public func zZero(addr: UInt64, bytes: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zLock(h: UInt64, which: UInt64): Unit {
-    spinLockAcquire(CPointer<SpinLock>(zU64ToBytePtr(h + which)))
+    futexMutexLock(CPointer<FutexMutex>(zU64ToBytePtr(h + which)))
 }
 
 @OverflowWrapping
@@ -266,7 +270,7 @@ func zLock(h: UInt64, which: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zUnlock(h: UInt64, which: UInt64): Unit {
-    spinLockRelease(CPointer<SpinLock>(zU64ToBytePtr(h + which)))
+    futexMutexUnlock(CPointer<FutexMutex>(zU64ToBytePtr(h + which)))
 }
 
 @OverflowWrapping
@@ -502,7 +506,7 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_VMEM_MAP, vmemCommitAnon(zMapBytes(slots)))
     zSt(h + ZH_YOUNG_FWD, vmemCommitAnon(zMapBytes(slots)))
     zSt(h + ZH_OLD_FWD, vmemCommitAnon(zMapBytes(slots)))
-    zSt(h + ZH_OBJECT_STARTS, vmemCommitAnon(vsize >> 6u64))
+    zSt(h + ZH_PAGE_INDEX, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_LIVE_MAP, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_REMSET_0, vmemCommitAnon(vsize >> 6u64))
     zSt(h + ZH_REMSET_1, vmemCommitAnon(vsize >> 6u64))
@@ -513,10 +517,10 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     zSt(h + ZH_DRIVER_TLS + 8u64, UInt64(zMarkTlsCreate(1u64).toUIntNative()))
     zPageListInit(zListAt(h, ZH_CACHE_LIST))
     zPageListInit(zListAt(h, ZH_VMEM_LIST))
-    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
-    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
-    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
-    spinLockInit(CPointer<SpinLock>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
     zSetColor(h, ZColorState.create(bits, false))
     zHandshakeInit(h)
     if (!zHeapIsComplete(h)) {
@@ -539,7 +543,7 @@ func zMapBytes(slots: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zHeapIsComplete(h: UInt64): Bool {
-    if (zLd(h + ZH_OBJECT_STARTS) == 0u64) { return false }
+    if (zLd(h + ZH_PAGE_INDEX) == 0u64) { return false }
     var p = h + ZH_PAGE_TABLE
     while (p <= h + ZH_REMSET_1) {
         if (zLd(p) == 0u64) {
@@ -579,7 +583,7 @@ public func zHeapDestroy(h: UInt64): Unit {
         let _ = vmemRelease(zLd(p), zMapBytes(zLd(h + ZH_SLOTS)))
         p = p + 8u64
     }
-    let _ = vmemRelease(zLd(h + ZH_OBJECT_STARTS), vsize >> 6u64)
+    let _ = vmemRelease(zLd(h + ZH_PAGE_INDEX), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_LIVE_MAP), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_REMSET_0), vsize >> 6u64)
     let _ = vmemRelease(zLd(h + ZH_REMSET_1), vsize >> 6u64)

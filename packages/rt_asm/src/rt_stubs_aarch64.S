@@ -983,10 +983,18 @@ CalleeSavedStubFrameSize:
     cfi_rel_offset(x28, .Lmrt_a64_callee_x28)
 
     bl      \funcName
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+    adrp    x9, :gottprel:cj_carrier_tls_slot
+    ldr     x9, [x9, #:gottprel_lo12:cj_carrier_tls_slot]
+    mrs     x28, tpidr_el0
+    ldr     x28, [x28, x9]
+#else
     str     x0, [sp, #.Lmrt_a64_callee_x28]
-
     bl      MRT_GetThreadLocalData
     mov     x28, x0
+    ldr     x0, [sp, #.Lmrt_a64_callee_x28]
+    cfi_restore(x0)
+#endif
 
     ldp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
     cfi_restore(x19)
@@ -1002,8 +1010,6 @@ CalleeSavedStubFrameSize:
     cfi_restore(x26)
     ldr     x27, [sp, #.Lmrt_a64_callee_x27]
     cfi_restore(x27)
-    ldr     x0, [sp, #.Lmrt_a64_callee_x28]
-    cfi_restore(x0)
 
     ldp     x29, x30, [sp], #C2R_STUB_FRAME_SIZE
     cfi_adjust_cfa_offset(-C2R_STUB_FRAME_SIZE)

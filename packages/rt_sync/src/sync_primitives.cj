@@ -12,6 +12,7 @@
 package rt_sync
 
 import rt_sys.{
+    KernelTimespec,
     osAddrWait32,
     osAddrWaitTimed32,
     osAddrWakeOne32,
@@ -68,7 +69,9 @@ public const MUTEX_STATE_SPINNING: UInt64 = 0x1u64
 public const MUTEX_STATE_STARVING: UInt64 = 0x2u64
 public const MUTEX_STATE_LOCKED: UInt64 = 0x4u64
 public const MUTEX_STATE_WAITER_UNIT: UInt64 = 0x8u64
-const MUTEX_SPIN_BUDGET: UInt32 = 32u32
+const MUTEX_SPIN_TRIES: UInt32 = 4u32
+const MUTEX_SPIN_PAUSES: UInt32 = 30u32
+const MUTEX_STARVING_NS: UInt64 = 1_000_000u64
 
 // `CJMonitor` (64-bit): klass@0, mutexPtr@8, useDedicatedQueue@16, waitNative@24
 public const CJ_MONITOR_OFF_MUTEX_PTR: UInt64 = 8u64
@@ -98,33 +101,33 @@ func currentTidU64(): UInt64 {
     return UInt64(Int64(sysCarrierTid()))
 }
 
-// Acquires 1 permit from a futex semaphore stored at `node + SYNC_NODE_OFF_FUTEX`.
-// Enters GC saferegion for the blocking `osAddrWait32` syscall and leaves saferegion
-// before returning so callers never stall ZGC STW handshakes or touch moved heap state.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func semAcquire(node: UInt64): Unit {
+// The mutex state machine has at most one outstanding permit. A waiter
+// that loses it to a racing waiter stays safe across retries and EINTR.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func semAcquire(node: UInt64, tid: UInt64): Unit {
     let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
+    if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) != 0u32 &&
+        atomicCasValU32(semPtr, 1u32, 0u32) == 1u32) {
+        return
+    }
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
-    while (true) {
-        let cur = atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE)
-        if (cur > 0u32) {
-            if (atomicCasValU32(semPtr, cur, cur - 1u32) == cur) {
-                return
+    let _ = atomicFetchAddU32(wPtr, 1u32)
+    // Publish the sleeper before checking the permit. The release side
+    // posts the permit before checking sleepers (SeqCst RMW on each side).
+    if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 ||
+        atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
+        let srTok = srEnter(tid)
+        while (true) {
+            if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
+                let _ = osAddrWait32(semPtr, 0u32, 0u64)
             }
-            continue
-        }
-        let _ = atomicFetchAddU32(wPtr, 1u32)
-        // Re-check before entering saferegion & sleeping to avoid missed wakeup.
-        if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
-            let srTok = syncEnterSaferegion()
-            let _ = osAddrWait32(semPtr, 0u32, 0u64)
-            syncLeaveSaferegion(srTok)
+            if (atomicCasValU32(semPtr, 1u32, 0u32) == 1u32) { break }
         }
         let _ = atomicFetchSubU32(wPtr, 1u32)
+        syncLeaveSaferegion(srTok)
+        return
     }
+    let _ = atomicFetchSubU32(wPtr, 1u32)
 }
 
 // Releases 1 permit to a futex semaphore stored at `node + SYNC_NODE_OFF_FUTEX`.
@@ -136,90 +139,47 @@ func semRelease(node: UInt64): Unit {
     let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(semPtr, 1u32)
-    if (atomicLoadU32(wPtr, MEMORY_ORDER_ACQUIRE) > 0u32) {
+    if (atomicLoadU32(wPtr, MEMORY_ORDER_SEQ_CST) > 0u32) {
         let _ = osAddrWakeOne32(semPtr)
     }
 }
 
-// Waits on off-heap `uaddr` while `*uaddr == expected` with relative timeout `timeoutNs`
-// (`<= 0` = infinite). Allocates/frees off-heap timespec scratch OUTSIDE saferegion (never
-// holding `poolLock` across a GC pause), enters saferegion for the entire blocking futex
-// syscall, and leaves saferegion before returning.
-// Returns `true` if woken (or value already changed), `false` if timed out (`-ETIMEDOUT`).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+// The kernel reads the timespec synchronously. The stack stays fixed
+// throughout this NoStackGrow call, including the saferegion transition.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: Int64): Bool {
+    if (atomicLoadU32(uaddr, MEMORY_ORDER_SEQ_CST) != expected) { return true }
+    let srTok = syncEnterSaferegion()
+    var ok = true
     if (timeoutNs <= 0) {
-        let srTok = syncEnterSaferegion()
         let _ = osAddrWait32(uaddr, expected, 0u64)
-        syncLeaveSaferegion(srTok)
-        return true
+    } else {
+        var ts = KernelTimespec.fromNanos(UInt64(timeoutNs))
+        let rc = unsafe { osAddrWaitTimed32(uaddr, expected, CPointer<KernelTimespec>(inout ts)) }
+        ok = rc != -SYS_ETIMEDOUT
     }
-    // Borrow a per-waiter off-heap scratch node for the KernelTimespec (zero contention).
-    let scratch = syncNodeAlloc()
-    if (scratch == 0u64) {
-        let srTok = syncEnterSaferegion()
-        let _ = osAddrWait32(uaddr, expected, 0u64)
-        syncLeaveSaferegion(srTok)
-        return true
-    }
-    let tsPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_TS)
-    let ns = UInt64(timeoutNs)
-    rawWriteU64(scratch + SYNC_NODE_OFF_TS, ns / 1000000000u64)
-    rawWriteU64(scratch + SYNC_NODE_OFF_TS + 8u64, ns % 1000000000u64)
-    let srTok = syncEnterSaferegion()
-    let rc = osAddrWaitTimed32(uaddr, expected, tsPtr)
     syncLeaveSaferegion(srTok)
-    syncNodeFree(scratch)
-    return rc != -SYS_ETIMEDOUT
+    return ok
 }
 
-// Monotonic clock reading using a borrowed off-heap scratch slot (zero stack-address hacks).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncMonotonicNanos(): UInt64 {
-    let scratch = syncNodeAlloc()
-    if (scratch == 0u64) {
-        return 0u64
-    }
-    let ns = sysClockMonotonicNanos(syncAddrToTsPtr(scratch + SYNC_NODE_OFF_NOW))
-    syncNodeFree(scratch)
-    return ns
+    var ts = KernelTimespec()
+    return unsafe { sysClockMonotonicNanos(CPointer<KernelTimespec>(inout ts)) }
 }
 
-// Nanosecond sleep (`CJ_MRT_Sleep`) with full GC saferegion transition around the blocking
-// kernel `nanosleep`/`sched_yield` syscall so ZGC STW handshakes never stall on sleepers.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+// Even a voluntary yield can deschedule this carrier through a GC pause.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSleepNanos(nanos: Int64): Unit {
-    if (nanos <= 0) {
-        let srTok = syncEnterSaferegion()
-        sysSchedYield()
-        syncLeaveSaferegion(srTok)
-        return
-    }
-    let scratch = syncNodeAlloc()
-    if (scratch == 0u64) {
-        let srTok = syncEnterSaferegion()
-        sysSchedYield()
-        syncLeaveSaferegion(srTok)
-        return
-    }
-    let ns = UInt64(nanos)
-    rawWriteU64(scratch + SYNC_NODE_OFF_TS, ns / 1000000000u64)
-    rawWriteU64(scratch + SYNC_NODE_OFF_TS + 8u64, ns % 1000000000u64)
-    let reqPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_TS)
-    let remPtr = syncAddrToTsPtr(scratch + SYNC_NODE_OFF_NOW)
     let srTok = syncEnterSaferegion()
-    let _ = sysNanosleep(reqPtr, remPtr)
+    if (nanos <= 0) {
+        sysSchedYield()
+    } else {
+        var req = KernelTimespec.fromNanos(UInt64(nanos))
+        var rem = KernelTimespec()
+        let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout req), CPointer<KernelTimespec>(inout rem)) }
+    }
     syncLeaveSaferegion(srTok)
-    syncNodeFree(scratch)
 }
 
 // Explicit saferegion-annotated sleep entrypoint (alias of saferegion-safe `syncSleepNanos`).
@@ -323,53 +283,94 @@ public func syncMutexLockCount(mutexAddr: UInt64, count: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncMutexLockSlowCount(mutexAddr: UInt64, count: UInt64, tid: UInt64): Unit {
-    let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
-    let ownerPtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER)
-    var spins = 0u32
-    var queued = false
+    mutexLockContended(mutexAddr, count, tid, 0u64, 0u64)
+}
+
+// The same protocol serves stable native addresses and moving-GC handles.
+// Only the designated spinner (or the waiter chosen by unlock) clears SPINNING.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func mutexLockContended(initial: UInt64, count: UInt64, tid: UInt64, handleSlot: UInt64, ownerFieldOffset: UInt64): Unit {
+    var mutex = initial
+    var tries = 0u32
+    var spinner = false
+    var starved = false
+    var firstWait = 0u64
     while (true) {
-        let cur = atomicLoadAcquireU64(statePtr)
-        // Brief adaptive spin while locked without starvation
-        if ((cur & MUTEX_STATE_LOCKED) != 0u64 && (cur & MUTEX_STATE_STARVING) == 0u64 && spins < MUTEX_SPIN_BUDGET) {
-            cpuPause()
-            spins = spins + 1u32
+        let state = syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_STATE)
+        let cur = atomicLoadAcquireU64(state)
+        let locked = (cur & MUTEX_STATE_LOCKED) != 0u64
+        let starving = (cur & MUTEX_STATE_STARVING) != 0u64
+        if (locked && !starving && tries < MUTEX_SPIN_TRIES) {
+            // A native carrier has no scheduler processor to query. Give
+            // short holds one round, then skip the rest for a parked owner.
+            if (tries == 1u32) {
+                let owner = atomicLoadAcquireU64(syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_OWNER))
+                if (owner != SYNC_INVALID_THREAD_ID && syncIsThreadInSaferegion(owner)) {
+                    tries = MUTEX_SPIN_TRIES
+                    continue
+                }
+            }
+            if (!spinner && cur >= MUTEX_STATE_WAITER_UNIT && (cur & MUTEX_STATE_SPINNING) == 0u64) {
+                spinner = atomicCasBoolU64(state, cur, cur | MUTEX_STATE_SPINNING)
+            }
+            var pauses = 0u32
+            while (pauses < MUTEX_SPIN_PAUSES) {
+                cpuPause()
+                pauses = pauses + 1u32
+            }
+            tries = tries + 1u32
             continue
         }
-        // Try to acquire if unlocked
-        if ((cur & MUTEX_STATE_LOCKED) == 0u64) {
-            var desired = cur | MUTEX_STATE_LOCKED
-            if (queued && cur >= MUTEX_STATE_WAITER_UNIT) {
-                desired = desired - MUTEX_STATE_WAITER_UNIT
-            }
-            if (atomicCasBoolU64(statePtr, cur, desired)) {
-                rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
-                atomicStoreReleaseU64(ownerPtr, tid)
-                return
+
+        var next = cur
+        if (spinner) { next = next & (!MUTEX_STATE_SPINNING) }
+        if (!locked && !starving) {
+            if (!atomicCasBoolU64(state, cur, next | MUTEX_STATE_LOCKED)) { continue }
+            break
+        }
+
+        // An unlocker can post immediately after this CAS. Publish the
+        // off-heap semaphore before publishing the waiter count.
+        let node = syncGetOrAllocNode(mutex + CJ_MUTEX_OFF_WAIT_NATIVE)
+        if (node == 0u64) {
+            syncSleepNanos(0)
+            if (handleSlot != 0u64) {
+                mutex = resolveMutexTarget(handleSlot, ownerFieldOffset)
+                if (mutex == 0u64) { return }
             }
             continue
         }
-        // Publish waitNode BEFORE incrementing MUTEX_STATE_WAITER_UNIT so a concurrent
-        // `syncMutexUnlockCount` seeing `rem >= MUTEX_STATE_WAITER_UNIT` can never observe
-        // `waitNative == 0` and drop the wakeup.
-        let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
-        if (waitNode == 0u64) {
-            let srTok = syncEnterSaferegion()
-            sysSchedYield()
-            syncLeaveSaferegion(srTok)
+        next = next + MUTEX_STATE_WAITER_UNIT
+        if (starved && locked) { next = next | MUTEX_STATE_STARVING }
+        if (!atomicCasBoolU64(state, cur, next)) { continue }
+
+        if (firstWait == 0u64) { firstWait = syncMonotonicNanos() }
+        let busy = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
+        let _ = atomicFetchAddU32(busy, 1u32)
+        semAcquire(node, tid)
+        if (handleSlot != 0u64) { mutex = resolveMutexTarget(handleSlot, ownerFieldOffset) }
+        let _ = atomicFetchSubU32(busy, 1u32)
+        if (mutex == 0u64) { return }
+        starved = starved || syncMonotonicNanos() - firstWait > MUTEX_STARVING_NS
+        let resumed = syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_STATE)
+        let woken = atomicLoadAcquireU64(resumed)
+        if ((woken & MUTEX_STATE_STARVING) == 0u64) {
+            // Normal unlock already removed this waiter and reserved SPINNING.
+            spinner = true
+            tries = 0u32
             continue
         }
-        if (!queued) {
-            if (!atomicCasBoolU64(statePtr, cur, cur + MUTEX_STATE_WAITER_UNIT)) {
-                continue
-            }
-            queued = true
+        // Direct handoff. STARVING excludes barging even with LOCKED clear.
+        // Concurrent arrivals can only add waiters, so preserve them with RMW.
+        var decrement = MUTEX_STATE_WAITER_UNIT - MUTEX_STATE_LOCKED
+        if (!starved || woken < 2u64 * MUTEX_STATE_WAITER_UNIT) {
+            decrement = decrement + MUTEX_STATE_STARVING
         }
-        let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
-        let _ = atomicFetchAddU32(busyPtr, 1u32)
-        semAcquire(waitNode)
-        let _ = atomicFetchSubU32(busyPtr, 1u32)
-        spins = 0u32
+        let _ = atomicFetchSubU64(resumed, decrement)
+        break
     }
+    rawWriteU64(mutex + CJ_MUTEX_OFF_OWN_COUNT, count)
+    atomicStoreReleaseU64(syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_OWNER), tid)
 }
 
 @OverflowWrapping
@@ -388,7 +389,14 @@ public func syncMutexLockSlowPath(mutexAddr: UInt64): Unit {
     if (mutexAddr == 0u64) {
         return
     }
-    syncMutexLockCount(mutexAddr, 1u64)
+    // The compiler already tried 0 -> LOCKED. Check recursion without
+    // another unconditional CAS on a contended cache line.
+    let tid = currentTidU64()
+    if (atomicLoadAcquireU64(syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER)) == tid) {
+        rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT) + 1u64)
+        return
+    }
+    syncMutexLockSlowCount(mutexAddr, 1u64, tid)
 }
 
 @OverflowWrapping
@@ -407,18 +415,22 @@ public func syncMutexUnlockCount(mutexAddr: UInt64, count: UInt64): Unit {
     rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, 0u64)
     atomicStoreReleaseU64(syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER), SYNC_INVALID_THREAD_ID)
     let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
-    let prev = atomicFetchSubU64(statePtr, MUTEX_STATE_LOCKED)
-    let rem = prev - MUTEX_STATE_LOCKED
-    if (rem == 0u64) {
-        return
-    }
-    // At least one waiter is registered -> release a semaphore permit if waitNative exists
-    if (rem >= MUTEX_STATE_WAITER_UNIT) {
-        let waitNode = atomicLoadAcquireU64(syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE))
-        if (waitNode != 0u64) {
-            semRelease(waitNode)
+    var rem = atomicFetchSubU64(statePtr, MUTEX_STATE_LOCKED) - MUTEX_STATE_LOCKED
+    if (rem < MUTEX_STATE_WAITER_UNIT) { return }
+    if ((rem & MUTEX_STATE_STARVING) == 0u64) {
+        // Only the successful CAS reserves a wake. A new owner, a spinner
+        // or another unlocker may have taken responsibility in the meantime.
+        while (true) {
+            if (rem < MUTEX_STATE_WAITER_UNIT ||
+                (rem & (MUTEX_STATE_LOCKED | MUTEX_STATE_SPINNING | MUTEX_STATE_STARVING)) != 0u64) {
+                return
+            }
+            let next = (rem - MUTEX_STATE_WAITER_UNIT) | MUTEX_STATE_SPINNING
+            if (atomicCasBoolU64(statePtr, rem, next)) { break }
+            rem = atomicLoadAcquireU64(statePtr)
         }
     }
+    semRelease(atomicLoadAcquireU64(syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)))
 }
 
 @OverflowWrapping
@@ -477,7 +489,7 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
-    let deadline = if (timeoutNs > 0) { syncMonotonicNanos() + UInt64(timeoutNs) } else { 0u64 }
+    var deadline = 0u64
     let _ = atomicFetchAddU32(busyPtr, 1u32)
     while (!syncFutureIsComplete(futureAddr)) {
         let seq = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
@@ -487,9 +499,8 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
         var rem = timeoutNs
         if (timeoutNs > 0) {
             let now = syncMonotonicNanos()
-            if (now >= deadline) {
-                break
-            }
+            if (deadline == 0u64) { deadline = now + UInt64(timeoutNs) }
+            if (now >= deadline) { break }
             rem = Int64(deadline - now)
         }
         let _ = atomicFetchAddU32(wPtr, 1u32)
@@ -518,8 +529,12 @@ public func syncFutureNotifyAll(futureAddr: UInt64): Unit {
     let node = atomicLoadAcquireU64(syncAddrToU64Ptr(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE))
     if (node != 0u64) {
         let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
+        // Publish the new generation before checking sleepers. A late
+        // waiter checks it after registering and never sleeps on the old one.
         let _ = atomicFetchAddU32(seqPtr, 1u32)
-        let _ = osAddrWakeAll32(seqPtr)
+        if (atomicLoadU32(syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS), MEMORY_ORDER_SEQ_CST) != 0u32) {
+            let _ = osAddrWakeAll32(seqPtr)
+        }
     }
 }
 
@@ -722,75 +737,20 @@ func resolveMutexTarget(handleSlot: UInt64, ownerFieldOffset: UInt64): UInt64 {
     return syncResolveObjHandle(base + ownerFieldOffset)
 }
 
-// Moving-GC-safe mutex slow path: re-resolves the live `CJMutex` address from
-// `handleSlot` (and optional `ownerFieldOffset`, e.g., `CJMonitor::mutexPtr`) on
-// EVERY iteration and after EVERY saferegion park (`Sync.cpp:612-615`).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+// Resolve once while running and again after each park in mutexLockContended.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func mutexLockSlowResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count: UInt64, tid: UInt64): Unit {
-    if (handleSlot == 0u64 || count == 0u64) {
+    if (handleSlot == 0u64 || count == 0u64) { return }
+    let mutex = resolveMutexTarget(handleSlot, ownerFieldOffset)
+    if (mutex == 0u64) { return }
+    if (atomicLoadAcquireU64(syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_OWNER)) == tid) {
+        rawWriteU64(mutex + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutex + CJ_MUTEX_OFF_OWN_COUNT) + count)
         return
     }
-    var spins = 0u32
-    var queued = false
-    while (true) {
-        let mutexAddr = resolveMutexTarget(handleSlot, ownerFieldOffset)
-        if (mutexAddr == 0u64) {
-            return
-        }
-        let ownerPtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER)
-        if (!queued && atomicLoadAcquireU64(ownerPtr) == tid) {
-            rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT) + count)
-            return
-        }
-        let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
-        let cur = atomicLoadAcquireU64(statePtr)
-        if ((cur & MUTEX_STATE_LOCKED) != 0u64 && (cur & MUTEX_STATE_STARVING) == 0u64 && spins < MUTEX_SPIN_BUDGET) {
-            cpuPause()
-            spins = spins + 1u32
-            continue
-        }
-        if ((cur & MUTEX_STATE_LOCKED) == 0u64) {
-            var desired = cur | MUTEX_STATE_LOCKED
-            if (queued && cur >= MUTEX_STATE_WAITER_UNIT) {
-                desired = desired - MUTEX_STATE_WAITER_UNIT
-            }
-            if (atomicCasBoolU64(statePtr, cur, desired)) {
-                rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
-                atomicStoreReleaseU64(ownerPtr, tid)
-                return
-            }
-            continue
-        }
-        // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
-        let waitNode = syncGetOrAllocNode(mutexAddr + CJ_MUTEX_OFF_WAIT_NATIVE)
-        if (waitNode == 0u64) {
-            let srTok = syncEnterSaferegion()
-            sysSchedYield()
-            syncLeaveSaferegion(srTok)
-            continue
-        }
-        if (!queued) {
-            if (!atomicCasBoolU64(statePtr, cur, cur + MUTEX_STATE_WAITER_UNIT)) {
-                continue
-            }
-            queued = true
-        }
-        let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
-        let _ = atomicFetchAddU32(busyPtr, 1u32)
-        // Only off-heap `waitNode` is touched in saferegion; `mutexAddr` is dead past here.
-        semAcquire(waitNode)
-        let _ = atomicFetchSubU32(busyPtr, 1u32)
-        spins = 0u32
-    }
+    mutexLockContended(mutex, count, tid, handleSlot, ownerFieldOffset)
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func mutexLockCountResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count: UInt64): Unit {
     if (handleSlot == 0u64 || count == 0u64) {
         return
@@ -811,7 +771,7 @@ func mutexLockCountResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count:
         atomicStoreReleaseU64(ownerPtr, tid)
         return
     }
-    mutexLockSlowResolved(handleSlot, ownerFieldOffset, count, tid)
+    mutexLockContended(mutexAddr, count, tid, handleSlot, ownerFieldOffset)
 }
 
 @OverflowWrapping
@@ -912,7 +872,7 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
-    let deadline = if (timeoutNs > 0) { syncMonotonicNanos() + UInt64(timeoutNs) } else { 0u64 }
+    var deadline = 0u64
     let _ = atomicFetchAddU32(busyPtr, 1u32)
     while (true) {
         // Re-resolve live `CJFuture` address after every saferegion transition.
@@ -927,9 +887,8 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
         var rem = timeoutNs
         if (timeoutNs > 0) {
             let now = syncMonotonicNanos()
-            if (now >= deadline) {
-                break
-            }
+            if (deadline == 0u64) { deadline = now + UInt64(timeoutNs) }
+            if (now >= deadline) { break }
             rem = Int64(deadline - now)
         }
         let _ = atomicFetchAddU32(wPtr, 1u32)

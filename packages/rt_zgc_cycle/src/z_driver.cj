@@ -246,7 +246,9 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
     zSt(h + ZH_PINNED_PAGE, 0u64)
     var i: UInt64 = 0u64
     while (i < zLd(h + ZH_MUTATOR_COUNT)) {
-        zSt(zLd(h + ZH_MUTATORS + i * 8u64) + ZM_EDEN, 0u64)
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        zRetireTLAB(m, true)
+        zSt(m + ZM_EDEN, 0u64)
         i = i + 1u64
     }
     zVisitRoots(h, true)
@@ -327,19 +329,26 @@ func zRemapYoungReferences(h: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zHealPageFields(h: UInt64, d: UInt64): Unit {
-    // Pinned/flip-aged pages can have holes. Do not heal dead fields
-    // through a forwarding table that only covers live object starts.
-    let starts = zLd(h + ZH_OBJECT_STARTS)
     let end = zLdAcq(d + ZP_TOP)
-    var off = zBitNext(starts, zLd(d + ZP_START), end)
+    let start = zLd(d + ZP_START)
+    // Flip-aged pages have the new sequence too, but only their
+    // survivors can be healed. Dead fields may refer to recycled pages.
+    let sparse = zLd(d + ZP_RETAINED) != 0u64 || (zLd(d + ZP_PINNED) & 1u64) != 0u64
+    let live = zLd(h + ZH_PAGE_INDEX)
+    let align = zPageAlign(d)
+    var off = if (sparse) { zBitNext(live, start, end) } else { start }
     while (off < end) {
-        var it = ZSlotIter.of(zAddressOf(h, off))
+        let obj = zAddressOf(h, off)
+        let ti = zTypeInfoOf(obj)
+        var it = ZSlotIter.forType(obj, ti)
         var slot = it.next()
         while (slot != 0u64) {
             let _ = zLoadBarrier(h, slot)
             slot = it.next()
         }
-        off = zBitNext(starts, off + 8u64, end)
+        off = if (sparse) { zBitNext(live, off + 8u64, end) } else {
+            off + zAlign(zObjectSizeForType(obj, ti), align)
+        }
     }
 }
 

@@ -15,7 +15,7 @@
 
 package rt_sync
 
-import rt_asm.{asmReadSp}
+import rt_asm.{asmCallFn3}
 import rt_sys.{
     osAddrWait32,
     osAddrWakeAll32,
@@ -40,7 +40,6 @@ import rt_mem.{
     atomicCasValU64,
     atomicFetchAddU64,
     atomicFenceSeqCst,
-    rawReadU32,
     rawWriteU32,
     rawReadU64,
     rawWriteU64,
@@ -60,17 +59,6 @@ public const SYNC_SAFEREGION_TRUE: UInt32 = 0x17161514u32
 //   - resolveHook(handleSlotAddr, ctx) -> currentObjAddr
 public type SyncSaferegionHookFn = CFunc<(UInt64, UInt64) -> UInt64>
 
-// Direct `@FastNative` (`gc-leaf-function`) binding to Layer 0a `cj_stack_pivot_call`
-// (`packages/rt_asm/src/{x86_64.S:97,aarch64.S:107}`) so pluggable hooks run with
-// 0 `.c` shims and 0 `CJ_MCC_C2NStub` relocations.
-@FastNative
-foreign func cj_stack_pivot_call(
-    newStackTop: UInt64,
-    fnPtr: SyncSaferegionHookFn,
-    arg0: UInt64,
-    arg1: UInt64
-): UInt64
-
 // Off-heap saferegion region: 128B header + 512 x 64B cache-line-padded thread slots
 // = 32,896 bytes (allocated as 9 * 4096 = 36,864 bytes anonymous mmap).
 const SR_REGION_BYTES: UInt64 = 36864u64
@@ -86,10 +74,11 @@ const SR_CTRL_OFF_RESOLVE_HOOK: UInt64 = 16u64
 const SR_CTRL_OFF_HOOK_CTX: UInt64 = 24u64
 const SR_CTRL_OFF_RESOLVE_CTX: UInt64 = 32u64
 const SR_CTRL_OFF_GC_PAUSE: UInt64 = 40u64
-const SR_CTRL_OFF_ACTIVE_IN_SAFE: UInt64 = 44u64
+// Only carriers that could not claim a slot update shared statistics.
+const SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE: UInt64 = 44u64
 const SR_CTRL_OFF_HOOK_FLAGS: UInt64 = 48u64
-const SR_CTRL_OFF_TOTAL_ENTERS: UInt64 = 56u64
-const SR_CTRL_OFF_TOTAL_LEAVES: UInt64 = 64u64
+const SR_CTRL_OFF_OVERFLOW_TOTAL_ENTERS: UInt64 = 56u64
+const SR_CTRL_OFF_OVERFLOW_TOTAL_LEAVES: UInt64 = 64u64
 
 const SR_HOOK_FLAG_SAFEREGION: UInt32 = 1u32 << 0u32
 const SR_HOOK_FLAG_RESOLVE: UInt32 = 1u32 << 1u32
@@ -99,7 +88,10 @@ const SR_THR_OFF_TID: UInt64 = 0u64
 const SR_THR_OFF_IN_SAFE: UInt64 = 8u64
 const SR_THR_OFF_DEPTH: UInt64 = 12u64
 const SR_THR_OFF_ENTERS: UInt64 = 16u64
-const SR_THR_OFF_LEAVES: UInt64 = 20u64
+// Lifetime counters survive reuse. Retiring a slot advances the common base
+// so per-thread observations start at zero without racing a global sum.
+const SR_THR_OFF_LEAVES: UInt64 = 48u64
+const SR_THR_OFF_BASE: UInt64 = 56u64
 const SR_THR_OFF_HANDSHAKE_SAFE_PTR: UInt64 = 24u64
 const SR_THR_OFF_HOOK_TOKEN: UInt64 = 32u64
 const SR_THR_OFF_HOOK_CTX: UInt64 = 40u64
@@ -115,15 +107,6 @@ const SR_THR_OFF_HOOK_CTX: UInt64 = 40u64
 @Frozen
 func syncAddrToHookFnPtr(addr: UInt64): CPointer<SyncSaferegionHookFn> {
     return unsafe { CPointer<SyncSaferegionHookFn>(CPointer<UInt8>() + Int64(addr)) }
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func syncInvokeHook(fn: SyncSaferegionHookFn, arg0: UInt64, arg1: UInt64): UInt64 {
-    let pivotSp = (asmReadSp() - 128u64) & (!15u64)
-    return unsafe { cj_stack_pivot_call(pivotSp, fn, arg0, arg1) }
 }
 
 // Lazily allocates & CAS-publishes the off-heap saferegion control + thread table.
@@ -265,44 +248,55 @@ public func syncCurrentTid(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncEnterSaferegion(): UInt64 {
+    return srEnter(syncCurrentTid())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func srEnter(tid: UInt64): UInt64 {
     let ctrl = syncSaferegionCtrlGet()
     if (ctrl == 0u64) {
         return 0u64
     }
-    let tid = syncCurrentTid()
     let slot = srGetOrClaimThreadSlot(ctrl, tid)
     if (slot != 0u64) {
-        let depth = rawReadU32(slot + SR_THR_OFF_DEPTH)
+        let depth = atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH))
         if (depth > 0u32) {
-            rawWriteU32(slot + SR_THR_OFF_DEPTH, depth + 1u32)
+            atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), depth + 1u32)
             return 0u64
         }
-        rawWriteU32(slot + SR_THR_OFF_DEPTH, 1u32)
         // Publish SAFE_REGION_TRUE in SEQ_CST order (`Mutator.h:152`).
         atomicStoreU32(syncAddrToU32Ptr(slot + SR_THR_OFF_IN_SAFE), SYNC_SAFEREGION_TRUE, MEMORY_ORDER_SEQ_CST)
         let hsPtrAddr = atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_HANDSHAKE_SAFE_PTR))
         if (hsPtrAddr != 0u64) {
             atomicStoreReleaseU32(syncAddrToU32Ptr(hsPtrAddr), 1u32)
         }
-        let _ = atomicFetchAddU32(syncAddrToU32Ptr(slot + SR_THR_OFF_ENTERS), 1u32)
+        // The statistics reader counts positive depths. Make the safe
+        // publication visible before counting this carrier as active in safe.
+        atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), 1u32)
+        // Only the owner writes these counters, including at retirement.
+        let enters = syncAddrToU64Ptr(slot + SR_THR_OFF_ENTERS)
+        atomicStoreReleaseU64(enters, atomicLoadAcquireU64(enters) + 1u64)
+    } else {
+        let _ = atomicFetchAddU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE), 1u32)
+        let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_TOTAL_ENTERS), 1u64)
     }
-    let _ = atomicFetchAddU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_ACTIVE_IN_SAFE), 1u32)
-    let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_ENTERS), 1u64)
 
     // Invoke optional pluggable `@NoHeapAlloc` enter hook (0 `CJ_MCC_C2NStub`).
     var hookToken = 0u64
     if ((atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_HOOK_FLAGS)) & SR_HOOK_FLAG_SAFEREGION) != 0u32) {
         let enterRaw = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_ENTER_HOOK))
         if (enterRaw != 0u64) {
-            let enterFn = unsafe { syncAddrToHookFnPtr(ctrl + SR_CTRL_OFF_ENTER_HOOK).read() }
             let threadCtx = if (slot != 0u64) { rawReadU64(slot + SR_THR_OFF_HOOK_CTX) } else { 0u64 }
             let ctx = if (threadCtx != 0u64) { threadCtx } else { atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_HOOK_CTX)) }
-            hookToken = syncInvokeHook(enterFn, tid, ctx)
+            hookToken = asmCallFn3(enterRaw, tid, ctx, 0u64)
         }
     }
     if (slot != 0u64) {
         rawWriteU64(slot + SR_THR_OFF_HOOK_TOKEN, hookToken)
-        return 1u64
+        // C2N stubs can preserve just the low byte. Keep it equal to
+        // the legacy outer token and put a one-based slot index above it.
+        let index = (slot - ctrl - SR_TABLE_OFFSET) / SR_THREAD_STRIDE
+        return ((index + 1u64) << 8u64) | 1u64
     }
     return (hookToken << 1u64) | 1u64
 }
@@ -319,13 +313,24 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
     if (ctrl == 0u64) {
         return
     }
-    let tid = syncCurrentTid()
-    let slot = srFindThreadSlot(ctrl, tid)
+    let index = (token >> 8u64) - 1u64
+    var slot = 0u64
+    if (index < SR_MAX_THREADS && (token & 255u64) == 1u64) {
+        slot = ctrl + SR_TABLE_OFFSET + index * SR_THREAD_STRIDE
+        // A table-overflow hook token may have the same bit pattern.
+        if (atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE)) != 0u32 &&
+            atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_TID)) != syncCurrentTid()) {
+            slot = 0u64
+        }
+    } else {
+        // Nested, byte-truncated and explicit native leave tokens.
+        slot = srFindThreadSlot(ctrl, syncCurrentTid())
+    }
     if ((token & 1u64) == 0u64) {
         if (slot != 0u64) {
-            let depth = rawReadU32(slot + SR_THR_OFF_DEPTH)
+            let depth = atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH))
             if (depth > 1u32) {
-                rawWriteU32(slot + SR_THR_OFF_DEPTH, depth - 1u32)
+                atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), depth - 1u32)
             }
         }
         return
@@ -335,11 +340,10 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
     if ((atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_HOOK_FLAGS)) & SR_HOOK_FLAG_SAFEREGION) != 0u32) {
         let leaveRaw = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_LEAVE_HOOK))
         if (leaveRaw != 0u64) {
-            let leaveFn = unsafe { syncAddrToHookFnPtr(ctrl + SR_CTRL_OFF_LEAVE_HOOK).read() }
             let hookToken = if (slot != 0u64) { rawReadU64(slot + SR_THR_OFF_HOOK_TOKEN) } else { token >> 1u64 }
             let threadCtx = if (slot != 0u64) { rawReadU64(slot + SR_THR_OFF_HOOK_CTX) } else { 0u64 }
             let ctx = if (threadCtx != 0u64) { threadCtx } else { atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_HOOK_CTX)) }
-            let _ = syncInvokeHook(leaveFn, hookToken, ctx)
+            let _ = asmCallFn3(leaveRaw, hookToken, ctx, 0u64)
         }
     }
 
@@ -365,8 +369,9 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
             }
             let _ = osAddrWait32(pausePtr, pauseVal, 0u64)
         }
-        rawWriteU32(slot + SR_THR_OFF_DEPTH, 0u32)
-        let _ = atomicFetchAddU32(syncAddrToU32Ptr(slot + SR_THR_OFF_LEAVES), 1u32)
+        atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), 0u32)
+        let leaves = syncAddrToU64Ptr(slot + SR_THR_OFF_LEAVES)
+        atomicStoreReleaseU64(leaves, atomicLoadAcquireU64(leaves) + 1u64)
     } else {
         while (true) {
             atomicFenceSeqCst()
@@ -376,9 +381,9 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
             }
             let _ = osAddrWait32(pausePtr, pauseVal, 0u64)
         }
+        let _ = atomicFetchSubU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE), 1u32)
+        let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_TOTAL_LEAVES), 1u64)
     }
-    let _ = atomicFetchSubU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_ACTIVE_IN_SAFE), 1u32)
-    let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_LEAVES), 1u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +421,8 @@ public func syncThreadSaferegionEnters(tid: UInt64): UInt32 {
     if (slot == 0u64) {
         return 0u32
     }
-    return atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_ENTERS))
+    let base = atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_BASE))
+    return UInt32(atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_ENTERS)) - base)
 }
 
 @OverflowWrapping
@@ -429,7 +435,8 @@ public func syncThreadSaferegionLeaves(tid: UInt64): UInt32 {
     if (slot == 0u64) {
         return 0u32
     }
-    return atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_LEAVES))
+    let base = atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_BASE))
+    return UInt32(atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_LEAVES)) - base)
 }
 
 @OverflowWrapping
@@ -441,31 +448,39 @@ public func syncSaferegionActiveCount(): UInt32 {
     if (ctrl == 0u64) {
         return 0u32
     }
-    return atomicLoadU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_ACTIVE_IN_SAFE), MEMORY_ORDER_SEQ_CST)
+    var active = atomicLoadU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE), MEMORY_ORDER_SEQ_CST)
+    var slot = ctrl + SR_TABLE_OFFSET
+    while (slot < ctrl + SR_TABLE_OFFSET + SR_MAX_THREADS * SR_THREAD_STRIDE) {
+        // Depth stays positive throughout the Dekker pause retry loop.
+        if (atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH)) != 0u32) {
+            active = active + 1u32
+        }
+        slot = slot + SR_THREAD_STRIDE
+    }
+    return active
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func srTotal(offset: UInt64, overflow: UInt64): UInt64 {
+    let ctrl = syncSaferegionCtrlPeek()
+    if (ctrl == 0u64) { return 0u64 }
+    var total = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + overflow))
+    var slot = ctrl + SR_TABLE_OFFSET
+    while (slot < ctrl + SR_TABLE_OFFSET + SR_MAX_THREADS * SR_THREAD_STRIDE) {
+        total = total + atomicLoadAcquireU64(syncAddrToU64Ptr(slot + offset))
+        slot = slot + SR_THREAD_STRIDE
+    }
+    return total
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSaferegionTotalEnters(): UInt64 {
-    let ctrl = syncSaferegionCtrlPeek()
-    if (ctrl == 0u64) {
-        return 0u64
-    }
-    return atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_ENTERS))
+    return srTotal(SR_THR_OFF_ENTERS, SR_CTRL_OFF_OVERFLOW_TOTAL_ENTERS)
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSaferegionTotalLeaves(): UInt64 {
-    let ctrl = syncSaferegionCtrlPeek()
-    if (ctrl == 0u64) {
-        return 0u64
-    }
-    return atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_LEAVES))
+    return srTotal(SR_THR_OFF_LEAVES, SR_CTRL_OFF_OVERFLOW_TOTAL_LEAVES)
 }
 
 // Binds an external `inSafe: Int32` word (e.g., `rt_sched.HandshakeState` + 12) for the
@@ -645,9 +660,8 @@ public func syncResolveObjHandle(handleSlotAddr: UInt64): UInt64 {
         (atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_HOOK_FLAGS)) & SR_HOOK_FLAG_RESOLVE) != 0u32) {
         let resolveRaw = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_RESOLVE_HOOK))
         if (resolveRaw != 0u64) {
-            let resolveFn = unsafe { syncAddrToHookFnPtr(ctrl + SR_CTRL_OFF_RESOLVE_HOOK).read() }
             let ctx = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_RESOLVE_CTX))
-            return syncInvokeHook(resolveFn, handleSlotAddr, ctx)
+            return asmCallFn3(resolveRaw, handleSlotAddr, ctx, 0u64)
         }
     }
     return atomicLoadAcquireU64(syncAddrToU64Ptr(handleSlotAddr))
@@ -662,16 +676,16 @@ public func syncReleaseCarrier(): Unit {
     if (slot == 0u64) { return }
     // A foreign thread may exit while still in native code. Balance its
     // outer entry without invoking a resume hook on a retired mutator.
-    if (rawReadU32(slot + SR_THR_OFF_DEPTH) != 0u32) {
-        rawWriteU32(slot + SR_THR_OFF_DEPTH, 0u32)
+    if (atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH)) != 0u32) {
+        atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), 0u32)
         atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_IN_SAFE), SYNC_SAFEREGION_FALSE)
-        let _ = atomicFetchSubU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_ACTIVE_IN_SAFE), 1u32)
-        let _ = atomicFetchAddU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_TOTAL_LEAVES), 1u64)
+        atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_LEAVES),
+            atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_ENTERS)))
     }
     rawWriteU64(slot + SR_THR_OFF_HOOK_TOKEN, 0u64)
     rawWriteU64(slot + SR_THR_OFF_HOOK_CTX, 0u64)
     rawWriteU64(slot + SR_THR_OFF_HANDSHAKE_SAFE_PTR, 0u64)
-    rawWriteU32(slot + SR_THR_OFF_ENTERS, 0u32)
-    rawWriteU32(slot + SR_THR_OFF_LEAVES, 0u32)
+    atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_BASE),
+        atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_ENTERS)))
     atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_TID), SR_RETIRED)
 }

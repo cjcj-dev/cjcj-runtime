@@ -190,6 +190,35 @@ cj_safepoint_stub_entry:
 cj_read_sp:         leaq 8(%rsp), %rax; retq
     .globl  cj_read_fp
 cj_read_fp:         movq %rbp, %rax; retq
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+// One initial-exec TLS word per native thread, private to this runtime image.
+    .section .tbss,"awT",%nobits
+    .p2align 3
+    .globl  cj_carrier_tls_slot
+    .hidden cj_carrier_tls_slot
+    .type   cj_carrier_tls_slot, %tls_object
+cj_carrier_tls_slot:
+    .zero   8
+    .size   cj_carrier_tls_slot, 8
+    .text
+
+    .globl  cj_tls_get_carrier
+    .type   cj_tls_get_carrier, %function
+cj_tls_get_carrier:
+    movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %rax
+    movq    %fs:(%rax), %rax
+    retq
+    .size   cj_tls_get_carrier, .-cj_tls_get_carrier
+
+    .globl  cj_tls_set_carrier
+    .type   cj_tls_set_carrier, %function
+cj_tls_set_carrier:
+    movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %rax
+    movq    %rdi, %fs:(%rax)
+    retq
+    .size   cj_tls_set_carrier, .-cj_tls_set_carrier
+#endif
+
     .globl  cj_tls_base
 cj_tls_base:        movq %fs:0, %rax; retq
     .globl  cj_get_managed_tls

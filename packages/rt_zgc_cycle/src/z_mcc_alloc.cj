@@ -92,32 +92,26 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     if (h == 0u64 || m == 0u64 || bytes == 0u64) {
         return 0u64
     }
-    // No shared read-modify-write on each bump. Only the owner writes
-    // this monotonic counter, and zDriverStat sums it across the registry.
-    let arena = zLd(m + ZM_EDEN)
-    if (arena != 0u64 && zPageTypeFor(bytes) == Z_PAGE_TYPE_SMALL) {
-        let addr = zBumpEden(arena, bytes, zLd(h + ZH_HEAP_BASE))
-        if (addr != 0u64) {
-            zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
-            return addr
-        }
+    var addr = zAllocRaw(m, bytes, true)
+    if (addr == 0u64) { addr = zAllocRefill(h, m, bytes) }
+    // TLAB bytes (including inline bumps) are counted together at retirement.
+    if (addr != 0u64 && (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL || zLd(m + ZM_TLAB) == 0u64)) {
+        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
     }
-    return zAllocRefill(h, m, bytes)
+    return addr
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zAllocRefill(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
-    // The page slow path signals pressure only. All allocation locks
-    // (including the shared medium page lock) are released before parking.
-    var addr = zAllocRaw(m, bytes, true)
-    if (addr == 0u64 && zCollectionDue(h)) {
+    // All allocation locks are released before parking.
+    var addr = 0u64
+    if (zCollectionDue(h)) {
         zMutatorPark(m)
         zCollectIfDue(h)
         zMutatorResume(m)
         addr = zAllocRaw(m, bytes, false)
     }
     if (addr != 0u64) {
-        zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
         return addr
     }
     // Allocation stall: park mutator, collect minor, retry; then major, retry.
@@ -126,17 +120,12 @@ func zAllocRefill(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     zMutatorResume(m)
     addr = zAllocRaw(m, bytes, false)
     if (addr != 0u64) {
-        zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
         return addr
     }
     zMutatorPark(m)
     zRuntimeCollect(h, true)
     zMutatorResume(m)
-    addr = zAllocRaw(m, bytes, false)
-    if (addr != 0u64) {
-        zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
-    }
-    return addr
+    return zAllocRaw(m, bytes, false)
 }
 
 // Allocates from a pinned page (ZP_PINNED = 1), guaranteed never to relocate.
@@ -221,7 +210,6 @@ public func zMccNewObject(klass: UInt64, size: UInt32): UInt64 {
     }
     if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 8u64, bytes - 8u64) }
     zStRel(addr, StateWord.encode(klass, false).rawBits)
-    zRecordStart(h, addr, bytes)
     return addr
 }
 
@@ -256,7 +244,7 @@ public func zMccNewPinnedObject(klass: UInt64, size: UInt32): UInt64 {
     }
     zZero(addr, bytes)
     unsafe { initObjectHeaderRelease(UIntNative(addr), klass, false) }
-    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, addr))
+    let _ = zBitSet(zLd(h + ZH_PAGE_INDEX), zOffsetOf(h, addr))
     return addr
 }
 
@@ -294,7 +282,6 @@ func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): 
     if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 16u64, bytes - 16u64) }
     zSt(addr + 8u64, UInt64(nElems))
     zStRel(addr, StateWord.encode(arrayInfo, false).rawBits)
-    zRecordStart(h, addr, bytes)
     return addr
 }
 
@@ -488,19 +475,5 @@ public func zRuntimePinArray(array: UInt64, enter: Bool): Unit {
             if (old == pins) { return }
             pins = old
         }
-    }
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-@Frozen
-func zRecordStart(h: UInt64, addr: UInt64, bytes: UInt64): Unit {
-    let starts = zLd(h + ZH_OBJECT_STARTS)
-    let off = zOffsetOf(h, addr)
-    if (zPageTypeFor(bytes) == Z_PAGE_TYPE_SMALL) {
-        // Granule-aligned private pages never share a bitmap word.
-        let word = starts + ((off >> 9u64) << 3u64)
-        zSt(word, zLd(word) | (1u64 << ((off >> 3u64) & 63u64)))
-    } else {
-        let _ = zBitSet(starts, off)
     }
 }

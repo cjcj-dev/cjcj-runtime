@@ -5,6 +5,8 @@ package rt_api
 
 @When[os == "Windows"]
 import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, winCloseHandle}
+@When[os == "Linux" && env != "android" && env != "ohos"]
+import rt_sys.{sysNativeCarrierTls}
 import rt_asm.{asmReadFp, asmCallFn3}
 import rt_mem.{atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, rawReadU64, rawWriteU64, cpuPause}
 import rt_sys.{sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
@@ -98,10 +100,37 @@ var g_carrierKey: CarrierKey = 0
 
 // Native frames are free to reuse the managed TLS register. Resolve the
 // binding independently of that register on re-entry and after C2R calls.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func rtCarrierTls(): UInt64 {
+    return sysNativeCarrierTls()
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func rtCarrierTls(): UInt64 {
     return unsafe { pthread_getspecific(g_carrierKey) }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@FastNative
+foreign func cj_tls_set_carrier(tls: UInt64): Unit
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSetCarrier(tls: UInt64): Bool {
+    let ok = unsafe { pthread_setspecific(g_carrierKey, tls) } == 0i32
+    // Never leave a pointer to a released carrier in the fast slot.
+    if (ok || tls == 0u64) { unsafe { cj_tls_set_carrier(tls) } }
+    return ok
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSetCarrier(tls: UInt64): Bool {
+    return unsafe { pthread_setspecific(g_carrierKey, tls) } == 0i32
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -112,7 +141,9 @@ func rtInstallCarrier(tls: UInt64): Bool {
     if (!schedInstallCarrierIO() || !syncSetRefResolveHook(rtResolveField, 0u64)) { return false }
     let getter: CFunc<() -> UInt64> = rtCarrierTls
     let _ = schedLiveGetTlsHookRegister(UInt64(CPointer<Unit>(getter).toUIntNative()))
-    if (unsafe { pthread_setspecific(g_carrierKey, tls) } != 0i32 || !syncSetSaferegionHooks(rtPark, rtResume, 0u64)) {
+    if (!rtSetCarrier(tls)) { return false }
+    if (!syncSetSaferegionHooks(rtPark, rtResume, 0u64)) {
+        let _ = rtSetCarrier(0u64)
         return false
     }
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, zVisitStaticTableAddr())
@@ -317,13 +348,13 @@ func rtExecuteTask(fn: UInt64, out: UInt64, obj: UInt64, ti: UInt64, tls: UInt64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtAttachCarrier(tls: UInt64): Bool {
-    if (unsafe { pthread_setspecific(g_carrierKey, tls) } != 0i32) { return false }
+    if (!rtSetCarrier(tls)) { return false }
     let tid = UInt64(sysGetTid())
     rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
     rawWriteU64(tls + 56u64, tid)
     schedAttachCarrier(tls, tls + CARRIER_THREAD, tid)
     if (rtBindMutator(tls)) { return true }
-    let _ = unsafe { pthread_setspecific(g_carrierKey, 0u64) }
+    let _ = rtSetCarrier(0u64)
     return false
 }
 
@@ -334,7 +365,7 @@ func rtDetachCarrier(tls: UInt64): Unit {
     ehDetachCarrier()
     zRuntimeDetach(rawReadU64(tls + 8u64))
     rawWriteU64(tls + 8u64, 0u64)
-    let _ = unsafe { pthread_setspecific(g_carrierKey, 0u64) }
+    let _ = rtSetCarrier(0u64)
     let _ = vmemRelease(tls, CARRIER_BYTES)
 }
 
@@ -359,6 +390,7 @@ func rtUninstallCarrier(): Unit {
     syncClearRefResolveHook()
     syncClearSaferegionHooks()
     let _ = schedLiveGetTlsHookRegister(0u64)
+    let _ = rtSetCarrier(0u64)
     let _ = unsafe { pthread_key_delete(g_carrierKey) }
 }
 

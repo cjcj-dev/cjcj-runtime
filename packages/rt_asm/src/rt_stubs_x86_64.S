@@ -806,14 +806,17 @@ CJ_MCC_I2NStubEnd:
     .cfi_rel_offset %r15, -8
 
     callq   \funcName@PLT
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+    movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %r15
+    movq    %fs:(%r15), %r15
+#else
     movq    %rax, -8(%rbp)
-
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
-
+    movq    -8(%rbp), %rax
+#endif
     addq    $C2R_STUB_FRAME_SIZE, %rsp
 
-    movq    -8(%rbp),  %rax
     movq    -16(%rbp), %r14
     movq    -24(%rbp), %r13
     movq    -32(%rbp), %r12

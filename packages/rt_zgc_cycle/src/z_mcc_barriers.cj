@@ -15,7 +15,7 @@ package rt_zgc_cycle
 
 import rt_mem.{
     atomicLoadU64, atomicStoreU64, atomicExchangeU64, atomicCasValU64,
-    atomicFenceSeqCst, MEMORY_ORDER_RELAXED, MEMORY_ORDER_ACQUIRE,
+    rawMemCopy, atomicFenceSeqCst, MEMORY_ORDER_RELAXED, MEMORY_ORDER_ACQUIRE,
     MEMORY_ORDER_RELEASE, MEMORY_ORDER_SEQ_CST
 }
 import rt_obj.{
@@ -27,7 +27,7 @@ import rt_obj.{
 }
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
-    zBarrierSelfHealLoadGood,
+    zBarrierSelfHealLoadGood, Z_GRANULE_SIZE, Z_POINTER_FIXED_ADDRESS_SHIFT,
     zGlobalsIsHeapAddress
 }
 
@@ -439,23 +439,159 @@ func zValueGctib(ti: UInt64): UInt64 {
     return zLd(ti + UInt64(TI64_GCTIB_OFFSET))
 }
 
-// Both endpoints are known heap fields here. Do not dispatch on their
-// kinds per slot. Keep raw gaps separate so the pre-store sees the old value.
+// Load both halves before storing so even an overlapping 16-byte move
+// needs no direction check. rawMemCopy unrolls the remaining aligned
+// 24/32/40/48/56/64-byte cases. Never issue a typed load on packed data.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zCopyHeapInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UInt64): Unit {
+@Frozen
+func zCopySmallFast(dst: UInt64, src: UInt64, len: UInt64): Unit {
+    if (((dst | src) & 7u64) == 0u64) {
+        if (len == 8u64) {
+            zSt(dst, zLd(src))
+            return
+        }
+        if (len == 16u64) {
+            let first = zLd(src)
+            let last = zLd(src + 8u64)
+            zSt(dst, first)
+            zSt(dst + 8u64, last)
+            return
+        }
+    }
+    if (len == 4u64 && ((dst | src) & 3u64) == 0u64) {
+        zSt32(dst, zLd32(src))
+    } else if (len == 1u64) {
+        zSt8(dst, zLd8(src))
+    } else if (dst - src >= len && src - dst >= len) {
+        rawMemCopy(dst, src, len)
+    } else {
+        zRawMemMove(dst, src, len)
+    }
+}
+
+// Forward-only, including left shifts. Gaps between slots are whole
+// words. The last gap may end in a partial word or a long byte tail.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zCopyForwardGap(dst: UInt64, src: UInt64, len: UInt64): Unit {
+    if (len > 64u64 || ((dst | src | len) & 7u64) != 0u64) {
+        zRawMemMove(dst, src, len)
+        return
+    }
+    var off = 0u64
+    while (off < len) {
+        zSt(dst + off, zLd(src + off))
+        off += 8u64
+    }
+}
+
+// Only a non-null store-good word can be forwarded unchanged. A zero
+// address (including a colored null) needs BOTH remembered bits.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zCopyColor(h: UInt64, slot: UInt64, raw: UInt64, loadBad: UInt64, storeBad: UInt64,
+    storeGood: UInt64, colorNull: UInt64): UInt64 {
+    if ((raw >> Z_POINTER_FIXED_ADDRESS_SHIFT) == 0u64) { return colorNull }
+    if ((raw & storeBad) == 0u64) { return raw }
+    let addr = if ((raw & loadBad) == 0u64) {
+        raw >> Z_POINTER_FIXED_ADDRESS_SHIFT
+    } else {
+        zLoadBarrierSlow(h, slot, raw)
+    }
+    return if (addr == 0u64) { colorNull } else { (addr << Z_POINTER_FIXED_ADDRESS_SHIFT) | storeGood }
+}
+
+// Fixed layouts with just one reference dominate boxed reads (especially
+// {word, ref, word}). Keep the common case free of the large slow-barrier
+// frame. On failure nothing has been written, so the full copier can retry.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zTryCopyHeapSmall(dst: UInt64, src: UInt64, len: UInt64, gctib: UInt64): Bool {
+    if (len == 0u64 || len > 24u64 || ((dst | src | len) & 7u64) != 0u64 || dst - src < len) { return false }
+    let middle = gctib == (GCTIB_INLINE_SIGN_BIT | 2u64)
+    if (middle) {
+        if (len < 16u64) { return false }
+    } else if (gctib != (GCTIB_INLINE_SIGN_BIT | 1u64) || len > 16u64) {
+        return false
+    }
+    let h = zRuntimeBoundHeap()
+    if (h == 0u64) { return false }
+    let off = if (middle) { 8u64 } else { 0u64 }
+    let raw = zLdAcq(src + off)
+    let prev = zLdAcq(dst + off)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    if ((prev & storeBad) != 0u64 || (prev == 0u64 && !zIsYoungPage(zPageOf(h, dst + off)))) {
+        return false
+    }
+    var colored = raw
+    if ((raw >> Z_POINTER_FIXED_ADDRESS_SHIFT) == 0u64) {
+        colored = zLd(h + ZH_COLOR_NULL)
+    } else if ((raw & storeBad) != 0u64) {
+        if ((raw & zLd(h + ZH_LOAD_BAD)) != 0u64) { return false }
+        colored = ((raw >> Z_POINTER_FIXED_ADDRESS_SHIFT) << Z_POINTER_FIXED_ADDRESS_SHIFT) | zLd(h + ZH_STORE_GOOD)
+    }
+    if (middle) { zSt(dst, zLd(src)) }
+    zStRel(dst + off, colored)
+    if (off + 8u64 < len) { zSt(dst + off + 8u64, zLd(src + off + 8u64)) }
+    return true
+}
+
+// Never copy over the previous reference before SATB / remembered-set
+// processing. Masks and generation are stable until the next safepoint.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zCopyHeapInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UInt64, srcHeap: Bool): Unit {
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    let storeGood = zLd(h + ZH_STORE_GOOD)
+    let colorNull = zLd(h + ZH_COLOR_NULL)
+    let onePage = ((dst ^ (dst + len - 1u64)) & !(Z_GRANULE_SIZE - 1u64)) == 0u64
+    let dstIsYoung = onePage && zIsYoungPage(zPageOf(h, dst))
     var bits = mask
     var cursor = 0u64
     while (bits != 0u64) {
         let off = zxCtz(bits) << 3u64
-        if (off + 8u64 > len) { break }
-        if (off > cursor) { zRawMemMove(dst + cursor, src + cursor, off - cursor) }
-        let value = zLoadBarrier(h, src + off)
-        zPreStore(h, 0u64, dst + off)
-        zStoreColored(h, dst + off, value)
+        if (off > cursor) { zCopyForwardGap(dst + cursor, src + cursor, off - cursor) }
+        let raw = zLdAcq(src + off)
+        let colored = if (srcHeap) {
+            zCopyColor(h, src + off, raw, loadBad, storeBad, storeGood, colorNull)
+        } else if (raw == 0u64) {
+            colorNull
+        } else {
+            (raw << Z_POINTER_FIXED_ADDRESS_SHIFT) | storeGood
+        }
+        let slot = dst + off
+        let prev = zLdAcq(slot)
+        if (prev == 0u64) {
+            let young = if (onePage) { dstIsYoung } else { zIsYoungPage(zPageOf(h, slot)) }
+            if (!young) { zPreStoreSlow(h, 0u64, slot, prev) }
+        } else if ((prev & storeBad) != 0u64) {
+            zPreStoreSlow(h, 0u64, slot, prev)
+        }
+        zStRel(slot, colored)
         cursor = off + 8u64
         bits = bits & (bits - 1u64)
     }
-    if (cursor < len) { zRawMemMove(dst + cursor, src + cursor, len - cursor) }
+    if (cursor < len) { zCopyForwardGap(dst + cursor, src + cursor, len - cursor) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zCopyToPlainInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UInt64): Unit {
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    var bits = mask
+    var cursor = 0u64
+    while (bits != 0u64) {
+        let off = zxCtz(bits) << 3u64
+        if (off > cursor) { zCopyForwardGap(dst + cursor, src + cursor, off - cursor) }
+        let raw = zLdAcq(src + off)
+        let addr = raw >> Z_POINTER_FIXED_ADDRESS_SHIFT
+        let value = if ((raw & loadBad) == 0u64 || addr == 0u64) { addr } else { zLoadBarrierSlow(h, src + off, raw) }
+        zStRel(dst + off, value)
+        cursor = off + 8u64
+        bits = bits & (bits - 1u64)
+    }
+    if (cursor < len) { zCopyForwardGap(dst + cursor, src + cursor, len - cursor) }
 }
 
 // Avoid constructing the external bitmap stream for the common inline
@@ -497,44 +633,46 @@ func zCopyInlineBackward(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, s
     if (cursor != 0u64) { zRawMemMove(dst, src, cursor) }
 }
 
-// GCTib-guided value copy covering [0, copyLen) where `gctibBase` is the base address
-// that `gctib` bit 0 corresponds to (for object payload: obj + 8; for struct: structBase).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func zValueCopyGuided(dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
-    copyLen: UInt64, gctib: UInt64, gctibBaseOnDst: UInt64): Unit {
-    if (copyLen == 0u64 || dst == src || dst == 0u64 || src == 0u64) {
-        return
-    }
-    if (zNoRefSlots(gctib) || (dstKind == ZVK_PLAIN && srcKind == ZVK_PLAIN)) {
-        zRawMemMove(dst, src, copyLen)
+// All callers pass the start of the payload (bit zero). Only complete
+// reference words may be visited, even for a truncated final word.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zCopyRefs(dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
+    len: UInt64, gctib: UInt64): Unit {
+    if (dst == src || dst == 0u64 || src == 0u64) { return }
+    if (dstKind == ZVK_PLAIN && srcKind == ZVK_PLAIN) {
+        zCopySmallFast(dst, src, len)
         return
     }
     let h = zRuntimeBoundHeap()
-    if (gctibBaseOnDst == dst && (gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
-        let bits = gctib & !GCTIB_INLINE_SIGN_BIT
-        if (dst > src && dst - src < copyLen) {
-            zCopyInlineBackward(h, dst, dstKind, src, srcKind, copyLen, bits)
-        } else if (srcKind == ZVK_HEAP && dstKind == ZVK_HEAP && h != 0u64) {
-            zCopyHeapInline(h, dst, src, copyLen, bits)
-        } else {
-            zCopyInline(h, dst, dstKind, src, srcKind, copyLen, bits)
-        }
+    if ((gctib & GCTIB_INLINE_SIGN_BIT) == 0u64) {
+        zCopySlotStream(h, dst, dstKind, src, srcKind, len, gctib)
         return
     }
-    zCopySlotStream(h, dst, dstKind, src, srcKind, copyLen, gctib, gctibBaseOnDst)
+    let endWords = len >> 3u64
+    var bits = gctib & !GCTIB_INLINE_SIGN_BIT
+    if (endWords < 63u64) { bits &= (1u64 << (endWords & 63u64)) - 1u64 }
+    if (bits == 0u64) {
+        zCopySmallFast(dst, src, len)
+    } else if (dst > src && dst - src < len) {
+        zCopyInlineBackward(h, dst, dstKind, src, srcKind, len, bits)
+    } else if (h == 0u64 || dstKind == ZVK_NATIVE || srcKind == ZVK_NATIVE) {
+        zCopyInline(h, dst, dstKind, src, srcKind, len, bits)
+    } else if (dstKind == ZVK_PLAIN) {
+        zCopyToPlainInline(h, dst, src, len, bits)
+    } else {
+        zCopyHeapInline(h, dst, src, len, bits, srcKind == ZVK_HEAP)
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCopySlotStream(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKind: UInt64,
-    copyLen: UInt64, gctib: UInt64, gctibBaseOnDst: UInt64): Unit {
+    copyLen: UInt64, gctib: UInt64): Unit {
     let dstEnd = dst + copyLen
     if (dst > src && dst - src < copyLen) {
         // Overlapping right shift: iterate ref slots in reverse order.
         var totalSlots: UInt64 = 0u64
-        var sCount = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(gctibBaseOnDst)) }
+        var sCount = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(dst)) }
         var p = UInt64(unsafe { sCount.nextSlotAddr() })
         while (p != 0u64) {
             if (p >= dst && p + 8u64 <= dstEnd) {
@@ -545,7 +683,7 @@ func zCopySlotStream(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKi
         var cursor = copyLen
         var rem = totalSlots
         while (rem > 0u64) {
-            var sPick = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(gctibBaseOnDst)) }
+            var sPick = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(dst)) }
             var idx: UInt64 = 0u64
             var off: UInt64 = 0u64
             var q = UInt64(unsafe { sPick.nextSlotAddr() })
@@ -573,7 +711,7 @@ func zCopySlotStream(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKi
         return
     }
     var cursor: UInt64 = 0u64
-    var stream = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(gctibBaseOnDst)) }
+    var stream = unsafe { GCTibSlotStream.fromNativeGCTib(gctib, UIntNative(dst)) }
     var slot = UInt64(unsafe { stream.nextSlotAddr() })
     while (slot != 0u64) {
         if (slot >= dst && slot + 8u64 <= dstEnd) {
@@ -596,6 +734,7 @@ func zCopySlotStream(h: UInt64, dst: UInt64, dstKind: UInt64, src: UInt64, srcKi
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zClassifyFieldKind(owner: UInt64, addr: UInt64): UInt64 {
     if (zGlobalsIsHeapAddress(addr)) {
         return ZVK_HEAP
@@ -616,12 +755,12 @@ public func zMccReadStructField(dstPtr: UInt64, obj: UInt64, srcField: UInt64, s
         return 0u64
     }
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dstPtr, zStripGlobalTag(srcField), size)
+        zCopySmallFast(dstPtr, zStripGlobalTag(srcField), size)
         return 0u64
     }
     let srcKind = zClassifyFieldKind(obj, srcField)
     let cleanSrc = if (srcKind == ZVK_NATIVE) { zStripGlobalTag(srcField) } else { srcField }
-    zValueCopyGuided(dstPtr, ZVK_PLAIN, cleanSrc, srcKind, size, gctib, dstPtr)
+    zCopyRefs(dstPtr, ZVK_PLAIN, cleanSrc, srcKind, size, gctib)
     return 0u64
 }
 
@@ -635,7 +774,11 @@ public func zMccReadStaticStruct(dstPtr: UInt64, dstSize: UInt64, srcPtr: UInt64
     if (len == 0u64 || dstPtr == 0u64 || srcPtr == 0u64) {
         return 0u64
     }
-    zValueCopyGuided(dstPtr, ZVK_PLAIN, srcPtr, ZVK_NATIVE, len, gctib, dstPtr)
+    if (zNoRefSlots(gctib)) {
+        zCopySmallFast(dstPtr, srcPtr, len)
+        return 0u64
+    }
+    zCopyRefs(dstPtr, ZVK_PLAIN, srcPtr, ZVK_NATIVE, len, gctib)
     return 0u64
 }
 
@@ -650,13 +793,13 @@ public func zMccWriteStructField(obj: UInt64, dst: UInt64, dstLen: UInt64, src: 
         return 0u64
     }
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(zStripGlobalTag(dst), src, srcLen)
+        zCopySmallFast(zStripGlobalTag(dst), src, srcLen)
         return 0u64
     }
     let dstKind = zClassifyFieldKind(obj, dst)
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(dst) } else { dst }
     let srcKind = if (zGlobalsIsHeapAddress(src)) { ZVK_HEAP } else { ZVK_PLAIN }
-    zValueCopyGuided(cleanDst, dstKind, src, srcKind, srcLen, gctib, cleanDst)
+    zCopyRefs(cleanDst, dstKind, src, srcKind, srcLen, gctib)
     return 0u64
 }
 
@@ -670,11 +813,11 @@ public func zMccWriteStaticStruct(dst: UInt64, dstLen: UInt64, src: UInt64, srcL
         return 0u64
     }
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dst, src, srcLen)
+        zCopySmallFast(dst, src, srcLen)
         return 0u64
     }
     let srcKind = if (zGlobalsIsHeapAddress(src)) { ZVK_HEAP } else { ZVK_PLAIN }
-    zValueCopyGuided(dst, ZVK_NATIVE, src, srcKind, srcLen, gctib, dst)
+    zCopyRefs(dst, ZVK_NATIVE, src, srcKind, srcLen, gctib)
     return 0u64
 }
 
@@ -690,18 +833,21 @@ public func zMccWriteGeneric(obj: UInt64, fieldPtr: UInt64, src: UInt64, size: U
     let srcPayload = src + UInt64(OBJECT_HEADER_SIZE)
     let gctib = zValueGctib(zTypeInfoOf(src))
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(zStripGlobalTag(fieldPtr), srcPayload, size)
+        zCopySmallFast(zStripGlobalTag(fieldPtr), srcPayload, size)
         return 0u64
     }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let dstKind = zClassifyFieldKind(obj, fieldPtr)
+    if (dstKind == ZVK_HEAP && srcKind == ZVK_HEAP && zTryCopyHeapSmall(fieldPtr, srcPayload, size, gctib)) {
+        return 0u64
+    }
     if ((dstKind != ZVK_HEAP && zIsLocalAddress(fieldPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(src))) {
         let len = size & 0xFFFF_FFFFu64
         zCopyMaybeLocalStructImpl(obj, fieldPtr, len, src, srcPayload, len, gctib)
         return 0u64
     }
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }
-    zValueCopyGuided(cleanDst, dstKind, srcPayload, srcKind, size, gctib, cleanDst)
+    zCopyRefs(cleanDst, dstKind, srcPayload, srcKind, size, gctib)
     return 0u64
 }
 
@@ -718,17 +864,20 @@ public func zMccReadGeneric(dstPtr: UInt64, obj: UInt64, fieldPtr: UInt64, size:
     let dstTi = zTypeInfoOf(dstPtr)
     let gctib = zValueGctib(dstTi)
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dstPayload, zStripGlobalTag(fieldPtr), size)
+        zCopySmallFast(dstPayload, zStripGlobalTag(fieldPtr), size)
         return 0u64
     }
     let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = zClassifyFieldKind(obj, fieldPtr)
+    if (dstKind == ZVK_HEAP && srcKind == ZVK_HEAP && zTryCopyHeapSmall(dstPayload, fieldPtr, size, gctib)) {
+        return 0u64
+    }
     if ((dstKind != ZVK_HEAP && zIsLocalAddress(dstPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(fieldPtr))) {
         zCopyMaybeLocalStructImpl(dstPtr, dstPayload, size, obj, fieldPtr, size, gctib)
         return 0u64
     }
     let cleanSrc = if (srcKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }
-    zValueCopyGuided(dstPayload, dstKind, cleanSrc, srcKind, size, gctib, dstPayload)
+    zCopyRefs(dstPayload, dstKind, cleanSrc, srcKind, size, gctib)
     return 0u64
 }
 
@@ -749,16 +898,19 @@ public func zMccAssignGeneric(dst: UInt64, src: UInt64, typeInfo: UInt64): UInt6
     let srcPayload = src + UInt64(OBJECT_HEADER_SIZE)
     let gctib = zValueGctib(typeInfo)
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dstPayload, srcPayload, instSize)
-        return 0u64
-    }
-    if (zIsLocalAddress(dst) || zIsLocalAddress(src)) {
-        zCopyMaybeLocalStructImpl(dst, dstPayload, instSize, src, srcPayload, instSize, gctib)
+        zCopySmallFast(dstPayload, srcPayload, instSize)
         return 0u64
     }
     let dstKind = if (zGlobalsIsHeapAddress(dstPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
-    zValueCopyGuided(dstPayload, dstKind, srcPayload, srcKind, instSize, gctib, dstPayload)
+    if (dstKind == ZVK_HEAP && srcKind == ZVK_HEAP && zTryCopyHeapSmall(dstPayload, srcPayload, instSize, gctib)) {
+        return 0u64
+    }
+    if ((dstKind != ZVK_HEAP && zIsLocalAddress(dst)) || (srcKind != ZVK_HEAP && zIsLocalAddress(src))) {
+        zCopyMaybeLocalStructImpl(dst, dstPayload, instSize, src, srcPayload, instSize, gctib)
+        return 0u64
+    }
+    zCopyRefs(dstPayload, dstKind, srcPayload, srcKind, instSize, gctib)
     return 0u64
 }
 
@@ -775,16 +927,16 @@ public func zMccWriteGenericPayload(dst: UInt64, srcField: UInt64, srcSize: UInt
     let dstAddr = dst + UInt64(OBJECT_HEADER_SIZE)
     let gctib = zValueGctib(ti)
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dstAddr, srcField, srcSize)
-        return 0u64
-    }
-    if (zIsLocalAddress(dst)) {
-        zCopyMaybeLocalStructImpl(dst, dstAddr, srcSize, 0u64, srcField, srcSize, gctib)
+        zCopySmallFast(dstAddr, srcField, srcSize)
         return 0u64
     }
     let dstKind = if (zGlobalsIsHeapAddress(dstAddr)) { ZVK_HEAP } else { ZVK_PLAIN }
+    if (dstKind != ZVK_HEAP && zIsLocalAddress(dst)) {
+        zCopyMaybeLocalStructImpl(dst, dstAddr, srcSize, 0u64, srcField, srcSize, gctib)
+        return 0u64
+    }
     let srcKind = if (zGlobalsIsHeapAddress(srcField)) { ZVK_HEAP } else { ZVK_PLAIN }
-    zValueCopyGuided(dstAddr, dstKind, srcField, srcKind, srcSize, gctib, dstAddr)
+    zCopyRefs(dstAddr, dstKind, srcField, srcKind, srcSize, gctib)
     return 0u64
 }
 
@@ -801,11 +953,11 @@ public func zMccReadGenericPayload(dstNative: UInt64, obj: UInt64, size: UInt64)
     let srcPayload = obj + UInt64(OBJECT_HEADER_SIZE)
     let gctib = zValueGctib(ti)
     if (zNoRefSlots(gctib)) {
-        zRawMemMove(dstNative, srcPayload, size)
+        zCopySmallFast(dstNative, srcPayload, size)
         return 0u64
     }
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
-    zValueCopyGuided(dstNative, ZVK_PLAIN, srcPayload, srcKind, size, gctib, dstNative)
+    zCopyRefs(dstNative, ZVK_PLAIN, srcPayload, srcKind, size, gctib)
     return 0u64
 }
 
@@ -899,7 +1051,7 @@ public func zMccArrayCopyStruct(dstObj: UInt64, dstField: UInt64, dstSize: UInt6
             if (dstLocal || srcLocal) {
                 zCopyMaybeLocalStructImpl(dstObj, dstField + off, stride, srcObj, srcField + off, stride, gctib)
             } else {
-                zValueCopyGuided(dstField + off, dstKind, srcField + off, srcKind, stride, gctib, dstField + off)
+                zCopyRefs(dstField + off, dstKind, srcField + off, srcKind, stride, gctib)
             }
             if (off < stride) {
                 break
@@ -913,7 +1065,7 @@ public func zMccArrayCopyStruct(dstObj: UInt64, dstField: UInt64, dstSize: UInt6
         if (dstLocal || srcLocal) {
             zCopyMaybeLocalStructImpl(dstObj, dstField + off, stride, srcObj, srcField + off, stride, gctib)
         } else {
-            zValueCopyGuided(dstField + off, dstKind, srcField + off, srcKind, stride, gctib, dstField + off)
+            zCopyRefs(dstField + off, dstKind, srcField + off, srcKind, stride, gctib)
         }
         off = off + stride
     }

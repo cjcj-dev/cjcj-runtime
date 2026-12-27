@@ -369,6 +369,7 @@ func testSrResolveHook(handleSlotAddr: UInt64, ctx: UInt64): UInt64 {
 
 func testSaferegionNestedAndGcPauseGate(): Unit {
     check("initially not in saferegion", !syncIsCurrentThreadInSaferegion())
+    let before = syncSaferegionTotalEnters()
     let t1 = syncEnterSaferegion()
     check("outer enter returns non-zero token", (t1 & 1u64) == 1u64)
     check("in saferegion after outer enter", syncIsCurrentThreadInSaferegion())
@@ -387,10 +388,65 @@ func testSaferegionNestedAndGcPauseGate(): Unit {
     let _ = syncEnterSaferegion()
     syncReleaseCarrier()
     check("retiring a nested carrier balances the outer entry", syncSaferegionActiveCount() == 0u32)
+    checkEqU64("lifetime entries include retired carriers", syncSaferegionTotalEnters(), before + 2u64)
+    checkEqU64("retirement balances lifetime leaves", syncSaferegionTotalLeaves(), before + 2u64)
     let fresh = syncEnterSaferegion()
     check("reclaimed slot starts at depth zero", fresh != 0u64)
-    syncLeaveSaferegion(fresh)
+    check("per-thread counts restart on reuse", syncThreadSaferegionEnters(syncCurrentTid()) == 1u32)
+    // The C2N assembly stub only preserves the low byte of the token.
+    syncLeaveSaferegion(fresh & 255u64)
     check("reclaimed slot resumes", !syncIsCurrentThreadInSaferegion())
+    checkEqU64("byte token closes one entry", syncSaferegionTotalLeaves(), before + 3u64)
+}
+
+// Force a woken waiter to lose the race once, without depending on how
+// quickly the OS schedules it. The synthetic pause holds it at the exit gate.
+func testMutexStarvationHandoff(): Unit {
+    let page = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("map handoff page", page.isOk())
+    if (page.isErr()) { return }
+    let mutex = page.valU64()
+    let state = syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_STATE)
+    let tidSlot = mutex + 64u64
+    let scratch = mutex + 128u64
+    let _ = syncMutexInit(mutex)
+    syncMutexLock(mutex)
+    let waiter = spawn {
+        atomicStoreReleaseU64(syncAddrToU64Ptr(tidSlot), syncCurrentTid())
+        syncMutexLockCount(mutex, 2u64)
+        let depth = rawReadU64(mutex + CJ_MUTEX_OFF_OWN_COUNT)
+        syncMutexUnlockCount(mutex, 2u64)
+        depth
+    }
+    check("waiter parked before handoff", waitUntilWorkerInSaferegion(tidSlot, scratch, 5000) != 0u64)
+    let _ = syncGcPauseBegin()
+    syncMutexUnlock(mutex)
+    checkEqU64("unlock reserves exactly one spinner", atomicLoadAcquireU64(state), MUTEX_STATE_SPINNING)
+    let barged = syncMutexTryLock(mutex)
+    check("normal mode allows barging", barged)
+    gcCoordNapNanos(scratch, 5_000_000)
+    syncGcPauseEnd()
+    if (barged) {
+        var tries = 0
+        while ((atomicLoadAcquireU64(state) & MUTEX_STATE_STARVING) == 0u64 && tries < 5000) {
+            gcCoordNapNanos(scratch, 200_000)
+            tries++
+        }
+        checkEqU64("starved spinner requeues", atomicLoadAcquireU64(state),
+            MUTEX_STATE_STARVING | MUTEX_STATE_LOCKED | MUTEX_STATE_WAITER_UNIT)
+        // Wait for the second park before gating the direct handoff.
+        check("waiter parked again", waitUntilWorkerInSaferegion(tidSlot, scratch, 5000) != 0u64)
+        let _ = syncGcPauseBegin()
+        syncMutexUnlock(mutex)
+        checkEqU64("handoff retains waiter", atomicLoadAcquireU64(state),
+            MUTEX_STATE_STARVING | MUTEX_STATE_WAITER_UNIT)
+        check("starvation blocks barging", !syncMutexTryLock(mutex))
+        syncGcPauseEnd()
+    }
+    checkEqU64("handoff restores recursion", waiter.get(), 2u64)
+    checkEqU64("last handoff drains all flags", atomicLoadAcquireU64(state), 0u64)
+    syncNodeFree(rawReadU64(mutex + CJ_MUTEX_OFF_WAIT_NATIVE))
+    let _ = sysMunmap(mutex, 4096u64)
 }
 
 // Proves that threads blocked in `syncSleepNanosSaferegion`, `syncMutexLockSlowCount`,
@@ -831,6 +887,7 @@ main(): Int64 {
     testFutureTimeoutAndNotifyAll()
     testMonitorAndMultiCondition()
     testSaferegionNestedAndGcPauseGate()
+    testMutexStarvationHandoff()
     testSaferegionLiveBlockingAllFourPrimitives()
     testSaferegionHooksAndHandshakeMirror()
     testMovingGcRelocationWithProtNoneTrap()

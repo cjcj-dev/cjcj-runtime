@@ -101,8 +101,7 @@ public func sysGetTid(): Int32 {
     return sysSyscall0(SYS_NR_GETTID).valI32()
 }
 
-// Installed once the pthread key is live, cleared before key deletion.
-// Signal paths and OS thread creation continue to use the raw sysGetTid.
+// Standalone users can register a getter without linking rt_api.
 var g_carrierTlsGetter = 0u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -110,8 +109,27 @@ public func sysInstallCarrierTlsGetter(getter: UInt64): Unit {
     g_carrierTlsGetter = getter
 }
 
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@FastNative
+foreign func cj_tls_get_carrier(): UInt64
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+public func sysNativeCarrierTls(): UInt64 {
+    return unsafe { cj_tls_get_carrier() }
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func sysNativeCarrierTls(): UInt64 { return 0u64 }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
 public func sysCarrierTls(): UInt64 {
+    let tls = sysNativeCarrierTls()
+    if (tls != 0u64) { return tls }
     let getter = g_carrierTlsGetter
     if (getter == 0u64) { return 0u64 }
     return asmCallFn3(getter, 0u64, 0u64, 0u64)

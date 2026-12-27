@@ -533,7 +533,12 @@ public func syncLiveMutexUnlock(mutex: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveMutexFullyUnlock(mutex: UInt64): Bool {
-    liveMutexUnlock(mutex, rawReadU64(mutex + LM_COUNT))
+    let depth = rawReadU64(mutex + LM_COUNT)
+    if (g_nativeCarriers) {
+        syncMutexUnlockCount(mutex, depth)
+    } else {
+        liveMutexUnlock(mutex, depth)
+    }
     return false
 }
 
@@ -851,6 +856,10 @@ public func syncLiveMultiMonitorNotifyAll(_: UInt64, queue: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func syncLiveSleep(ns: Int64): UInt64 {
+    if (g_nativeCarriers) {
+        syncSleepNanos(ns)
+        return 0u64
+    }
     if (ns <= 0) {
         if (schedLiveIsActive()) {
             let _ = schedLiveTryResched()

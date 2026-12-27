@@ -215,7 +215,6 @@ func zFinishCopy(h: UInt64, f: ZForwarding, from: UInt64, to: UInt64, bytes: UIn
         zRememberPromotedFields(h, to, cfg)
         zAdd(h + ZH_STAT_PROMOTED, 1u64)
     }
-    let _ = zBitSet(zLd(h + ZH_OBJECT_STARTS), zOffsetOf(h, to))
     zAdd(h + ZH_STAT_RELOCATED, 1u64)
     let _ = f.insertAddress(ZAddress.make(from), ZAddress.make(to), cursor, cfg)
 }
@@ -254,18 +253,14 @@ func zToAge(h: UInt64, d: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zClearLive(h: UInt64, d: UInt64): Unit {
-    // Retained pages contain holes. Preserve only starts that survived this
-    // mark, otherwise later conservative scans could resurrect dead objects.
+    // A retained page is closed to allocation. Keep its exact survivor
+    // set for the remap pause and next cycle's ambiguous root validation.
     let start = zLd(d + ZP_START) >> 6u64
     let size = zUsedBitmapBytes(d)
-    let starts = zLd(h + ZH_OBJECT_STARTS) + start
     let live = zLd(h + ZH_LIVE_MAP) + start
-    var i = 0u64
-    while (i < size) {
-        zSt(starts + i, zLd(starts + i) & zLd(live + i))
-        zSt(live + i, 0u64)
-        i += 8u64
-    }
+    rawMemCopy(zLd(h + ZH_PAGE_INDEX) + start, live, size)
+    zSt(d + ZP_RETAINED, 1u64)
+    zZero(live, size)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
 }
@@ -500,7 +495,7 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     let align = zPageAlign(d)
     let end = zLdAcq(d + ZP_TOP)
     let bitmapBytes = zUsedBitmapBytes(d)
-    zZero(zLd(h + ZH_OBJECT_STARTS) + (f.startOffset >> 6u64), bitmapBytes)
+    zZero(zLd(h + ZH_PAGE_INDEX) + (f.startOffset >> 6u64), bitmapBytes)
     var top = f.startOffset
     zSetPageAge(h, d, UInt64(f.toAge)) // before any mutator can store into a moved object
     var off = zBitNext(live, f.startOffset, end)
@@ -519,7 +514,8 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
         }
     }
     zRemsetClearRange(h, top, end)
-    // The start bitmap was rebuilt at the destination addresses above.
+    // Sliding compaction produced a dense allocation page.
+    zSt(d + ZP_RETAINED, 0u64)
     zZero(live + (f.startOffset >> 6u64), bitmapBytes)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)

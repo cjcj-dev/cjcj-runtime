@@ -185,13 +185,14 @@ func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
     return done
 }
 
-// Commits never-cached memory, uncommitting cached extents that were too small or too
-// scattered when the capacity limit is in the way (zPageAllocator.cpp:1467).
+// Reserves a fresh virtual range under ZH_ALLOC_LOCK (uncommitting LRU cache if
+// capacity would exceed max), leaving the kernel `vmemCommitReserved` syscall
+// outside the lock so concurrent allocators do not stall behind `mprotect`.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zCommitNewLocked(h: UInt64, size: UInt64): UInt64 {
+func zReserveNewLocked(h: UInt64, size: UInt64): UInt64 {
     let max = zLd(h + ZH_MAX_CAPACITY)
     let wanted = zLd(h + ZH_CAPACITY) + size
     if (wanted > max) {
@@ -212,10 +213,6 @@ func zCommitNewLocked(h: UInt64, size: UInt64): UInt64 {
         start = top
         zStRel(h + ZH_VIRTUAL_TOP, top + size)
     }
-    if (!vmemCommitReserved(zAddressOf(h, start), size)) {
-        zExtentInsert(h, ZH_VMEM_LIST, ZH_VMEM_MAP, start, size)
-        return Z_NO_OFFSET
-    }
     zAdd(h + ZH_CAPACITY, size)
     return start
 }
@@ -232,13 +229,15 @@ func zCommitNewLocked(h: UInt64, size: UInt64): UInt64 {
 public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UInt64 {
     zLock(h, ZH_ALLOC_LOCK)
     let virginTop = zLd(h + ZH_VIRTUAL_TOP)
+    var needsCommit = false
     var start = zExtentRemove(h, ZH_CACHE_LIST, ZH_CACHE_MAP, size)
     if (start != Z_NO_OFFSET) {
         zAdd(h + ZH_STAT_CACHE_HITS, 1u64)
         zSub(h + ZH_CACHED, size)
     } else {
         zAdd(h + ZH_STAT_CACHE_MISSES, 1u64)
-        start = zCommitNewLocked(h, size)
+        start = zReserveNewLocked(h, size)
+        needsCommit = start != Z_NO_OFFSET
     }
     if (start == Z_NO_OFFSET) {
         zAdd(h + ZH_STAT_ALLOC_FAILED, 1u64)
@@ -247,13 +246,29 @@ public func zAllocPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
     }
     let d = zDescAlloc(h)
     if (d == 0u64) {
-        zExtentInsert(h, ZH_CACHE_LIST, ZH_CACHE_MAP, start, size)
-        zAdd(h + ZH_CACHED, size)
+        if (needsCommit) {
+            zSub(h + ZH_CAPACITY, size)
+            zExtentInsert(h, ZH_VMEM_LIST, ZH_VMEM_MAP, start, size)
+        } else {
+            zExtentInsert(h, ZH_CACHE_LIST, ZH_CACHE_MAP, start, size)
+            zAdd(h + ZH_CACHED, size)
+        }
         zUnlock(h, ZH_ALLOC_LOCK)
         return 0u64
     }
     zAdd(h + ZH_USED, size)
     zUnlock(h, ZH_ALLOC_LOCK)
+
+    if (needsCommit && !vmemCommitReserved(zAddressOf(h, start), size)) {
+        zLock(h, ZH_ALLOC_LOCK)
+        zSub(h + ZH_USED, size)
+        zSub(h + ZH_CAPACITY, size)
+        zDescFree(h, d)
+        zExtentInsert(h, ZH_VMEM_LIST, ZH_VMEM_MAP, start, size)
+        zAdd(h + ZH_STAT_ALLOC_FAILED, 1u64)
+        zUnlock(h, ZH_ALLOC_LOCK)
+        return 0u64
+    }
 
     let seq = if (age == 15u8) { zLd(h + ZH_OLD_SEQ) } else { zLd(h + ZH_YOUNG_SEQ) }
     var page = ZPage()
@@ -284,7 +299,7 @@ public func zFreePage(h: UInt64, d: UInt64): Unit {
     let size = zLd(d + ZP_SIZE)
     let bitmapBytes = zUsedBitmapBytes(d)
     let _ = zPageTableOf(h).remove(zU64ToPagePtr(d))
-    zZero(zLd(h + ZH_OBJECT_STARTS) + (start >> 6u64), bitmapBytes)
+    zZero(zLd(h + ZH_PAGE_INDEX) + (start >> 6u64), bitmapBytes)
     zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), bitmapBytes)
     zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), bitmapBytes)
     zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), bitmapBytes)

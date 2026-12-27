@@ -292,6 +292,8 @@ public func zRuntimeDetach(m: UInt64): Unit {
     if (!zMutatorIsParked(m)) { zMutatorPark(m) }
     futexMutexLock(zRegistryLock(s))
     zMutatorFlush(m)
+    zRetireTLAB(m, false)
+    zSt(m + ZM_TLAB, 0u64)
     zLocalDetach()
     zSt(m + ZM_THREAD_SLOT, 0u64)
     zSt(m + ZM_STACK_BASE, 0u64)
