@@ -279,6 +279,18 @@ cj_call_fn3:
 1:  movq %rbp, %rsp; popq %rbp; .cfi_def_cfa %rsp, 8; retq
     .cfi_endproc
 
+    .globl  cj_call_fn3_with_tls
+cj_call_fn3_with_tls:
+    .cfi_startproc
+    pushq %rbp; .cfi_def_cfa_offset 16; .cfi_offset %rbp, -16
+    movq %rsp, %rbp; .cfi_def_cfa_register %rbp; andq $-16, %rsp
+    pushq %r15; subq $8, %rsp
+    movq %rdi, %rax; movq %r8, %r15; testq %rax, %rax; je 1f
+    movq %rsi, %rdi; movq %rdx, %rsi; movq %rcx, %rdx; callq *%rax
+1:  addq $8, %rsp; popq %r15
+    movq %rbp, %rsp; popq %rbp; .cfi_def_cfa %rsp, 8; retq
+    .cfi_endproc
+
     .globl  cj_api_set_hooks
 cj_api_set_hooks:       movq %rdi, g_cj_api_hooks(%rip); retq
     .globl  cj_api_hook_call

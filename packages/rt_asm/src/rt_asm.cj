@@ -203,6 +203,9 @@ foreign func cj_sched_hook_call(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, 
 @FastNative
 foreign func cj_call_fn3(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64
 
+@FastNative
+foreign func cj_call_fn3_with_tls(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, tls: UInt64): UInt64
+
 // =============================================================================
 // 3. Exported Zero-Allocation Pure-Cangjie L0a Wrappers
 // =============================================================================
@@ -360,6 +363,14 @@ public func asmSchedHookCall(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3:
 @Frozen
 public func asmCallFn3(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
     return unsafe { cj_call_fn3(fnAddr, a0, a1, a2) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func asmCallFn3WithTls(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, tls: UInt64): UInt64 {
+    return unsafe { cj_call_fn3_with_tls(fnAddr, a0, a1, a2, tls) }
 }
 
 @OverflowWrapping

@@ -16,7 +16,7 @@
 
 package rt_loader
 
-import rt_asm.{asmCallFn3}
+import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
@@ -110,6 +110,11 @@ const DYN_P_FLAGS: UInt64 = 24u64
 const DYN_S_HANDLE: UInt64 = 0u64
 const DYN_S_NAME: UInt64 = 8u64
 const DYN_S_ADDR: UInt64 = 16u64
+
+// The image constructor runs before CJ_MRT_CjRuntimeStart installs the
+// bootstrap heap/TLD.  Keep its init table pending until that entrypoint has
+// completed runtime initialization.
+public var g_pendingInitHdr: UInt64 = 0u64
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -382,11 +387,43 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     }
     let _ = loaderIndexImageMetadata(address)
     let pkgCnt = dynIndexImagePackages(address, 0u64)
+    g_pendingInitHdr = address
     let slot = loaderImageSlot(address)
     if (slot != 0u64) {
         rawWriteU64(slot + SLOT_OFF_PKG_COUNT, pkgCnt)
     }
     return 1u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
+    let hdr = g_pendingInitHdr
+    if (hdr == 0u64) { return 1u64 }
+    g_pendingInitHdr = 0u64
+    let count = cjImageGlobalInitCount(hdr)
+    var i = 0u64
+    while (i < count) {
+        let fn = cjImageGlobalInitFunc(hdr, i)
+        // Global package initializers have a Unit ABI; their return register
+        // is unspecified, so only the call itself is meaningful here.
+        if (fn != 0u64) {
+            let _ = asmCallFn3WithTls(fn, 0u64, 0u64, 0u64, tls)
+        }
+        i = i + 1u64
+    }
+    return 1u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@C
+public func loaderRunPendingInitializersAbi(tls: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return loaderRunPendingInitializers(tls)
 }
 
 // `MRT_LibraryOnLoadRetainedV1(address, enableGC, retainer)` (`CangjieRuntime.cpp:62-71`)

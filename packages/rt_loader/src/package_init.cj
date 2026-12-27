@@ -17,7 +17,6 @@
 
 package rt_loader
 
-import rt_asm.{asmManagedTls}
 import rt_sys.{
     sysGetTid,
     sysWrite,
@@ -133,19 +132,12 @@ func piCurrentThreadId(): UInt64 {
             return tid
         }
     }
-    // `ThreadLocalData` fixed compiler TLS ABI (`ThreadLocal.h:29-33`):
-    //   +0 buffer, +8 mutator, +16 cjthread (logical CJThreadHandle, migrates across M threads).
-    let tls = asmManagedTls()
-    if (tls != 0u64) {
-        let cjth = rawReadU64(tls + 16u64)
-        if (cjth != 0u64) {
-            return cjth
-        }
-        let mutPtr = rawReadU64(tls + 8u64)
-        if (mutPtr != 0u64) {
-            return mutPtr
-        }
-    }
+    // Do not inspect the managed-TLS register here when running on the host
+    // carrier before a CJThread has been installed.  On x86_64 that register
+    // is callee-saved and may contain an unrelated host value; treating it as
+    // a ThreadLocalData pointer can fault during compiler startup.  The hook
+    // above covers managed threads, while the OS tid is the correct fallback
+    // for the bootstrap carrier.
     let tid = sysGetTid()
     if (tid > 0i32) {
         return UInt64(tid)

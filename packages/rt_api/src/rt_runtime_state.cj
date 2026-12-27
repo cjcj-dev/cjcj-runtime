@@ -36,6 +36,7 @@ import rt_mem.{
     atomicStoreU64,
     atomicFetchAddU64,
     rawMemZero,
+    rawWriteU64,
     MEMORY_ORDER_ACQUIRE,
     MEMORY_ORDER_RELEASE,
     MEMORY_ORDER_RELAXED
@@ -59,7 +60,8 @@ import rt_zgc.{
     ZForwardingTable,
     ZStoreBarrierBuffer,
     zStoreBarrierBufferCreate,
-    zStoreBarrierBufferDestroy
+    zStoreBarrierBufferDestroy,
+    zGlobalsPublishHeapRange
 }
 import rt_sched.{
     TLS_DISARMED_POLL_WORD,
@@ -133,6 +135,9 @@ const CNT_BOOT_TICKS: Int64 = 12
 
 // Global state pointers & ZGC value descriptors (zero heap classes!).
 var g_ctrlSlabAddr: UInt64 = 0u64
+// Bootstrap carrier TLD used when the host invokes a Cangjie entry directly
+// before an M:N scheduler installs its own managed-thread register.
+public var g_rtBootstrapTlsAddr: UInt64 = 0u64
 var g_heapBaseAddr: UInt64 = 0u64
 var g_heapBytes: UInt64 = 0u64
 var g_heapOffsetBits: UInt64 = 40u64
@@ -275,7 +280,9 @@ public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
 }
 
 // Reserves & commits `RT_API_DEFAULT_HEAP_BYTES` at a power-of-two ZGC `heapBase`
-// (`1 << addrOffsetBits`, trying `40..36`) via the cross-platform virtual-memory PAL.
+// (`1 << addrOffsetBits`, trying the canonical 42-bit base downwards) via the
+// cross-platform virtual-memory PAL.  Native Cangjie images encode their ZGC
+// static references against this fixed base.
 // so every `ZAddress` is simultaneously a valid dereferenceable virtual address AND
 // satisfies `addr == (offset | heapBase)` (`zAddress.inline.hpp:493-499`).
 @OverflowWrapping
@@ -283,7 +290,7 @@ public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
 @NoStackGrow
 @NoWriteBarrierRec
 func rtMapZgcHeapArena(sizeBytes: UInt64): Bool {
-    var bits: UInt64 = 40u64
+    var bits: UInt64 = 42u64
     while (bits >= 36u64) {
         let hint = 1u64 << bits
         let mapped = vmemReserve(hint, sizeBytes)
@@ -366,8 +373,8 @@ public func rtApiStateInit(): Bool {
     //    64 KiB progressive-zero TLAB, and StoreBarrierBuffer.
     g_colorState = ZColorState.create(g_heapOffsetBits, false)
     let _ = g_colorState.addHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
+    zGlobalsPublishHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
     g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
-
     let ptBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_PAGE_TABLE_BUF)) }
     let yFwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_YOUNG_FWD_BUF)) }
     let oFwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_OLD_FWD_BUF)) }
@@ -412,6 +419,10 @@ public func rtApiStateInit(): Bool {
     let _ = tlab.fillProgressive(tlabStartAddr, RT_API_TLAB_SLICE_BYTES)
     unsafe { rtApiTlabPtr().write(tlab) }
 
+    g_rtBootstrapTlsAddr = g_ctrlSlabAddr + 768u64
+    rawWriteU64(g_rtBootstrapTlsAddr, UInt64(unsafe { rtApiTlabPtr().toUIntNative() }))
+    rawWriteU64(g_rtBootstrapTlsAddr + 56u64, UInt64(sysGetTid()))
+
     g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
     if (g_storeBarrierBuf.isNull()) {
         let _ = vmemRelease(g_heapBaseAddr, g_heapBytes)
@@ -421,6 +432,15 @@ public func rtApiStateInit(): Bool {
         g_ctrlSlabAddr = 0u64
         return false
     }
+    // Complete the compiler-visible bootstrap TLD after the GC masks and
+    // store-barrier buffer have been published.  Generated managed code reads
+    // `gcData` directly from the pinned register during allocation/barriers.
+    rawWriteU64(g_rtBootstrapTlsAddr + 48u64, TLS_DISARMED_POLL_WORD)
+    rawWriteU64(g_rtBootstrapTlsAddr + 96u64, g_ctrlSlabAddr + OFF_THREAD_MASKS)
+    rawWriteU64(
+        g_ctrlSlabAddr + OFF_THREAD_MASKS + 40u64,
+        UInt64(unsafe { g_storeBarrierBuf.toUIntNative() })
+    )
 
     // 5. Initialize L3 `rt_sched` HandshakePollRegistry, mutators, HandshakeStates, and ProcessorRunQueue.
     let pollWords = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_POLL_WORDS)) }
@@ -444,6 +464,10 @@ public func rtApiStateInit(): Bool {
         }
         mIdx = mIdx + 1u64
     }
+    // Generated managed fast paths dereference ThreadLocalData::mutator even
+    // during direct (non-scheduled) entry execution.  Bind the bootstrap TLD
+    // to the first standalone mutator once the mutator table is initialized.
+    rawWriteU64(g_rtBootstrapTlsAddr + 8u64, UInt64(unsafe { rtApiMutatorPtr(0u64).toUIntNative() }))
     // Requester/VMThread descriptor for `executeHandshakeAll`
     unsafe {
         targetMutatorInit(

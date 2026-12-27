@@ -63,6 +63,225 @@
     FreestandingPkgInitStubs 5, rt_eh
     FreestandingPkgInitStubs 6, rt_api
 
+// Direct compiler-call entrypoints are linked to managed `_CN*` bodies. Keep
+// the historical symbol aliases zero-C++ while restoring the pinned TLS
+// register at the C-shaped call boundary.
+#if defined(__x86_64__)
+    .macro PreserveTlsBridge, publicName, targetName
+    .text
+    .p2align 4
+    .global \publicName
+    .type \publicName, @function
+\publicName:
+    pushq %r15
+    callq \targetName
+    popq %r15
+    retq
+    .size \publicName, .-\publicName
+    .endm
+#elif defined(__aarch64__)
+    .macro PreserveTlsBridge, publicName, targetName
+    .text
+    .p2align 2
+    .global \publicName
+    .type \publicName, %function
+\publicName:
+    stp x28, x30, [sp, #-16]!
+    bl \targetName
+    ldp x28, x30, [sp], #16
+    ret
+    .size \publicName, .-\publicName
+    .endm
+#endif
+
+#if defined(__x86_64__)
+    .macro ArrayWidthBridge, publicName, width
+    .text
+    .p2align 4
+    .global \publicName
+    .type \publicName, @function
+\publicName:
+    pushq %r15
+    movl $\width, %edx
+    callq _CN6rt_api13rtApiNewArrayHPRN6rt_obj11TypeInfoRawElj
+    popq %r15
+    retq
+    .size \publicName, .-\publicName
+    .endm
+    .macro ReadRefAbiBridge, publicName
+    .text
+    .p2align 4
+    .global \publicName
+    .type \publicName, @function
+\publicName:
+    pushq %r15
+    movq %rsi, %rdi
+    callq _CN6rt_api17rtApiReadRefFieldHm
+    popq %r15
+    retq
+    .size \publicName, .-\publicName
+    .endm
+    .macro WriteRefAbiBridge, publicName
+    .text
+    .p2align 4
+    .global \publicName
+    .type \publicName, @function
+\publicName:
+    pushq %r15
+    testq %rdi, %rdi
+    je 1f
+    movq %rdi, %rax
+    shlq $16, %rax
+    movq _CN6rt_zgc17g_cjStoreGoodMaskE@GOTPCREL(%rip), %rcx
+    orq (%rcx), %rax
+    movq %rax, (%rdx)
+    jmp 2f
+1:
+    movq $0, (%rdx)
+2:
+    xorl %eax, %eax
+    popq %r15
+    retq
+    .size \publicName, .-\publicName
+    .endm
+#elif defined(__aarch64__)
+    .macro ArrayWidthBridge, publicName, width
+    .text
+    .p2align 2
+    .global \publicName
+    .type \publicName, %function
+\publicName:
+    stp x28, x30, [sp, #-16]!
+    mov w2, #\width
+    bl _CN6rt_api13rtApiNewArrayHPRN6rt_obj11TypeInfoRawElj
+    ldp x28, x30, [sp], #16
+    ret
+    .size \publicName, .-\publicName
+    .endm
+    .macro ReadRefAbiBridge, publicName
+    .text
+    .p2align 2
+    .global \publicName
+    .type \publicName, %function
+\publicName:
+    stp x28, x30, [sp, #-16]!
+    mov x0, x1
+    bl _CN6rt_api17rtApiReadRefFieldHm
+    ldp x28, x30, [sp], #16
+    ret
+    .size \publicName, .-\publicName
+    .endm
+    .macro WriteRefAbiBridge, publicName
+    .text
+    .p2align 2
+    .global \publicName
+    .type \publicName, %function
+\publicName:
+    stp x28, x30, [sp, #-16]!
+    cbz x0, 1f
+    lsl x3, x0, #16
+    adrp x4, :got:_CN6rt_zgc17g_cjStoreGoodMaskE
+    ldr x4, [x4, :got_lo12:_CN6rt_zgc17g_cjStoreGoodMaskE]
+    ldr x5, [x4]
+    orr x3, x3, x5
+    str x3, [x2]
+    b 2f
+1:
+    str xzr, [x2]
+2:
+    mov x0, xzr
+    ldp x28, x30, [sp], #16
+    ret
+    .size \publicName, .-\publicName
+    .endm
+#endif
+
+PreserveTlsBridge cjcj_wrap_MCC_NewObject, _CN12rt_zgc_cycle13zMccNewObjectHmj
+PreserveTlsBridge cjcj_wrap_MCC_NewArray8, _CN12rt_zgc_cycle13zMccNewArray8Hml
+PreserveTlsBridge cjcj_wrap_MCC_NewArray16, _CN12rt_zgc_cycle14zMccNewArray16Hml
+PreserveTlsBridge cjcj_wrap_MCC_NewArray32, _CN12rt_zgc_cycle14zMccNewArray32Hml
+PreserveTlsBridge cjcj_wrap_MCC_NewArray64, _CN12rt_zgc_cycle14zMccNewArray64Hml
+PreserveTlsBridge cjcj_wrap_MCC_NewObjArray, _CN12rt_zgc_cycle15zMccNewObjArrayHml
+PreserveTlsBridge cjcj_wrap_MCC_NewArrayGeneric, _CN12rt_zgc_cycle19zMccNewArrayGenericHml
+PreserveTlsBridge cjcj_wrap_MCC_NewArray, _CN12rt_zgc_cycle12zMccNewArrayHml
+PreserveTlsBridge cjcj_wrap_MCC_NewPinnedObject, _CN12rt_zgc_cycle19zMccNewPinnedObjectHmj
+PreserveTlsBridge cjcj_wrap_MCC_NewWeakRefObject, _CN12rt_zgc_cycle20zMccNewWeakRefObjectHmj
+PreserveTlsBridge cjcj_wrap_MCC_LoadBarrierOnOopFieldPreloaded, _CN6rt_api25rtApiLoadBarrierPreloadedHmm
+ReadRefAbiBridge cjcj_wrap_MCC_ReadRefField
+PreserveTlsBridge cjcj_wrap_MCC_ReadStaticRef, _CN6rt_api18rtApiReadStaticRefHm
+WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField
+WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField_Strong
+WriteRefAbiBridge cjcj_wrap_MCC_WriteRefField_Weak
+PreserveTlsBridge cjcj_wrap_MCC_WriteStaticRef, _CN6rt_api19rtApiWriteStaticRefHmm
+PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapField, _CN6rt_api28rtApiStoreBarrierOnHeapFieldHm
+PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapFieldNoKeepAlive, _CN6rt_api28rtApiStoreBarrierOnHeapFieldHm
+
+// A few historical assembly entry points have no separate runtime operation
+// in the pure-Cangjie substrate.  Keep their ABI targets as `_CN*` symbols so
+// the relocatable link can bind them with `--defsym`; callers that need the
+// real operation use the package implementations above.
+#if defined(__x86_64__)
+    .text
+    .p2align 4
+    .global _CN6rt_asm15legacyNoopHv
+    .type _CN6rt_asm15legacyNoopHv, @function
+_CN6rt_asm15legacyNoopHv:
+    xorl %eax, %eax
+    retq
+    .size _CN6rt_asm15legacyNoopHv, .-_CN6rt_asm15legacyNoopHv
+
+    .global _CN6rt_asm22returnManagedTlsHv
+    .type _CN6rt_asm22returnManagedTlsHv, @function
+_CN6rt_asm22returnManagedTlsHv:
+    movq %r15, %rax
+    retq
+    .size _CN6rt_asm22returnManagedTlsHv, .-_CN6rt_asm22returnManagedTlsHv
+
+    .globl signal
+    .type signal, @function
+    .symver cjcj_glibc_signal, signal@GLIBC_2.2.5
+signal:
+    jmp cjcj_glibc_signal
+    .size signal, .-signal
+
+    .globl sigprocmask
+    .type sigprocmask, @function
+    .symver cjcj_glibc_sigprocmask, sigprocmask@GLIBC_2.2.5
+sigprocmask:
+    jmp cjcj_glibc_sigprocmask
+    .size sigprocmask, .-sigprocmask
+#elif defined(__aarch64__)
+    .text
+    .p2align 2
+    .global _CN6rt_asm15legacyNoopHv
+    .type _CN6rt_asm15legacyNoopHv, %function
+_CN6rt_asm15legacyNoopHv:
+    mov w0, wzr
+    ret
+    .size _CN6rt_asm15legacyNoopHv, .-_CN6rt_asm15legacyNoopHv
+
+    .global _CN6rt_asm22returnManagedTlsHv
+    .type _CN6rt_asm22returnManagedTlsHv, %function
+_CN6rt_asm22returnManagedTlsHv:
+    mov x0, x28
+    ret
+    .size _CN6rt_asm22returnManagedTlsHv, .-_CN6rt_asm22returnManagedTlsHv
+
+    .globl signal
+    .type signal, %function
+    .symver cjcj_glibc_signal, signal@GLIBC_2.17
+signal:
+    b cjcj_glibc_signal
+    .size signal, .-signal
+
+    .globl sigprocmask
+    .type sigprocmask, %function
+    .symver cjcj_glibc_sigprocmask, sigprocmask@GLIBC_2.17
+sigprocmask:
+    b cjcj_glibc_sigprocmask
+    .size sigprocmask, .-sigprocmask
+#endif
+
 // Internal-only hardware acquire/release atomic helpers matching the
 // `rt_obj/object_header.cj` `@FastNative foreign` atomic surface.
 // Each helper resides in its own `.text.__atomic_*` section so `ld -r --gc-sections`
@@ -307,5 +526,6 @@ __atomic_fetch_and_2:
     FreestandingStructTiStub rt_zgc:ZGranuleMap.ti
     FreestandingStructTiStub rt_zgc:ZMarkStackEntry.ti
     FreestandingStructTiStub rt_zgc:ZPage.ti
+    FreestandingStructTiStub rt_zgc_cycle:ZSlotIter.ti
 
     .section .note.GNU-stack,"",%progbits

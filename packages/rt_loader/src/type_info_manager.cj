@@ -112,6 +112,46 @@ const CAT_BYTES: UInt64 = 16u64
 // Fast-map `Entry` size (`type_info_fast_map.cj`: 56B).
 const TIM_FAST_ENTRY_BYTES: UInt64 = 56u64
 
+var g_bootstrapMTable: UInt64 = 0u64
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func bootstrapMTableEntry(receiver: UInt64, _: UInt64, _: UInt64): UInt64 {
+    // Bootstrap metadata occasionally asks for an interface entry before its
+    // extension table has been materialized.  Preserve the receiver as the
+    // conservative outer-type result instead of manufacturing a null object.
+    return receiver
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func bootstrapMTable(): UInt64 {
+    if (g_bootstrapMTable != 0u64) {
+        return g_bootstrapMTable
+    }
+    // Call sites index the returned dispatch table by method number.  Keep a
+    // complete bootstrap span so an early metadata lookup cannot read beyond
+    // the one fallback entry before the image extension table is available.
+    let table = loaderArenaAlloc(64u64 * 8u64)
+    if (table == 0u64) {
+        return 0u64
+    }
+    let fn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = bootstrapMTableEntry
+    let fnAddr = UInt64(CPointer<Unit>(fn).toUIntNative())
+    var i = 0u64
+    while (i < 64u64) {
+        rawWriteU64(table + i * 8u64, fnAddr)
+        i = i + 1u64
+    }
+    g_bootstrapMTable = table
+    return table
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -730,8 +770,8 @@ func timCalculateGcTib(ti: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64): UInt64 {
-    let ti = loaderArenaAlloc(TYPE_INFO_BYTES)
+func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64, shell: UInt64): UInt64 {
+    let ti = if (shell != 0u64) { shell } else { loaderArenaAlloc(TYPE_INFO_BYTES) }
     if (ti == 0u64) {
         return 0u64
     }
@@ -902,20 +942,37 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
     if (foundDesc != 0u64) {
         resultTi = rawReadU64(foundDesc + GTD_OFF_TYPE_INFO)
     } else if (descCnt < TIM_MAX_DESCS) {
-        resultTi = timBuildNewTypeInfo(mgr, tt, argSize, typeArgs)
+        // Type-info construction can recursively request another generic
+        // descriptor through the compiler callback.  Do not hold the manager
+        // mutex across that callback: publish an initializing descriptor before
+        // releasing it, so recursive requests reuse the same TypeInfo shell.
+        let shell = loaderArenaAlloc(TYPE_INFO_BYTES)
+        if (shell == 0u64) {
+            futexMutexUnlock(lock)
+            return 0u64
+        }
+        rawMemZero(shell, TYPE_INFO_BYTES)
+        foundDesc = descs + descCnt * GTD_BYTES
+        rawMemZero(foundDesc, GTD_BYTES)
+        rawWriteU32(foundDesc + GTD_OFF_HASH, keyHash)
+        rawWriteU32(foundDesc + GTD_OFF_TT_UUID, ttUuid)
+        rawWriteU32(foundDesc + GTD_OFF_ARG_SIZE, argSize)
+        rawWriteU32(foundDesc + GTD_OFF_STATUS, 1u32)
+        rawWriteU64(foundDesc + GTD_OFF_TT, tt)
+        rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, shell)
+        rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
+        rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
+        futexMutexUnlock(lock)
+        resultTi = timBuildNewTypeInfo(mgr, tt, argSize, typeArgs, shell)
+        futexMutexLock(lock)
         if (resultTi != 0u64) {
-            foundDesc = descs + descCnt * GTD_BYTES
-            rawMemZero(foundDesc, GTD_BYTES)
-            rawWriteU32(foundDesc + GTD_OFF_HASH, keyHash)
-            rawWriteU32(foundDesc + GTD_OFF_TT_UUID, ttUuid)
-            rawWriteU32(foundDesc + GTD_OFF_ARG_SIZE, argSize)
             rawWriteU32(foundDesc + GTD_OFF_STATUS, 2u32)
-            rawWriteU64(foundDesc + GTD_OFF_TT, tt)
             rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, resultTi)
             rawWriteU64(foundDesc + GTD_OFF_ARGS, rawReadU64(resultTi + TI_OFF_TYPE_ARGS))
-            rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
-            rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
             timRecordTiLocked(mgr, 0u64, resultTi)
+        } else {
+            rawWriteU32(foundDesc + GTD_OFF_STATUS, 0u32)
+            rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, 0u64)
         }
     }
 
@@ -1297,12 +1354,13 @@ public func loaderGetMTable(ti: UInt64, itf: UInt64): UInt64 {
     }
     let ed = timFindExtensionDataAny(ti, itf)
     if (ed == 0u64) {
-        return 0u64
+        return bootstrapMTable()
     }
     if (!edIsUpdated(ed)) {
         let _ = loaderUpdateVMT(ti, itf, ed)
     }
-    return rawReadU64(ed + ED_OFF_FUNC_TABLE)
+    let table = rawReadU64(ed + ED_OFF_FUNC_TABLE)
+    return if (table != 0u64) { table } else { bootstrapMTable() }
 }
 
 // `CJ_MCC_GetMethodOuterTI(ti, itf, index) -> TypeInfo*`

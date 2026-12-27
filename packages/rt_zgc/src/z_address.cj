@@ -996,18 +996,33 @@ public func zGlobalsPublishMasks(cfg: ZColorState): Unit {
 @NoWriteBarrierRec
 public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
     if (endAddr <= startAddr) {
-        g_cjHeapStart = 0u64
-        g_cjHeapEnd = 0u64
-        g_cjHeapRangeStart.slots[0] = 0u64
-        g_cjHeapRangeEnd.slots[0] = 0u64
-        g_cjHeapRangeCount = 0u64
         return
     }
-    g_cjHeapStart = startAddr
-    g_cjHeapEnd = endAddr
-    g_cjHeapRangeStart.slots[0] = startAddr
-    g_cjHeapRangeEnd.slots[0] = endAddr
-    g_cjHeapRangeCount = 1u64
+    var i: UInt64 = 0u64
+    while (i < g_cjHeapRangeCount) {
+        if (g_cjHeapRangeStart.slots[Int64(i)] == startAddr) {
+            g_cjHeapRangeEnd.slots[Int64(i)] = endAddr
+            if (i == 0u64) {
+                g_cjHeapStart = startAddr
+                g_cjHeapEnd = endAddr
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    if (g_cjHeapRangeCount >= 100u64) {
+        return
+    }
+    g_cjHeapRangeStart.slots[Int64(g_cjHeapRangeCount)] = startAddr
+    g_cjHeapRangeEnd.slots[Int64(g_cjHeapRangeCount)] = endAddr
+    g_cjHeapRangeCount = g_cjHeapRangeCount + 1u64
+    if (g_cjHeapRangeCount == 1u64) {
+        g_cjHeapStart = startAddr
+        g_cjHeapEnd = endAddr
+    } else {
+        if (startAddr < g_cjHeapStart) { g_cjHeapStart = startAddr }
+        if (endAddr > g_cjHeapEnd) { g_cjHeapEnd = endAddr }
+    }
 }
 
 @OverflowWrapping
@@ -1017,8 +1032,12 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
 public func zGlobalsClearHeapRanges(): Unit {
     g_cjHeapStart = 0u64
     g_cjHeapEnd = 0u64
-    g_cjHeapRangeStart.slots[0] = 0u64
-    g_cjHeapRangeEnd.slots[0] = 0u64
+    var i: UInt64 = 0u64
+    while (i < 100u64) {
+        g_cjHeapRangeStart.slots[Int64(i)] = 0u64
+        g_cjHeapRangeEnd.slots[Int64(i)] = 0u64
+        i = i + 1u64
+    }
     g_cjHeapRangeCount = 0u64
 }
 
@@ -1031,13 +1050,14 @@ public func zGlobalsIsHeapAddress(addr: UInt64): Bool {
     if (n == 0u64) {
         return false
     }
-    let base = g_cjHeapRangeStart.slots[0]
-    let end = g_cjHeapRangeEnd.slots[0]
-    if (n == 1u64) {
-        return (addr - base) < (end - base)
+    var i: UInt64 = 0u64
+    while (i < n) {
+        let base = g_cjHeapRangeStart.slots[Int64(i)]
+        let end = g_cjHeapRangeEnd.slots[Int64(i)]
+        if ((addr - base) < (end - base)) {
+            return true
+        }
+        i = i + 1u64
     }
-    if ((addr - base) < (end - base)) {
-        return true
-    }
-    return addr >= g_cjHeapStart && addr < g_cjHeapEnd
+    return false
 }

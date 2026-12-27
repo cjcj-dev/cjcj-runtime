@@ -16,6 +16,7 @@
 package rt_api
 
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
+import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{
     futexMutexLock,
     futexMutexUnlock,
@@ -24,6 +25,7 @@ import rt_mem.{
     atomicFetchAddU64,
     atomicCasBoolU64,
     rawReadU64,
+    rawReadU32,
     rawWriteU64,
     MEMORY_ORDER_ACQUIRE,
     MEMORY_ORDER_RELEASE,
@@ -59,7 +61,9 @@ import rt_zgc.{
     Z_STORE_BARRIER_NEEDS_FLUSH,
     zStoreBarrierBufferPop,
     zStoreBarrierBufferPending,
-    zStoreBarrierBufferClear
+    zStoreBarrierBufferClear,
+    zGlobalsIsHeapAddress,
+    g_cjStoreGoodMask
 }
 import rt_sched.{
     HandshakeOperation,
@@ -73,6 +77,7 @@ import rt_sched.{
     prunqDequePtr,
     stealTop
 }
+import rt_loader.{loaderRunPendingInitializersAbi}
 
 // =============================================================================
 // 1. Lifecycle & Boot Telemetry
@@ -274,6 +279,31 @@ public func rtApiNewArray(arrayTi: CPointer<TypeInfoRaw>, nElems: Int64, elemByt
     return arrAddr
 }
 
+// Compiler-call ABI for generic arrays: derive the component width from the
+// emitted array TypeInfo, then allocate from the rt_api-owned heap.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiNewArrayDefault(arrayTiAddr: UInt64, nElems: Int64): UInt64 {
+    if (arrayTiAddr == 0u64) {
+        return 0u64
+    }
+    let component = rawReadU64(arrayTiAddr + 64u64)
+    var width = rawReadU32(arrayTiAddr + 12u64)
+    if (component != 0u64) {
+        let componentWidth = rawReadU32(component + 12u64)
+        if (componentWidth != 0u32) {
+            width = componentWidth
+        }
+    }
+    if (width == 0u32) {
+        width = 8u32
+    }
+    let ti = unsafe { CPointer<TypeInfoRaw>(CPointer<UInt8>() + Int64(arrayTiAddr)) }
+    return rtApiNewArray(ti, nElems, width)
+}
+
 // =============================================================================
 // 3. Object Header & L14 Lock-Free TypeInfo Queries
 // =============================================================================
@@ -317,12 +347,78 @@ public func rtApiIsSubType(sub: CPointer<TypeInfoRaw>, sup: CPointer<TypeInfoRaw
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiReadRefField(slotAddr: UInt64): UInt64 {
-    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+    if (slotAddr == 0u64) {
         return 0u64
+    }
+    let raw = rawReadU64(slotAddr)
+    if (raw == 0u64) {
+        return 0u64
+    }
+    let shifted = raw >> 16u64
+    if (raw >= (1u64 << 48u64) && shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
+        return shifted
+    }
+    if (zGlobalsIsHeapAddress(raw)) {
+        return raw
+    }
+    if (g_heapBaseAddr != 0u64 && raw < g_heapBytes) {
+        return g_heapBaseAddr + raw
     }
     let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slotAddr)) }
     let good = zBarrierLoadOnOopField(slotPtr, g_youngFwdTable, g_oldFwdTable, g_colorState)
     return good.raw
+}
+
+// Bootstrap-compatible static slots are native/global words, not colored ZGC
+// heap addresses.  Keep the compiler's static-reference ABI on the same raw
+// storage used by the standalone runtime while no live scheduler heap binding
+// is present.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiReadStaticRef(fieldAddr: UInt64): UInt64 {
+    if (fieldAddr == 0u64) { return 0u64 }
+    let raw = rawReadU64(fieldAddr)
+    if (raw == 0u64) {
+        return raw
+    }
+    let shifted = raw >> 16u64
+    if (shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
+        return shifted
+    }
+    // Native static slots use the fixed-address ZPointer encoding.  Plain
+    // heap addresses are accepted as a bootstrap compatibility form.
+    if (raw >= (1u64 << 48u64)) {
+        return raw >> 16u64
+    }
+    if (g_heapBaseAddr != 0u64 && raw >= g_heapBaseAddr && raw < g_heapBaseAddr + g_heapBytes) {
+        return raw
+    }
+    if (zGlobalsIsHeapAddress(raw)) {
+        return raw
+    }
+    return raw
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtApiWriteStaticRef(ref: UInt64, fieldAddr: UInt64): UInt64 {
+    if (fieldAddr != 0u64) {
+        let stored = if (ref == 0u64) {
+            0u64
+        } else if (g_heapBaseAddr != 0u64 && ref >= g_heapBaseAddr && ref < g_heapBaseAddr + g_heapBytes) {
+            g_colorState.storeGood(ZAddress.make(ref)).raw
+        } else if (zGlobalsIsHeapAddress(ref)) {
+            (ref << 16u64) | g_cjStoreGoodMask
+        } else {
+            ref
+        }
+        rawWriteU64(fieldAddr, stored)
+    }
+    return 0u64
 }
 
 // Preloaded slow-path load barrier (`CompilerCalls.cpp:76-79`):
@@ -332,8 +428,18 @@ public func rtApiReadRefField(slotAddr: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLoadBarrierPreloaded(preloadedRaw: UInt64, slotAddr: UInt64): UInt64 {
-    if (!rtApiIsInitialized()) {
-        return 0u64
+    if (preloadedRaw == 0u64) {
+        return preloadedRaw
+    }
+    let shifted = preloadedRaw >> 16u64
+    if (preloadedRaw >= (1u64 << 48u64) && shifted != 0u64 && zGlobalsIsHeapAddress(shifted)) {
+        return shifted
+    }
+    if (zGlobalsIsHeapAddress(preloadedRaw)) {
+        return preloadedRaw
+    }
+    if (g_heapBaseAddr != 0u64 && preloadedRaw < g_heapBytes) {
+        return g_heapBaseAddr + preloadedRaw
     }
     let observed = ZPointer.make(preloadedRaw)
     if (observed.isNullAny()) {
@@ -422,11 +528,24 @@ public func rtApiStoreBarrierOnHeapField(slotAddr: UInt64): UInt8 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiWriteRefField(slotAddr: UInt64, targetObjAddr: UInt64): Unit {
-    if (!rtApiIsInitialized() || slotAddr == 0u64) {
+    if (slotAddr == 0u64) {
         return
     }
-    let _ = rtApiStoreBarrierOnHeapField(slotAddr)
-    let colored = g_colorState.storeGoodOrNull(ZAddress.make(targetObjAddr))
+    let isLocalSlot = g_heapBaseAddr != 0u64 &&
+        slotAddr >= g_heapBaseAddr && slotAddr < g_heapBaseAddr + g_heapBytes
+    if (isLocalSlot) {
+        let _ = rtApiStoreBarrierOnHeapField(slotAddr)
+    }
+    let colored = if (targetObjAddr == 0u64) {
+        ZPointer.nullPtr()
+    } else if (g_heapBaseAddr != 0u64 && targetObjAddr >= g_heapBaseAddr &&
+        targetObjAddr < g_heapBaseAddr + g_heapBytes) {
+        g_colorState.storeGood(ZAddress.make(targetObjAddr))
+    } else if (zGlobalsIsHeapAddress(targetObjAddr)) {
+        ZPointer.make((targetObjAddr << 16u64) | g_cjStoreGoodMask)
+    } else {
+        ZPointer.make(targetObjAddr)
+    }
     rawWriteU64(slotAddr, colored.raw)
 }
 
@@ -729,6 +848,21 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
     if (requireSchedule && schedulePtr == 0u64) {
         return 0u64
     }
+
+    // The standalone runtime has no carrier thread until the scheduler is
+    // explicitly bound.  Execute the requested entry directly in that mode;
+    // otherwise the task would only be placed in an unserviced queue and the
+    // caller (notably cjc) would return without doing any work.
+    if (!requireSchedule && schedulePtr == 0u64) {
+        let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
+        let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
+        if (asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) == 0u64) {
+            return 0u64
+        }
+        let result = asmCallFn3WithTls(funcPtr, argsPtr, 0u64, 0u64, g_rtBootstrapTlsAddr)
+        return if (result != 0u64) { result } else { 1u64 }
+    }
+
     let slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)
     if (slot == 0u64 || !rtApiSpawnTask(slot, false)) {
         return 0u64

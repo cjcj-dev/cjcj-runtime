@@ -21,14 +21,18 @@ cj_sys_syscall6:
     .size   cj_sys_syscall6, .-cj_sys_syscall6
 // 2. Cooperative context init & symmetric swap (192B CjContextA64 / CJThreadContext)
 .macro CjCtxSave c
+#if defined(__APPLE__) || defined(__ANDROID__)
     stp x18, x19, [\c, #0x00]; stp x20, x21, [\c, #0x10]; stp x22, x23, [\c, #0x20]
+#else
+    str x19, [\c, #0x08]; stp x20, x21, [\c, #0x10]; stp x22, x23, [\c, #0x20]
+#endif
     stp x24, x25, [\c, #0x30]; stp x26, x27, [\c, #0x40]; stp x28, x29, [\c, #0x50]
     stp x30, x30, [\c, #0x60]; mov x17, sp; str x17, [\c, #0x70]
     stp d8,  d9,  [\c, #0x78]; stp d10, d11, [\c, #0x88]; stp d12, d13, [\c, #0x98]
     stp d14, d15, [\c, #0xa8]; mrs x17, fpcr; str x17, [\c, #0xb8]
 .endm
 .macro CjCtxResume c
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
     ldr x19, [\c, #0x08]
 #else
     ldp x18, x19, [\c, #0x00]
@@ -281,6 +285,15 @@ cj_call_fn3:
     cbz x0, 1f; mov x9, x0; mov x0, x1; mov x1, x2; mov x2, x3; blr x9; b 2f
 1:  mov x0, #0
 2:  ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
+    .cfi_endproc
+
+    .globl  cj_call_fn3_with_tls
+cj_call_fn3_with_tls:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!; .cfi_def_cfa_offset 16; .cfi_offset x29, -16; .cfi_offset x30, -8; mov x29, sp
+    str x28, [sp, #-16]!; .cfi_def_cfa_offset 32
+    cbz x0, 1f; mov x9, x0; mov x28, x4; mov x0, x1; mov x1, x2; mov x2, x3; blr x9
+1:  ldr x28, [sp], #16; ldp x29, x30, [sp], #16; .cfi_def_cfa_offset 0; ret
     .cfi_endproc
 
     .globl  cj_api_set_hooks
