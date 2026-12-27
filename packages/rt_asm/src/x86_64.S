@@ -65,7 +65,7 @@ cj_ctx_swap:
     .size   cj_ctx_swap, .-cj_ctx_swap
 
 // 2b. M:N CJThread scheduler context-switch stubs (thread@0x10, context@0x18, Thread.cjthread@0x10, cjthread0@0x18)
-    .globl  CJThreadMcall
+    .globl  CJThreadMcall, CJ_CJThreadMcall; .set CJ_CJThreadMcall, CJThreadMcall
     .type   CJThreadMcall, @function
 CJThreadMcall:
     .cfi_startproc
@@ -78,7 +78,7 @@ CJThreadMcall:
     .cfi_endproc
     .size   CJThreadMcall, .-CJThreadMcall
 
-    .globl  CJThreadMcallNosave
+    .globl  CJThreadMcallNosave, CJ_CJThreadMcallNosave; .set CJ_CJThreadMcallNosave, CJThreadMcallNosave
     .type   CJThreadMcallNosave, @function
 CJThreadMcallNosave:
     .cfi_startproc
@@ -90,7 +90,7 @@ CJThreadMcallNosave:
     .cfi_endproc
     .size   CJThreadMcallNosave, .-CJThreadMcallNosave
 
-    .globl  CJThreadExecute
+    .globl  CJThreadExecute, CJ_CJThreadExecute; .set CJ_CJThreadExecute, CJThreadExecute
     .type   CJThreadExecute, @function
 CJThreadExecute:
     .cfi_startproc
@@ -101,7 +101,7 @@ CJThreadExecute:
     .cfi_endproc
     .size   CJThreadExecute, .-CJThreadExecute
 
-    .globl  CJThreadContextInit
+    .globl  CJThreadContextInit, CJ_CJThreadContextInit; .set CJ_CJThreadContextInit, CJThreadContextInit
     .type   CJThreadContextInit, @function
 CJThreadContextInit:
     .cfi_startproc
@@ -111,7 +111,7 @@ CJThreadContextInit:
     .cfi_endproc
     .size   CJThreadContextInit, .-CJThreadContextInit
 
-    .globl  CJThreadContextGet
+    .globl  CJThreadContextGet, CJ_CJThreadContextGet; .set CJ_CJThreadContextGet, CJThreadContextGet
     .type   CJThreadContextGet, @function
 CJThreadContextGet:
     .cfi_startproc
@@ -120,7 +120,7 @@ CJThreadContextGet:
     .cfi_endproc
     .size   CJThreadContextGet, .-CJThreadContextGet
 
-    .globl  CJThreadContextSet
+    .globl  CJThreadContextSet, CJ_CJThreadContextSet; .set CJ_CJThreadContextSet, CJThreadContextSet
     .type   CJThreadContextSet, @function
 CJThreadContextSet:
     .cfi_startproc
