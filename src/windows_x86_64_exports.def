@@ -508,6 +508,36 @@ EXPORTS
     CJ_SemaNew
     CJ_SemaRelease
     CJ_SetOptionInt
+    CJ_MRT_DomainsockInit
+    CJ_MRT_RawsockInit
+    CJ_MRT_SockAccept
+    CJ_MRT_SockAcceptTimeout
+    CJ_MRT_SockBind
+    CJ_MRT_SockClose
+    CJ_MRT_SockConnect
+    CJ_MRT_SockConnectTimeout
+    CJ_MRT_SockCreate
+    CJ_MRT_SockDisconnect
+    CJ_MRT_SockListen
+    CJ_MRT_SockLocalAddrGet
+    CJ_MRT_SockPeerAddrGet
+    CJ_MRT_SockRecv
+    CJ_MRT_SockRecvNonBlock
+    CJ_MRT_SockRecvTimeout
+    CJ_MRT_SockRecvfromNonBlock
+    CJ_MRT_SockRecvfromTimeout
+    CJ_MRT_SockSend
+    CJ_MRT_SockSendNonBlock
+    CJ_MRT_SockSendTimeout
+    CJ_MRT_SockSendto
+    CJ_MRT_SockSendtoNonBlock
+    CJ_MRT_SockShutdown
+    CJ_MRT_SockWaitRecv
+    CJ_MRT_SockWaitRecvTimeout
+    CJ_MRT_SockWaitSend
+    CJ_MRT_SockWaitSendTimeout
+    CJ_MRT_TcpsockInit
+    CJ_MRT_UdpsockInit
     CJ_SockAccept
     CJ_SockAcceptTimeout
     CJ_SockBind
