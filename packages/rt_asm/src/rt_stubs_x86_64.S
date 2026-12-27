@@ -1245,6 +1245,8 @@ unwindPCForStackGrowStubStart:
     callq   MRT_StackGrow@PLT
     .global unwindPCForStackGrowStub
 unwindPCForStackGrowStub:
+    cmpq    $-1, %rax
+    je      .Lstack_grow_overflow
 
     addq    %rax, %rsp
     addq    %rax, %rbp
@@ -1296,6 +1298,33 @@ unwindPCForStackGrowStubEnd:
     .cfi_def_cfa %rsp, 8
 
     retq
+
+.Lstack_grow_overflow:
+    callq   MRT_GetThreadLocalData@PLT
+    movq    %rax, %r15
+    movq    %rax, %rdi
+    callq   MRT_DeleteC2NContext@PLT
+    callq   MRT_TakeStackOverflowException@PLT
+    movq    %rax, -40(%rbp)
+    MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
+    addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
+    popq    %rax
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %r11
+    popq    %r10
+    popq    %r9
+    popq    %r8
+    popq    %rsi
+    popq    %rsi
+    popq    %rdi
+    popq    %rdx
+    popq    %rcx
+    popq    %rbx
+    popq    %rax
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException@PLT
     .cfi_endproc
     .size   CJ_MCC_StackGrowStub, .-CJ_MCC_StackGrowStub
 

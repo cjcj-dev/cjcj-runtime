@@ -2,7 +2,7 @@
 // including while the platform ABI permits native code to reuse the TLS register.
 package rt_api
 
-import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C}
+import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C, ehRaiseStackOverflowObject, ehTakeStackOverflowObject}
 import rt_mem.{rawReadU64, rawWriteU64}
 import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_asm.{asmReadSp}
@@ -95,7 +95,29 @@ func rtGrowTo(low: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
     let top = if (frame != 0u64) { frame } else { asmReadSp() }
-    return rtGrowTo(top - UInt64(size))
+    let low = top - UInt64(size)
+    let base = schedLiveStackBaseAddrGet()
+    if (base > low && schedLiveHasStableStack() && schedLiveStackGrow(base - low) == 0) {
+        return 0u64
+    }
+    let tls = unsafe { rtCarrierTls() }
+    if (tls != 0u64) {
+        // Temporarily disarm stack guard so StackOverflowError construction and
+        // unwinding can run in the reserved margin; ehPrepareTransfer re-arms it
+        // upon transferring to a landing pad above the saved guard.
+        rawWriteU64(tls + 40u64, 0u64)
+        if (ehRaiseStackOverflowObject(tls) != 0u64) {
+            return 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+    }
+    unsafe { abort() }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtTakeStackOverflowException(): UInt64 {
+    return ehTakeStackOverflowObject()
 }
 
 @C

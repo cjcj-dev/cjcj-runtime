@@ -597,6 +597,7 @@ if (CJCJ_BUILD_NATIVE)
         "MRT_C2N_Leave=rtLeaveC2N"
         "MRT_GetThreadLocalData=rtCarrierTls"
         "MRT_StackGrow=rtStackGrow"
+        "MRT_TakeStackOverflowException=rtTakeStackOverflowException"
         "MRT_NewForeignCJThread=rtAttachForeign"
         "MRT_EndForeignCJThread=rtDetachForeign"
         "MRT_SaveC2NContext=rtSaveC2N"

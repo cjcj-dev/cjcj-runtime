@@ -167,6 +167,7 @@ const CARRIER_FN: UInt64 = 320u64
 const CARRIER_OBJ: UInt64 = 328u64
 const CARRIER_TI: UInt64 = 336u64
 const CARRIER_READY: UInt64 = 344u64
+const CARRIER_STACK_GUARD: UInt64 = 464u64
 const CARRIER_THREAD: UInt64 = 512u64
 const CARRIER_BYTES: UInt64 = 4096u64
 
@@ -274,7 +275,7 @@ foreign {
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtCarrierStackTop(): UInt64 {
+func rtCarrierStackBounds(): (UInt64, UInt64) {
     var attr = VArray<UInt64, $16>(repeat: 0u64)
     var addr = 0u64
     var size = 0u64
@@ -284,26 +285,34 @@ func rtCarrierStackTop(): UInt64 {
             let rc = pthread_attr_getstack(buf, CPointer<UInt64>(inout addr), CPointer<UInt64>(inout size))
             let _ = pthread_attr_destroy(buf)
             let fp = asmReadFp()
-            if (rc == 0i32 && fp >= addr && fp < addr + size) { return addr + size }
+            if (rc == 0i32 && fp >= addr && fp < addr + size) { return (addr, addr + size) }
         }
     }
-    return asmReadFp()
+    return (0u64, asmReadFp())
 }
 
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtCarrierStackTop(): UInt64 { return asmReadFp() }
+func rtCarrierStackBounds(): (UInt64, UInt64) { return (0u64, asmReadFp()) }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtBindMutator(tls: UInt64): Bool {
     let args = schedLiveCJThreadGetArg()
     var slot = 0u64
     if (args != 0u64) { slot = args + LWT_DATA_OFF_THREAD_OBJ }
-    let m = zRuntimeAttach(zRuntimeEnsureHeap(), rtCarrierStackTop(), slot, tls + 48u64)
+    let (stackLow, stackTop) = rtCarrierStackBounds()
+    let m = zRuntimeAttach(zRuntimeEnsureHeap(), stackTop, slot, tls + 48u64)
     if (m == 0u64) { return false }
     rawWriteU64(tls, tls + CARRIER_BUFFER)
     rawWriteU64(tls + 8u64, m)
     rawWriteU64(tls + 96u64, zMutatorMasks(m))
+    if (stackLow != 0u64 && stackTop > stackLow) {
+        let span = stackTop - stackLow
+        let margin = if (span >= 1024u64 * 1024u64) { 256u64 * 1024u64 } else { span >> 2u64 }
+        let guard = stackLow + margin
+        rawWriteU64(tls + 40u64, guard)
+        rawWriteU64(tls + CARRIER_STACK_GUARD, guard)
+    }
     return true
 }
 

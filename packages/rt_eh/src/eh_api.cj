@@ -18,6 +18,7 @@
 
 package rt_eh
 
+import rt_sys.sysCarrierTls
 import rt_obj.{rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP}
 import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
@@ -378,6 +379,38 @@ public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
     return 0u64
 }
 
+const EH_MAX_TRANSFER_STEPS: UInt64 = 524288u64
+const EH_TLD_PROTECT_ADDR: UInt64 = 40u64
+const EH_TLD_SAVED_GUARD: UInt64 = 464u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
+    let raiser = ehGetImplicitExceptionRaiser()
+    let wrapper = ehGetThreadWrapper()
+    let boundary = ehInitReturnPc()
+    if (raiser == 0u64 || wrapper == 0u64 || boundary == 0u64) { return 0u64 }
+    let prevInit = rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN)
+    let prevEx = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
+    rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, 0u64)
+    rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, boundary)
+    let _ = asmCallFn3WithTls(raiser, 1u64, 0u64, 0u64, tls)
+    rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, prevInit)
+    let ex = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
+    if (ex == 0u64) {
+        rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, prevEx)
+    }
+    return ex
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehTakeStackOverflowObject(): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64) { return 0u64 }
+    let ex = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
+    ehClearWrapper(wrapper)
+    return ex
+}
+
 // The throw entry captures the caller's PC, SP, FP, then the callee-saves
 // in StackMap register order. Walk only managed frames. The saved SP for a
 // landing pad is the caller SP at its call site, before any runtime frames.
@@ -395,7 +428,7 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
     var fp = rawReadU64(context + 16u64)
     rawWriteU64(wrapper + EH_SLOT_OFF_TOP_MANAGED_PC, pc - 1u64)
     var n = 0u64
-    while (pc != 0u64 && fp != 0u64 && n < UInt64(UNWIND_MAX_RAW_STEPS)) {
+    while (pc != 0u64 && fp != 0u64 && n < EH_MAX_TRANSFER_STEPS) {
         if (pc == rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN)) {
             rawWriteU64(context + 16u64, fp)
             return pc
@@ -413,6 +446,13 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
             rawWriteU64(wrapper + EH_SLOT_OFF_IS_CAUGHT, if (res.isCaught) { 1u64 } else { 0u64 })
             rawWriteU64(context + 16u64, fp)
             rawMemCopy(wrapper + EH_SAVED_CONTEXT, context, 24u64 + UInt64(EH_REG_COUNT) * 8u64)
+            let tls = sysCarrierTls()
+            if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
+                let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
+                if (savedGuard != 0u64 && rawReadU64(context + 8u64) > savedGuard) {
+                    rawWriteU64(tls + EH_TLD_PROTECT_ADDR, savedGuard)
+                }
+            }
             return UInt64(res.landingPad)
         }
         let map = funcDescStackMap(desc)

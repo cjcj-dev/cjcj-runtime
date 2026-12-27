@@ -231,6 +231,11 @@ MRT_StackGrow:
     xorl    %eax, %eax             // delta = 0 (in-place)
     retq
 
+    .globl  MRT_TakeStackOverflowException
+MRT_TakeStackOverflowException:
+    xorl    %eax, %eax
+    retq
+
     .globl  MRT_FreeOldStack
 MRT_FreeOldStack:
     incq    g_mock_free_old_cnt(%rip)
