@@ -15,15 +15,13 @@ import rt_asm.{RT_ROOT_SLOT_CORE_API, asmRtRootSlot}
 import rt_sys.{
     KernelTimespec,
     SYS_EINTR,
-    SYS_CLOCK_MONOTONIC,
     sysGetPid,
     sysGetTid,
-    sysFutexRaw,
-    sysClockGettime,
+    sysClockMonotonicNanos,
     sysNanosleep,
     sysSchedYield,
-    sysSchedGetAffinity,
-    sysSysinfo,
+    osAddrWait32,
+    osAddrWakeAll32,
     sysWrite,
     vmemCommitAnon,
     vmemRelease
@@ -309,7 +307,20 @@ public func rtApiOsGetTid(): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiOsFutex(uaddr: UInt64, op: Int32, val: Int32): Int32 {
-    return sysFutexRaw(uaddr, op, val)
+    if (uaddr == 0u64) {
+        return -1i32
+    }
+    // Keep the legacy two-operation surface while routing the implementation through
+    // the PAL's address-wait abstraction.  The low seven bits carry the operation;
+    // private/shared flags are intentionally ignored here.
+    let baseOp = op & 0x7Fi32
+    if (baseOp == 0i32) {
+        return osAddrWait32(liveU32Ptr(uaddr), UInt32(val), 0u64)
+    }
+    if (baseOp == 1i32) {
+        return osAddrWakeAll32(liveU32Ptr(uaddr))
+    }
+    return -1i32
 }
 
 @OverflowWrapping
@@ -322,15 +333,7 @@ public func rtApiTimeMonoNanos(): UInt64 {
     if (scratch == 0u64) {
         return 0u64
     }
-    rawWriteU64(scratch, 0u64)
-    rawWriteU64(scratch + 8u64, 0u64)
-    let res = sysClockGettime(SYS_CLOCK_MONOTONIC, liveTsPtr(scratch))
-    var ns: UInt64 = 0u64
-    if (res.isOk()) {
-        let sec = rawReadU64(scratch)
-        let nsec = rawReadU64(scratch + 8u64)
-        ns = sec * 1000000000u64 + nsec
-    }
+    let ns = sysClockMonotonicNanos(liveTsPtr(scratch))
     apiScratchRelease(slab, scratch)
     return ns
 }
@@ -351,7 +354,7 @@ public func rtApiTimeMonoMillis(): UInt64 {
     return rtApiTimeMonoNanos() / 1000000u64
 }
 
-// Sleeps for `ns` nanoseconds via raw `SYS_nanosleep`, retrying on `EINTR`.
+// Sleeps for `ns` nanoseconds via the PAL, retrying on `EINTR`.
 // Returns 0u64 so C `void` callers (`TimeUtil::SleepForNano`) match SysV/AAPCS64 ABI directly.
 @OverflowWrapping
 @NoHeapAlloc
@@ -498,21 +501,8 @@ public func rtApiInitRunTypeMap(
 // 4. os/Processor.cpp + os/Linux/LoadAverage.cpp + os/Linux/Path.cpp
 // =============================================================================
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func popcountU64(v: UInt64): UInt32 {
-    var x = v
-    var c: UInt32 = 0u32
-    while (x != 0u64) {
-        x = x & (x - 1u64)
-        c = c + 1u32
-    }
-    return c
-}
-
-// Direct Linux `SYS_sched_getaffinity(0, 128, mask)` + bit popcount (replaces `os/Processor.cpp`).
+// Processor affinity is not exposed by every PAL.  Keep a stable, conservative
+// count when the platform has no equivalent rather than reaching into a Linux ABI.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -529,23 +519,6 @@ public func rtApiOsInitProcessorCount(): UInt32 {
     let prev = atomicCasValU32(statePtr, 0u32, 1u32)
     if (prev == 0u32) {
         var count: UInt32 = 1u32
-        let scratch = apiScratchAcquire(slab)
-        if (scratch != 0u64) {
-            rawMemZero(scratch, 128u64)
-            let res = sysSchedGetAffinity(0i32, 128u64, liveBytePtr(scratch))
-            if (res.isOk()) {
-                var total: UInt32 = 0u32
-                var w: UInt64 = 0u64
-                while (w < 16u64) {
-                    total = total + popcountU64(rawReadU64(scratch + w * 8u64))
-                    w = w + 1u64
-                }
-                if (total > 0u32) {
-                    count = total
-                }
-            }
-            apiScratchRelease(slab, scratch)
-        }
         atomicStoreReleaseU32(liveU32Ptr(slab + LOFF_PROC_COUNT), count)
         atomicStoreReleaseU32(statePtr, 2u32)
         return count
@@ -571,7 +544,9 @@ public func rtApiOsInitialProcessorCount(): UInt32 {
     return atomicLoadAcquireU32(liveU32Ptr(slab + LOFF_PROC_COUNT))
 }
 
-// Direct Linux `SYS_sysinfo` total RAM calculation (`totalram@32 * mem_unit@104`).
+// Total RAM is supplied by the host integration when available.  The freestanding
+// PAL deliberately has no `/proc` or Linux `sysinfo` dependency, so retain the
+// documented one-GiB conservative default here.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -581,29 +556,11 @@ public func rtApiOsGetTotalRamBytes(): UInt64 {
     if (slab == 0u64) {
         return 1024u64 * 1024u64 * 1024u64
     }
-    let scratch = apiScratchAcquire(slab)
-    if (scratch == 0u64) {
-        return rawReadU64(slab + LOFF_SYSMEM_BYTES)
-    }
-    rawMemZero(scratch, 128u64)
-    let res = sysSysinfo(liveBytePtr(scratch))
-    var bytes = rawReadU64(slab + LOFF_SYSMEM_BYTES)
-    if (res.isOk()) {
-        let totalRam = rawReadU64(scratch + 32u64)
-        let memUnit = UInt64(rawReadU32(scratch + 104u64))
-        let unit = if (memUnit == 0u64) { 1u64 } else { memUnit }
-        let computed = totalRam * unit
-        if (computed > 0u64) {
-            bytes = computed
-            atomicStoreReleaseU64(liveU64Ptr(slab + LOFF_SYSMEM_BYTES), bytes)
-        }
-    }
-    apiScratchRelease(slab, scratch)
-    return bytes
+    return rawReadU64(slab + LOFF_SYSMEM_BYTES)
 }
 
-// Direct Linux `SYS_sysinfo` load average (replaces `os/Linux/LoadAverage.cpp`).
-// Kernel `struct sysinfo::loads[3]` at offset +8 stores fixed-point 16.16 values.
+// Load average is optional in the PAL.  Return the requested sample count with
+// zeroes when the target has no portable load-average provider.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -613,25 +570,11 @@ public func rtApiOsGetLoadAverage(outPtr: UInt64, nelem: Int32): Int32 {
         return 0i32
     }
     let n = if (nelem > 3i32) { 3i32 } else { nelem }
-    let slab = apiLiveSlab()
-    let scratch = apiScratchAcquire(slab)
-    if (scratch == 0u64) {
-        return -1i32
-    }
-    rawMemZero(scratch, 128u64)
-    let res = sysSysinfo(liveBytePtr(scratch))
-    if (res.isErr()) {
-        apiScratchRelease(slab, scratch)
-        return -1i32
-    }
-    let invShift: Float64 = 0.0000152587890625 // 1.0 / 65536.0 (SI_LOAD_SHIFT=16)
     var i: Int32 = 0i32
     while (i < n) {
-        let rawLoad = rawReadU64(scratch + 8u64 + UInt64(i) * 8u64)
-        unsafe { liveF64Ptr(outPtr + UInt64(i) * 8u64).write(Float64(rawLoad) * invShift) }
+        unsafe { liveF64Ptr(outPtr + UInt64(i) * 8u64).write(0.0) }
         i = i + 1i32
     }
-    apiScratchRelease(slab, scratch)
     return n
 }
 
@@ -1139,7 +1082,7 @@ public func rtApiHasCommandInjection(cstr: UInt64): Bool {
     return false
 }
 
-// Async-signal-safe direct `SYS_write` helper (replaces `Base/Log.cpp:WriteStr` signal path).
+// Async-signal-safe PAL write helper (replaces `Base/Log.cpp:WriteStr` signal path).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

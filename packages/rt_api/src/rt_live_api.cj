@@ -669,13 +669,13 @@ public func rtApiLiveInitCJRuntime(paramPtr: UInt64): Int32 {
     if (paramPtr == 0u64) {
         return RT_E_ARGS
     }
-    // 1. Refresh system RAM size via pure-Cangjie `SYS_sysinfo`.
+    // 1. Refresh the PAL-backed system RAM estimate.
     let _ = rtApiOsGetTotalRamBytes()
     // 2. Validate `RuntimeParam` bounds in pure Cangjie.
     if (!rtApiCheckInitConfig(paramPtr)) {
         return RT_E_ARGS
     }
-    // 3. Query initial active processor count via pure-Cangjie `SYS_sched_getaffinity`.
+    // 3. Query the PAL-backed initial processor count.
     let defaultProcs = rtApiOsInitProcessorCount()
 
     // 4. Materialize normalized `RuntimeParam` (168B) in an off-heap scratch page.
@@ -1387,14 +1387,56 @@ public func rtApiLiveStopCpuProfiling(fd: Int32): Bool {
     return apiHook(API_HOOK_CPU_PROF, 1u64, UInt64(Int64(fd)), 0u64, 0u64) != 0u64
 }
 
-// Bound to `CJ_MCC_SignalKill` & `CJ_MCC_SignalRaise` (`CompilerCalls.cpp:820-827`) — pure Linux syscalls!
+// Signal delivery is the one part of the legacy C API without a common PAL
+// entrypoint.  Keep the Linux/OHOS syscall path explicitly target-gated and fail
+// closed on targets where signal delivery is owned by the host integration.
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiSignalKillPal(pid: Int32, sig: Int32): UInt64 {
+    let r = sysKill(pid, sig)
+    return if (r.isOk()) { 0u64 } else { 1u64 }
+}
+
+@When[os == "macOS" || os == "iOS" || os == "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiSignalKillPal(pid: Int32, sig: Int32): UInt64 {
+    let _ = pid
+    let _ = sig
+    return 1u64
+}
+
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiSignalRaisePal(sig: Int32): UInt64 {
+    let r = sysTgkill(sysGetPid(), sysGetTid(), sig)
+    return if (r.isOk()) { 0u64 } else { 1u64 }
+}
+
+@When[os == "macOS" || os == "iOS" || os == "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiSignalRaisePal(sig: Int32): UInt64 {
+    let _ = sig
+    return 1u64
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveSignalKill(pid: Int32, sig: Int32): UInt64 {
-    let _ = sysKill(pid, sig)
-    return 0u64
+    return rtApiSignalKillPal(pid, sig)
 }
 
 @OverflowWrapping
@@ -1402,8 +1444,7 @@ public func rtApiLiveSignalKill(pid: Int32, sig: Int32): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveSignalRaise(sig: Int32): UInt64 {
-    let _ = sysTgkill(sysGetPid(), sysGetTid(), sig)
-    return 0u64
+    return rtApiSignalRaisePal(sig)
 }
 
 @OverflowWrapping

@@ -36,7 +36,6 @@ import rt_obj.{
     MAX_MANAGED_ARRAY_BYTES,
     TypeInfoRaw,
     initObjectHeaderRelease,
-    loadStateWordAcquire,
     typeInfoIsClassSubTypeFast,
     calculateArrayByteSize
 }
@@ -700,9 +699,168 @@ public func rtApiGetTlabZeroedBytes(): UInt64 {
 }
 
 // =============================================================================
-// 8. Minimal OS/C-Bootstrap Boundary (`cjstart` Init / Fini ONLY)
-//    All other Layer 4 entrypoints (`rtApi*`) use direct Pure-Cangjie ABI!
+// 8. C ABI Embedder Surface
+//
+// The `CJCJ_*` names are the Stage-B names used by the in-tree harness.  The
+// unprefixed and `CJ_MRT_*` spellings below are the public embedder contract and
+// deliberately forward to the same pure-Cangjie state machine.  No wrapper
+// reaches into a C++ runtime object or depends on a platform syscall ABI.
 // =============================================================================
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiInitWithConfig(paramPtr: UInt64): Int32 {
+    if (paramPtr == 0u64 || !rtApiCheckInitConfig(paramPtr)) {
+        return RT_E_ARGS
+    }
+    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, requireSchedule: Bool): UInt64 {
+    if (!rtApiIsInitialized() || funcPtr == 0u64) {
+        return 0u64
+    }
+    if (requireSchedule && schedulePtr == 0u64) {
+        return 0u64
+    }
+    let slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)
+    if (slot == 0u64 || !rtApiSpawnTask(slot, false)) {
+        return 0u64
+    }
+    return slot
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func InitCJRuntime(paramPtr: UInt64): Int32 {
+    return rtApiInitWithConfig(paramPtr)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func FiniCJRuntime(): Int32 {
+    return if (rtApiShutdown()) { RT_E_OK } else { RT_E_FAILED }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJ_MRT_CjRuntimeInit(): Int32 {
+    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64): Int32 {
+    // The pure runtime currently consumes RuntimeParam directly.  Preserve the
+    // V1 embedder ABI and validate the table boundary while the scheduler/GC
+    // configuration entries remain owned by the host integration layer.
+    if (count > 0u64 && entriesPtr == 0u64) {
+        return RT_E_ARGS
+    }
+    if (count > RT_API_CMD_ARGS_MAX) {
+        return RT_E_ARGS
+    }
+    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
+    if (!rtApiIsInitialized()) {
+        return RT_E_FAILED
+    }
+    if (executePtr == 0u64) {
+        return RT_E_OK
+    }
+    return if (rtApiRunTaskPure(executePtr, 0u64, 0u64, false) != 0u64) {
+        RT_E_OK
+    } else {
+        RT_E_FAILED
+    }
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func RunCJTask(funcPtr: UInt64, argsPtr: UInt64): UInt64 {
+    return rtApiRunTaskPure(funcPtr, argsPtr, 0u64, false)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func RunCJTaskToSchedule(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64): UInt64 {
+    return rtApiRunTaskPure(funcPtr, argsPtr, schedulePtr, true)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func RunCJTaskWithLocal(funcPtr: UInt64, argsPtr: UInt64, dataPtr: UInt64, num: Int32): UInt64 {
+    let _ = dataPtr
+    let _ = num
+    return rtApiRunTaskPure(funcPtr, argsPtr, 0u64, false)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func SetCJCommandLineArgs(argc: Int32, argv: UInt64): Int32 {
+    if (!rtApiIsInitialized()) {
+        return RT_E_FAILED
+    }
+    return rtApiCmdArgsSet(argc, argv)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJ_MRT_SetCommandLineArgs(argc: Int32, argv: UInt64): Int32 {
+    if (!rtApiIsInitialized()) {
+        return RT_E_FAILED
+    }
+    return rtApiCmdArgsSet(argc, argv)
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func CJ_MRT_GetCommandLineArgs(): UInt64 {
+    return rtApiCmdArgsGet()
+}
 
 @C
 @OverflowWrapping
