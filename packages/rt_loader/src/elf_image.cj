@@ -12,6 +12,7 @@
 
 package rt_loader
 
+@When[os == "Linux" || env == "ohos"]
 import rt_sys.{
     sysSyscall3,
     sysSyscall4,
@@ -24,13 +25,13 @@ import rt_sys.{
 }
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU64}
 
-@When[arch == "x86_64"]
+@When[(os == "Linux" || env == "ohos") && arch == "x86_64"]
 const ELF_SYS_OPENAT: Int64 = 257
-@When[arch == "x86_64"]
+@When[(os == "Linux" || env == "ohos") && arch == "x86_64"]
 const ELF_SYS_LSEEK: Int64 = 8
-@When[arch == "aarch64"]
+@When[(os == "Linux" || env == "ohos") && arch == "aarch64"]
 const ELF_SYS_OPENAT: Int64 = 56
-@When[arch == "aarch64"]
+@When[(os == "Linux" || env == "ohos") && arch == "aarch64"]
 const ELF_SYS_LSEEK: Int64 = 62
 
 const ELF_AT_FDCWD: Int64 = -100
@@ -91,6 +92,7 @@ func writeProcPath(dst: UInt64, which: Int32): Unit {
     }
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -104,6 +106,7 @@ func openReadOnly(pathAddr: UInt64): Int32 {
 }
 
 // Maps a whole file read-only. `pathAddr` = NUL-terminated path. Returns base 0 on failure.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -129,6 +132,16 @@ public func elfMapFile(pathAddr: UInt64): ElfMapping {
     return m
 }
 
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func elfMapFile(_: UInt64): ElfMapping {
+    return ElfMapping()
+}
+
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -138,6 +151,13 @@ public func elfUnmap(m: ElfMapping): Unit {
         let _ = sysMunmap(m.base, m.size)
     }
 }
+
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func elfUnmap(_: ElfMapping): Unit {}
 
 // Maps `/proc/self/exe` using `scratch` (>= 16 writable bytes) for the path.
 @OverflowWrapping
@@ -221,6 +241,7 @@ public func elfFindSection(m: ElfMapping, name: CPointer<UInt8>, nameLen: Int64)
 }
 
 // Reads one `/proc/self/auxv` entry. `scratch` must be >= 4096 writable bytes. 0 if absent.
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -249,6 +270,15 @@ public func procAuxvGet(scratch: UInt64, atType: UInt64): UInt64 {
         }
         i = i + 1u64
     }
+    return 0u64
+}
+
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func procAuxvGet(_: UInt64, _: UInt64): UInt64 {
     return 0u64
 }
 
@@ -302,4 +332,112 @@ public func elfLocateMainMetadataHeader(scratch: UInt64): UInt64 {
     }
     elfUnmap(m)
     return hdr
+}
+
+// Converts an ELF64 section header result into the common `ParsedImageSection`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func elfSectionToParsed(sec: ElfSection, bias: UInt64): ParsedImageSection {
+    var out = ParsedImageSection()
+    if (!sec.found) {
+        return out
+    }
+    out.addr = sec.addr + bias
+    out.size = sec.size
+    out.fileOffset = sec.offset
+    out.found = true
+    return out
+}
+
+// Builds a format-agnostic `ParsedImageDesc` from a mapped ELF64 image and load bias.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func elfFillImageDesc(m: ElfMapping, bias: UInt64, scratch: UInt64): ParsedImageDesc {
+    var d = ParsedImageDesc()
+    if (!elfIsValid64(m)) {
+        return d
+    }
+    d.format = IMAGE_FORMAT_ELF64
+    d.imageBase = bias
+    d.loadBias = bias
+    d.entryAddr = elfEntry(m) + bias
+    // "cjmeta_header"
+    let nameAddr = scratch + 32u64
+    rawWriteU64(nameAddr, 0x685f6174656d6a63u64)
+    rawWriteU64(nameAddr + 8u64, 0x0000007265646165u64)
+    let metaSec = elfSectionToParsed(elfFindSection(m, ptrOf(nameAddr), 13), bias)
+    if (metaSec.found && metaSec.size >= CJ_HDR_SIZE_V2 && cjHeaderIsValid(metaSec.addr)) {
+        d.metadataHeader = metaSec.addr
+        d.metaBegin = metaSec.addr
+        d.metaEnd = metaSec.addr + metaSec.size
+    }
+    // ".text"
+    rawWriteU64(nameAddr, 0x000000747865742eu64)
+    let textSec = elfSectionToParsed(elfFindSection(m, ptrOf(nameAddr), 5), bias)
+    if (textSec.found) {
+        d.codeBegin = textSec.addr
+        d.codeEnd = textSec.addr + textSec.size
+    }
+    return d
+}
+
+const ELF_SHT_SYMTAB: UInt32 = 2u32
+const ELF_SHT_DYNSYM: UInt32 = 11u32
+const ELF_SYM64_BYTES: UInt64 = 24u64
+
+// Zero-libc ELF64 symbol table lookup (`.dynsym` and `.symtab`) returning
+// `st_value + bias` for the first defined symbol matching NUL-terminated `symName`, or 0.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func elfFindSymbolAddr(m: ElfMapping, bias: UInt64, symName: UInt64): UInt64 {
+    if (!elfIsValid64(m) || symName == 0u64) {
+        return 0u64
+    }
+    let shoff = rawReadU64(m.base + 40u64)
+    let shentsize = readU16(m.base + 58u64)
+    let shnum = readU16(m.base + 60u64)
+    if (shoff == 0u64 || shentsize < 64u64 || shoff + shnum * shentsize > m.size) {
+        return 0u64
+    }
+    var i = 0u64
+    while (i < shnum) {
+        let sh = m.base + shoff + i * shentsize
+        let shType = rawReadU32(sh + 4u64)
+        if (shType == ELF_SHT_DYNSYM || shType == ELF_SHT_SYMTAB) {
+            let symOff = rawReadU64(sh + 24u64)
+            let symSize = rawReadU64(sh + 32u64)
+            let strIdx = UInt64(rawReadU32(sh + 40u64)) // sh_link
+            let entSize = rawReadU64(sh + 56u64)
+            let stride = if (entSize >= ELF_SYM64_BYTES) { entSize } else { ELF_SYM64_BYTES }
+            if (strIdx < shnum && symOff + symSize <= m.size) {
+                let strSh = m.base + shoff + strIdx * shentsize
+                let strOff = rawReadU64(strSh + 24u64)
+                let strSize = rawReadU64(strSh + 32u64)
+                if (strOff + strSize <= m.size) {
+                    var off = 0u64
+                    while (off + stride <= symSize) {
+                        let sym = m.base + symOff + off
+                        let stName = UInt64(rawReadU32(sym))
+                        let stShndx = readU16(sym + 6u64)
+                        let stVal = rawReadU64(sym + 8u64)
+                        if (stShndx != 0u64 && stName < strSize) {
+                            if (omCStrEquals(m.base + strOff + stName, symName)) {
+                                return stVal + bias
+                            }
+                        }
+                        off = off + stride
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    return 0u64
 }

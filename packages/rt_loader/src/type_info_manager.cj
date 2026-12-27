@@ -1,0 +1,1739 @@
+// Layer 1c (`rt_loader`) — Pure-Cangjie TypeInfoManager, VMT Update, Generic Instantiation,
+// Interface Enumeration & Qualified-Name Lookup.
+//
+// Pure-Cangjie replacements for:
+//   - `CompilerCalls.cpp:1692-1820, 2127-2136, 2314-2417, 2982-3030`
+//   - `TypeInfoManager.cpp` (generic TypeInfo creation, fast-map caching, UUID assignment,
+//      field layout, GCTib construction, ReflectInfo/EnumInfo cloning)
+//   - `ObjectModel/MClass.cpp:751-859` (`TryUpdateExtensionData` / `CJ_MCC_UpdateVMT`)
+//   - `Loader/CjFileLoader/CjFileLoader.cpp:1206-1244` (`GetNumOfInterface` / `GetInterface`)
+//
+// Zero managed heap allocation, zero libc, zero `CJ_MCC_C2NStub`, zero division traps.
+
+package rt_loader
+
+import rt_asm.{asmCallFn3}
+import rt_sys.{sysSchedYield}
+import rt_mem.{
+    FutexMutex,
+    futexMutexInit,
+    futexMutexLock,
+    futexMutexUnlock,
+    atomicLoadAcquireU32,
+    atomicStoreReleaseU32,
+    atomicCasValU32,
+    atomicFetchAddU32,
+    atomicLoadAcquireU64,
+    atomicCasValU64,
+    atomicFetchAddU64,
+    rawReadU8,
+    rawReadU32,
+    rawReadU64,
+    rawWriteU8,
+    rawWriteU32,
+    rawWriteU64,
+    rawMemZero
+}
+
+// `TypeTemplate` extra offsets (`MClass.h:1063-1084`)
+const TT_OFF_FIELD_NUM: UInt64 = 10u64
+const TT_OFF_TYPE_ARGS_NUM: UInt64 = 12u64
+const TT_OFF_UUID: UInt64 = 14u64
+const TT_OFF_FIELD_FNS: UInt64 = 16u64
+const TT_OFF_SUPER_FN: UInt64 = 24u64
+const TT_OFF_VALID_INHERIT_NUM: UInt64 = 56u64
+
+// `GenericTypeInfo` extra offsets (`MClass.h:1382-1404`)
+const GTI_OFF_ARGS_NUM: UInt64 = 9u64
+
+// `ReflectInfo` / `EnumInfo` extra offsets (`MClass.h:941-1011`)
+const RI_OFF_ANNOTATION_METHOD: UInt64 = 24u64
+const RI_OFF_DECLARING_GTI: UInt64 = 32u64
+const EI_OFF_ANNOTATION_METHOD: UInt64 = 24u64
+const EI_OFF_DECLARING_GTI: UInt64 = 32u64
+const EI_MODIFIER_PARSED: UInt32 = 0x0040_0000u32
+
+// `ExtensionData` flag bits (`ExtensionData.h:50-75`)
+const ED_FLAG_DIRECT: UInt8 = 0x80u8
+const ED_FLAG_LOCK_BIT: UInt32 = 0x0000_0400u32       // bit 2 of byte@5 = bit 10 of u32@4
+const ED_FLAG_UPDATED_BITS: UInt32 = 0x0000_0600u32   // bits 1&2 of byte@5 = bits 9&10 of u32@4
+
+// `CJFuture::SYNC_OBJECT_SIZE - 8` (`TypeInfoManager.cpp:1787`)
+const TIM_SYNC_PAYLOAD_BYTES: UInt32 = 64u32
+
+// Power-of-two capacities for off-heap TypeInfoManager tables.
+const TIM_FAST_MAP_CAP: UInt64 = 1024u64
+const TIM_DESC_BUCKETS: UInt64 = 256u64
+const TIM_MAX_DESCS: UInt64 = 4096u64
+const TIM_MAX_STATIC_TIS: UInt64 = 8192u64
+const TIM_MAX_TTS: UInt64 = 2048u64
+const TIM_MAX_OUTER_EXTS: UInt64 = 4096u64
+
+// TypeInfoManager state slab header offsets (128B).
+const TIM_OFF_LOCK: UInt64 = 0u64
+const TIM_OFF_TI_UUID: UInt64 = 8u64
+const TIM_OFF_TT_UUID: UInt64 = 12u64
+const TIM_OFF_ANY_TI: UInt64 = 16u64
+const TIM_OFF_OBJ_TI: UInt64 = 24u64
+const TIM_OFF_FAST_MAP: UInt64 = 32u64     // 16B: activeTable@0, generation@8 (matches `type_info_fast_map.cj`)
+const TIM_OFF_FAST_TABLE: UInt64 = 48u64   // 24B: capacity@0, size@8, slots@16
+const TIM_OFF_DESCS: UInt64 = 72u64
+const TIM_OFF_DESC_COUNT: UInt64 = 80u64
+const TIM_OFF_TI_LIST: UInt64 = 88u64
+const TIM_OFF_TI_COUNT: UInt64 = 96u64
+const TIM_OFF_TT_LIST: UInt64 = 104u64
+const TIM_OFF_TT_COUNT: UInt64 = 112u64
+const TIM_OFF_EXT_LIST: UInt64 = 120u64
+const TIM_OFF_EXT_COUNT: UInt64 = 128u64
+const TIM_HDR_BYTES: UInt64 = 160u64
+
+// Off-heap `GenericTiDesc` record (64B).
+const GTD_OFF_HASH: UInt64 = 0u64
+const GTD_OFF_TT_UUID: UInt64 = 4u64
+const GTD_OFF_ARG_SIZE: UInt64 = 8u64
+const GTD_OFF_STATUS: UInt64 = 12u64       // 0=none, 1=initing, 2=inited
+const GTD_OFF_TT: UInt64 = 16u64
+const GTD_OFF_TYPE_INFO: UInt64 = 24u64
+const GTD_OFF_ARGS: UInt64 = 32u64         // UInt64* array of TypeInfo*
+const GTD_OFF_ARG_UUIDS: UInt64 = 40u64    // UInt32* array of arg UUIDs
+const GTD_OFF_IMAGE_HDR: UInt64 = 48u64
+const GTD_BYTES: UInt64 = 64u64
+
+// Outer extension entry `{ hdr: UInt64, ed: UInt64 }` (16B).
+const OEXT_OFF_HDR: UInt64 = 0u64
+const OEXT_OFF_ED: UInt64 = 8u64
+const OEXT_BYTES: UInt64 = 16u64
+
+// TypeInfo / TypeTemplate catalog entry `{ hdr: UInt64, ptr: UInt64 }` (16B).
+const CAT_OFF_HDR: UInt64 = 0u64
+const CAT_OFF_PTR: UInt64 = 8u64
+const CAT_BYTES: UInt64 = 16u64
+
+// Fast-map `Entry` size (`type_info_fast_map.cj`: 56B).
+const TIM_FAST_ENTRY_BYTES: UInt64 = 56u64
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func timLockPtr(mgr: UInt64): CPointer<FutexMutex> {
+    return unsafe { CPointer<FutexMutex>(CPointer<UInt8>() + Int64(mgr + TIM_OFF_LOCK)) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func timU32Ptr(addr: UInt64): CPointer<UInt32> {
+    return unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(addr)) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func timU64Ptr(addr: UInt64): CPointer<UInt64> {
+    return unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(addr)) }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func timWriteU16LE(addr: UInt64, v: UInt16): Unit {
+    rawWriteU8(addr, UInt8(v & 0xFFu16))
+    rawWriteU8(addr + 1u64, UInt8((v >> 8) & 0xFFu16))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timCopyBytes(dst: UInt64, src: UInt64, len: UInt64): Unit {
+    var i = 0u64
+    while (i + 8u64 <= len) {
+        rawWriteU64(dst + i, rawReadU64(src + i))
+        i = i + 8u64
+    }
+    while (i < len) {
+        rawWriteU8(dst + i, rawReadU8(src + i))
+        i = i + 1u64
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timManagerPeek(): UInt64 {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    return atomicLoadAcquireU64(timU64Ptr(reg + REG_OFF_TI_MGR))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timManager(): UInt64 {
+    let reg = loaderRegistry()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    let slotPtr = timU64Ptr(reg + REG_OFF_TI_MGR)
+    let cur = atomicLoadAcquireU64(slotPtr)
+    if (cur != 0u64) {
+        return cur
+    }
+    let fastSlotsBytes = TIM_FAST_MAP_CAP * 8u64
+    let descsBytes = TIM_MAX_DESCS * GTD_BYTES
+    let tisBytes = TIM_MAX_STATIC_TIS * CAT_BYTES
+    let ttsBytes = TIM_MAX_TTS * CAT_BYTES
+    let extsBytes = TIM_MAX_OUTER_EXTS * OEXT_BYTES
+    let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + descsBytes + tisBytes + ttsBytes + extsBytes
+    let mem = anonMap(totalBytes)
+    if (mem == 0u64) {
+        return 0u64
+    }
+    futexMutexInit(timLockPtr(mem))
+    rawWriteU32(mem + TIM_OFF_TI_UUID, 1u32)
+    rawWriteU32(mem + TIM_OFF_TT_UUID, 1u32)
+    let fastSlots = mem + TIM_HDR_BYTES
+    let descs = fastSlots + fastSlotsBytes
+    let tis = descs + descsBytes
+    let tts = tis + tisBytes
+    let exts = tts + ttsBytes
+    // Wire `GenericTiDescFastMap` & its initial `Table` matching `type_info_fast_map.cj`.
+    let tableAddr = mem + TIM_OFF_FAST_TABLE
+    rawWriteU64(tableAddr + TFM_TABLE_OFF_CAPACITY, TIM_FAST_MAP_CAP)
+    rawWriteU64(tableAddr + TFM_TABLE_OFF_SIZE, 0u64)
+    rawWriteU64(tableAddr + TFM_TABLE_OFF_SLOTS, fastSlots)
+    rawWriteU64(mem + TIM_OFF_FAST_MAP + TFM_MAP_OFF_ACTIVE_TABLE, tableAddr)
+    rawWriteU64(mem + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION, 1u64)
+    rawWriteU64(mem + TIM_OFF_DESCS, descs)
+    rawWriteU64(mem + TIM_OFF_TI_LIST, tis)
+    rawWriteU64(mem + TIM_OFF_TT_LIST, tts)
+    rawWriteU64(mem + TIM_OFF_EXT_LIST, exts)
+    let prev = atomicCasValU64(slotPtr, 0u64, mem)
+    if (prev == 0u64) {
+        return mem
+    }
+    return prev
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timNextTiUuid(mgr: UInt64): UInt32 {
+    return atomicFetchAddU32(timU32Ptr(mgr + TIM_OFF_TI_UUID), 1u32)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timGetOrAssignTtUuid(mgr: UInt64, tt: UInt64): UInt32 {
+    if (tt == 0u64) {
+        return 0u32
+    }
+    let existing = UInt32(readU16LE(tt + TT_OFF_UUID))
+    if (existing != 0u32) {
+        return existing
+    }
+    let id = atomicFetchAddU32(timU32Ptr(mgr + TIM_OFF_TT_UUID), 1u32)
+    timWriteU16LE(tt + TT_OFF_UUID, UInt16(id & 0xFFFFu32))
+    return id & 0xFFFFu32
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timEnsureTiUuid(mgr: UInt64, ti: UInt64): UInt32 {
+    if (ti == 0u64) {
+        return 0u32
+    }
+    let existing = atomicLoadAcquireU32(timU32Ptr(ti + TI_OFF_UUID))
+    if (existing != 0u32) {
+        return existing
+    }
+    let id = timNextTiUuid(mgr)
+    let prev = atomicCasValU32(timU32Ptr(ti + TI_OFF_UUID), 0u32, id)
+    return if (prev == 0u32) { id } else { prev }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timExecGenericFn(fnAddr: UInt64, argSize: UInt32, args: UInt64): UInt64 {
+    if (fnAddr == 0u64) {
+        return 0u64
+    }
+    let hook = loaderGetRuntimeHook(LOADER_HOOK_EXEC_GENERIC_FN)
+    if (hook != 0u64) {
+        return asmCallFn3(hook, fnAddr, UInt64(argSize), args)
+    }
+    return asmCallFn3(fnAddr, UInt64(argSize), args, 0u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
+    if (ti == 0u64) {
+        return
+    }
+    let _ = timEnsureTiUuid(mgr, ti)
+    if (rawReadU64(mgr + TIM_OFF_ANY_TI) == 0u64 && tiIsAny(ti)) {
+        rawWriteU64(mgr + TIM_OFF_ANY_TI, ti)
+    }
+    if (rawReadU64(mgr + TIM_OFF_OBJ_TI) == 0u64 && tiIsObject(ti)) {
+        rawWriteU64(mgr + TIM_OFF_OBJ_TI, ti)
+    }
+    let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
+    let count = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+    var i = 0u64
+    var freeIdx = TIM_MAX_STATIC_TIS
+    while (i < count) {
+        let e = list + i * CAT_BYTES
+        let p = rawReadU64(e + CAT_OFF_PTR)
+        if (p == ti) {
+            return
+        }
+        if (p == 0u64 && freeIdx == TIM_MAX_STATIC_TIS) {
+            freeIdx = i
+        }
+        i = i + 1u64
+    }
+    var idx = freeIdx
+    if (idx == TIM_MAX_STATIC_TIS) {
+        if (count >= TIM_MAX_STATIC_TIS) {
+            return
+        }
+        idx = count
+        rawWriteU64(mgr + TIM_OFF_TI_COUNT, count + 1u64)
+    }
+    let dst = list + idx * CAT_BYTES
+    rawWriteU64(dst + CAT_OFF_HDR, hdr)
+    rawWriteU64(dst + CAT_OFF_PTR, ti)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timRecordTtLocked(mgr: UInt64, hdr: UInt64, tt: UInt64): Unit {
+    if (tt == 0u64) {
+        return
+    }
+    let _ = timGetOrAssignTtUuid(mgr, tt)
+    let list = rawReadU64(mgr + TIM_OFF_TT_LIST)
+    let count = rawReadU64(mgr + TIM_OFF_TT_COUNT)
+    var i = 0u64
+    var freeIdx = TIM_MAX_TTS
+    while (i < count) {
+        let e = list + i * CAT_BYTES
+        let p = rawReadU64(e + CAT_OFF_PTR)
+        if (p == tt) {
+            return
+        }
+        if (p == 0u64 && freeIdx == TIM_MAX_TTS) {
+            freeIdx = i
+        }
+        i = i + 1u64
+    }
+    var idx = freeIdx
+    if (idx == TIM_MAX_TTS) {
+        if (count >= TIM_MAX_TTS) {
+            return
+        }
+        idx = count
+        rawWriteU64(mgr + TIM_OFF_TT_COUNT, count + 1u64)
+    }
+    let dst = list + idx * CAT_BYTES
+    rawWriteU64(dst + CAT_OFF_HDR, hdr)
+    rawWriteU64(dst + CAT_OFF_PTR, tt)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
+    if (ed == 0u64) {
+        return 0u64
+    }
+    let mgr = timManager()
+    if (mgr == 0u64) {
+        return 0u64
+    }
+    let lock = timLockPtr(mgr)
+    futexMutexLock(lock)
+    let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    let count = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+    var i = 0u64
+    var freeIdx = TIM_MAX_OUTER_EXTS
+    while (i < count) {
+        let e = list + i * OEXT_BYTES
+        let cur = rawReadU64(e + OEXT_OFF_ED)
+        if (cur == ed) {
+            futexMutexUnlock(lock)
+            return 1u64
+        }
+        if (cur == 0u64 && freeIdx == TIM_MAX_OUTER_EXTS) {
+            freeIdx = i
+        }
+        i = i + 1u64
+    }
+    var idx = freeIdx
+    if (idx == TIM_MAX_OUTER_EXTS) {
+        if (count >= TIM_MAX_OUTER_EXTS) {
+            futexMutexUnlock(lock)
+            return 0u64
+        }
+        idx = count
+        rawWriteU64(mgr + TIM_OFF_EXT_COUNT, count + 1u64)
+    }
+    let dst = list + idx * OEXT_BYTES
+    rawWriteU64(dst + OEXT_OFF_HDR, hdr)
+    rawWriteU64(dst + OEXT_OFF_ED, ed)
+    futexMutexUnlock(lock)
+    return 1u64
+}
+
+// Indexes all static TypeInfos, TypeTemplates, and OuterTypeExtensions from a loaded image.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
+    if (!cjHeaderIsValid(hdr)) {
+        return 0u64
+    }
+    let mgr = timManager()
+    if (mgr == 0u64) {
+        return 0u64
+    }
+    let lock = timLockPtr(mgr)
+    futexMutexLock(lock)
+    let nTi = cjImageRecordCount(hdr, LOADER_KIND_TYPE_INFO)
+    var i = 0u64
+    while (i < nTi) {
+        timRecordTiLocked(mgr, hdr, cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i))
+        i = i + 1u64
+    }
+    let nTt = cjImageRecordCount(hdr, LOADER_KIND_TYPE_TEMPLATE)
+    i = 0u64
+    while (i < nTt) {
+        timRecordTtLocked(mgr, hdr, cjImageRecordAt(hdr, LOADER_KIND_TYPE_TEMPLATE, i))
+        i = i + 1u64
+    }
+    let outerRange = cjHeaderTable(hdr, CJ_TABLE_OUTER_TYPE_EXTENSIONS)
+    let outerCnt = outerRange.size() >> 2u64
+    i = 0u64
+    while (i < outerCnt) {
+        let slot = outerRange.begin + (i << 2u64)
+        let rel = rawReadU32(slot)
+        if (rel != 0u32) {
+            let ed = extRelativeRef(slot)
+            let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+            let cnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+            if (cnt < TIM_MAX_OUTER_EXTS) {
+                let dst = list + cnt * OEXT_BYTES
+                rawWriteU64(dst + OEXT_OFF_HDR, hdr)
+                rawWriteU64(dst + OEXT_OFF_ED, ed)
+                rawWriteU64(mgr + TIM_OFF_EXT_COUNT, cnt + 1u64)
+            }
+        }
+        i = i + 1u64
+    }
+    futexMutexUnlock(lock)
+    return nTi + nTt
+}
+
+// Purges cached metadata entries belonging to `hdr` and invalidates the generic fast map.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
+    let mgr = timManagerPeek()
+    if (mgr == 0u64 || hdr == 0u64) {
+        return 0u64
+    }
+    let lock = timLockPtr(mgr)
+    futexMutexLock(lock)
+    let tiList = rawReadU64(mgr + TIM_OFF_TI_LIST)
+    let tiCnt = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+    var i = 0u64
+    while (i < tiCnt) {
+        let e = tiList + i * CAT_BYTES
+        if (rawReadU64(e + CAT_OFF_HDR) == hdr) {
+            rawWriteU64(e + CAT_OFF_HDR, 0u64)
+            rawWriteU64(e + CAT_OFF_PTR, 0u64)
+        }
+        i = i + 1u64
+    }
+    let ttList = rawReadU64(mgr + TIM_OFF_TT_LIST)
+    let ttCnt = rawReadU64(mgr + TIM_OFF_TT_COUNT)
+    i = 0u64
+    while (i < ttCnt) {
+        let e = ttList + i * CAT_BYTES
+        if (rawReadU64(e + CAT_OFF_HDR) == hdr) {
+            rawWriteU64(e + CAT_OFF_HDR, 0u64)
+            rawWriteU64(e + CAT_OFF_PTR, 0u64)
+        }
+        i = i + 1u64
+    }
+    let extList = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    let extCnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+    i = 0u64
+    while (i < extCnt) {
+        let e = extList + i * OEXT_BYTES
+        if (rawReadU64(e + OEXT_OFF_HDR) == hdr) {
+            rawWriteU64(e + OEXT_OFF_HDR, 0u64)
+            rawWriteU64(e + OEXT_OFF_ED, 0u64)
+        }
+        i = i + 1u64
+    }
+    // Invalidate fast map slots & bump generation.
+    let tableAddr = mgr + TIM_OFF_FAST_TABLE
+    let slots = rawReadU64(tableAddr + TFM_TABLE_OFF_SLOTS)
+    let cap = rawReadU64(tableAddr + TFM_TABLE_OFF_CAPACITY)
+    rawMemZero(slots, cap * 8u64)
+    rawWriteU64(tableAddr + TFM_TABLE_OFF_SIZE, 0u64)
+    let _ = atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION), 1u64)
+    futexMutexUnlock(lock)
+    return 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Generic TypeInfo Creation (`CJ_MCC_GetOrCreateTypeInfo` & `ForReflect`)
+// ---------------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timCopyReflectInfo(tt: UInt64, ti: UInt64): Unit {
+    let ttRi = rawReadU64(tt + TT_OFF_REFLECT_INFO)
+    if (ttRi == 0u64) {
+        return
+    }
+    if (omTemplateReflectIsEnable(tt) == 0u32) {
+        rawWriteU64(ti + TI_OFF_REFLECT, ttRi)
+        return
+    }
+    let instF = UInt64(readU16LE(ttRi + RI_OFF_INST_FIELD_CNT))
+    let statF = UInt64(readU16LE(ttRi + RI_OFF_STAT_FIELD_CNT))
+    let instM = UInt64(rawReadU32(ttRi + RI_OFF_INST_METHOD_CNT))
+    let statM = UInt64(rawReadU32(ttRi + RI_OFF_STAT_METHOD_CNT))
+    let riBytes = RI_OFF_BASE + (instF + statF + instM + statM) * 8u64
+    let dstRi = loaderArenaAlloc(riBytes)
+    if (dstRi == 0u64) {
+        return
+    }
+    timCopyBytes(dstRi, ttRi, riBytes)
+    let _ = omReflectSetFieldNames(dstRi, dataRefOffset64(ttRi + RI_OFF_FIELD_NAMES))
+    rawWriteU64(dstRi + RI_OFF_DECLARING_GTI, rawReadU64(ttRi + RI_OFF_DECLARING_GTI))
+    var idx = 0u32
+    while (UInt64(idx) < instM) {
+        let srcMi = omReflectGetInstanceMethodInfo(ttRi, idx)
+        if (srcMi != 0u64) {
+            let dstMi = loaderArenaAlloc(TL_MI_BYTES)
+            if (dstMi != 0u64) {
+                let _ = tiMethodInfoCopy(dstMi, srcMi, ti)
+                let pCnt = UInt64(readU16LE(srcMi + MI_OFF_ACTUAL_PARAM_CNT))
+                if (pCnt > 0u64) {
+                    let pBuf = loaderArenaAlloc(pCnt * TL_PI_BYTES)
+                    if (pBuf != 0u64) {
+                        let _ = tiParameterInfosCopy(dstMi, srcMi, pBuf)
+                    }
+                }
+                let _ = omReflectSetInstanceMethodInfo(dstRi, idx, dstMi)
+            }
+        }
+        idx = idx + 1u32
+    }
+    idx = 0u32
+    while (UInt64(idx) < statM) {
+        let srcMi = omReflectGetStaticMethodInfo(ttRi, idx)
+        if (srcMi != 0u64) {
+            let dstMi = loaderArenaAlloc(TL_MI_BYTES)
+            if (dstMi != 0u64) {
+                let _ = tiMethodInfoCopy(dstMi, srcMi, ti)
+                let pCnt = UInt64(readU16LE(srcMi + MI_OFF_ACTUAL_PARAM_CNT))
+                if (pCnt > 0u64) {
+                    let pBuf = loaderArenaAlloc(pCnt * TL_PI_BYTES)
+                    if (pBuf != 0u64) {
+                        let _ = tiParameterInfosCopy(dstMi, srcMi, pBuf)
+                    }
+                }
+                let _ = omReflectSetStaticMethodInfo(dstRi, idx, dstMi)
+            }
+        }
+        idx = idx + 1u32
+    }
+    rawWriteU64(ti + TI_OFF_REFLECT, dstRi)
+}
+
+// `TypeInfoManager::ParseEnumInfo` (`TypeInfoManager.cpp:1590-1695`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timParseEnumInfo(tt: UInt64, argSize: UInt32, args: UInt64, ti: UInt64): Unit {
+    let ttEi = rawReadU64(tt + TT_OFF_REFLECT_INFO)
+    if (ttEi == 0u64 || omTemplateIsEnumCtor(tt) != 0u32) {
+        return
+    }
+    let ctorNum = UInt64(rawReadU32(ttEi + EI_OFF_CTOR_CNT))
+    let srcCtors = dataRefOffset64(ttEi + EI_OFF_CTORS)
+    if (omTemplateReflectIsEnable(tt) == 0u32) {
+        let dbg = loaderArenaAlloc(16u64)
+        if (dbg == 0u64) {
+            return
+        }
+        timCopyBytes(dbg, ttEi, 16u64)
+        if (ctorNum > 0u64 && srcCtors != 0u64) {
+            let ctorsCopy = loaderArenaAlloc(ctorNum * ENUM_CTOR_INFO_BYTES)
+            if (ctorsCopy != 0u64) {
+                timCopyBytes(ctorsCopy, srcCtors, ctorNum * ENUM_CTOR_INFO_BYTES)
+                let _ = omEnumDebugSetEnumCtors(dbg, ctorsCopy)
+                var idx = 0u64
+                while (idx < ctorNum) {
+                    let srcC = srcCtors + idx * ENUM_CTOR_INFO_BYTES
+                    let dstC = ctorsCopy + idx * ENUM_CTOR_INFO_BYTES
+                    omSetRef(dstC, dataRefOffset64(srcC))
+                    let fnAddr = rawReadU64(dstC + XM_ECI_OFF_TYPE_INFO)
+                    if (fnAddr != 0u64) {
+                        rawWriteU64(dstC + XM_ECI_OFF_TYPE_INFO, timExecGenericFn(fnAddr, argSize, args))
+                    }
+                    idx = idx + 1u64
+                }
+            }
+        }
+        let _ = omTypeSetEnumDebugInfo(ti, dbg)
+        return
+    }
+    let instM = UInt64(rawReadU32(ttEi + EI_OFF_INST_METHOD_CNT))
+    let statM = UInt64(rawReadU32(ttEi + EI_OFF_STAT_METHOD_CNT))
+    var eiBytes = EI_OFF_BASE + (instM + statM) * 8u64
+    if (omEnumGetReflectVersion(ttEi) >= 2u32) {
+        eiBytes = eiBytes + ctorNum * 8u64
+    }
+    let dstEi = loaderArenaAlloc(eiBytes)
+    if (dstEi == 0u64) {
+        return
+    }
+    timCopyBytes(dstEi, ttEi, eiBytes)
+    if (ctorNum > 0u64 && srcCtors != 0u64) {
+        let ctorsCopy = loaderArenaAlloc(ctorNum * ENUM_CTOR_INFO_BYTES)
+        if (ctorsCopy != 0u64) {
+            timCopyBytes(ctorsCopy, srcCtors, ctorNum * ENUM_CTOR_INFO_BYTES)
+            let _ = omEnumDebugSetEnumCtors(dstEi, ctorsCopy)
+            var idx = 0u64
+            while (idx < ctorNum) {
+                let srcC = srcCtors + idx * ENUM_CTOR_INFO_BYTES
+                let dstC = ctorsCopy + idx * ENUM_CTOR_INFO_BYTES
+                omSetRef(dstC, dataRefOffset64(srcC))
+                let fnAddr = rawReadU64(dstC + XM_ECI_OFF_TYPE_INFO)
+                if (fnAddr != 0u64) {
+                    rawWriteU64(dstC + XM_ECI_OFF_TYPE_INFO, timExecGenericFn(fnAddr, argSize, args))
+                }
+                idx = idx + 1u64
+            }
+        }
+    }
+    if (omEnumGetReflectVersion(ttEi) != 0u32) {
+        rawWriteU64(dstEi + EI_OFF_DECLARING_GTI, rawReadU64(ttEi + EI_OFF_DECLARING_GTI))
+        var idx = 0u32
+        while (UInt64(idx) < instM) {
+            let srcMi = omEnumGetInstanceMethodInfo(ttEi, idx)
+            if (srcMi != 0u64) {
+                let dstMi = loaderArenaAlloc(TL_MI_BYTES)
+                if (dstMi != 0u64) {
+                    let _ = tiMethodInfoCopy(dstMi, srcMi, ti)
+                    let pCnt = UInt64(readU16LE(srcMi + MI_OFF_ACTUAL_PARAM_CNT))
+                    if (pCnt > 0u64) {
+                        let pBuf = loaderArenaAlloc(pCnt * TL_PI_BYTES)
+                        if (pBuf != 0u64) {
+                            let _ = tiParameterInfosCopy(dstMi, srcMi, pBuf)
+                        }
+                    }
+                    let _ = omEnumSetInstanceMethodInfo(dstEi, idx, dstMi)
+                }
+            }
+            idx = idx + 1u32
+        }
+        idx = 0u32
+        while (UInt64(idx) < statM) {
+            let srcMi = omEnumGetStaticMethodInfo(ttEi, idx)
+            if (srcMi != 0u64) {
+                let dstMi = loaderArenaAlloc(TL_MI_BYTES)
+                if (dstMi != 0u64) {
+                    let _ = tiMethodInfoCopy(dstMi, srcMi, ti)
+                    let pCnt = UInt64(readU16LE(srcMi + MI_OFF_ACTUAL_PARAM_CNT))
+                    if (pCnt > 0u64) {
+                        let pBuf = loaderArenaAlloc(pCnt * TL_PI_BYTES)
+                        if (pBuf != 0u64) {
+                            let _ = tiParameterInfosCopy(dstMi, srcMi, pBuf)
+                        }
+                    }
+                    let _ = omEnumSetStaticMethodInfo(dstEi, idx, dstMi)
+                }
+            }
+            idx = idx + 1u32
+        }
+    }
+    rawWriteU32(dstEi + EI_OFF_MODIFIER, rawReadU32(dstEi + EI_OFF_MODIFIER) | EI_MODIFIER_PARSED)
+    rawWriteU64(ti + TI_OFF_REFLECT, dstEi)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timCalculateGcTib(ti: UInt64): Unit {
+    let slots = tiGcTibSlots(ti)
+    if (slots < 64u32) {
+        let scratch = loaderArenaAlloc(8u64)
+        if (scratch == 0u64) {
+            return
+        }
+        rawWriteU64(scratch, 0u64)
+        let _ = tiGcTibBuild(ti, scratch)
+        let bits = rawReadU64(scratch)
+        rawWriteU64(ti + TI_OFF_GCTIB, bits | (1u64 << 63u64))
+        return
+    }
+    let numBytes = (UInt64(slots) + 7u64) >> 3u64
+    let stdGcTib = loaderArenaAlloc(4u64 + numBytes)
+    if (stdGcTib == 0u64) {
+        return
+    }
+    rawWriteU32(stdGcTib, UInt32(numBytes))
+    let _ = tiGcTibBuild(ti, stdGcTib + 4u64)
+    rawWriteU64(ti + TI_OFF_GCTIB, stdGcTib)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timBuildNewTypeInfo(mgr: UInt64, tt: UInt64, argSize: UInt32, args: UInt64): UInt64 {
+    let ti = loaderArenaAlloc(TYPE_INFO_BYTES)
+    if (ti == 0u64) {
+        return 0u64
+    }
+    rawMemZero(ti, TYPE_INFO_BYTES)
+    // Build canonical instantiation name via `tiNameBuild`.
+    let nameLen = tiNameBuild(tt, argSize, args, 0u64)
+    let nameBuf = loaderArenaAlloc(nameLen + 1u64)
+    if (nameBuf == 0u64) {
+        return 0u64
+    }
+    let _ = tiNameBuild(tt, argSize, args, nameBuf)
+    rawWriteU8(nameBuf + nameLen, 0u8)
+    rawWriteU64(ti + TI_OFF_NAME, nameBuf)
+
+    let kindByte = rawReadU8(tt + OM_TT_OFF_TYPE)
+    let kindI8 = Int8(kindByte)
+    rawWriteU8(ti + TI_OFF_TYPE, kindByte)
+    rawWriteU8(ti + TI_OFF_FLAG, rawReadU8(tt + TT_OFF_FLAG))
+    timWriteU16LE(ti + TI_OFF_VALID_INHERIT_NUM, readU16LE(tt + TT_OFF_VALID_INHERIT_NUM))
+    rawWriteU64(ti + TI_OFF_VEXT, rawReadU64(tt + TT_OFF_VEXT))
+    rawWriteU64(ti + TI_OFF_SOURCE_GENERIC, tt)
+
+    if (argSize > 0u32) {
+        let argsBytes = UInt64(argSize) * 8u64
+        let argsCopy = loaderArenaAlloc(argsBytes)
+        if (argsCopy == 0u64) {
+            return 0u64
+        }
+        timCopyBytes(argsCopy, args, argsBytes)
+        rawWriteU64(ti + TI_OFF_TYPE_ARGS, argsCopy)
+    }
+
+    var fieldNum = readU16LE(tt + TT_OFF_FIELD_NUM)
+    var typeArgNum = readU16LE(tt + TT_OFF_TYPE_ARGS_NUM)
+    if (kindByte == XM_KIND_CFUNC) {
+        typeArgNum = UInt16(argSize)
+    } else if (kindByte == TL_KIND_TUPLE || kindI8 == META_KIND_FUNC || kindByte == XM_KIND_RAWARRAY) {
+        fieldNum = UInt16(argSize)
+        typeArgNum = UInt16(argSize)
+    }
+    timWriteU16LE(ti + TI_OFF_FIELD_NUM, fieldNum)
+    rawWriteU8(ti + TI_OFF_TYPE_ARGS_NUM, UInt8(typeArgNum & 0xFFu16))
+
+    if (kindByte == XM_KIND_RAWARRAY || kindByte == XM_KIND_CPOINTER) {
+        if (argSize > 0u32) {
+            rawWriteU64(ti + XM_TI_OFF_COMPONENT, rawReadU64(args))
+        }
+        rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, 8u32)
+        rawWriteU8(ti + TI_OFF_ALIGN, 8u8)
+    } else if (kindByte == XM_KIND_CFUNC) {
+        rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, 8u32)
+        rawWriteU8(ti + TI_OFF_ALIGN, 8u8)
+    } else {
+        let fnCount = UInt64(fieldNum)
+        if (fnCount > 0u64) {
+            let offsets = loaderArenaAlloc(fnCount * 4u64)
+            let fields = loaderArenaAlloc(fnCount * 8u64)
+            if (offsets == 0u64 || fields == 0u64) {
+                return 0u64
+            }
+            rawMemZero(offsets, fnCount * 4u64)
+            rawMemZero(fields, fnCount * 8u64)
+            rawWriteU64(ti + TI_OFF_FIELD_OFFSETS, offsets)
+            rawWriteU64(ti + TI_OFF_FIELDS, fields)
+        }
+        let state = loaderArenaAlloc(16u64)
+        if (state != 0u64) {
+            rawWriteU32(state + TL_STATE_OFF_OFFSET, 0u32)
+            rawWriteU32(state + TL_STATE_OFF_ALIGN, 1u32)
+            rawWriteU32(state + TL_STATE_OFF_HAS_REF, 0u32)
+            if (kindByte == TL_KIND_TUPLE || kindI8 == META_KIND_FUNC) {
+                let _ = tiLayoutArgs(state, ti, argSize, args)
+            } else {
+                let fieldFns = rawReadU64(tt + TT_OFF_FIELD_FNS)
+                var fIdx = 0u32
+                while (UInt64(fIdx) < fnCount && fieldFns != 0u64) {
+                    let fnPtr = rawReadU64(fieldFns + UInt64(fIdx) * 8u64)
+                    let fieldTi = timExecGenericFn(fnPtr, argSize, args)
+                    if (fieldTi != 0u64) {
+                        let _ = tiLayoutAdd(state, ti, fIdx, fieldTi)
+                    }
+                    fIdx = fIdx + 1u32
+                }
+            }
+            let _ = tiLayoutFinish(state, ti, TIM_SYNC_PAYLOAD_BYTES)
+        }
+        timCalculateGcTib(ti)
+        let superFn = rawReadU64(tt + TT_OFF_SUPER_FN)
+        if (superFn != 0u64) {
+            let sup = timExecGenericFn(superFn, argSize, args)
+            rawWriteU64(ti + TI_OFF_SUPER, sup)
+        }
+        if (omIsEnumKind(kindByte)) {
+            timParseEnumInfo(tt, argSize, args, ti)
+        } else {
+            timCopyReflectInfo(tt, ti)
+        }
+    }
+
+    let uuid = timNextTiUuid(mgr)
+    atomicStoreReleaseU32(timU32Ptr(ti + TI_OFF_UUID), uuid)
+    return ti
+}
+
+// `CJ_MCC_GetOrCreateTypeInfo(typeTemplate, argSize, typeArgs[]) -> TypeInfo*`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
+    if (tt == 0u64 || (argSize > 0u32 && typeArgs == 0u64)) {
+        return 0u64
+    }
+    let mgr = timManager()
+    if (mgr == 0u64) {
+        return 0u64
+    }
+    // Lock-free fast-map lookup for inline arities (<= 3).
+    var obsGen = 0u64
+    if (argSize <= TFM_MAX_INLINE_ARGS) {
+        let fastMap = mgr + TIM_OFF_FAST_MAP
+        let genPtr = timU64Ptr(fastMap + TFM_MAP_OFF_GENERATION)
+        obsGen = atomicLoadAcquireU64(genPtr)
+        let table = atomicLoadAcquireU64(timU64Ptr(fastMap + TFM_MAP_OFF_ACTIVE_TABLE))
+        let h = tiFastMapComputeHash(tt, argSize, typeArgs)
+        let entry = tiFastMapFindInTable(table, h, tt, argSize, typeArgs)
+        if (entry != 0u64 && atomicLoadAcquireU64(genPtr) == obsGen) {
+            let desc = rawReadU64(entry + TFM_ENTRY_OFF_DESC)
+            if (desc != 0u64) {
+                let ti = rawReadU64(desc + GTD_OFF_TYPE_INFO)
+                if (ti != 0u64) {
+                    return ti
+                }
+            }
+        }
+    }
+
+    let lock = timLockPtr(mgr)
+    futexMutexLock(lock)
+    let ttUuid = timGetOrAssignTtUuid(mgr, tt)
+    let uuidsBuf = if (argSize > 0u32) { loaderArenaAlloc(UInt64(argSize) * 4u64) } else { 0u64 }
+    var i = 0u32
+    while (i < argSize) {
+        let argTi = rawReadU64(typeArgs + UInt64(i) * 8u64)
+        let u = timEnsureTiUuid(mgr, argTi)
+        if (uuidsBuf != 0u64) {
+            rawWriteU32(uuidsBuf + UInt64(i) * 4u64, u)
+        }
+        i = i + 1u32
+    }
+    let keyHash = tiKeyHash(ttUuid, uuidsBuf, argSize)
+    let descs = rawReadU64(mgr + TIM_OFF_DESCS)
+    let descCnt = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    var foundDesc = 0u64
+    var dIdx = 0u64
+    while (dIdx < descCnt) {
+        let d = descs + dIdx * GTD_BYTES
+        if (rawReadU32(d + GTD_OFF_HASH) == keyHash &&
+            rawReadU32(d + GTD_OFF_TT_UUID) == ttUuid &&
+            rawReadU32(d + GTD_OFF_ARG_SIZE) == argSize &&
+            tiKeyIdsEqual(rawReadU64(d + GTD_OFF_ARG_UUIDS), uuidsBuf, argSize) != 0u32) {
+            foundDesc = d
+            break
+        }
+        dIdx = dIdx + 1u64
+    }
+    var resultTi = 0u64
+    if (foundDesc != 0u64) {
+        resultTi = rawReadU64(foundDesc + GTD_OFF_TYPE_INFO)
+    } else if (descCnt < TIM_MAX_DESCS) {
+        resultTi = timBuildNewTypeInfo(mgr, tt, argSize, typeArgs)
+        if (resultTi != 0u64) {
+            foundDesc = descs + descCnt * GTD_BYTES
+            rawMemZero(foundDesc, GTD_BYTES)
+            rawWriteU32(foundDesc + GTD_OFF_HASH, keyHash)
+            rawWriteU32(foundDesc + GTD_OFF_TT_UUID, ttUuid)
+            rawWriteU32(foundDesc + GTD_OFF_ARG_SIZE, argSize)
+            rawWriteU32(foundDesc + GTD_OFF_STATUS, 2u32)
+            rawWriteU64(foundDesc + GTD_OFF_TT, tt)
+            rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, resultTi)
+            rawWriteU64(foundDesc + GTD_OFF_ARGS, rawReadU64(resultTi + TI_OFF_TYPE_ARGS))
+            rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
+            rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
+            timRecordTiLocked(mgr, 0u64, resultTi)
+        }
+    }
+
+    // Populate lock-free fast map if space available and generation matches.
+    if (foundDesc != 0u64 && resultTi != 0u64 && argSize <= TFM_MAX_INLINE_ARGS) {
+        let fastMap = mgr + TIM_OFF_FAST_MAP
+        let table = rawReadU64(fastMap + TFM_MAP_OFF_ACTIVE_TABLE)
+        let sz = rawReadU64(table + TFM_TABLE_OFF_SIZE)
+        let cap = rawReadU64(table + TFM_TABLE_OFF_CAPACITY)
+        let h = tiFastMapComputeHash(tt, argSize, typeArgs)
+        if (tiFastMapFindInTable(table, h, tt, argSize, typeArgs) == 0u64 && (sz + 1u64) * 10u64 < cap * 7u64) {
+            let entry = loaderArenaAlloc(TIM_FAST_ENTRY_BYTES)
+            if (entry != 0u64) {
+                rawMemZero(entry, TIM_FAST_ENTRY_BYTES)
+                rawWriteU64(entry + TFM_ENTRY_OFF_HASH, h)
+                rawWriteU64(entry + TFM_ENTRY_OFF_TT, tt)
+                rawWriteU32(entry + TFM_ENTRY_OFF_ARG_SIZE, argSize)
+                var k = 0u32
+                while (k < argSize) {
+                    rawWriteU64(entry + TFM_ENTRY_OFF_ARGS + UInt64(k) * 8u64, rawReadU64(typeArgs + UInt64(k) * 8u64))
+                    k = k + 1u32
+                }
+                rawWriteU64(entry + TFM_ENTRY_OFF_DESC, foundDesc)
+                let _ = tiFastMapInsertIntoTable(table, entry)
+            }
+        }
+    }
+    futexMutexUnlock(lock)
+    return resultTi
+}
+
+// Helper: resolves a `GenericTypeInfo` against a `CJArray` of concrete type args
+// (`CompilerCalls.cpp:1719-1759`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timResolveGenericTypeFromArgs(gti: UInt64, dataBase: UInt64, argLen: UInt64, declaringGti: UInt64): UInt64 {
+    if (gti == 0u64) {
+        return 0u64
+    }
+    let kind = Int8(rawReadU8(gti + GTI_OFF_TYPE))
+    if (kind == META_KIND_GENERIC_TI) {
+        if (declaringGti != 0u64) {
+            let declArgs = rawReadU64(declaringGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+            var i = 0u64
+            while (i < argLen && declArgs != 0u64) {
+                if (rawReadU64(declArgs + i * 8u64) == gti) {
+                    return rawReadU64(dataBase + i * 8u64)
+                }
+                i = i + 1u64
+            }
+        }
+        return 0u64
+    }
+    if (kind != META_KIND_GENERIC_CUSTOM) {
+        return gti
+    }
+    let len = UInt64(rawReadU8(gti + GTI_OFF_ARGS_NUM))
+    if (len == 0u64) {
+        return 0u64
+    }
+    let tmp = loaderArenaAlloc(len * 8u64)
+    if (tmp == 0u64) {
+        return 0u64
+    }
+    let gArgs = rawReadU64(gti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+    var i = 0u64
+    while (i < len) {
+        let sub = rawReadU64(gArgs + i * 8u64)
+        let resolved = timResolveGenericTypeFromArgs(sub, dataBase, argLen, declaringGti)
+        if (resolved == 0u64) {
+            return 0u64
+        }
+        rawWriteU64(tmp + i * 8u64, resolved)
+        i = i + 1u64
+    }
+    return loaderGetOrCreateTypeInfo(rawReadU64(gti + GTI_OFF_SOURCE_GENERIC), UInt32(len), tmp)
+}
+
+// `CJ_MCC_GetOrCreateTypeInfoForReflect(tt, args: CJArray*) -> TypeInfo*`
+// (`CompilerCalls.cpp:1775-1820`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetOrCreateTypeInfoForReflect(tt: UInt64, args: UInt64): UInt64 {
+    if (tt == 0u64 || args == 0u64) {
+        return 0u64
+    }
+    let rawPtr = rawReadU64(args)
+    if (rawPtr == 0u64) {
+        return 0u64
+    }
+    let len = rawReadU64(rawPtr + 8u64)
+    if (len == 0u64) {
+        return 0u64
+    }
+    let kind = rawReadU8(tt + OM_TT_OFF_TYPE)
+    if (kind == XM_KIND_RAWARRAY || kind == XM_KIND_VARRAY || kind == XM_KIND_CPOINTER) {
+        if (len != 1u64) {
+            return 0u64
+        }
+    } else if (UInt64(readU16LE(tt + TT_OFF_TYPE_ARGS_NUM)) != len) {
+        return 0u64
+    }
+    let ri = rawReadU64(tt + TT_OFF_REFLECT_INFO)
+    let dataBase = rawPtr + 16u64
+    if (ri != 0u64) {
+        let declGti = rawReadU64(ri + RI_OFF_DECLARING_GTI)
+        if (declGti != 0u64) {
+            let gArgs = rawReadU64(declGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+            var idx = 0u64
+            while (idx < len && gArgs != 0u64) {
+                let actualTi = rawReadU64(dataBase + idx * 8u64)
+                let paramGti = rawReadU64(gArgs + idx * 8u64)
+                if (paramGti != 0u64) {
+                    let cCnt = UInt64(rawReadU32(paramGti + GTI_OFF_CONSTRAINT_NUM))
+                    let cArr = rawReadU64(paramGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+                    var cIdx = 0u64
+                    while (cIdx < cCnt && cArr != 0u64) {
+                        var cTi = rawReadU64(cArr + cIdx * 8u64)
+                        if (cTi != 0u64 && tiIsGeneric(cTi)) {
+                            cTi = timResolveGenericTypeFromArgs(cTi, dataBase, len, declGti)
+                        }
+                        if (actualTi == 0u64 || cTi == 0u64 || !loaderIsSubType(actualTi, cTi)) {
+                            return 0u64
+                        }
+                        cIdx = cIdx + 1u64
+                    }
+                }
+                idx = idx + 1u64
+            }
+        }
+    }
+    return loaderGetOrCreateTypeInfo(tt, UInt32(len), dataBase)
+}
+
+// ---------------------------------------------------------------------------
+// VMT / ExtensionData Update & Dynamic Interface Dispatch
+// ---------------------------------------------------------------------------
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func edResolveInterface(ed: UInt64, ti: UInt64): UInt64 {
+    if (ed == 0u64) {
+        return 0u64
+    }
+    if (rawReadU8(ed + ED_OFF_INTERFACE_TYPE_INFO_FLAG) != 0u8) {
+        return rawReadU64(ed + ED_OFF_INTERFACE_TYPE_INFO)
+    }
+    let fnAddr = rawReadU64(ed + ED_OFF_INTERFACE_TYPE_INFO)
+    if (fnAddr == 0u64 || ti == 0u64) {
+        return 0u64
+    }
+    let kind = rawReadU8(ti + TI_OFF_TYPE)
+    if (kind == XM_KIND_CPOINTER || kind == XM_KIND_RAWARRAY) {
+        return timExecGenericFn(fnAddr, 1u32, ti + XM_TI_OFF_COMPONENT)
+    }
+    return timExecGenericFn(fnAddr, UInt32(rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM)), rawReadU64(ti + TI_OFF_TYPE_ARGS))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func edMatchesWhere(ed: UInt64, ti: UInt64): Bool {
+    let whereFn = rawReadU64(ed + ED_OFF_WHERE_COND_FN)
+    if (whereFn == 0u64) {
+        return true
+    }
+    if (ti == 0u64) {
+        return false
+    }
+    let kind = rawReadU8(ti + TI_OFF_TYPE)
+    let res = if (kind == XM_KIND_CPOINTER || kind == XM_KIND_RAWARRAY) {
+        timExecGenericFn(whereFn, 1u32, ti + XM_TI_OFF_COMPONENT)
+    } else {
+        timExecGenericFn(whereFn, UInt32(rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM)), rawReadU64(ti + TI_OFF_TYPE_ARGS))
+    }
+    return (res & 1u64) != 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func edTargetMatchesTi(ed: UInt64, ti: UInt64): Bool {
+    if (ed == 0u64 || ti == 0u64) {
+        return false
+    }
+    let target = rawReadU64(ed + ED_OFF_TARGET)
+    if (rawReadU32(ed + ED_OFF_ARG_NUM) == 0u32) {
+        if (target == ti) {
+            return true
+        }
+        let u1 = rawReadU32(ti + TI_OFF_UUID)
+        let u2 = if (target != 0u64) { rawReadU32(target + TI_OFF_UUID) } else { 0u32 }
+        return u1 != 0u32 && u1 == u2
+    }
+    let src = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    if (src == 0u64 || target == 0u64) {
+        return false
+    }
+    if (src == target) {
+        return true
+    }
+    let u1 = readU16LE(src + TT_OFF_UUID)
+    let u2 = readU16LE(target + TT_OFF_UUID)
+    return u1 != 0u16 && u1 == u2
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timFindExtensionDataAny(ti: UInt64, itf: UInt64): UInt64 {
+    // Fast direct hierarchy lookup first.
+    let direct = findExtensionDataInHierarchy(ti, itf)
+    if (direct != 0u64) {
+        return direct
+    }
+    let itfUuid = if (itf != 0u64) { rawReadU32(itf + TI_OFF_UUID) } else { 0u32 }
+    // Check dynamic/generic ExtensionData entries on hierarchy `vExtensionDataStart`.
+    var cur = ti
+    var hops = 0u64
+    while (cur != 0u64 && hops < 65536u64) {
+        let entries = tiVExtensionDataStart(cur)
+        let count = tiValidInheritNum(cur)
+        var i = 0u64
+        while (entries != 0u64 && i < count && i < 65536u64) {
+            let ed = rawReadU64(entries + i * 8u64)
+            if (ed == 0u64) {
+                break
+            }
+            if (edMatchesWhere(ed, cur)) {
+                let edItf = edResolveInterface(ed, cur)
+                if (edItf == itf || (itfUuid != 0u32 && edItf != 0u64 && rawReadU32(edItf + TI_OFF_UUID) == itfUuid)) {
+                    return ed
+                }
+            }
+            i = i + 1u64
+        }
+        cur = rawReadU64(cur + TI_OFF_SUPER)
+        hops = hops + 1u64
+    }
+    // Check outer extensions registered from loaded images.
+    let mgr = timManagerPeek()
+    if (mgr != 0u64) {
+        let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+        let cnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+        var i = 0u64
+        while (i < cnt) {
+            let ed = rawReadU64(list + i * OEXT_BYTES + OEXT_OFF_ED)
+            if (ed != 0u64 && edTargetMatchesTi(ed, ti) && edMatchesWhere(ed, ti)) {
+                let edItf = edResolveInterface(ed, ti)
+                if (edItf == itf || (itfUuid != 0u32 && edItf != 0u64 && rawReadU32(edItf + TI_OFF_UUID) == itfUuid)) {
+                    return ed
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return 0u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func edIsUpdated(ed: UInt64): Bool {
+    return (atomicLoadAcquireU32(timU32Ptr(ed + 4u64)) & ED_FLAG_UPDATED_BITS) == ED_FLAG_UPDATED_BITS
+}
+
+// `CJ_MCC_UpdateVMT(ti, itf, extensionData)` (`MClass.cpp:751-859`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
+    if (ti == 0u64 || itf == 0u64 || ed == 0u64) {
+        return 0u64
+    }
+    if (edIsUpdated(ed)) {
+        return 1u64
+    }
+    let selfUuid = rawReadU32(ti + TI_OFF_UUID)
+    let itfUuid = rawReadU32(itf + TI_OFF_UUID)
+    if (selfUuid != 0u32 && selfUuid == itfUuid) {
+        return 1u64
+    }
+    let itfVext = rawReadU64(itf + TI_OFF_VEXT)
+    if (itfVext == 0u64) {
+        return 0u64
+    }
+    let itfExt = if (tiIsInterface(itf)) {
+        rawReadU64(itfVext)
+    } else {
+        let vn = tiValidInheritNum(itf)
+        if (vn > 0u64) { rawReadU64(itfVext + (vn - 1u64) * 8u64) } else { 0u64 }
+    }
+    if (itfExt == 0u64) {
+        return 0u64
+    }
+    let itfFtSize = UInt64(readU16LE(itfExt + ED_OFF_FUNC_TABLE_SIZE))
+    let wordPtr = timU32Ptr(ed + 4u64)
+    while (!edIsUpdated(ed)) {
+        let cur = atomicLoadAcquireU32(wordPtr)
+        if ((cur & ED_FLAG_UPDATED_BITS) == ED_FLAG_UPDATED_BITS) {
+            return 1u64
+        }
+        if ((cur & ED_FLAG_LOCK_BIT) != 0u32) {
+            sysSchedYield()
+            continue
+        }
+        let locked = (cur & !ED_FLAG_UPDATED_BITS) | ED_FLAG_LOCK_BIT
+        if (atomicCasValU32(wordPtr, cur, locked) != cur) {
+            continue
+        }
+        let ftSize = UInt64(readU16LE(ed + ED_OFF_FUNC_TABLE_SIZE))
+        if (ftSize < itfFtSize) {
+            var source = itfExt
+            let sup = rawReadU64(ti + TI_OFF_SUPER)
+            if (sup != 0u64) {
+                let supEd = timFindExtensionDataAny(sup, itf)
+                if (supEd != 0u64 && supEd != ed) {
+                    if (!edIsUpdated(supEd)) {
+                        let _ = loaderUpdateVMT(sup, itf, supEd)
+                    }
+                    if (UInt64(readU16LE(supEd + ED_OFF_FUNC_TABLE_SIZE)) >= itfFtSize) {
+                        source = supEd
+                    }
+                }
+            }
+            let hasOuterFast = (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) != 0u8
+            let tableBytes = itfFtSize * 8u64
+            let allocBytes = if (hasOuterFast) { tableBytes * 2u64 } else { tableBytes }
+            let newFt = loaderArenaAlloc(allocBytes)
+            if (newFt != 0u64) {
+                let oldFt = rawReadU64(ed + ED_OFF_FUNC_TABLE)
+                let srcFt = rawReadU64(source + ED_OFF_FUNC_TABLE)
+                if (ftSize > 0u64 && oldFt != 0u64) {
+                    timCopyBytes(newFt, oldFt, ftSize * 8u64)
+                }
+                if (srcFt != 0u64) {
+                    timCopyBytes(newFt + ftSize * 8u64, srcFt + ftSize * 8u64, (itfFtSize - ftSize) * 8u64)
+                }
+                if (hasOuterFast) {
+                    let newOuter = newFt + tableBytes
+                    if (ftSize > 0u64 && oldFt != 0u64) {
+                        timCopyBytes(newOuter, oldFt + ftSize * 8u64, ftSize * 8u64)
+                    }
+                    rawMemZero(newOuter + ftSize * 8u64, (itfFtSize - ftSize) * 8u64)
+                }
+                rawWriteU64(ed + ED_OFF_FUNC_TABLE, newFt)
+                timWriteU16LE(ed + ED_OFF_FUNC_TABLE_SIZE, UInt16(itfFtSize))
+            }
+        }
+        // Release-publish updated flag (bits 1&2 = 11).
+        let curAfter = atomicLoadAcquireU32(wordPtr)
+        atomicStoreReleaseU32(wordPtr, curAfter | ED_FLAG_UPDATED_BITS)
+        return 1u64
+    }
+    return 1u64
+}
+
+// `CJ_MCC_GetMTable(ti, itf) -> FuncPtr*`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetMTable(ti: UInt64, itf: UInt64): UInt64 {
+    let fast = loaderTypeInfoGetMTable(ti, itf)
+    if (fast != 0u64) {
+        return fast
+    }
+    let ed = timFindExtensionDataAny(ti, itf)
+    if (ed == 0u64) {
+        return 0u64
+    }
+    if (!edIsUpdated(ed)) {
+        let _ = loaderUpdateVMT(ti, itf, ed)
+    }
+    return rawReadU64(ed + ED_OFF_FUNC_TABLE)
+}
+
+// `CJ_MCC_GetMethodOuterTI(ti, itf, index) -> TypeInfo*`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt64): UInt64 {
+    let fast = loaderTypeInfoGetMethodOuterTI(ti, itf, index)
+    if (fast != 0u64) {
+        return fast
+    }
+    if (ti == 0u64 || itf == 0u64) {
+        return 0u64
+    }
+    let ed = timFindExtensionDataAny(ti, itf)
+    if (ed == 0u64 || (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) == 0u8) {
+        return 0u64
+    }
+    if (!edIsUpdated(ed)) {
+        let _ = loaderUpdateVMT(ti, itf, ed)
+    }
+    let ftSize = UInt64(readU16LE(ed + ED_OFF_FUNC_TABLE_SIZE))
+    if (index >= ftSize) {
+        return 0u64
+    }
+    let ft = rawReadU64(ed + ED_OFF_FUNC_TABLE)
+    if (ft == 0u64) {
+        return 0u64
+    }
+    let entry = rawReadU64(ft + ftSize * 8u64 + index * 8u64)
+    if (entry == 0u64) {
+        return 0u64
+    }
+    if (!tiIsGeneric(ti) && tiTypeArgCount(ti) == 0u64) {
+        return entry
+    }
+    // Generic receiver: `OuterTiUnion.outerTiFunc(childTi)` (`ExtensionData.h:98`).
+    return asmCallFn3(entry, ti, 0u64, 0u64)
+}
+
+// `CJ_MCC_GetMTableAndOuterTI(ti, itf, index, outerTI*) -> FuncPtr*`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetMTableAndOuterTI(ti: UInt64, itf: UInt64, index: UInt64, outerTI: UInt64): UInt64 {
+    let table = loaderGetMTable(ti, itf)
+    if (outerTI != 0u64) {
+        rawWriteU64(outerTI, loaderGetMethodOuterTI(ti, itf, index))
+    }
+    return table
+}
+
+// `CJ_MCC_IsSubType(typeInfo, superTypeInfo) -> Bool`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderIsSubType(ti: UInt64, target: UInt64): Bool {
+    if (loaderTypeInfoIsSubType(ti, target) != 0u32) {
+        return true
+    }
+    if (ti == 0u64 || target == 0u64) {
+        return false
+    }
+    if (tiIsInterface(target)) {
+        return timFindExtensionDataAny(ti, target) != 0u64
+    }
+    return false
+}
+
+// `CJ_MCC_IsTupleTypeOf(obj, typeInfo, targetTypeInfo) -> Bool` (`CompilerCalls.cpp:2350-2417`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: UInt64): Bool {
+    if (obj == 0u64 || targetTypeInfo == 0u64 || !tiIsTuple(targetTypeInfo)) {
+        return false
+    }
+    var ti = typeInfo
+    var base = 0u64
+    if (ti == 0u64) {
+        ti = rawReadU64(obj) & FI_HEADER_ADDRESS_MASK
+        base = 8u64
+    }
+    if (ti == 0u64 || !tiIsTuple(ti)) {
+        return false
+    }
+    let u1 = rawReadU32(ti + TI_OFF_UUID)
+    let u2 = rawReadU32(targetTypeInfo + TI_OFF_UUID)
+    if (u1 != 0u32 && u1 == u2) {
+        return true
+    }
+    let fieldNum = UInt64(readU16LE(ti + TI_OFF_FIELD_NUM))
+    if (fieldNum != UInt64(readU16LE(targetTypeInfo + TI_OFF_FIELD_NUM))) {
+        return false
+    }
+    let offsets = rawReadU64(ti + TI_OFF_FIELD_OFFSETS)
+    let fields = rawReadU64(ti + TI_OFF_FIELDS)
+    let targetFields = rawReadU64(targetTypeInfo + TI_OFF_FIELDS)
+    var idx = 0u64
+    while (idx < fieldNum) {
+        let fieldTi = rawReadU64(fields + idx * 8u64)
+        let targetFieldTi = rawReadU64(targetFields + idx * 8u64)
+        let off = UInt64(rawReadU32(offsets + idx * 4u64)) + base
+        if (tlIsRef(targetFieldTi)) {
+            if (!tiIsClass(fieldTi) && !tiIsInterface(fieldTi) && !(tiIsFunc(fieldTi) && tiIsFunc(targetFieldTi))) {
+                return false
+            }
+            let slotAddr = obj + off
+            let oopHook = loaderGetRuntimeHook(LOADER_HOOK_OOP_LOAD)
+            let curObj = if (oopHook != 0u64) {
+                asmCallFn3(oopHook, obj, slotAddr, 0u64)
+            } else {
+                rawReadU64(slotAddr)
+            }
+            if (curObj == 0u64) {
+                return false
+            }
+            let curTi = rawReadU64(curObj) & FI_HEADER_ADDRESS_MASK
+            if (!loaderIsSubType(curTi, targetFieldTi)) {
+                return false
+            }
+        } else if (tiIsTuple(targetFieldTi)) {
+            if (!loaderIsTupleTypeOf(obj + off, fieldTi, targetFieldTi)) {
+                return false
+            }
+        } else if (!loaderIsSubType(fieldTi, targetFieldTi)) {
+            return false
+        }
+        idx = idx + 1u64
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Qualified-Name Normalization & TypeInfo / TypeTemplate Lookup
+// ---------------------------------------------------------------------------
+
+// Copies `src` into `dst` (max `cap` bytes including NUL) and replaces the last
+// `.` before `<`, `,`, `>`, or `\0` with `:` (`CompilerCalls.cpp:1675-1690`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timNormalizeQualifiedName(src: UInt64, dst: UInt64, cap: UInt64): UInt64 {
+    if (src == 0u64 || dst == 0u64 || cap == 0u64) {
+        return 0u64
+    }
+    var len = 0u64
+    while (len + 1u64 < cap) {
+        let c = rawReadU8(src + len)
+        rawWriteU8(dst + len, c)
+        if (c == 0u8) {
+            break
+        }
+        len = len + 1u64
+    }
+    rawWriteU8(dst + len, 0u8)
+    var p1 = 0u64
+    var p2 = 0u64
+    while (p2 < len) {
+        let c = rawReadU8(dst + p2)
+        if (c == XM_CH_DOT) {
+            p1 = p2
+        }
+        let next = rawReadU8(dst + p2 + 1u64)
+        if ((c == XM_CH_LT || c == XM_CH_COMMA || c == XM_CH_GT || next == 0u8) &&
+            rawReadU8(dst + p1) == XM_CH_DOT) {
+            rawWriteU8(dst + p1, XM_CH_COLON)
+            p1 = p2
+        }
+        p2 = p2 + 1u64
+    }
+    return len
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timFindTypeInfoByExactName(name: UInt64): UInt64 {
+    if (name == 0u64 || rawReadU8(name) == 0u8) {
+        return 0u64
+    }
+    // 1. Check indexed catalog (includes dynamically created generic TypeInfos).
+    let mgr = timManagerPeek()
+    if (mgr != 0u64) {
+        let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
+        let cnt = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+        var i = 0u64
+        while (i < cnt) {
+            let ti = rawReadU64(list + i * CAT_BYTES + CAT_OFF_PTR)
+            if (ti != 0u64 && omCStrEquals(rawReadU64(ti + TI_OFF_NAME), name)) {
+                return ti
+            }
+            i = i + 1u64
+        }
+    }
+    // 2. Fallback scan across all live registered images.
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    var len = 0u64
+    while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+        len = len + 1u64
+    }
+    return loaderFindRecordByName(LOADER_KIND_TYPE_INFO, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timFindTypeTemplateByExactName(name: UInt64): UInt64 {
+    if (name == 0u64 || rawReadU8(name) == 0u8) {
+        return 0u64
+    }
+    let mgr = timManagerPeek()
+    if (mgr != 0u64) {
+        let list = rawReadU64(mgr + TIM_OFF_TT_LIST)
+        let cnt = rawReadU64(mgr + TIM_OFF_TT_COUNT)
+        var i = 0u64
+        while (i < cnt) {
+            let tt = rawReadU64(list + i * CAT_BYTES + CAT_OFF_PTR)
+            if (tt != 0u64 && omCStrEquals(rawReadU64(tt + TT_OFF_NAME), name)) {
+                return tt
+            }
+            i = i + 1u64
+        }
+    }
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    var len = 0u64
+    while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+        len = len + 1u64
+    }
+    return loaderFindRecordByName(LOADER_KIND_TYPE_TEMPLATE, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+}
+
+// `CJ_MCC_getTypeByQualifiedName(qualifiedName)` (`CompilerCalls.cpp:1692-1700`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetTypeByQualifiedName(qualifiedName: UInt64): UInt64 {
+    if (qualifiedName == 0u64 || rawReadU8(qualifiedName) == 0u8) {
+        return 0u64
+    }
+    let direct = timFindTypeInfoByExactName(qualifiedName)
+    if (direct != 0u64) {
+        return direct
+    }
+    let scratch = loaderArenaAlloc(512u64)
+    if (scratch == 0u64) {
+        return 0u64
+    }
+    let _ = timNormalizeQualifiedName(qualifiedName, scratch, 512u64)
+    return timFindTypeInfoByExactName(scratch)
+}
+
+// `CJ_MCC_GetTypeByMangledName(mangledName)` (`CompilerCalls.cpp:1702-1708`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetTypeByMangledName(mangledName: UInt64): UInt64 {
+    return timFindTypeInfoByExactName(mangledName)
+}
+
+// `CJ_MCC_GetTypeTemplate(name)` (`CompilerCalls.cpp:1710-1717`)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetTypeTemplate(name: UInt64): UInt64 {
+    if (name == 0u64 || rawReadU8(name) == 0u8) {
+        return 0u64
+    }
+    let direct = timFindTypeTemplateByExactName(name)
+    if (direct != 0u64) {
+        return direct
+    }
+    let scratch = loaderArenaAlloc(512u64)
+    if (scratch == 0u64) {
+        return 0u64
+    }
+    let _ = timNormalizeQualifiedName(name, scratch, 512u64)
+    return timFindTypeTemplateByExactName(scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Interface Enumeration (`CJ_MCC_GetNumOfInterface` / `CJ_MCC_GetInterface`)
+// ---------------------------------------------------------------------------
+
+// Walks all unique interfaces implemented by `ti` (or interface upper bounds for
+// `GenericTypeInfo`), returning the count when `wantIdx == 0xFFFF_FFFF` or the
+// `wantIdx`-th interface `TypeInfo*` otherwise (`CjFileLoader.cpp:1206-1244`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timEnumInterfaces(ti: UInt64, wantIdx: UInt32): UInt64 {
+    if (ti == 0u64) {
+        return 0u64
+    }
+    if (tiIsGeneric(ti)) {
+        if (tiType(ti) != TI_KIND_GENERIC_TI) {
+            return 0u64
+        }
+        let cCnt = rawReadU32(ti + GTI_OFF_CONSTRAINT_NUM)
+        let cArr = rawReadU64(ti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+        var found = 0u32
+        var i = 0u32
+        while (i < cCnt && cArr != 0u64) {
+            let c = rawReadU64(cArr + UInt64(i) * 8u64)
+            if (tiIsInterface(c)) {
+                if (wantIdx != 0xFFFF_FFFFu32 && found == wantIdx) {
+                    return c
+                }
+                found = found + 1u32
+            }
+            i = i + 1u32
+        }
+        return if (wantIdx == 0xFFFF_FFFFu32) { UInt64(found) } else { 0u64 }
+    }
+
+    // Deduplicate up to 256 interfaces using an arena scratch table.
+    let seenCap = 256u64
+    let seen = loaderArenaAlloc(seenCap * 8u64)
+    if (seen == 0u64) {
+        return 0u64
+    }
+    var seenCnt = 0u64
+
+    var cur = ti
+    var hops = 0u64
+    while (cur != 0u64 && hops < 65536u64) {
+        let entries = tiVExtensionDataStart(cur)
+        let count = tiValidInheritNum(cur)
+        var i = 0u64
+        while (entries != 0u64 && i < count && i < 65536u64) {
+            let ed = rawReadU64(entries + i * 8u64)
+            if (ed == 0u64) {
+                break
+            }
+            if (edMatchesWhere(ed, cur)) {
+                let itf = edResolveInterface(ed, cur)
+                if (tiIsInterface(itf)) {
+                    let itfUuid = rawReadU32(itf + TI_OFF_UUID)
+                    var dup = false
+                    var j = 0u64
+                    while (j < seenCnt) {
+                        let s = rawReadU64(seen + j * 8u64)
+                        if (s == itf || (itfUuid != 0u32 && rawReadU32(s + TI_OFF_UUID) == itfUuid)) {
+                            dup = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if (!dup && seenCnt < seenCap) {
+                        if (wantIdx != 0xFFFF_FFFFu32 && UInt32(seenCnt) == wantIdx) {
+                            return itf
+                        }
+                        rawWriteU64(seen + seenCnt * 8u64, itf)
+                        seenCnt = seenCnt + 1u64
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        cur = rawReadU64(cur + TI_OFF_SUPER)
+        hops = hops + 1u64
+    }
+
+    // Also include matching outer extensions registered in the catalog.
+    let mgr = timManagerPeek()
+    if (mgr != 0u64) {
+        let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+        let cnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+        var i = 0u64
+        while (i < cnt) {
+            let ed = rawReadU64(list + i * OEXT_BYTES + OEXT_OFF_ED)
+            if (ed != 0u64 && edTargetMatchesTi(ed, ti) && edMatchesWhere(ed, ti)) {
+                let itf = edResolveInterface(ed, ti)
+                if (tiIsInterface(itf)) {
+                    let itfUuid = rawReadU32(itf + TI_OFF_UUID)
+                    var dup = false
+                    var j = 0u64
+                    while (j < seenCnt) {
+                        let s = rawReadU64(seen + j * 8u64)
+                        if (s == itf || (itfUuid != 0u32 && rawReadU32(s + TI_OFF_UUID) == itfUuid)) {
+                            dup = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if (!dup && seenCnt < seenCap) {
+                        if (wantIdx != 0xFFFF_FFFFu32 && UInt32(seenCnt) == wantIdx) {
+                            return itf
+                        }
+                        rawWriteU64(seen + seenCnt * 8u64, itf)
+                        seenCnt = seenCnt + 1u64
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return if (wantIdx == 0xFFFF_FFFFu32) { seenCnt } else { 0u64 }
+}
+
+// `CJ_MCC_GetNumOfInterface(ti) -> U32`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetNumOfInterface(ti: UInt64): UInt32 {
+    return UInt32(timEnumInterfaces(ti, 0xFFFF_FFFFu32))
+}
+
+// `CJ_MCC_GetInterface(ti, idx) -> TypeInfo*`
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderGetInterface(ti: UInt64, idx: UInt32): UInt64 {
+    return timEnumInterfaces(ti, idx)
+}

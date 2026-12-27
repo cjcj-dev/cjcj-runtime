@@ -197,6 +197,48 @@ public func cjHeaderFuncMapSlot(hdr: UInt64, slot: Int64): CjTableRange {
     return CjTableRange.make(rawReadU64(p), rawReadU64(p + 8u64))
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjHeaderFuncMapBegin(hdr: UInt64, slot: Int64): UInt64 {
+    if (hdr == 0u64) {
+        return 0u64
+    }
+    let flags = cjHeaderFlags(hdr)
+    if (slot == CJ_FUNC_MAP_SLOT_LEGACY && (flags & CJ_HEADER_FLAG_MANAGED_CODE_MAP) == 0u64) {
+        return 0u64
+    }
+    if (slot == CJ_FUNC_MAP_SLOT_COMPACT && (flags & CJ_HEADER_FLAG_COMPACT_FUNC_MAP) == 0u64) {
+        return 0u64
+    }
+    if (slot != CJ_FUNC_MAP_SLOT_LEGACY && slot != CJ_FUNC_MAP_SLOT_COMPACT) {
+        return 0u64
+    }
+    return rawReadU64(hdr + CJ_HDR_SIZE_V2 + UInt64(slot) * CJ_TABLE_RANGE_BYTES)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjHeaderFuncMapEnd(hdr: UInt64, slot: Int64): UInt64 {
+    if (hdr == 0u64) {
+        return 0u64
+    }
+    let flags = cjHeaderFlags(hdr)
+    if (slot == CJ_FUNC_MAP_SLOT_LEGACY && (flags & CJ_HEADER_FLAG_MANAGED_CODE_MAP) == 0u64) {
+        return 0u64
+    }
+    if (slot == CJ_FUNC_MAP_SLOT_COMPACT && (flags & CJ_HEADER_FLAG_COMPACT_FUNC_MAP) == 0u64) {
+        return 0u64
+    }
+    if (slot != CJ_FUNC_MAP_SLOT_LEGACY && slot != CJ_FUNC_MAP_SLOT_COMPACT) {
+        return 0u64
+    }
+    return rawReadU64(hdr + CJ_HDR_SIZE_V2 + UInt64(slot) * CJ_TABLE_RANGE_BYTES + 8u64)
+}
+
 // `ElfUnloadQuiescence.cpp:1167-1172` (`ValidFunctionMap<Entry>`), minus the image-containment
 // check, which the registry performs against the image's own metadata ranges.
 // Uses power-of-2 bitmasks (`entryBytes` is 8 or 16, `entryAlign` is 8) to avoid runtime `%`.
