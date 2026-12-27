@@ -17,7 +17,7 @@
 
 package rt_loader
 
-import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_LOADER}
+import rt_asm.{asmRtRootSlot, asmCallFn3, RT_ROOT_SLOT_LOADER}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS, SYS_DEFAULT_PAGE_SIZE}
 import rt_mem.{
     FutexMutex,
@@ -25,6 +25,7 @@ import rt_mem.{
     futexMutexLock,
     futexMutexUnlock,
     atomicLoadAcquireU64,
+    atomicStoreReleaseU64,
     atomicCasValU64,
     rawReadU32,
     rawReadU64,
@@ -33,18 +34,84 @@ import rt_mem.{
 }
 
 public const LOADER_MAX_IMAGES: Int64 = 256
-public const LOADER_SLOT_BYTES: UInt64 = 128u64
-public const LOADER_TABLE_HDR_BYTES: UInt64 = 64u64
+public const LOADER_SLOT_BYTES: UInt64 = 256u64
+public const LOADER_TABLE_HDR_BYTES: UInt64 = 512u64
 public const LOADER_FUNC_RANGE_BYTES: UInt64 = 24u64
 
-// Slot-table header fields.
+// Image binary format identifiers shared across ELF64 (Linux/Android/OHOS),
+// Mach-O 64 (macOS/iOS via `macho_image.cj`), and PE32+ (Windows via `pe_image.cj`).
+public const IMAGE_FORMAT_UNKNOWN: UInt32 = 0u32
+public const IMAGE_FORMAT_ELF64: UInt32 = 1u32
+public const IMAGE_FORMAT_MACHO64: UInt32 = 2u32
+public const IMAGE_FORMAT_PE32PLUS: UInt32 = 3u32
+public const IMAGE_FORMAT_MAX: UInt32 = 4u32
+
+// Common parsed-section descriptor for format-agnostic metadata discovery.
+@C
+public struct ParsedImageSection {
+    public var addr: UInt64 = 0u64       // runtime virtual address (slide/RVA-adjusted)
+    public var size: UInt64 = 0u64       // byte length
+    public var fileOffset: UInt64 = 0u64 // file offset when parsed from mapped file
+    public var flags: UInt32 = 0u32      // format-specific section attributes
+    public var found: Bool = false
+}
+
+// Common parsed-image descriptor registered by ELF64, Mach-O, and PE/COFF backends.
+@C
+public struct ParsedImageDesc {
+    public var format: UInt32 = 0u32
+    public var reserved: UInt32 = 0u32
+    public var imageBase: UInt64 = 0u64
+    public var loadBias: UInt64 = 0u64
+    public var entryAddr: UInt64 = 0u64
+    public var metadataHeader: UInt64 = 0u64
+    public var codeBegin: UInt64 = 0u64
+    public var codeEnd: UInt64 = 0u64
+    public var metaBegin: UInt64 = 0u64
+    public var metaEnd: UInt64 = 0u64
+    public var nativeHandle: UInt64 = 0u64
+    public var retainerFn: UInt64 = 0u64
+}
+
+// Pluggable runtime bridge hook indices (invoked via zero-C2N `asmCallFn3`).
+public const LOADER_HOOK_ALLOC_OBJECT: UInt64 = 0u64      // (ti, size, flags) -> objAddr
+public const LOADER_HOOK_ALLOC_ARRAY: UInt64 = 1u64       // (rawArrayTi, elemCnt, elemBytes) -> rawArrAddr
+public const LOADER_HOOK_OOP_LOAD: UInt64 = 2u64          // (obj, fieldAddr, 0) -> refAddr
+public const LOADER_HOOK_OOP_STORE: UInt64 = 3u64         // (obj, fieldAddr, newVal) -> 0
+public const LOADER_HOOK_VALUE_COPY: UInt64 = 4u64        // (dst, src, bytes) -> 0
+public const LOADER_HOOK_DLOPEN: UInt64 = 5u64            // (pathAddr, flags, 0) -> handle
+public const LOADER_HOOK_DLSYM: UInt64 = 6u64             // (handle, symNameAddr, 0) -> symAddr
+public const LOADER_HOOK_DLCLOSE: UInt64 = 7u64           // (handle, 0, 0) -> rc
+public const LOADER_HOOK_CURRENT_THREAD: UInt64 = 8u64    // (0, 0, 0) -> logicalThreadId
+public const LOADER_HOOK_EXEC_INIT_FUNC: UInt64 = 9u64    // (initFn, arg0, arg1) -> errCode (0=ok)
+public const LOADER_HOOK_EXEC_ANNOT_FUNC: UInt64 = 10u64  // (annotFn, sretBuf, 0) -> errCode (0=ok)
+public const LOADER_HOOK_PIN_ARRAY: UInt64 = 11u64        // (arrayAddr, enter1Exit0, 0) -> 0
+public const LOADER_HOOK_THROW_EXCEPTION: UInt64 = 12u64  // (kind, msgAddr, 0) -> 0
+public const LOADER_HOOK_IS_HEAP_ADDR: UInt64 = 13u64     // (addr, 0, 0) -> 0/1
+public const LOADER_HOOK_EXEC_GENERIC_FN: UInt64 = 14u64  // (fnAddr, argSize, argsPtr) -> result
+public const LOADER_HOOK_ABORT: UInt64 = 15u64            // (pkg, unit, (phase<<16)|res) -> 0
+public const LOADER_HOOK_COUNT: UInt64 = 16u64
+
+// Slot-table header fields (0..511).
 let REG_OFF_LOCK: UInt64 = 0u64
 let REG_OFF_LIVE: UInt64 = 8u64
 let REG_OFF_GENERATION: UInt64 = 16u64
 let REG_OFF_LOADS: UInt64 = 24u64
 let REG_OFF_UNLOADS: UInt64 = 32u64
+let REG_OFF_ARENA_LOCK: UInt64 = 40u64
+let REG_OFF_ARENA_POS: UInt64 = 48u64
+let REG_OFF_ARENA_END: UInt64 = 56u64
+let REG_OFF_TI_MGR: UInt64 = 64u64
+let REG_OFF_PKG_INIT: UInt64 = 72u64
+let REG_OFF_DYN_LIB: UInt64 = 80u64
+// 4 format backend callbacks (ELF64, Mach-O64, PE32+, reserved): offsets 96..127.
+let REG_OFF_FORMAT_BACKENDS: UInt64 = 96u64
+// 16 runtime bridge hooks: offsets 128..255.
+let REG_OFF_HOOKS: UInt64 = 128u64
 
-// Per-slot fields.
+const LOADER_ARENA_CHUNK_BYTES: UInt64 = 1048576u64 // 1 MiB
+
+// Per-slot fields (0..255). Offsets 0..88 match the original ABI.
 public const SLOT_OFF_HEADER: UInt64 = 0u64
 public const SLOT_OFF_RANGES: UInt64 = 8u64
 public const SLOT_OFF_RANGE_COUNT: UInt64 = 16u64
@@ -57,6 +124,25 @@ public const SLOT_OFF_REJECTED_RECORDS: UInt64 = 64u64
 public const SLOT_OFF_LEGACY_RECORDS: UInt64 = 72u64
 public const SLOT_OFF_COMPACT_RECORDS: UInt64 = 80u64
 public const SLOT_OFF_DESC_OUTSIDE_TABLE: UInt64 = 88u64
+public const SLOT_OFF_FORMAT: UInt64 = 96u64
+public const SLOT_OFF_IMAGE_BASE: UInt64 = 104u64
+public const SLOT_OFF_CODE_BEGIN: UInt64 = 112u64
+public const SLOT_OFF_CODE_END: UInt64 = 120u64
+public const SLOT_OFF_RETAINER_FN: UInt64 = 128u64
+public const SLOT_OFF_NATIVE_HANDLE: UInt64 = 136u64
+public const SLOT_OFF_FLAGS: UInt64 = 144u64
+public const SLOT_OFF_PATH_PTR: UInt64 = 152u64
+public const SLOT_OFF_PKG_COUNT: UInt64 = 160u64
+public const SLOT_OFF_LOAD_BIAS: UInt64 = 168u64
+public const SLOT_OFF_META_BEGIN: UInt64 = 176u64
+public const SLOT_OFF_META_END: UInt64 = 184u64
+
+// Per-slot lifecycle flag bits (`SLOT_OFF_FLAGS`).
+public const SLOT_FLAG_RETAINED: UInt64 = 1u64
+public const SLOT_FLAG_LOAD_FAILED: UInt64 = 2u64
+public const SLOT_FLAG_INITIALIZED: UInt64 = 4u64
+public const SLOT_FLAG_CLOSING: UInt64 = 8u64
+public const SLOT_FLAG_COMPATIBLE: UInt64 = 16u64
 
 // Registration status codes (`loaderRegisterImage` return value when negative).
 public const LOADER_ERR_NULL: Int64 = -1
@@ -129,12 +215,189 @@ public func loaderRegistry(): UInt64 {
         return 0u64
     }
     futexMutexInit(registryLock(base))
+    futexMutexInit(arenaLock(base))
     let prev = atomicCasValU64(rootSlot, 0u64, base)
     if (prev == 0u64) {
         return base
     }
     let _ = sysMunmap(base, bytes)
     return prev
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func arenaLock(reg: UInt64): CPointer<FutexMutex> {
+    return unsafe { CPointer<FutexMutex>(CPointer<UInt8>() + Int64(reg + REG_OFF_ARENA_LOCK)) }
+}
+
+// 8-byte aligned bump allocator backed by anonymous mmap chunks (matches
+// `TypeInfoManager::Allocate`, keeping all metadata pointers 8-byte aligned).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderArenaAlloc(size: UInt64): UInt64 {
+    let reg = loaderRegistry()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    let req = if (size == 0u64) { 8u64 } else { (size + 7u64) & !7u64 }
+    let lock = arenaLock(reg)
+    futexMutexLock(lock)
+    var pos = rawReadU64(reg + REG_OFF_ARENA_POS)
+    var end = rawReadU64(reg + REG_OFF_ARENA_END)
+    if (pos == 0u64 || pos > end || req > end - pos) {
+        let chunkSize = if (req > LOADER_ARENA_CHUNK_BYTES) { pageRound(req) } else { LOADER_ARENA_CHUNK_BYTES }
+        let mem = anonMap(chunkSize)
+        if (mem == 0u64) {
+            futexMutexUnlock(lock)
+            return 0u64
+        }
+        pos = mem
+        end = mem + chunkSize
+        rawWriteU64(reg + REG_OFF_ARENA_END, end)
+    }
+    rawWriteU64(reg + REG_OFF_ARENA_POS, pos + req)
+    futexMutexUnlock(lock)
+    return pos
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderSetRuntimeHook(hookIdx: UInt64, fnAddr: UInt64): UInt64 {
+    if (hookIdx >= LOADER_HOOK_COUNT) {
+        return 0u64
+    }
+    let reg = loaderRegistry()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(reg + REG_OFF_HOOKS + hookIdx * 8u64)) }
+    let prev = atomicLoadAcquireU64(slotPtr)
+    atomicStoreReleaseU64(slotPtr, fnAddr)
+    return prev
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderGetRuntimeHook(hookIdx: UInt64): UInt64 {
+    if (hookIdx >= LOADER_HOOK_COUNT) {
+        return 0u64
+    }
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    let slotPtr = unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(reg + REG_OFF_HOOKS + hookIdx * 8u64)) }
+    return atomicLoadAcquireU64(slotPtr)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func loaderCallHook3(hookIdx: UInt64, a0: UInt64, a1: UInt64, a2: UInt64): UInt64 {
+    let fnAddr = loaderGetRuntimeHook(hookIdx)
+    if (fnAddr == 0u64) {
+        return 0u64
+    }
+    return asmCallFn3(fnAddr, a0, a1, a2)
+}
+
+// Plugs a format-specific metadata locator `(scratch: UInt64) -> hdr: UInt64`
+// into the registry (`IMAGE_FORMAT_ELF64`, `IMAGE_FORMAT_MACHO64`, `IMAGE_FORMAT_PE32PLUS`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRegisterFormatBackend(format: UInt32, locateHdrFn: UInt64): UInt64 {
+    if (format >= IMAGE_FORMAT_MAX) {
+        return 0u64
+    }
+    let reg = loaderRegistry()
+    if (reg == 0u64) {
+        return 0u64
+    }
+    let slotPtr = unsafe {
+        CPointer<UInt64>(CPointer<UInt8>() + Int64(reg + REG_OFF_FORMAT_BACKENDS + UInt64(format) * 8u64))
+    }
+    let prev = atomicLoadAcquireU64(slotPtr)
+    atomicStoreReleaseU64(slotPtr, locateHdrFn)
+    return prev
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderLocateMainMetadataHeader(format: UInt32, scratch: UInt64): UInt64 {
+    let reg = loaderRegistryPeek()
+    if (reg != 0u64 && format < IMAGE_FORMAT_MAX) {
+        let slotPtr = unsafe {
+            CPointer<UInt64>(CPointer<UInt8>() + Int64(reg + REG_OFF_FORMAT_BACKENDS + UInt64(format) * 8u64))
+        }
+        let fnAddr = atomicLoadAcquireU64(slotPtr)
+        if (fnAddr != 0u64) {
+            return asmCallFn3(fnAddr, scratch, 0u64, 0u64)
+        }
+    }
+    if (format == IMAGE_FORMAT_ELF64 || format == IMAGE_FORMAT_UNKNOWN) {
+        return elfLocateMainMetadataHeader(scratch)
+    }
+    return 0u64
+}
+
+// Format-agnostic containment test: checks code range, metadata range, header,
+// and function ranges for a registered image slot.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderSlotContainsAddr(slot: UInt64, addr: UInt64): Bool {
+    if (slot == 0u64 || addr == 0u64) {
+        return false
+    }
+    let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
+    if (hdr == 0u64) {
+        return false
+    }
+    if (addr >= hdr && addr < hdr + CJ_HDR_SIZE_V2) {
+        return true
+    }
+    let cb = rawReadU64(slot + SLOT_OFF_CODE_BEGIN)
+    let ce = rawReadU64(slot + SLOT_OFF_CODE_END)
+    if (cb != 0u64 && cb <= addr && addr < ce) {
+        return true
+    }
+    let mb = rawReadU64(slot + SLOT_OFF_META_BEGIN)
+    let me = rawReadU64(slot + SLOT_OFF_META_END)
+    if (mb != 0u64 && mb <= addr && addr < me) {
+        return true
+    }
+    if (lookupInSlot(slot, addr) != 0u64) {
+        return true
+    }
+    let sdk = cjHeaderSdkVersion(hdr)
+    if (sdk.contains(addr)) {
+        return true
+    }
+    var i: Int64 = 0
+    while (i < CJ_TABLE_COUNT) {
+        if (cjHeaderTable(hdr, i).contains(addr)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // ---------------------------------------------------------------------------
@@ -272,12 +535,16 @@ func findSlotLocked(reg: UInt64, hdr: UInt64): Int64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
-    let legacy = cjHeaderFuncMapSlot(hdr, CJ_FUNC_MAP_SLOT_LEGACY)
-    let compact = cjHeaderFuncMapSlot(hdr, CJ_FUNC_MAP_SLOT_COMPACT)
-    let legacyOk = cjFuncMapIsValid(legacy, CJ_FUNC_MAP_LEGACY_ENTRY_BYTES, 8u64)
-    let compactOk = cjFuncMapIsValid(compact, CJ_FUNC_MAP_COMPACT_ENTRY_BYTES, 8u64)
-    let nLegacy = if (legacyOk) { legacy.size() / CJ_FUNC_MAP_LEGACY_ENTRY_BYTES } else { 0u64 }
-    let nCompact = if (compactOk) { compact.size() / CJ_FUNC_MAP_COMPACT_ENTRY_BYTES } else { 0u64 }
+    let legacyBegin = cjHeaderFuncMapBegin(hdr, CJ_FUNC_MAP_SLOT_LEGACY)
+    let legacyEnd = cjHeaderFuncMapEnd(hdr, CJ_FUNC_MAP_SLOT_LEGACY)
+    let compactBegin = cjHeaderFuncMapBegin(hdr, CJ_FUNC_MAP_SLOT_COMPACT)
+    let compactEnd = cjHeaderFuncMapEnd(hdr, CJ_FUNC_MAP_SLOT_COMPACT)
+    let legacyOk = legacyBegin != 0u64 && legacyEnd > legacyBegin &&
+        (legacyBegin & 7u64) == 0u64 && ((legacyEnd - legacyBegin) & (CJ_FUNC_MAP_LEGACY_ENTRY_BYTES - 1u64)) == 0u64
+    let compactOk = compactBegin != 0u64 && compactEnd > compactBegin &&
+        (compactBegin & 7u64) == 0u64 && ((compactEnd - compactBegin) & (CJ_FUNC_MAP_COMPACT_ENTRY_BYTES - 1u64)) == 0u64
+    let nLegacy = if (legacyOk) { (legacyEnd - legacyBegin) >> 4u64 } else { 0u64 }
+    let nCompact = if (compactOk) { (compactEnd - compactBegin) >> 3u64 } else { 0u64 }
     rawWriteU64(slot + SLOT_OFF_LEGACY_RECORDS, nLegacy)
     rawWriteU64(slot + SLOT_OFF_COMPACT_RECORDS, nCompact)
     let cand = nLegacy + nCompact
@@ -289,19 +556,20 @@ func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
     if (arr == 0u64) {
         return false
     }
-    let descTable = cjHeaderTable(hdr, CJ_TABLE_FUNC_DESC)
+    let descBegin = cjHeaderTableBegin(hdr, CJ_TABLE_FUNC_DESC)
+    let descEnd = descBegin + UInt64(cjHeaderTableSize(hdr, CJ_TABLE_FUNC_DESC))
     var n = 0u64
     var rejected = 0u64
     var outside = 0u64
     var i = 0u64
     while (i < nLegacy) {
-        let rec = legacy.begin + i * CJ_FUNC_MAP_LEGACY_ENTRY_BYTES
+        let rec = legacyBegin + i * CJ_FUNC_MAP_LEGACY_ENTRY_BYTES
         let start = rawReadU64(rec)
         let desc = rawReadU64(rec + 8u64)
         let kept = frAppendCandidate(arr, n, start, desc)
         if (kept == 0u64) {
             rejected = rejected + 1u64
-        } else if (!descTable.contains(desc)) {
+        } else if (descBegin == 0u64 || desc < descBegin || desc >= descEnd) {
             outside = outside + 1u64
         }
         n = n + kept
@@ -309,12 +577,16 @@ func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
     }
     i = 0u64
     while (i < nCompact) {
-        let d = cjCompactFuncMapDecode(compact.begin + i * CJ_FUNC_MAP_COMPACT_ENTRY_BYTES)
-        if (d.begin != 0u64 || d.end != 0u64) {
-            let kept = frAppendCandidate(arr, n, d.begin, d.end)
+        let entryAddr = compactBegin + i * CJ_FUNC_MAP_COMPACT_ENTRY_BYTES
+        let startRel = Int64(Int32(rawReadU32(entryAddr)))
+        let descRel = Int64(Int32(rawReadU32(entryAddr + 4u64)))
+        if (startRel != 0 || descRel != 0) {
+            let startPC = entryAddr + UInt64(startRel)
+            let descPC = entryAddr + UInt64(descRel)
+            let kept = frAppendCandidate(arr, n, startPC, descPC)
             if (kept == 0u64) {
                 rejected = rejected + 1u64
-            } else if (!descTable.contains(d.end)) {
+            } else if (descBegin == 0u64 || descPC < descBegin || descPC >= descEnd) {
                 outside = outside + 1u64
             }
             n = n + kept
@@ -363,6 +635,90 @@ func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
     rawWriteU64(slot + SLOT_OFF_REJECTED_RECORDS, rejected)
     rawWriteU64(slot + SLOT_OFF_DESC_OUTSIDE_TABLE, outside)
     return true
+}
+
+// Format-agnostic image registration shared by ELF64, Mach-O 64, and PE32+ backends.
+// Returns the slot index (>= 0) or a negative `LOADER_ERR_*` code.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRegisterImageWithFormat(
+    hdr: UInt64,
+    format: UInt32,
+    imageBase: UInt64,
+    loadBias: UInt64,
+    codeBegin: UInt64,
+    codeEnd: UInt64
+): Int64 {
+    let idx = loaderRegisterImage(hdr)
+    if (idx < 0) {
+        return idx
+    }
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return idx
+    }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
+    let slot = loaderSlotAddr(reg, idx)
+    if (rawReadU64(slot + SLOT_OFF_HEADER) == hdr) {
+        if (format != IMAGE_FORMAT_UNKNOWN) {
+            rawWriteU64(slot + SLOT_OFF_FORMAT, UInt64(format))
+        }
+        if (imageBase != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_IMAGE_BASE, imageBase)
+        }
+        if (loadBias != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_LOAD_BIAS, loadBias)
+        }
+        if (codeBegin != 0u64 && codeEnd > codeBegin) {
+            rawWriteU64(slot + SLOT_OFF_CODE_BEGIN, codeBegin)
+            rawWriteU64(slot + SLOT_OFF_CODE_END, codeEnd)
+        }
+    }
+    futexMutexUnlock(lock)
+    return idx
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRegisterImageDesc(desc: ParsedImageDesc): Int64 {
+    let idx = loaderRegisterImageWithFormat(
+        desc.metadataHeader,
+        desc.format,
+        desc.imageBase,
+        desc.loadBias,
+        desc.codeBegin,
+        desc.codeEnd
+    )
+    if (idx < 0) {
+        return idx
+    }
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return idx
+    }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
+    let slot = loaderSlotAddr(reg, idx)
+    if (rawReadU64(slot + SLOT_OFF_HEADER) == desc.metadataHeader) {
+        if (desc.metaBegin != 0u64 && desc.metaEnd > desc.metaBegin) {
+            rawWriteU64(slot + SLOT_OFF_META_BEGIN, desc.metaBegin)
+            rawWriteU64(slot + SLOT_OFF_META_END, desc.metaEnd)
+        }
+        if (desc.nativeHandle != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_NATIVE_HANDLE, desc.nativeHandle)
+        }
+        if (desc.retainerFn != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_RETAINER_FN, desc.retainerFn)
+            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
+        }
+    }
+    futexMutexUnlock(lock)
+    return idx
 }
 
 // `MRT_LibraryOnLoad(address, enableGC)`. Returns the slot index (>= 0) or a negative error.

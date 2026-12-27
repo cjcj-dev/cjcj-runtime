@@ -204,3 +204,72 @@ public func cjFileMergeConfig(current: UInt32, flag: UInt32, undef: UInt32, off:
     }
     return wanted
 }
+
+// ---------------------------------------------------------------------------
+// Format-Agnostic Binary Header Sniffing & Descriptor Builders
+// (Shared across ELF64 Linux/Android/OHOS, Mach-O 64 Darwin/iOS, PE32+ Windows)
+// ---------------------------------------------------------------------------
+
+const IMG_MAGIC_ELF: UInt32 = 0x464C457Fu32       // "\x7fELF"
+const IMG_MAGIC_MACHO64_LE: UInt32 = 0xFEEDFACFu32
+const IMG_MAGIC_MACHO64_BE: UInt32 = 0xCFFAEDFEu32
+const IMG_MAGIC_DOS_MZ: UInt32 = 0x00005A4Du32    // "MZ" in low 16 bits
+const IMG_MAGIC_PE_SIG: UInt32 = 0x00004550u32    // "PE\0\0"
+
+// Inspects an in-memory binary image header and identifies its container format.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderDetectImageFormat(base: UInt64, size: UInt64): UInt32 {
+    if (base == 0u64 || size < 64u64) {
+        return IMAGE_FORMAT_UNKNOWN
+    }
+    let m0 = rawReadU32(base)
+    if (m0 == IMG_MAGIC_ELF) {
+        return IMAGE_FORMAT_ELF64
+    }
+    if (m0 == IMG_MAGIC_MACHO64_LE || m0 == IMG_MAGIC_MACHO64_BE) {
+        return IMAGE_FORMAT_MACHO64
+    }
+    if ((m0 & 0xFFFFu32) == IMG_MAGIC_DOS_MZ) {
+        let peOff = UInt64(rawReadU32(base + 60u64))
+        if (peOff + 4u64 <= size && rawReadU32(base + peOff) == IMG_MAGIC_PE_SIG) {
+            return IMAGE_FORMAT_PE32PLUS
+        }
+    }
+    return IMAGE_FORMAT_UNKNOWN
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func cjSectionRangeValid(sec: ParsedImageSection): Bool {
+    return sec.found && sec.addr != 0u64 && sec.size != 0u64
+}
+
+// Builds a `ParsedImageDesc` from an already-relocated `CJFileHeaderV2` address
+// for any binary container format (ELF64 / Mach-O 64 / PE32+).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func cjFileDescFromHeader(
+    hdr: UInt64,
+    format: UInt32,
+    imageBase: UInt64,
+    loadBias: UInt64
+): ParsedImageDesc {
+    var d = ParsedImageDesc()
+    d.format = format
+    d.imageBase = imageBase
+    d.loadBias = loadBias
+    d.metadataHeader = hdr
+    if (cjHeaderIsValid(hdr)) {
+        d.metaBegin = hdr
+        d.metaEnd = hdr + CJ_HDR_SIZE_V2
+    }
+    return d
+}

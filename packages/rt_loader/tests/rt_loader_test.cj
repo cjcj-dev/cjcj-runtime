@@ -5,7 +5,7 @@
 package rt_loader_test
 
 import rt_loader.*
-import rt_mem.{rawReadU8, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
@@ -1202,6 +1202,923 @@ func testFieldInfo(): Unit {
     let _ = sysMunmap(ti, 4096u64)
 }
 
+// ============================================================================
+// Pure-Cangjie Test Hooks & Callbacks for Track A3 Full Loader / Reflection Suite
+// ============================================================================
+
+var g_testBumpBase: UInt64 = 0u64
+var g_testBumpPos: UInt64 = 0u64
+var g_testPinEnterCount: UInt64 = 0u64
+var g_testPinExitCount: UInt64 = 0u64
+var g_testLastPinArr: UInt64 = 0u64
+var g_testInitCalls: UInt64 = 0u64
+var g_testInitFailFlag: UInt64 = 0u64
+var g_testRetainerCalls: UInt64 = 0u64
+var g_testAbortCaptured: UInt64 = 0u64
+var g_testAbortPacked: UInt64 = 0u64
+var g_testLogicalTid: UInt64 = 0u64
+var g_testDlopenHandle: UInt64 = 0x7777_0001u64
+var g_testDlcloseCount: UInt64 = 0u64
+var g_testThrowCount: UInt64 = 0u64
+var g_testFieldTiToReturn: UInt64 = 0u64
+var g_testSuperTiToReturn: UInt64 = 0u64
+var g_testWhereResult: UInt64 = 1u64
+var g_testDynItfResult: UInt64 = 0u64
+var g_testOuterTiResult: UInt64 = 0u64
+
+@C
+func testAllocObjectHook(ti: UInt64, size: UInt64, _: UInt64): UInt64 {
+    let req = (size + 7u64) & !7u64
+    let addr = g_testBumpPos
+    g_testBumpPos = g_testBumpPos + req
+    var i = 0u64
+    while (i < req) {
+        rawWriteU8(addr + i, 0u8)
+        i = i + 1u64
+    }
+    rawWriteU64(addr, ti & 0x0000_FFFF_FFFF_FFFFu64)
+    return addr
+}
+
+@C
+func testAllocArrayHook(rawArrayTi: UInt64, elemCnt: UInt64, elemBytes: UInt64): UInt64 {
+    let total = ((16u64 + elemCnt * elemBytes) + 7u64) & !7u64
+    let addr = g_testBumpPos
+    g_testBumpPos = g_testBumpPos + total
+    var i = 0u64
+    while (i < total) {
+        rawWriteU8(addr + i, 0u8)
+        i = i + 1u64
+    }
+    rawWriteU64(addr, rawArrayTi & 0x0000_FFFF_FFFF_FFFFu64)
+    rawWriteU64(addr + 8u64, elemCnt)
+    return addr
+}
+
+@C
+func testPinArrayHook(arr: UInt64, enterFlag: UInt64, _: UInt64): UInt64 {
+    g_testLastPinArr = arr
+    if (enterFlag != 0u64) {
+        g_testPinEnterCount = g_testPinEnterCount + 1u64
+    } else {
+        g_testPinExitCount = g_testPinExitCount + 1u64
+    }
+    return 0u64
+}
+
+@C
+func testIsHeapAddrHook(addr: UInt64, _: UInt64, _: UInt64): UInt64 {
+    if (g_testBumpBase != 0u64 && addr >= g_testBumpBase && addr < g_testBumpBase + 65536u64) {
+        return 1u64
+    }
+    return 0u64
+}
+
+@C
+func testGlobalInitFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_testInitCalls = g_testInitCalls + 1u64
+    return g_testInitFailFlag
+}
+
+@C
+func testRetainerCb(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_testRetainerCalls = g_testRetainerCalls + 1u64
+    return 0u64
+}
+
+@C
+func testAbortHook(pkg: UInt64, unit: UInt64, packed: UInt64): UInt64 {
+    g_testAbortCaptured = pkg ^ unit
+    g_testAbortPacked = packed
+    return 0xAB01u64
+}
+
+@C
+func testCurrentThreadHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testLogicalTid
+}
+
+@C
+func testDlopenHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testDlopenHandle
+}
+
+@C
+func testDlcloseHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_testDlcloseCount = g_testDlcloseCount + 1u64
+    return 0u64
+}
+
+@C
+func testThrowHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_testThrowCount = g_testThrowCount + 1u64
+    return 0u64
+}
+
+@C
+func testFormatBackendHook(scratch: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return scratch + 0x42u64
+}
+
+@C
+func testFieldFn(_: UInt64, args: UInt64, _: UInt64): UInt64 {
+    if (g_testFieldTiToReturn != 0u64) {
+        return g_testFieldTiToReturn
+    }
+    return rawReadU64(args)
+}
+
+@C
+func testSuperFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testSuperTiToReturn
+}
+
+@C
+func testWhereFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testWhereResult
+}
+
+@C
+func testDynItfFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testDynItfResult
+}
+
+@C
+func testOuterTiFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return g_testOuterTiResult
+}
+
+@C
+func testAnnotFn(sretBuf: UInt64, _: UInt64, _: UInt64): UInt64 {
+    rawWriteU64(sretBuf, 0x1122334455667788u64)
+    rawWriteU64(sretBuf + 8u64, 0u64)
+    rawWriteU64(sretBuf + 16u64, 3u64)
+    return 0u64
+}
+
+func writeCStr(addr: UInt64, s: String): Unit {
+    let bytes = s.toArray()
+    var i: Int64 = 0
+    while (i < bytes.size) {
+        rawWriteU8(addr + UInt64(i), bytes[i])
+        i = i + 1
+    }
+    rawWriteU8(addr + UInt64(bytes.size), 0u8)
+}
+
+func readCStr(addr: UInt64): String {
+    if (addr == 0u64) {
+        return ""
+    }
+    let sb = StringBuilder()
+    var i = 0u64
+    while (i < 512u64) {
+        let c = rawReadU8(addr + i)
+        if (c == 0u8) {
+            break
+        }
+        sb.append(Rune(UInt32(c)))
+        i = i + 1u64
+    }
+    return sb.toString()
+}
+
+func fnAddrOf(f: CFunc<(UInt64, UInt64, UInt64) -> UInt64>): UInt64 {
+    return UInt64(CPointer<Unit>(f).toUIntNative())
+}
+
+func testImageFormatAbstraction(): Unit {
+    let r = sysMmap(0u64, 8192u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap image format page", r.isOk())
+    let page = r.valU64()
+
+    // Format detection: ELF64, Mach-O 64 LE/BE, PE32+, unknown
+    check("detect null/short unknown", loaderDetectImageFormat(0u64, 64u64) == IMAGE_FORMAT_UNKNOWN &&
+        loaderDetectImageFormat(page, 16u64) == IMAGE_FORMAT_UNKNOWN)
+    rawWriteU32(page, 0x464C457Fu32)
+    check("detect ELF64", loaderDetectImageFormat(page, 64u64) == IMAGE_FORMAT_ELF64)
+    rawWriteU32(page, 0xFEEDFACFu32)
+    check("detect Mach-O 64 LE", loaderDetectImageFormat(page, 64u64) == IMAGE_FORMAT_MACHO64)
+    rawWriteU32(page, 0xCFFAEDFEu32)
+    check("detect Mach-O 64 BE", loaderDetectImageFormat(page, 64u64) == IMAGE_FORMAT_MACHO64)
+    rawWriteU32(page, 0x00005A4Du32)
+    rawWriteU32(page + 60u64, 128u32)
+    rawWriteU32(page + 128u64, 0x00004550u32)
+    check("detect PE32+", loaderDetectImageFormat(page, 256u64) == IMAGE_FORMAT_PE32PLUS)
+
+    // Register format backend callback and dispatch through `loaderLocateMainMetadataHeader`.
+    let _ = loaderRegisterFormatBackend(IMAGE_FORMAT_MACHO64, fnAddrOf(testFormatBackendHook))
+    checkEqU64("macho format backend dispatch", loaderLocateMainMetadataHeader(IMAGE_FORMAT_MACHO64, page), page + 0x42u64)
+    let _ = loaderRegisterFormatBackend(IMAGE_FORMAT_MACHO64, 0u64)
+
+    // Format-agnostic `ParsedImageDesc` registration (Mach-O 64 synthetic header).
+    let hdr = page + 1024u64
+    rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    var desc = cjFileDescFromHeader(hdr, IMAGE_FORMAT_MACHO64, page, 0x1000u64)
+    desc.codeBegin = page + 4096u64
+    desc.codeEnd = page + 4608u64
+    let idx = loaderRegisterImageDesc(desc)
+    check("register Mach-O ParsedImageDesc", idx >= 0)
+    let slot = loaderImageSlot(hdr)
+    checkEqU64("slot format == MACHO64", loaderSlotField(slot, SLOT_OFF_FORMAT), UInt64(IMAGE_FORMAT_MACHO64))
+    checkEqU64("slot loadBias == 0x1000", loaderSlotField(slot, SLOT_OFF_LOAD_BIAS), 0x1000u64)
+    check("slot contains codeBegin+16", loaderSlotContainsAddr(slot, page + 4112u64))
+    check("slot does not contain outside addr", !loaderSlotContainsAddr(slot, page + 5000u64))
+    check("unregister synthetic Mach-O desc", loaderUnregisterImage(hdr))
+
+    // Synthetic ELF64 with `.dynsym` + `.dynstr` -> verify pure-Cangjie `elfFindSymbolAddr`!
+    let elfBase = page + 4096u64
+    // ELF header (64B): magic, class64, le, e_shoff=64, e_shentsize=64, e_shnum=3, e_shstrndx=2
+    rawWriteU32(elfBase, 0x464C457Fu32)
+    rawWriteU8(elfBase + 4u64, 2u8)
+    rawWriteU8(elfBase + 5u64, 1u8)
+    rawWriteU64(elfBase + 40u64, 64u64)     // e_shoff
+    rawWriteU8(elfBase + 58u64, 64u8)       // e_shentsize
+    rawWriteU8(elfBase + 60u64, 3u8)        // e_shnum
+    rawWriteU8(elfBase + 62u64, 2u8)        // e_shstrndx
+    // Section 1: SHT_DYNSYM (11) at file offset 256, size 48 (2 syms), sh_link=2, entsize=24
+    let sh1 = elfBase + 64u64 + 64u64
+    rawWriteU32(sh1 + 4u64, 11u32)
+    rawWriteU64(sh1 + 24u64, 256u64)
+    rawWriteU64(sh1 + 32u64, 48u64)
+    rawWriteU32(sh1 + 40u64, 2u32)
+    rawWriteU64(sh1 + 56u64, 24u64)
+    // Section 2: strtab at file offset 512, size 64
+    let sh2 = elfBase + 64u64 + 128u64
+    rawWriteU32(sh2 + 4u64, 3u32)
+    rawWriteU64(sh2 + 24u64, 512u64)
+    rawWriteU64(sh2 + 32u64, 64u64)
+    // Sym 1 (offset 256+24=280): st_name=1 ("cj_entry"), st_shndx=1, st_value=0x2340
+    rawWriteU32(elfBase + 280u64, 1u32)
+    rawWriteU8(elfBase + 286u64, 1u8)
+    rawWriteU64(elfBase + 288u64, 0x2340u64)
+    writeCStr(elfBase + 513u64, "cj_entry")
+    let symQuery = page + 768u64
+    writeCStr(symQuery, "cj_entry")
+    var em = ElfMapping()
+    em.base = elfBase
+    em.size = 1024u64
+    checkEqU64("elfFindSymbolAddr hits st_value+bias", elfFindSymbolAddr(em, 0x10000u64, symQuery), 0x12340u64)
+    writeCStr(symQuery, "missing_sym")
+    checkEqU64("elfFindSymbolAddr misses unknown", elfFindSymbolAddr(em, 0x10000u64, symQuery), 0u64)
+
+    let _ = sysMunmap(page, 8192u64)
+}
+
+func testPackageInitStateMachine(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap pkg init page", r.isOk())
+    let page = r.valU64()
+    let tokSlot = page
+    let pkgA = page + 0x100u64
+    let unitA = page + 0x110u64
+    let pkgB = page + 0x200u64
+    let unitB = page + 0x210u64
+
+    // Invalid args -> UNAVAILABLE
+    check("pkgInit null token ptr", loaderPackageInitBegin(pkgA, unitA, 0u32, 0u64) == PKG_INIT_UNAVAILABLE)
+    check("pkgInit bad phase", loaderPackageInitBegin(pkgA, unitA, 2u32, tokSlot) == PKG_INIT_UNAVAILABLE)
+
+    g_testLogicalTid = 101u64
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_CURRENT_THREAD, fnAddrOf(testCurrentThreadHook))
+
+    // Execute -> Reentrant -> Complete -> Ready
+    check("pkgInit A execute", loaderPackageInitBegin(pkgA, unitA, 0u32, tokSlot) == PKG_INIT_EXECUTE)
+    let tokA = rawReadU64(tokSlot)
+    check("pkgInit A non-zero token", tokA != 0u64)
+    check("pkgInit A reentrant", loaderPackageInitBegin(pkgA, unitA, 0u32, tokSlot) == PKG_INIT_REENTRANT)
+    checkEqU64("pkgInit A complete", loaderPackageInitComplete(tokA), 1u64)
+    check("pkgInit A ready after complete", loaderPackageInitBegin(pkgA, unitA, 0u32, tokSlot) == PKG_INIT_READY)
+
+    // Phase 1 is independent of phase 0 -> Fail -> Failed
+    check("pkgInit A phase1 execute", loaderPackageInitBegin(pkgA, unitA, 1u32, tokSlot) == PKG_INIT_EXECUTE)
+    let tokA1 = rawReadU64(tokSlot)
+    check("monotonic tokens", tokA1 > tokA)
+    checkEqU64("pkgInit A phase1 fail", loaderPackageInitFail(tokA1, PKG_FAIL_BODY_EXCEPTION), 1u64)
+    check("pkgInit A phase1 failed", loaderPackageInitBegin(pkgA, unitA, 1u32, tokSlot) == PKG_INIT_FAILED)
+
+    // OwnerExit fails any active token owned by the exiting logical thread
+    check("pkgInit B execute", loaderPackageInitBegin(pkgB, unitB, 0u32, tokSlot) == PKG_INIT_EXECUTE)
+    checkEqU64("ownerExit fails 1 active token", loaderPackageInitOwnerExit(), 1u64)
+    check("pkgInit B failed after OwnerExit", loaderPackageInitBegin(pkgB, unitB, 0u32, tokSlot) == PKG_INIT_FAILED)
+
+    // Abort hook interception
+    g_testAbortCaptured = 0u64
+    g_testAbortPacked = 0u64
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ABORT, fnAddrOf(testAbortHook))
+    checkEqU64("pkgInitAbort calls hook", loaderPackageInitAbort(pkgA, unitA, 1u32, PKG_INIT_CYCLE), 0xAB01u64)
+    checkEqU64("pkgInitAbort captured pkg^unit", g_testAbortCaptured, pkgA ^ unitA)
+    checkEqU64("pkgInitAbort captured phase|res", g_testAbortPacked, (1u64 << 32u64) | UInt64(PKG_INIT_CYCLE))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ABORT, 0u64)
+
+    // PreInitializePackage: rejects bad GC flags, accepts valid GC flags
+    let hdr = page + 0x400u64
+    let gcFlagsAddr = page + 0x700u64
+    rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GC_FLAGS) * 16u64, gcFlagsAddr)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GC_FLAGS) * 16u64 + 8u64, gcFlagsAddr + 4u64)
+    g_testThrowCount = 0u64
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_THROW_EXCEPTION, fnAddrOf(testThrowHook))
+    // Bad flags (all zero) -> triggers throw hook
+    let _ = loaderRegisterImage(hdr)
+    checkEqU64("PreInit rejects bad gcflags", loaderPreInitializePackage(hdr), 0u64)
+    checkEqU64("PreInit invoked throw hook", g_testThrowCount, 1u64)
+    let _ = loaderUnregisterImage(hdr)
+    // Valid flags -> passes
+    rawWriteU8(gcFlagsAddr, 1u8)
+    rawWriteU8(gcFlagsAddr + 1u64, 1u8)
+    let _ = loaderRegisterImage(hdr)
+    checkEqU64("PreInit accepts valid gcflags", loaderPreInitializePackage(hdr), 1u64)
+    let _ = loaderUnregisterImage(hdr)
+
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_CURRENT_THREAD, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_THROW_EXCEPTION, 0u64)
+    let _ = sysMunmap(page, 4096u64)
+}
+
+func testPackageInitConcurrencyAndCycle(): Unit {
+    let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap pkg init concurrency page", r.isOk())
+    let page = r.valU64()
+    let tokA = page
+    let tokB = page + 8u64
+    let tokWait = page + 16u64
+    let pkgC = page + 0x500u64
+    let unitC = page + 0x510u64
+    let pkgD = page + 0x600u64
+    let unitD = page + 0x610u64
+    let pkgE = page + 0x700u64
+    let unitE = page + 0x710u64
+
+    // 1. Concurrent waiter blocks until owner calls Complete, then wakes with READY.
+    check("pkgInit C execute on main", loaderPackageInitBegin(pkgC, unitC, 0u32, tokA) == PKG_INIT_EXECUTE)
+    let fWait = spawn {
+        => loaderPackageInitBegin(pkgC, unitC, 0u32, tokWait)
+    }
+    sleep(Duration.millisecond * 10)
+    checkEqU64("pkgInit C complete wakes waiter", loaderPackageInitComplete(rawReadU64(tokA)), 1u64)
+    check("concurrent waiter woke with READY", fWait.get() == PKG_INIT_READY)
+
+    // 2. Real 2-thread A<->B cycle detection:
+    //    Main owns D; worker owns E, then waits on D; once worker is waiting on D,
+    //    main calls Begin(E) and must immediately receive PKG_INIT_CYCLE!
+    check("pkgInit D execute on main", loaderPackageInitBegin(pkgD, unitD, 0u32, tokA) == PKG_INIT_EXECUTE)
+    let workerStarted = page + 64u64
+    rawWriteU64(workerStarted, 0u64)
+    let fCycle = spawn {
+        =>
+        let rE = loaderPackageInitBegin(pkgE, unitE, 0u32, tokB)
+        rawWriteU64(workerStarted, 1u64)
+        let rD = loaderPackageInitBegin(pkgD, unitD, 0u32, tokWait)
+        let _ = loaderPackageInitComplete(rawReadU64(tokB))
+        (rE, rD)
+    }
+    // Wait until worker owns E and enters Begin(D) waiter state
+    while (rawReadU64(workerStarted) == 0u64) {
+        sleep(Duration.millisecond * 1)
+    }
+    sleep(Duration.millisecond * 15)
+    let cycleRes = loaderPackageInitBegin(pkgE, unitE, 0u32, tokWait)
+    check("2-thread D<->E deadlock detected as PKG_INIT_CYCLE", cycleRes == PKG_INIT_CYCLE)
+    // Now complete D so worker wakes with READY and finishes E.
+    checkEqU64("complete D unblocks worker", loaderPackageInitComplete(rawReadU64(tokA)), 1u64)
+    let (wE, wD) = fCycle.get()
+    check("worker owned E (EXECUTE)", wE == PKG_INIT_EXECUTE)
+    check("worker woke on D (READY)", wD == PKG_INIT_READY)
+
+    let _ = sysMunmap(page, 4096u64)
+}
+
+func testDynamicImageAndPackageLifecycle(): Unit {
+    let r = sysMmap(0u64, 65536u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap dyn loader page", r.isOk())
+    let page = r.valU64()
+    g_testBumpBase = page + 32768u64
+    g_testBumpPos = g_testBumpBase
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_OBJECT, fnAddrOf(testAllocObjectHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_ARRAY, fnAddrOf(testAllocArrayHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, fnAddrOf(testDlopenHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, fnAddrOf(testDlcloseHook))
+
+    // Build synthetic image with 1 PackageInfo ("demo.app", version "1.2.3") + 1 global init func + 1 TypeInfo.
+    let hdr = page + 0x100u64
+    let initTbl = page + 0x400u64
+    let pkg1 = page + 0x600u64
+    let pkg2 = page + 0x800u64 // child package "demo.app.sub"
+    let ti1 = page + 0xA00u64
+    let gm1 = page + 0xB00u64
+    let gf1 = page + 0xB80u64
+    let strArea = page + 0xC00u64
+    let libName1 = page + 0xD00u64
+    let libName2 = page + 0xD80u64
+    let symName = page + 0xE00u64
+
+    writeCStr(strArea, "demo.app")
+    writeCStr(strArea + 32u64, "1.2.3")
+    writeCStr(strArea + 64u64, "demo.app.sub")
+    writeCStr(strArea + 96u64, "1.2.4")
+    writeCStr(strArea + 128u64, "demo.app:Widget")
+    writeCStr(libName1, "/usr/lib/libdemo_app.so")
+    writeCStr(libName2, "/usr/lib/libdemo_sub.so")
+    writeCStr(symName, "demo_exported_fn")
+
+    rawWriteU64(ti1 + TI_OFF_NAME, strArea + 128u64)
+    rawWriteU8(ti1 + TI_OFF_TYPE, 128u8) // class
+
+    // PackageInfo 1 ("demo.app"): 1 TI, 0 TT, 1 GM, 1 GF, related = pkg2
+    rawWriteU64(pkg1 + 0u64, pkg2)
+    rawWriteU32(pkg1 + 8u64, 1u32)
+    rawWriteU32(pkg1 + 12u64, 0u32)
+    rawWriteU32(pkg1 + 16u64, 1u32)
+    rawWriteU32(pkg1 + 20u64, 1u32)
+    rawWriteU8(pkg1 + 24u64, 1u8)
+    rawWriteU64(pkg1 + 40u64, strArea - (pkg1 + 40u64))
+    rawWriteU64(pkg1 + 48u64, (strArea + 32u64) - (pkg1 + 48u64))
+    rawWriteU64(pkg1 + 72u64, ti1)
+    rawWriteU64(pkg1 + 80u64, gm1 - (pkg1 + 80u64))
+    rawWriteU64(pkg1 + 88u64, gf1 - (pkg1 + 88u64))
+
+    // Header 1
+    rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    rawWriteU64(initTbl, fnAddrOf(testGlobalInitFn))
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GLOBAL_INIT_FUNC) * 16u64, initTbl)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GLOBAL_INIT_FUNC) * 16u64 + 8u64, initTbl + 8u64)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * 16u64, pkg1)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * 16u64 + 8u64, pkg1 + 112u64)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_TYPE_INFO) * 16u64, ti1)
+    rawWriteU64(hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_TYPE_INFO) * 16u64 + 8u64, ti1 + TYPE_INFO_BYTES)
+
+    // PackageInfo 2 ("demo.app.sub") on Header 2
+    let hdr2 = page + 0x1000u64
+    rawWriteU8(pkg2 + 24u64, 1u8)
+    rawWriteU64(pkg2 + 40u64, (strArea + 64u64) - (pkg2 + 40u64))
+    rawWriteU64(pkg2 + 48u64, (strArea + 96u64) - (pkg2 + 48u64))
+    rawWriteU32(hdr2 + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr2 + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    rawWriteU64(hdr2 + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * 16u64, pkg2)
+    rawWriteU64(hdr2 + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * 16u64 + 8u64, pkg2 + 80u64)
+
+    // Register subpackage via MRT_LibraryOnLoad
+    checkEqU64("MRT_LibraryOnLoad hdr2", loaderLibraryOnLoad(hdr2, 1u32), 1u64)
+    checkEqU64("GetPackageByQualifiedName finds sub", loaderGetPackageByQualifiedName(strArea + 64u64), pkg2)
+
+    // Bind & LoadPackage for libdemo_app.so -> runs global init & creates snapshot!
+    g_testInitCalls = 0u64
+    g_testInitFailFlag = 0u64
+    let _ = loaderBindLibraryImage(libName1, 0x5555_0001u64, hdr)
+    let _ = loaderRegisterLibrarySymbol(0x5555_0001u64, symName, 0xCAFE_BABEu64)
+    checkEqU64("FindCJSymbol hits registered sym", loaderFindCJSymbol(libName1, symName), 0xCAFE_BABEu64)
+
+    let snap = loaderLoadPackage(libName1)
+    check("CJ_MCC_LoadPackage returns snapshot ptr", snap > LOAD_PKG_FILENAME_REPEATED)
+    checkEqU64("global init executed once", g_testInitCalls, 1u64)
+    check("repeated filename returns LOAD_PKG_FILENAME_REPEATED", loaderLoadPackage(libName1) == LOAD_PKG_FILENAME_REPEATED)
+
+    // Verify all CJ_MCC_GetPackage* on BOTH raw PackageInfo and snapshot!
+    check("snap GetPackageName", readCStr(loaderGetPackageName(snap)) == "demo.app")
+    check("snap GetPackageVersion", readCStr(loaderGetPackageVersion(snap)) == "1.2.3")
+    check("snap GetPackageNumOfTypeInfos == 1", loaderGetPackageNumOfTypeInfos(snap) == 1u32)
+    checkEqU64("snap GetPackageTypeInfo(0)", loaderGetPackageTypeInfo(snap, 0u32), ti1)
+    check("snap GetPackageNumOfGlobalMethodInfos == 1", loaderGetPackageNumOfGlobalMethodInfos(snap) == 1u32)
+    checkEqU64("snap GetPackageGlobalMethodInfo(0)", loaderGetPackageGlobalMethodInfo(snap, 0u32), gm1)
+    check("snap GetPackageNumOfGlobalFieldInfos == 1", loaderGetPackageNumOfGlobalFieldInfos(snap) == 1u32)
+    checkEqU64("snap GetPackageGlobalFieldInfo(0)", loaderGetPackageGlobalFieldInfo(snap, 0u32), gf1)
+    check("snap GetRelatedPackageInfo non-null", loaderGetRelatedPackageInfo(snap) != 0u64)
+    check("raw GetPackageName", readCStr(loaderGetPackageName(pkg1)) == "demo.app")
+
+    // Verify CJ_MCC_GetSubPackages allocates Array<CPointer<Unit>> with length=1 ("demo.app.sub")!
+    let arrayTi = page + 0x1400u64
+    let rawArrayTi = page + 0x1500u64
+    let arrFields = page + 0x1580u64
+    rawWriteU32(arrayTi + TI_OFF_INSTANCE_SIZE, 24u32)
+    rawWriteU64(arrayTi + TI_OFF_FIELDS, arrFields)
+    rawWriteU64(arrFields, rawArrayTi)
+    let subArrObj = loaderGetSubPackages(pkg1, arrayTi)
+    check("GetSubPackages returned array obj", subArrObj != 0u64)
+    checkEqU64("GetSubPackages length == 1", rawReadU64(subArrObj + 24u64), 1u64)
+    let rawSubArr = rawReadU64(subArrObj + 8u64)
+    checkEqU64("GetSubPackages[0] == pkg2", rawReadU64(rawSubArr + 16u64), pkg2)
+
+    // Verify QualifiedName lookup (dot -> colon normalization!)
+    let qname = page + 0x1600u64
+    writeCStr(qname, "demo.app.Widget")
+    checkEqU64("getTypeByQualifiedName normalizes dot->colon", loaderGetTypeByQualifiedName(qname), ti1)
+    checkEqU64("GetTypeByMangledName exact", loaderGetTypeByMangledName(strArea + 128u64), ti1)
+
+    // Retained image stays resident across MRT_LibraryUnLoad!
+    let hdrRet = page + 0x1800u64
+    rawWriteU32(hdrRet + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdrRet + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    g_testRetainerCalls = 0u64
+    checkEqU64("MRT_LibraryOnLoadRetainedV1 ok", loaderLibraryOnLoadRetainedV1(hdrRet, 1u32, fnAddrOf(testRetainerCb)), 1u64)
+    checkEqU64("retainer callback invoked", g_testRetainerCalls, 1u64)
+    checkEqU64("MRT_LibraryUnLoad ignores retained", loaderLibraryUnLoad(hdrRet), 0u64)
+    check("retained image still live", loaderImageSlot(hdrRet) != 0u64)
+
+    // Non-retained UnloadCJLibrary + MRT_LibraryUnLoad removes image cleanly
+    g_testDlcloseCount = 0u64
+    checkEqI32("UnloadCJLibrary ok", loaderUnloadCJLibrary(libName1), LOADER_E_OK)
+    checkEqU64("dlclose invoked", g_testDlcloseCount, 1u64)
+    check("hdr1 unregistered", loaderImageSlot(hdr) == 0u64)
+    checkEqU64("MRT_LibraryUnLoad hdr2 ok", loaderLibraryUnLoad(hdr2), 1u64)
+    checkEqU64("FindCJSymbol after unload == 0", loaderFindCJSymbol(libName1, symName), 0u64)
+
+    // Clean up hooks
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_OBJECT, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_ARRAY, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+    let _ = sysMunmap(page, 65536u64)
+}
+
+func testTypeInfoManagerAndVmt(): Unit {
+    let r = sysMmap(0u64, 65536u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap tim page", r.isOk())
+    let page = r.valU64()
+
+    // Set up primitive Int64 TypeInfo + Ref class Base + Subclass + Interface I1 + I2
+    let int64Ti = page + 0x100u64
+    let baseTi = page + 0x200u64
+    let subTi = page + 0x300u64
+    let itf1Ti = page + 0x400u64
+    let itf2Ti = page + 0x500u64
+    let boxTt = page + 0x600u64
+    let tupTt = page + 0x700u64
+    let strs = page + 0x800u64
+
+    writeCStr(strs, "Int64")
+    writeCStr(strs + 32u64, "demo:Base")
+    writeCStr(strs + 64u64, "demo:Sub")
+    writeCStr(strs + 96u64, "demo:I1")
+    writeCStr(strs + 128u64, "demo:I2")
+    writeCStr(strs + 160u64, "demo:Box")
+    writeCStr(strs + 192u64, "Tuple")
+
+    // Int64 (kind=11, size=8, align=8, uuid=1001)
+    rawWriteU64(int64Ti + TI_OFF_NAME, strs)
+    rawWriteU8(int64Ti + TI_OFF_TYPE, 11u8)
+    rawWriteU32(int64Ti + TI_OFF_INSTANCE_SIZE, 8u32)
+    rawWriteU8(int64Ti + TI_OFF_ALIGN, 8u8)
+    rawWriteU32(int64Ti + TI_OFF_UUID, 1001u32)
+
+    // Base (class=-128 -> 128u8, uuid=1002)
+    rawWriteU64(baseTi + TI_OFF_NAME, strs + 32u64)
+    rawWriteU8(baseTi + TI_OFF_TYPE, 128u8)
+    rawWriteU8(baseTi + TI_OFF_ALIGN, 8u8)
+    rawWriteU32(baseTi + TI_OFF_UUID, 1002u32)
+
+    // Sub <: Base (uuid=1003)
+    rawWriteU64(subTi + TI_OFF_NAME, strs + 64u64)
+    rawWriteU8(subTi + TI_OFF_TYPE, 128u8)
+    rawWriteU8(subTi + TI_OFF_ALIGN, 8u8)
+    rawWriteU32(subTi + TI_OFF_UUID, 1003u32)
+    rawWriteU64(subTi + TI_OFF_SUPER, baseTi)
+
+    // I1, I2 (interface=-127 -> 129u8, uuid=1004, 1005)
+    rawWriteU64(itf1Ti + TI_OFF_NAME, strs + 96u64)
+    rawWriteU8(itf1Ti + TI_OFF_TYPE, 129u8)
+    rawWriteU32(itf1Ti + TI_OFF_UUID, 1004u32)
+    rawWriteU64(itf2Ti + TI_OFF_NAME, strs + 128u64)
+    rawWriteU8(itf2Ti + TI_OFF_TYPE, 129u8)
+    rawWriteU32(itf2Ti + TI_OFF_UUID, 1005u32)
+
+    // 1. Generic TypeTemplate `demo:Box<T>` (class, 2 fields: T and Int64, super=Base)
+    let fieldFns = page + 0xA00u64
+    rawWriteU64(fieldFns, fnAddrOf(testFieldFn))
+    rawWriteU64(fieldFns + 8u64, fnAddrOf(testFieldFn))
+    g_testFieldTiToReturn = 0u64 // returns args[0]
+    g_testSuperTiToReturn = baseTi
+    rawWriteU64(boxTt + TT_OFF_NAME, strs + 160u64)
+    rawWriteU8(boxTt + 8u64, 128u8)          // class
+    rawWriteU8(boxTt + TT_OFF_FLAG, 0u8)
+    rawWriteU8(boxTt + 10u64, 2u8)           // fieldNum = 2
+    rawWriteU8(boxTt + 12u64, 1u8)           // typeArgsNum = 1
+    rawWriteU64(boxTt + 16u64, fieldFns)
+    rawWriteU64(boxTt + 24u64, fnAddrOf(testSuperFn))
+
+    let argsBuf = page + 0xA80u64
+    rawWriteU64(argsBuf, baseTi)
+    let boxBase1 = loaderGetOrCreateTypeInfo(boxTt, 1u32, argsBuf)
+    let boxBase2 = loaderGetOrCreateTypeInfo(boxTt, 1u32, argsBuf)
+    check("GetOrCreateTypeInfo returns non-null", boxBase1 != 0u64)
+    checkEqU64("GetOrCreateTypeInfo interned (fast map hit)", boxBase1, boxBase2)
+    check("GetOrCreateTypeInfo canonical name", readCStr(rawReadU64(boxBase1 + TI_OFF_NAME)) == "demo:Box<demo:Base>")
+    check("GetOrCreateTypeInfo instanceSize == 16", rawReadU32(boxBase1 + TI_OFF_INSTANCE_SIZE) == 16u32)
+    checkEqU64("GetOrCreateTypeInfo super == Base", rawReadU64(boxBase1 + TI_OFF_SUPER), baseTi)
+    // Both fields are refs -> GCTib inline tag has bits 0, 1, and sign bit 63 set!
+    checkEqU64("GetOrCreateTypeInfo GCTib bits 0&1", rawReadU64(boxBase1 + TI_OFF_GCTIB), (1u64 << 63u64) | 3u64)
+
+    // 2. GetOrCreateTypeInfoForReflect with CJArray<TypeInfo*>
+    let rawArr = page + 0xB00u64
+    let cjArr = page + 0xB80u64
+    rawWriteU64(rawArr + 8u64, 1u64)
+    rawWriteU64(rawArr + 16u64, baseTi)
+    rawWriteU64(cjArr, rawArr)
+    rawWriteU64(cjArr + 8u64, 0u64)
+    rawWriteU64(cjArr + 16u64, 1u64)
+    checkEqU64("GetOrCreateTypeInfoForReflect matches interned", loaderGetOrCreateTypeInfoForReflect(boxTt, cjArr), boxBase1)
+
+    // 3. Tuple TypeInfo creation + CJ_MCC_IsTupleTypeOf
+    rawWriteU64(tupTt + TT_OFF_NAME, strs + 192u64)
+    rawWriteU8(tupTt + 8u64, 21u8) // TYPE_KIND_TUPLE
+    let tupSubArgs = page + 0xC00u64
+    let tupBaseArgs = page + 0xC20u64
+    rawWriteU64(tupSubArgs, subTi)
+    rawWriteU64(tupSubArgs + 8u64, int64Ti)
+    rawWriteU64(tupBaseArgs, baseTi)
+    rawWriteU64(tupBaseArgs + 8u64, int64Ti)
+    let tupSubTi = loaderGetOrCreateTypeInfo(tupTt, 2u32, tupSubArgs)
+    let tupBaseTi = loaderGetOrCreateTypeInfo(tupTt, 2u32, tupBaseArgs)
+    let subObj = page + 0xC80u64
+    rawWriteU64(subObj, subTi)
+    let boxedTup = page + 0xCA0u64
+    rawWriteU64(boxedTup, tupSubTi)
+    rawWriteU64(boxedTup + 8u64, subObj)
+    rawWriteU64(boxedTup + 16u64, 99u64)
+    check("IsTupleTypeOf (Sub,Int64) is (Base,Int64)", loaderIsTupleTypeOf(boxedTup, 0u64, tupBaseTi))
+    let baseObj = page + 0xCD0u64
+    rawWriteU64(baseObj, baseTi)
+    rawWriteU64(boxedTup, tupBaseTi)
+    rawWriteU64(boxedTup + 8u64, baseObj)
+    check("IsTupleTypeOf (Base,Int64) is NOT (Sub,Int64)", !loaderIsTupleTypeOf(boxedTup, 0u64, tupSubTi))
+
+    // 4. VMT Update (`CJ_MCC_UpdateVMT`) + GetMTable + GetMethodOuterTI + GetMTableAndOuterTI
+    let itfVext = page + 0xE00u64
+    let itfEd = page + 0xE20u64
+    let itfFt = page + 0xE80u64
+    rawWriteU64(itfFt, 0x1001u64)
+    rawWriteU64(itfFt + 8u64, 0x1002u64)
+    rawWriteU64(itfFt + 16u64, 0x1003u64)
+    rawWriteU8(itfEd + 4u64, 1u8)          // isInterfaceTypeInfo = 1
+    rawWriteU8(itfEd + 5u64, 6u8)          // updated
+    rawWriteU8(itfEd + 6u64, 3u8)          // funcTableSize = 3
+    rawWriteU64(itfEd + 16u64, itf1Ti)
+    rawWriteU64(itfEd + 32u64, itfFt)
+    rawWriteU64(itfVext, itfEd)
+    rawWriteU64(itf1Ti + TI_OFF_VEXT, itfVext)
+
+    // Sub has an outdated ExtensionData for I1 (size 1 instead of 3, hasOuterTiFastPath=1, not yet updated)
+    let subVext = page + 0xF00u64
+    let subEd = page + 0xF20u64
+    let subOldFt = page + 0xF80u64
+    rawWriteU64(subOldFt, 0x2001u64)       // override slot 0
+    rawWriteU64(subOldFt + 8u64, subTi)    // outerTi for slot 0
+    rawWriteU8(subEd + 4u64, 1u8)          // isInterfaceTypeInfo = 1
+    rawWriteU8(subEd + 5u64, 1u8)          // bit-0 outerTiFastPath, bits 1&2 = 0 (not updated)
+    rawWriteU8(subEd + 6u64, 1u8)          // funcTableSize = 1
+    rawWriteU64(subEd + 8u64, subTi)
+    rawWriteU64(subEd + 16u64, itf1Ti)
+    rawWriteU64(subEd + 32u64, subOldFt)
+    rawWriteU64(subVext, subEd)
+    rawWriteU64(subTi + TI_OFF_VEXT, subVext)
+    rawWriteU8(subTi + TI_OFF_VALID_INHERIT_NUM, 1u8)
+
+    // Register outer extension for Sub -> I2 (with dynamic whereCondFn)
+    let outerEd = page + 0x1000u64
+    let outerFt = page + 0x1060u64
+    rawWriteU64(outerFt, 0x3001u64)
+    rawWriteU8(outerEd + 4u64, 0u8)        // dynamic interfaceFn
+    rawWriteU8(outerEd + 5u64, 6u8)        // updated
+    rawWriteU8(outerEd + 6u64, 1u8)
+    rawWriteU64(outerEd + 8u64, subTi)
+    rawWriteU64(outerEd + 16u64, fnAddrOf(testDynItfFn))
+    rawWriteU64(outerEd + 24u64, fnAddrOf(testWhereFn))
+    rawWriteU64(outerEd + 32u64, outerFt)
+    g_testDynItfResult = itf2Ti
+    g_testWhereResult = 1u64
+    let _ = loaderTimRegisterOuterExtension(0u64, outerEd)
+
+    // Trigger UpdateVMT via GetMTableAndOuterTI
+    let outerOut = page + 0x1100u64
+    let newFt = loaderGetMTableAndOuterTI(subTi, itf1Ti, 0u64, outerOut)
+    check("UpdateVMT grew funcTable", newFt != 0u64 && newFt != subOldFt)
+    checkEqU64("VMT slot 0 preserved", rawReadU64(newFt), 0x2001u64)
+    checkEqU64("VMT slot 1 filled from I1", rawReadU64(newFt + 8u64), 0x1002u64)
+    checkEqU64("VMT slot 2 filled from I1", rawReadU64(newFt + 16u64), 0x1003u64)
+    checkEqU64("GetMethodOuterTI slot 0 == Sub", rawReadU64(outerOut), subTi)
+    check("Sub <: I2 via outer dynamic extension", loaderIsSubType(subTi, itf2Ti))
+    checkEqU64("GetMTable(Sub, I2) == outerFt", loaderGetMTable(subTi, itf2Ti), outerFt)
+    check("GetNumOfInterface(Sub) == 2", loaderGetNumOfInterface(subTi) == 2u32)
+    checkEqU64("GetInterface(Sub, 0) == I1", loaderGetInterface(subTi, 0u32), itf1Ti)
+    checkEqU64("GetInterface(Sub, 1) == I2", loaderGetInterface(subTi, 1u32), itf2Ti)
+
+    // When whereCondFn returns 0, outer extension no longer matches!
+    g_testWhereResult = 0u64
+    check("whereCond=0 excludes I2", !loaderIsSubType(subTi, itf2Ti))
+    check("GetNumOfInterface(Sub) == 1 when where=0", loaderGetNumOfInterface(subTi) == 1u32)
+
+    // Generic receiver outerTiFunc dispatch (`ExtensionData.h:98`)
+    let genOuterEd = page + 0x1200u64
+    let genOuterFt = page + 0x1260u64
+    rawWriteU64(genOuterFt, 0x4001u64)
+    rawWriteU64(genOuterFt + 8u64, fnAddrOf(testOuterTiFn))
+    rawWriteU8(genOuterEd + 4u64, 1u8)
+    rawWriteU8(genOuterEd + 5u64, 7u8) // updated + outerTiFastPath
+    rawWriteU8(genOuterEd + 6u64, 1u8)
+    rawWriteU32(genOuterEd + 0u64, 1u32) // generic target
+    rawWriteU64(genOuterEd + 8u64, boxTt)
+    rawWriteU64(genOuterEd + 16u64, itf1Ti)
+    rawWriteU64(genOuterEd + 32u64, genOuterFt)
+    let _ = loaderTimRegisterOuterExtension(0u64, genOuterEd)
+    g_testOuterTiResult = boxBase1
+    checkEqU64("GetMethodOuterTI generic outerTiFunc", loaderGetMethodOuterTI(boxBase1, itf1Ti, 0u64), boxBase1)
+
+    let _ = sysMunmap(page, 65536u64)
+}
+
+func testReflectRuntimeAndRawData(): Unit {
+    let r = sysMmap(0u64, 65536u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap reflect runtime page", r.isOk())
+    let page = r.valU64()
+    g_testBumpBase = page + 32768u64
+    g_testBumpPos = g_testBumpBase
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_OBJECT, fnAddrOf(testAllocObjectHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_ARRAY, fnAddrOf(testAllocArrayHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_PIN_ARRAY, fnAddrOf(testPinArrayHook))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_IS_HEAP_ADDR, fnAddrOf(testIsHeapAddrHook))
+
+    // 1. AcquireRawData / ReleaseRawData on heap vs non-heap array
+    let heapArr = g_testBumpPos
+    g_testBumpPos = g_testBumpPos + 64u64
+    rawWriteU64(heapArr + 8u64, 4u64)
+    rawWriteU64(heapArr + 16u64, 0xDEADBEEF_12345678u64)
+    let isCopyAddr = page + 0x100u64
+    rawWriteU8(isCopyAddr, 1u8)
+    g_testPinEnterCount = 0u64
+    g_testPinExitCount = 0u64
+    let rawPtr = loaderAcquireRawData(heapArr, isCopyAddr)
+    checkEqU64("AcquireRawData returns array+16", rawPtr, heapArr + 16u64)
+    check("AcquireRawData sets *isCopy=0", rawReadU8(isCopyAddr) == 0u8)
+    checkEqU64("AcquireRawData pins heap array", g_testPinEnterCount, 1u64)
+    checkEqU64("AcquireRawData content readable", rawReadU64(rawPtr), 0xDEADBEEF_12345678u64)
+    let _ = loaderReleaseRawData(heapArr, rawPtr)
+    checkEqU64("ReleaseRawData unpins heap array", g_testPinExitCount, 1u64)
+    // Non-heap (stack) array skips pinning
+    let stackArr = page + 0x140u64
+    let stackRaw = loaderAcquireRawData(stackArr, isCopyAddr)
+    checkEqU64("AcquireRawData stack array+16", stackRaw, stackArr + 16u64)
+    checkEqU64("stack array does not pin", g_testPinEnterCount, 1u64)
+
+    // 2. Annotations on TypeInfo, MethodInfo, InstanceFieldInfo, StaticFieldInfo, ParameterInfo
+    let arrayTi = page + 0x200u64
+    rawWriteU32(arrayTi + TI_OFF_INSTANCE_SIZE, 24u32)
+    let clsTi = page + 0x300u64
+    let clsRi = page + 0x380u64
+    rawWriteU8(clsTi + TI_OFF_TYPE, 128u8)
+    rawWriteU8(clsTi + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(clsTi + TI_OFF_REFLECT, clsRi)
+    rawWriteU64(clsRi + 24u64, fnAddrOf(testAnnotFn))
+    let tiAnn = loaderGetTypeInfoAnnotations(clsTi, arrayTi)
+    check("GetTypeInfoAnnotations returned boxed array", tiAnn != 0u64)
+    checkEqU64("GetTypeInfoAnnotations copied sret word0", rawReadU64(tiAnn + 8u64), 0x1122334455667788u64)
+    checkEqU64("GetTypeInfoAnnotations copied sret len", rawReadU64(tiAnn + 24u64), 3u64)
+
+    let mi = page + 0x400u64
+    let ifi = page + 0x480u64
+    let sfi = page + 0x4C0u64
+    let pi = page + 0x520u64
+    rawWriteU64(mi + 32u64, fnAddrOf(testAnnotFn))
+    rawWriteU64(ifi + 8u64, fnAddrOf(testAnnotFn))
+    rawWriteU64(sfi + 32u64, fnAddrOf(testAnnotFn))
+    rawWriteU64(pi + 24u64, fnAddrOf(testAnnotFn))
+    checkEqU64("GetMethodAnnotations", rawReadU64(loaderGetMethodAnnotations(mi, arrayTi) + 8u64), 0x1122334455667788u64)
+    checkEqU64("GetInstanceFieldAnnotations", rawReadU64(loaderGetInstanceFieldAnnotations(ifi, arrayTi) + 8u64), 0x1122334455667788u64)
+    checkEqU64("GetStaticFieldAnnotations", rawReadU64(loaderGetStaticFieldAnnotations(sfi, arrayTi) + 8u64), 0x1122334455667788u64)
+    checkEqU64("GetParameterAnnotations", rawReadU64(loaderGetParameterAnnotations(pi, arrayTi) + 8u64), 0x1122334455667788u64)
+
+    // 3. Instance & Static Field Get/Set (PRIMITIVE Int64 + REF)
+    let intTi = page + 0x600u64
+    let refTi = page + 0x680u64
+    rawWriteU8(intTi + TI_OFF_TYPE, 11u8)
+    rawWriteU32(intTi + TI_OFF_INSTANCE_SIZE, 8u32)
+    rawWriteU8(intTi + TI_OFF_ALIGN, 8u8)
+    rawWriteU32(intTi + TI_OFF_UUID, 2001u32)
+    rawWriteU8(refTi + TI_OFF_TYPE, 128u8)
+    rawWriteU32(refTi + TI_OFF_UUID, 2002u32)
+
+    let offsets = page + 0x700u64
+    let fields = page + 0x720u64
+    rawWriteU32(offsets, 0u32)
+    rawWriteU32(offsets + 4u64, 8u32)
+    rawWriteU64(fields, intTi)
+    rawWriteU64(fields + 8u64, refTi)
+    rawWriteU8(clsTi + TI_OFF_FIELD_NUM, 2u8)
+    rawWriteU64(clsTi + TI_OFF_FIELD_OFFSETS, offsets)
+    rawWriteU64(clsTi + TI_OFF_FIELDS, fields)
+
+    let obj = page + 0x780u64
+    rawWriteU64(obj, clsTi)
+    rawWriteU64(obj + 8u64, 123456u64)
+    rawWriteU64(obj + 16u64, 0xABCDE0u64)
+
+    rawWriteU32(ifi + 4u64, 0u32) // fieldIdx 0 = Int64
+    let boxedInt = loaderGetInstanceFieldValue(ifi, clsTi, obj)
+    checkEqU64("GetInstanceFieldValue(Int64) boxed value", rawReadU64(boxedInt + 8u64), 123456u64)
+    rawWriteU64(boxedInt + 8u64, 987654u64)
+    let _ = loaderSetInstanceFieldValue(ifi, clsTi, obj, boxedInt)
+    checkEqU64("SetInstanceFieldValue(Int64) updated", rawReadU64(obj + 8u64), 987654u64)
+
+    rawWriteU32(ifi + 4u64, 1u32) // fieldIdx 1 = Ref
+    checkEqU64("GetInstanceFieldValue(Ref)", loaderGetInstanceFieldValue(ifi, clsTi, obj), 0xABCDE0u64)
+    let _ = loaderSetInstanceFieldValue(ifi, clsTi, obj, 0x123450u64)
+    checkEqU64("SetInstanceFieldValue(Ref)", rawReadU64(obj + 16u64), 0x123450u64)
+
+    let staticSlot = page + 0x7C0u64
+    rawWriteU64(staticSlot, 777u64)
+    rawWriteU64(sfi + 16u64, intTi)
+    rawWriteU64(sfi + 24u64, staticSlot)
+    let boxedStatic = loaderGetStaticFieldValue(sfi)
+    checkEqU64("GetStaticFieldValue(Int64)", rawReadU64(boxedStatic + 8u64), 777u64)
+    rawWriteU64(boxedStatic + 8u64, 888u64)
+    let _ = loaderSetStaticFieldValue(sfi, boxedStatic)
+    checkEqU64("SetStaticFieldValue(Int64)", rawReadU64(staticSlot), 888u64)
+
+    // 4. MethodReturnType, ActualParameterInfo & CheckMethodActualArgs
+    rawWriteU8(mi + 12u64, 1u8) // actualParametersCnt = 1
+    rawWriteU64(mi + 24u64, intTi) // returnType
+    rawWriteU64(mi + 48u64, pi - (mi + 48u64))
+    rawWriteU64(pi + 16u64, intTi)
+    checkEqU64("GetMethodReturnType", loaderGetMethodReturnType(mi), intTi)
+    checkEqU64("GetActualParameterInfo(0)", loaderGetActualParameterInfo(mi, 0u32), pi)
+    let argRaw = page + 0x800u64
+    let argArr = page + 0x840u64
+    rawWriteU64(argRaw + 8u64, 1u64)
+    rawWriteU64(argRaw + 16u64, boxedInt) // boxedInt has header == intTi
+    rawWriteU64(argArr, argRaw)
+    rawWriteU64(argArr + 8u64, 0u64)
+    rawWriteU64(argArr + 16u64, 1u64)
+    check("CheckMethodActualArgs valid", loaderCheckMethodActualArgs(mi, 0u64, argArr))
+    rawWriteU64(argRaw + 16u64, obj) // obj has header == clsTi != intTi
+    check("CheckMethodActualArgs rejects wrong type", !loaderCheckMethodActualArgs(mi, 0u64, argArr))
+
+    // 5. Enum field types, GetEnumConstructorInfoFromAny, GetAssociatedValues
+    let enumTi = page + 0x900u64
+    let enumEi = page + 0x980u64
+    let ctors = page + 0xA00u64
+    let ctor0Ti = page + 0xA80u64
+    let ctor1Ti = page + 0xB00u64
+    let ctor1Fields = page + 0xB80u64
+    let ctor1Offsets = page + 0xBA0u64
+    let rawAssocTi = page + 0xBC0u64
+    let assocArrTi = page + 0xC20u64
+    let assocArrFields = page + 0xC80u64
+    writeCStr(page + 0xCC0u64, "A")
+    writeCStr(page + 0xCC8u64, "B")
+
+    rawWriteU8(enumTi + TI_OFF_TYPE, 23u8) // ENUM
+    rawWriteU8(enumTi + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(enumTi + TI_OFF_REFLECT, enumEi)
+    rawWriteU64(enumEi + EI_OFF_CTORS, ctors - (enumEi + EI_OFF_CTORS))
+    rawWriteU32(enumEi + EI_OFF_CTOR_CNT, 2u32)
+    // ctor 0 ("A"), ctor 1 ("B" with tag + Int64 payload)
+    rawWriteU64(ctors, (page + 0xCC0u64) - ctors)
+    rawWriteU64(ctors + 8u64, ctor0Ti)
+    rawWriteU64(ctors + 16u64, (page + 0xCC8u64) - (ctors + 16u64))
+    rawWriteU64(ctors + 24u64, ctor1Ti)
+
+    rawWriteU8(ctor1Ti + TI_OFF_TYPE, 23u8)
+    rawWriteU8(ctor1Ti + TI_OFF_FIELD_NUM, 2u8) // tag + 1 associated Int64
+    rawWriteU32(ctor1Ti + TI_OFF_INSTANCE_SIZE, 16u32)
+    rawWriteU64(ctor1Ti + TI_OFF_SUPER, enumTi)
+    rawWriteU64(ctor1Ti + TI_OFF_FIELDS, ctor1Fields)
+    rawWriteU64(ctor1Ti + TI_OFF_FIELD_OFFSETS, ctor1Offsets)
+    rawWriteU64(ctor1Fields, intTi)
+    rawWriteU64(ctor1Fields + 8u64, intTi)
+    rawWriteU32(ctor1Offsets, 0u32)
+    rawWriteU32(ctor1Offsets + 4u64, 8u32)
+
+    check("GetNumOfFieldTypes skips enum tag", loaderGetNumOfFieldTypes(ctor1Ti) == 1u32)
+    checkEqU64("GetFieldTypes skips enum tag", loaderGetFieldTypes(ctor1Ti), ctor1Fields + 8u64)
+
+    let enumObj = page + 0xD00u64
+    rawWriteU64(enumObj, enumTi)
+    rawWriteU32(enumObj + 8u64, 1u32)       // tag = 1 ("B")
+    rawWriteU64(enumObj + 16u64, 424242u64) // associated Int64 payload
+    let ctorFound = loaderGetEnumConstructorInfoFromAny(enumObj)
+    checkEqU64("GetEnumConstructorInfoFromAny == ctor1", ctorFound, ctors + 16u64)
+    check("ctor1 name == B", readCStr(UInt64(loaderGetEnumConstructorName(CPointer<Unit>(unsafe { CPointer<UInt8>() + Int64(ctorFound) })).toUIntNative())) == "B")
+
+    rawWriteU32(assocArrTi + TI_OFF_INSTANCE_SIZE, 24u32)
+    rawWriteU64(assocArrTi + TI_OFF_FIELDS, assocArrFields)
+    rawWriteU64(assocArrFields, rawAssocTi)
+    let assocObj = loaderGetAssociatedValues(enumObj, assocArrTi)
+    check("GetAssociatedValues non-null", assocObj != 0u64)
+    checkEqU64("GetAssociatedValues len == 1", rawReadU64(assocObj + 24u64), 1u64)
+    let assocRaw = rawReadU64(assocObj + 8u64)
+    let elem0Box = rawReadU64(assocRaw + 16u64)
+    checkEqU64("GetAssociatedValues[0] == 424242", rawReadU64(elem0Box + 8u64), 424242u64)
+
+    // Clean up hooks
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_OBJECT, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_ARRAY, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_PIN_ARRAY, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_IS_HEAP_ADDR, 0u64)
+    let _ = sysMunmap(page, 65536u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
@@ -1214,6 +2131,12 @@ main(): Int64 {
     testFieldInfo()
     testCjFileAccess()
     testLiveSelfImageAndOracle()
+    testImageFormatAbstraction()
+    testPackageInitStateMachine()
+    testPackageInitConcurrencyAndCycle()
+    testDynamicImageAndPackageLifecycle()
+    testTypeInfoManagerAndVmt()
+    testReflectRuntimeAndRawData()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1
