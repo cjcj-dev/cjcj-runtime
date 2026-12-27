@@ -443,7 +443,6 @@ EXPORTS
     CJ_GGetTlsFunc DATA
     CJ_GPageSize DATA
     CJ_GScheduleManager DATA
-    CJ_GetOptionInt
     CJ_LogInfoWritable
     CJ_LogWrite
     CJ_MCC_AddSignalHandler
@@ -464,20 +463,6 @@ EXPORTS
     CJ_NetpollWait
     CJ_ProcessorLocalWrite
     CJ_ProcessorWake
-    CJ_RawAddressCreate
-    CJ_RawAddressDestroy
-    CJ_RawAddressLenGet
-    CJ_SOCKET_BufferClose
-    CJ_SOCKET_BufferInit
-    CJ_SOCKET_BufferRCopy
-    CJ_SOCKET_BufferRead
-    CJ_SOCKET_BufferRecvFrom
-    CJ_SOCKET_BufferSendto
-    CJ_SOCKET_BufferSetHandle
-    CJ_SOCKET_BufferWCopy
-    CJ_SOCKET_BufferWrite
-    CJ_SOCKET_ClampWindowSize
-    CJ_SOCKET_TcpRecvNonBlock
     CJ_SchdfdDeregister
     CJ_SchdfdInit
     CJ_SchdfdLock
@@ -507,77 +492,6 @@ EXPORTS
     CJ_SemaDelete
     CJ_SemaNew
     CJ_SemaRelease
-    CJ_SetOptionInt
-    CJ_MRT_DomainsockInit
-    CJ_MRT_RawsockInit
-    CJ_MRT_SockAccept
-    CJ_MRT_SockAcceptTimeout
-    CJ_MRT_SockBind
-    CJ_MRT_SockClose
-    CJ_MRT_SockConnect
-    CJ_MRT_SockConnectTimeout
-    CJ_MRT_SockCreate
-    CJ_MRT_SockDisconnect
-    CJ_MRT_SockListen
-    CJ_MRT_SockLocalAddrGet
-    CJ_MRT_SockPeerAddrGet
-    CJ_MRT_SockRecv
-    CJ_MRT_SockRecvNonBlock
-    CJ_MRT_SockRecvTimeout
-    CJ_MRT_SockRecvfromNonBlock
-    CJ_MRT_SockRecvfromTimeout
-    CJ_MRT_SockSend
-    CJ_MRT_SockSendNonBlock
-    CJ_MRT_SockSendTimeout
-    CJ_MRT_SockSendto
-    CJ_MRT_SockSendtoNonBlock
-    CJ_MRT_SockShutdown
-    CJ_MRT_SockWaitRecv
-    CJ_MRT_SockWaitRecvTimeout
-    CJ_MRT_SockWaitSend
-    CJ_MRT_SockWaitSendTimeout
-    CJ_MRT_TcpsockInit
-    CJ_MRT_UdpsockInit
-    CJ_SockAccept
-    CJ_SockAcceptTimeout
-    CJ_SockBind
-    CJ_SockClose
-    CJ_SockConnect
-    CJ_SockConnectTimeout
-    CJ_SockCreate
-    CJ_SockDisconnect
-    CJ_SockErrnoGet
-    CJ_SockErrnoSet
-    CJ_SockFdGet
-    CJ_SockHandleMake
-    CJ_SockHandleParse
-    CJ_SockHandleTypeGet
-    CJ_SockKeepAliveSet
-    CJ_SockListen
-    CJ_SockLocalAddrGet
-    CJ_SockNetTypeGet
-    CJ_SockOptionGet
-    CJ_SockOptionSet
-    CJ_SockPeerAddrGet
-    CJ_SockRecv
-    CJ_SockRecvNonBlock
-    CJ_SockRecvTimeout
-    CJ_SockRecvfrom
-    CJ_SockRecvfromNonBlock
-    CJ_SockRecvfromTimeout
-    CJ_SockSend
-    CJ_SockSendNonBlock
-    CJ_SockSendTimeout
-    CJ_SockSendto
-    CJ_SockSendtoNonBlock
-    CJ_SockSendtoTimeout
-    CJ_SockShutdown
-    CJ_SockStrToNetType
-    CJ_SockWaitRecv
-    CJ_SockWaitRecvTimeout
-    CJ_SockWaitSend
-    CJ_SockWaitSendTimeout
-    CJ_SockWinInit
     CJ_SyscallEnter
     CJ_SyscallExit
     CJ_TimerNew
@@ -588,6 +502,48 @@ EXPORTS
     _CGP6rt_netifHv
     _CGP6rt_netiiHv
     _CGP6rt_netilHv
+    _CN6rt_api15rtApiCmdArgsGetHv
+    _CN6rt_net11netSockBindHlmi
+    _CN6rt_net12netSockCloseHl
+    _CN6rt_net13netSockAcceptHlm
+    _CN6rt_net13netSockCreateHiiim
+    _CN6rt_net13netSockListenHli
+    _CN6rt_net14netRawsockInitHv
+    _CN6rt_net14netSockConnectHlmm
+    _CN6rt_net14netSockWinInitHv
+    _CN6rt_net14netTcpsockInitHv
+    _CN6rt_net14netUdpsockInitHv
+    _CN6rt_net15netGetOptionIntHlii
+    _CN6rt_net15netSetOptionIntHliii
+    _CN6rt_net15netSockErrnoGetHv
+    _CN6rt_net15netSockShutdownHl
+    _CN6rt_net15netSockWaitRecvHl
+    _CN6rt_net15netSockWaitSendHl
+    _CN6rt_net16netSockOptionGetHliimm
+    _CN6rt_net16netSockOptionSetHliimi
+    _CN6rt_net17netSockDisconnectHlb
+    _CN6rt_net18netSockPeerAddrGetHlm
+    _CN6rt_net19netRawAddressCreateHmj
+    _CN6rt_net19netSockKeepAliveSetHlm
+    _CN6rt_net19netSockLocalAddrGetHlm
+    _CN6rt_net19netSockRecvNonBlockHlmji
+    _CN6rt_net19netSockSendNonBlockHlmji
+    _CN6rt_net19netSocketBufferInitHlii
+    _CN6rt_net19netSocketBufferReadHmmili
+    _CN6rt_net20netRawAddressDestroyHm
+    _CN6rt_net20netSockAcceptTimeoutHlmm
+    _CN6rt_net20netSocketBufferCloseHml
+    _CN6rt_net20netSocketBufferRCopyHmmli
+    _CN6rt_net20netSocketBufferWCopyHmmli
+    _CN6rt_net20netSocketBufferWriteHmmili
+    _CN6rt_net21netSockConnectTimeoutHlmmm
+    _CN6rt_net21netSockSendtoNonBlockHlmjim
+    _CN6rt_net21netSocketBufferSendtoHmmilmi
+    _CN6rt_net22netSockWaitRecvTimeoutHlm
+    _CN6rt_net22netSockWaitSendTimeoutHlm
+    _CN6rt_net23netSockRecvfromNonBlockHlmjim
+    _CN6rt_net23netSocketBufferRecvFromHmmilmi
+    _CN6rt_net24netSocketBufferSetHandleHml
     g_cjHeapEnd DATA
     g_cjHeapStart DATA
     g_cjLoadBadMask DATA
