@@ -27,7 +27,8 @@ import rt_mem.{
     MEMORY_ORDER_SEQ_CST
 }
 
-// Linux signal numbers (x86_64 and aarch64); locked by static_assert in SignalStack.cpp.
+// Common POSIX signal numbers shared by Linux, Darwin, Android and OHOS. Windows
+// callers use the same logical table IDs; no platform signal ABI is read here.
 const RT_SIGILL: Int32 = 4i32
 const RT_SIGTRAP: Int32 = 5i32
 const RT_SIGABRT: Int32 = 6i32

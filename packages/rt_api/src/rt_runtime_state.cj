@@ -2,7 +2,7 @@
 //
 // Connects every layer in strict acyclic order (`L0 -> L1 -> L2 -> L3 -> L4`):
 //   - L0a `rt_asm`   : hardware TLS base, CPU ticks
-//   - L0b `rt_sys`   : zero-libc `sysMmap` / `vmemCommitAnon` / `vmemRelease` / clock / pid / tid
+//   - L0b `rt_sys`   : zero-libc virtual-memory PAL / clock / pid / tid
 //   - L1a `rt_mem`   : hardware atomics, `FutexMutex`, `rawMemZero`, `rawReadU64` / `rawWriteU64`
 //   - L1b `rt_obj`   : 8B `StateWord`, 16B `MArray` header, 96B `TypeInfoRaw`, L14 `IsSuperReady`
 //   - L2  `rt_zgc`   : `ZColorState`, `ZPage`, `ZPageTable`, `ZForwardingTable`, `ZAllocBuffer`
@@ -19,11 +19,8 @@ package rt_api
 import rt_asm.{asmTlsBase, asmCpuTicks}
 import rt_sys.{
     KernelTimespec,
-    VMEM_PROT_RW,
-    VMEM_MAP_PRIVATE,
-    VMEM_MAP_ANONYMOUS,
-    VMEM_MAP_FIXED_NOREPLACE,
-    sysMmap,
+    vmemReserve,
+    vmemCommitReserved,
     vmemCommitAnon,
     vmemRelease,
     sysClockMonotonicNanos,
@@ -76,6 +73,8 @@ import rt_sched.{
     handshakeStateInit,
     processorRunQueueInit
 }
+import rt_loader.{loaderRegistry}
+import rt_eh.{safepointPageInit, safepointPageDestroy}
 
 // Default Stage-B PoC heap arena: 2 x 2 MiB ZGC small pages (Page 0 = Eden, Page 1 = Survivor).
 public const RT_API_DEFAULT_HEAP_PAGES: UInt64 = 2u64
@@ -276,7 +275,7 @@ public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
 }
 
 // Reserves & commits `RT_API_DEFAULT_HEAP_BYTES` at a power-of-two ZGC `heapBase`
-// (`1 << addrOffsetBits`, trying `40..36`) via raw Linux `SYS_mmap(MAP_FIXED_NOREPLACE)`
+// (`1 << addrOffsetBits`, trying `40..36`) via the cross-platform virtual-memory PAL.
 // so every `ZAddress` is simultaneously a valid dereferenceable virtual address AND
 // satisfies `addr == (offset | heapBase)` (`zAddress.inline.hpp:493-499`).
 @OverflowWrapping
@@ -287,22 +286,15 @@ func rtMapZgcHeapArena(sizeBytes: UInt64): Bool {
     var bits: UInt64 = 40u64
     while (bits >= 36u64) {
         let hint = 1u64 << bits
-        let res = sysMmap(
-            hint,
-            sizeBytes,
-            VMEM_PROT_RW,
-            VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_FIXED_NOREPLACE,
-            -1i32,
-            0u64
-        )
-        if (res.isOk() && res.valU64() == hint) {
+        let mapped = vmemReserve(hint, sizeBytes)
+        if (mapped == hint && vmemCommitReserved(mapped, sizeBytes)) {
             g_heapBaseAddr = hint
             g_heapBytes = sizeBytes
             g_heapOffsetBits = bits
             return true
         }
-        if (res.isOk() && res.valU64() != 0u64) {
-            let _ = vmemRelease(res.valU64(), sizeBytes)
+        if (mapped != 0u64) {
+            let _ = vmemRelease(mapped, sizeBytes)
         }
         bits = bits - 1u64
     }
@@ -353,8 +345,18 @@ public func rtApiStateInit(): Bool {
     futexMutexInit(rtApiLockPtr())
     zRuntimeCallbacksReset(rtApiCallbacksPtr())
 
+    // Bring up the leaf PAL state before publishing the L4 initialized flag.
+    // These calls are idempotent and keep loader/safepoint ownership in their
+    // respective packages instead of re-encoding platform details here.
+    if (loaderRegistry() == 0u64 || safepointPageInit() == 0u64) {
+        let _ = vmemRelease(slab, RT_CTRL_SLAB_BYTES)
+        g_ctrlSlabAddr = 0u64
+        return false
+    }
+
     // 3. Map ZGC heap arena at power-of-two `heapBase = 1 << bits`.
     if (!rtMapZgcHeapArena(RT_API_DEFAULT_HEAP_BYTES)) {
+        safepointPageDestroy()
         let _ = vmemRelease(slab, RT_CTRL_SLAB_BYTES)
         g_ctrlSlabAddr = 0u64
         return false
@@ -523,5 +525,6 @@ public func rtApiStateShutdown(): Bool {
     if (slabAddr != 0u64) {
         let _ = vmemRelease(slabAddr, RT_CTRL_SLAB_BYTES)
     }
+    safepointPageDestroy()
     return true
 }
