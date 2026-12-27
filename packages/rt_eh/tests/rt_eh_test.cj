@@ -395,6 +395,63 @@ func testRecordedStreamAndRebase(): Unit {
     let _ = sysMunmap(page, 4096u64)
 }
 
+var g_ehImplicitRaisedKind: UInt64 = 0u64
+
+@C
+func ehTestImplicitRaiserCb(kind: UInt64, a1: UInt64, a2: UInt64): UInt64 {
+    let _ = a1
+    let _ = a2
+    g_ehImplicitRaisedKind = kind + 100u64
+    return g_ehImplicitRaisedKind
+}
+
+func testStandaloneMccEhThrowCatchStackTraceAndRaiser(): Unit {
+    let f: CFunc<() -> Unit> = _CJMetadataStart
+    let hdr = UInt64(unsafe { CPointer<UInt8>(f) }.toUIntNative())
+    let _ = loaderRegisterImage(hdr)
+
+    // 1. Standalone Throw -> GetExceptionWrapper -> PostThrowException (BeginCatch) -> EndCatch
+    let w = ehMccGetExceptionWrapper()
+    check("ehMccGetExceptionWrapper non-null", w != 0u64)
+    let _ = ehMccThrowException(0xDEAD_C0DEu64)
+    check("ehMccThrowException stored exRef", rawReadU64(w + EH_SLOT_OFF_EX_REF) == 0xDEAD_C0DEu64)
+    check("ehMccThrowException captured trace frames", rawReadU64(w + EH_SLOT_OFF_TRACE_COUNT) > 0u64)
+    let caught = ehMccPostThrowException(w)
+    check("ehMccPostThrowException returns thrown exRef", caught == 0xDEAD_C0DEu64)
+    check("ehMccPostThrowException clears wrapper exRef", rawReadU64(w + EH_SLOT_OFF_EX_REF) == 0u64)
+    ehEndCatch()
+    check("ehPersonalityV0 == 0", ehPersonalityV0() == 0i32)
+
+    // 2. RegisterImplicitExceptionRaisers + invoke
+    let cb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = ehTestImplicitRaiserCb
+    let _ = ehMccRegisterImplicitExceptionRaisers(UInt64(CPointer<Unit>(cb).toUIntNative()))
+    check("ehGetImplicitExceptionRaiser matches",
+        ehGetImplicitExceptionRaiser() == UInt64(CPointer<Unit>(cb).toUIntNative()))
+    let r = ehInvokeImplicitExceptionRaiser(7u8)
+    check("ehInvokeImplicitExceptionRaiser ran callback", r == 107u64 && g_ehImplicitRaisedKind == 107u64)
+    let _ = ehMccRegisterImplicitExceptionRaisers(0u64)
+
+    // 3. FillInStackTraceRaw + DecodeStackTraceRaw on live frames
+    let pg = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap trace decode page", pg.isOk())
+    let base = pg.valU64()
+    let triples = base
+    let nFrames = ehMccFillInStackTraceRaw(triples, 16)
+    check("ehMccFillInStackTraceRaw captured >= 1 managed frame", nFrames >= 1)
+    let ip0 = rawReadU64(triples)
+    let st0 = rawReadU64(triples + 8u64)
+    let fd0 = rawReadU64(triples + 16u64)
+    let clsBuf = base + 1024u64
+    let mthBuf = base + 1280u64
+    let fileBuf = base + 1536u64
+    let metaBuf = base + 1792u64
+    let ok = ehMccDecodeStackTraceRaw(ip0, st0, fd0, clsBuf, 256, mthBuf, 256, fileBuf, 256, metaBuf)
+    check("ehMccDecodeStackTraceRaw decoded top frame", ok)
+    check("decoded method length > 0", rawReadU64(metaBuf + 16u64) > 0u64)
+    let _ = sysMunmap(base, 4096u64)
+    let _ = loaderUnregisterImage(hdr)
+}
+
 main(): Int64 {
     testLiveStackUnwindAndDecode()
     testExceptionWrapperAndThreadIsolation()
@@ -403,6 +460,7 @@ main(): Int64 {
     testFrameClassifyAndUnwind()
     testRecordedStreamAndRebase()
     testBoundedTraceDecodingAndDumpRecovery()
+    testStandaloneMccEhThrowCatchStackTraceAndRaiser()
     println("[rt_eh_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

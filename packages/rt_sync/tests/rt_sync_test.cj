@@ -793,6 +793,28 @@ func testMovingGcRelocationWithProtNoneTrap(): Unit {
     let _ = sysMunmap(ctrl, 4096u64)
 }
 
+func testSyncThreadObjectNanoTimeAndWqWrappers(): Unit {
+    check("syncLiveIsThreadObjectInited starts false", !syncLiveIsThreadObjectInited())
+    let _ = syncLiveSetCurrentThreadObject(0xBEEF_F00Du64)
+    check("syncLiveIsThreadObjectInited true after set", syncLiveIsThreadObjectInited())
+    check("syncLiveGetCurrentThreadObject matches", syncLiveGetCurrentThreadObject() == 0xBEEF_F00Du64)
+    let _ = syncLiveSetCurrentThreadObject(0u64)
+    check("syncLiveIsThreadObjectInited cleared", !syncLiveIsThreadObjectInited())
+
+    let n0 = syncLiveReferenceNanoTime()
+    let n1 = syncLiveReferenceNanoTime()
+    check("syncLiveReferenceNanoTime monotonic", n0 > 0 && n1 >= n0)
+
+    let mem = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("mmap wq/sem test page", mem.isOk())
+    let base = mem.valU64()
+    check("syncLiveNewWaitQueue == 0", syncLiveNewWaitQueue(base) == 0i32)
+    check("syncLiveNewSem == 0", syncLiveNewSem(base + 256u64) == 0i32)
+    let _ = syncLiveSemRelease(base + 256u64)
+    let _ = syncLiveSemAcquire(base + 256u64, false)
+    let _ = sysMunmap(base, 4096u64)
+}
+
 main(): Int64 {
     testAsmSyncHookCallArgumentPassing()
     testMutexReentrantAndContended()
@@ -802,6 +824,7 @@ main(): Int64 {
     testSaferegionLiveBlockingAllFourPrimitives()
     testSaferegionHooksAndHandshakeMirror()
     testMovingGcRelocationWithProtNoneTrap()
+    testSyncThreadObjectNanoTimeAndWqWrappers()
     println("[rt_sync_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

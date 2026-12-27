@@ -98,25 +98,33 @@ const EPOLL_EV_SIZE: UInt64 = 16u64
 @When[arch == "aarch64"]
 const EPOLL_EV_DATA_OFF: UInt64 = 8u64
 
+@When[arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
     rawWriteU32(buf, events)
-    if (EPOLL_EV_DATA_OFF == 4u64) {
-        rawWriteU32(buf + 4u64, UInt32(data & 0xFFFF_FFFFu64))
-        rawWriteU32(buf + 8u64, UInt32(data >> 32u64))
-    } else {
-        rawWriteU32(buf + 4u64, 0u32)
-        rawWriteU64(buf + 8u64, data)
-    }
+    rawWriteU32(buf + 4u64, UInt32(data & 0xFFFF_FFFFu64))
+    rawWriteU32(buf + 8u64, UInt32(data >> 32u64))
 }
 
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
+    rawWriteU32(buf, events)
+    rawWriteU32(buf + 4u64, 0u32)
+    rawWriteU64(buf + 8u64, data)
+}
+
+@When[arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventReadData(buf: UInt64): UInt64 {
-    if (EPOLL_EV_DATA_OFF == 4u64) {
-        let lo = UInt64(rawReadU32(buf + 4u64))
-        let hi = UInt64(rawReadU32(buf + 8u64))
-        return lo | (hi << 32u64)
-    }
+    let lo = UInt64(rawReadU32(buf + 4u64))
+    let hi = UInt64(rawReadU32(buf + 8u64))
+    return lo | (hi << 32u64)
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func epollEventReadData(buf: UInt64): UInt64 {
     return rawReadU64(buf + 8u64)
 }
 

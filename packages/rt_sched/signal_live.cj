@@ -13,6 +13,8 @@ package rt_sched
 
 import rt_asm.{asmCallFn3}
 import rt_sys.{
+    SYS_NR_RT_SIGPROCMASK,
+    sysSyscall4,
     sysFutexWaitRelNanos,
     sysFutexWakeAddr,
     sysGetPid,
@@ -52,6 +54,7 @@ const SIG_IGN_VAL: UInt64 = 1u64
 const SIG_ERR_VAL: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 const SIG_BLOCK: Int32 = 0i32
+const SIG_UNBLOCK: Int32 = 1i32
 const SIG_SETMASK: Int32 = 2i32
 
 const SA_SIGINFO: UInt32 = 4u32
@@ -508,4 +511,37 @@ public func schedLiveSigprocmask(how: Int32, newSet: UInt64, oldSet: UInt64): In
         }
     }
     return Int32(rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(how), tmpAddr, oldSet, 0u64))
+}
+
+// Pure-Cangjie `CJ_MCC_AddSignalHandler` (`CompilerCalls.cpp:832-846`):
+// Unblocks `SIGPIPE` before installing a user handler on `SIGPIPE`, then pushes
+// `saPtr` onto the per-signal handler stack. Uses direct Linux `rt_sigprocmask`
+// so it works with zero C++ dependencies.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveMccAddSignalHandler(sig: Int32, saPtr: UInt64): UInt64 {
+    if (sig == SIG_PIPE) {
+        var mask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
+        let maskAddr = UInt64(unsafe { CPointer<UInt8>(inout mask).toUIntNative() })
+        sigSetAddBit(maskAddr, SIG_PIPE)
+        let _ = sysSyscall4(SYS_NR_RT_SIGPROCMASK, Int64(SIG_UNBLOCK), Int64(maskAddr), 0, 8)
+    }
+    return schedLiveSignalAddHandler(sig, saPtr)
+}
+
+// Pure-Cangjie `CJ_MCC_RemoveSignalHandler` (`CompilerCalls.cpp:847-850`).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveMccRemoveSignalHandler(sig: Int32, fnPtr: UInt64): UInt64 {
+    return schedLiveSignalRemoveHandler(sig, fnPtr)
+}
+
+// Query helper for tests and diagnostics: returns current handler count on `sig`.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSignalHandlerCount(sig: Int32): UInt32 {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return 0u32 }
+    let slots = g_sigSlotsPtr
+    if (slots == 0u64) { return 0u32 }
+    spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    let cnt = rawReadU32(sigSlotAddr(slots, sig) + SLOT_OFF_COUNT)
+    spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+    return cnt
 }

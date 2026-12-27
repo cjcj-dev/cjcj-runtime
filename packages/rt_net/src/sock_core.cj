@@ -1,0 +1,1195 @@
+// Layer 3e (`rt_net`) — Pure-Cangjie AIO Socket Core (TCP / UDP / Domain / Raw)
+//
+// Complete zero-C++ replacement for `libcangjie-aio.a`:
+//   - `CJThread/src/aio/sock/src/sock.cpp`
+//   - `CJThread/src/aio/tcpsock/src/{tcpsock_common,linux/tcpsock}.cpp`
+//   - `CJThread/src/aio/udpsock/src/{udpsock_common,linux/udpsock}.cpp`
+//   - `CJThread/src/aio/domainsock/src/{domainsock_common,linux/domainsock}.cpp`
+//   - `CJThread/src/aio/rawsock/src/{rawsock_common,linux/rawsock}.cpp`
+//
+// Preserves 100% binary compatibility with `std.net` (`socket_ffi_cjnative.cj`):
+//   - Handle bit packing: `(handleType << 38) | ((netType & 0x3F) << 32) | fd`
+//   - Exact error codes (`ERRNO_SOCK_ARG_INVALID=0x100C0000` .. `ERRNO_SOCK_EAGAIN=0x100C0007`)
+//   - Per-CJThread `coErrno` via `rt_sched.schedLiveCJThreadErrno{Get,Set}`
+//   - Non-blocking I/O + `Schdfd` epoll/timer park & timeout handling
+//
+// Every function is `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
+
+package rt_net
+
+import rt_sys.{SYS_EINTR, SYS_EAGAIN}
+import rt_mem.{
+    rawReadU8,
+    rawReadU32,
+    rawWriteU32,
+    rawReadU64
+}
+import rt_sched.{
+    schedLiveCJThreadErrnoGet,
+    schedLiveCJThreadErrnoSet,
+    schedLiveNetpollCreate,
+    schedLiveNetpollExit,
+    schedLiveNetpollAdd,
+    schedLiveNetpollDel,
+    schedLiveNetpollWait,
+    schedLiveSchdpollNotifyAdd,
+    schedLiveSchdpollNotifyDel
+}
+
+// =============================================================================
+// 1. Exact Error Codes, Net Types & Handle Bit Layout (`sock.h`, `sock_impl.h`)
+// =============================================================================
+
+public const ERRNO_SOCK_ARG_INVALID: Int32 = 0x100C0000i32
+public const ERRNO_SOCK_NOT_SUPPORTED: Int32 = 0x100C0001i32
+public const ERRNO_SOCK_NOT_REGISTERED: Int32 = 0x100C0002i32
+public const ERRNO_SOCK_HANDLE_INVALID: Int32 = 0x100C0003i32
+public const ERRNO_SOCK_FD_NUM_OVER_LIMIT: Int32 = 0x100C0004i32
+public const ERRNO_SOCK_TIMEOUT: Int32 = 0x100C0005i32
+public const ERRNO_SOCK_CREATE: Int32 = 0x100C0006i32
+public const ERRNO_SOCK_EAGAIN: Int32 = 0x100C0007i32
+
+public const NET_TYPE_TCP: UInt32 = 0u32
+public const NET_TYPE_UDP: UInt32 = 1u32
+public const NET_TYPE_DOMAIN: UInt32 = 2u32
+public const NET_TYPE_RAW: UInt32 = 3u32
+public const NET_TYPE_BUTT: UInt32 = 4u32
+
+public const SOCK_HANDLE_INIT: UInt32 = 0u32
+public const SOCK_HANDLE_LISTENER: UInt32 = 1u32
+public const SOCK_HANDLE_CONNECTION: UInt32 = 2u32
+public const SOCK_HANDLE_BUTT: UInt32 = 3u32
+
+public const SOCK_HANDLE_TYPE_SHIFT: UInt64 = 38u64
+public const SOCK_NET_TYPE_SHIFT: UInt64 = 32u64
+public const SOCK_FD_MASK: UInt64 = 0xFFFF_FFFFu64
+public const SOCK_NET_TYPE_MASK: UInt64 = 0x3Fu64
+
+const SOCK_NO_TIMEOUT: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Protocol registration bitmask (bits 0..3 for TCP/UDP/DOMAIN/RAW; auto-enabled on init or create)
+public var g_netProtoInitMask: UInt32 = 0xFu32
+
+// =============================================================================
+// 2. Errno & Handle Bit-Packing Helpers
+// =============================================================================
+
+// `CJ_SockErrnoSet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockErrnoSet(err: Int32): UInt64 {
+    return schedLiveCJThreadErrnoSet(err)
+}
+
+// `CJ_SockErrnoGet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockErrnoGet(): Int32 {
+    return schedLiveCJThreadErrnoGet()
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netSockHandleMake(rawFd: UInt32, netType: UInt32, handleType: UInt32): Int64 {
+    let v = (UInt64(handleType) << SOCK_HANDLE_TYPE_SHIFT) |
+        ((UInt64(netType) & SOCK_NET_TYPE_MASK) << SOCK_NET_TYPE_SHIFT) |
+        (UInt64(rawFd) & SOCK_FD_MASK)
+    return Int64(v)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netSockFdGet(handle: Int64): Int32 {
+    return Int32(UInt64(handle) & SOCK_FD_MASK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netSockNetTypeGet(handle: Int64): UInt32 {
+    return UInt32((UInt64(handle) >> SOCK_NET_TYPE_SHIFT) & SOCK_NET_TYPE_MASK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netSockHandleTypeGet(handle: Int64): UInt32 {
+    return UInt32(UInt64(handle) >> SOCK_HANDLE_TYPE_SHIFT)
+}
+
+// `CJ_SockStrToNetType` (`sock.cpp:59-83`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockStrToNetType(netStr: UInt64): UInt32 {
+    if (netStr == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return NET_TYPE_BUTT
+    }
+    let b0 = rawReadU8(netStr)
+    let b1 = rawReadU8(netStr + 1u64)
+    let b2 = rawReadU8(netStr + 2u64)
+    // "tcp"
+    if (b0 == 116u8 && b1 == 99u8 && b2 == 112u8) { return NET_TYPE_TCP }
+    // "udp"
+    if (b0 == 117u8 && b1 == 100u8 && b2 == 112u8) { return NET_TYPE_UDP }
+    // "raw"
+    if (b0 == 114u8 && b1 == 97u8 && b2 == 119u8) { return NET_TYPE_RAW }
+    // "domain"
+    if (b0 == 100u8 && b1 == 111u8 && b2 == 109u8 &&
+        rawReadU8(netStr + 3u64) == 97u8 &&
+        rawReadU8(netStr + 4u64) == 105u8 &&
+        rawReadU8(netStr + 5u64) == 110u8) {
+        return NET_TYPE_DOMAIN
+    }
+    let _ = netSockErrnoSet(ERRNO_SOCK_NOT_SUPPORTED)
+    return NET_TYPE_BUTT
+}
+
+// `CJ_SockHandleParse` (`sock.cpp:111-128`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockHandleParse(
+    sock: Int64,
+    expect: Int32,
+    outNetTypePtr: UInt64,
+    outFdPtr: UInt64
+): Int32 {
+    if (sock < 0) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_HANDLE_INVALID)
+        return -1i32
+    }
+    let nType = netSockNetTypeGet(sock)
+    if (nType >= NET_TYPE_BUTT) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_HANDLE_INVALID)
+        return -1i32
+    }
+    if (UInt32(expect) != SOCK_HANDLE_BUTT && netSockHandleTypeGet(sock) != UInt32(expect)) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_HANDLE_INVALID)
+        return -1i32
+    }
+    if (outNetTypePtr != 0u64) { rawWriteU32(outNetTypePtr, nType) }
+    if (outFdPtr != 0u64) { rawWriteU32(outFdPtr, UInt32(netSockFdGet(sock))) }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func mapWaitErr(err: Int32): Int32 {
+    if (err == ERRNO_SCHDFD_TIMEOUT) { return ERRNO_SOCK_TIMEOUT }
+    return err
+}
+
+// =============================================================================
+// 3. Protocol Init Entrypoints (`CJ_MRT_{Tcp,Udp,Raw,Domain}sockInit`, `CJ_SockWinInit`)
+// =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netTcpsockInit(): Int32 {
+    let _ = netSchdfdInit()
+    g_netProtoInitMask = g_netProtoInitMask | (1u32 << NET_TYPE_TCP)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netUdpsockInit(): Int32 {
+    let _ = netSchdfdInit()
+    g_netProtoInitMask = g_netProtoInitMask | (1u32 << NET_TYPE_UDP)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netRawsockInit(): Int32 {
+    let _ = netSchdfdInit()
+    g_netProtoInitMask = g_netProtoInitMask | (1u32 << NET_TYPE_RAW)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netDomainsockInit(): Int32 {
+    let _ = netSchdfdInit()
+    g_netProtoInitMask = g_netProtoInitMask | (1u32 << NET_TYPE_DOMAIN)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWinInit(): UInt64 {
+    return 0u64
+}
+
+// =============================================================================
+// 4. Socket Creation, Bind, Listen, Accept, Connect, Disconnect, Close, Shutdown
+// =============================================================================
+
+// `CJ_MRT_SockCreate` (`sock.cpp:130-170`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockCreate(domain: Int32, sockType: Int32, protocol: Int32, netStr: UInt64): Int64 {
+    let netType = netSockStrToNetType(netStr)
+    if (netType >= NET_TYPE_BUTT) { return -1 }
+
+    // Validate protocol-specific socket types (matches tcpsock/udpsock/domainsock_common.cpp)
+    if (netType == NET_TYPE_TCP && sockType != NET_SOCK_STREAM) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+    if (netType == NET_TYPE_UDP && sockType != NET_SOCK_DGRAM) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+    if (netType == NET_TYPE_DOMAIN && (domain != NET_AF_UNIX || (sockType != NET_SOCK_STREAM && sockType != NET_SOCK_DGRAM))) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+
+    let r = netPalCreateSocket(domain, sockType, protocol)
+    if (r.isErr()) {
+        let _ = netSockErrnoSet(r.errno())
+        return -1
+    }
+    let rawFd = r.valI32()
+    let regErr = if (netType == NET_TYPE_UDP) {
+        netSchdfdRegisterAndNetpollAdd(rawFd)
+    } else {
+        netSchdfdRegister(rawFd)
+    }
+    if (regErr != 0i32) {
+        let _ = netPalClose(rawFd)
+        let _ = netSockErrnoSet(regErr)
+        return -1
+    }
+
+    let handleType = if (sockType == NET_SOCK_STREAM) { SOCK_HANDLE_INIT } else { SOCK_HANDLE_CONNECTION }
+    return netSockHandleMake(UInt32(rawFd), netType, handleType)
+}
+
+// `CJ_MRT_SockBind` (`sock.cpp:172-211`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockBind(sock: Int64, addrPtr: UInt64, backlog: Int32): Int64 {
+    if (addrPtr == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+    let saPtr = rawReadU64(addrPtr)
+    let saLen = rawReadU32(addrPtr + 8u64)
+    if (saPtr == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1
+    }
+
+    let handleType = if (netSockHandleTypeGet(sock) == SOCK_HANDLE_CONNECTION) {
+        SOCK_HANDLE_CONNECTION
+    } else {
+        SOCK_HANDLE_LISTENER
+    }
+
+    if (netType == NET_TYPE_TCP) {
+        let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
+        if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1 }
+        let br = netPalBind(rawFd, saPtr, saLen)
+        if (br.isErr()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(br.errno())
+            return -1
+        }
+        let lr = netPalListen(rawFd, backlog)
+        if (lr.isErr()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(lr.errno())
+            return -1
+        }
+        let np = netSchdfdNetpollAdd(rawFd)
+        let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+        if (np != 0i32) { let _ = netSockErrnoSet(np); return -1 }
+    } else if (netType == NET_TYPE_DOMAIN) {
+        let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
+        if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1 }
+        let br = netPalBind(rawFd, saPtr, saLen)
+        if (br.isErr()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(br.errno())
+            return -1
+        }
+        var soType: Int32 = 0i32
+        var optLen: UInt32 = 4u32
+        let gr = netPalGetSockOpt(rawFd, NET_SOL_SOCKET, NET_SO_TYPE,
+            UInt64(unsafe { CPointer<UInt8>(inout soType).toUIntNative() }),
+            UInt64(unsafe { CPointer<UInt8>(inout optLen).toUIntNative() }))
+        if (gr.isErr()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(gr.errno())
+            return -1
+        }
+        if (soType == NET_SOCK_STREAM) {
+            let lr = netPalListen(rawFd, backlog)
+            if (lr.isErr()) {
+                let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+                let _ = netSockErrnoSet(lr.errno())
+                return -1
+            }
+        }
+        let np = netSchdfdNetpollAdd(rawFd)
+        let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+        if (np != 0i32) { let _ = netSockErrnoSet(np); return -1 }
+    } else {
+        // UDP and RAW bind only (no listen)
+        let br = netPalBind(rawFd, saPtr, saLen)
+        if (br.isErr()) {
+            let _ = netSockErrnoSet(br.errno())
+            return -1
+        }
+    }
+
+    return netSockHandleMake(UInt32(rawFd), netType, handleType)
+}
+
+// `CJ_MRT_SockListen` (`sock.cpp:213-243`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockListen(sock: Int64, backlog: Int32): Int64 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1
+    }
+    if (netType == NET_TYPE_UDP) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
+        return -1
+    }
+    let lr = netPalListen(rawFd, backlog)
+    if (lr.isErr()) {
+        let _ = netSockErrnoSet(lr.errno())
+        return -1
+    }
+    let _ = netSchdfdNetpollAdd(rawFd)
+    return netSockHandleMake(UInt32(rawFd), netType, SOCK_HANDLE_LISTENER)
+}
+
+// `CJ_MRT_SockAcceptTimeout` (`sock.cpp:245-286`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64): Int64 {
+    var netType: UInt32 = 0u32
+    var inFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_LISTENER),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout inFd).toUIntNative() })) != 0i32) {
+        return -1
+    }
+    if (netType == NET_TYPE_UDP) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
+        return -1
+    }
+
+    var localStorage: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64) // 128B sockaddr_storage
+    var localLen: UInt32 = NET_SOCKADDR_STORAGE_BYTES
+    var saPtr: UInt64 = UInt64(unsafe { CPointer<UInt8>(inout localStorage).toUIntNative() })
+    var saLenPtr: UInt64 = UInt64(unsafe { CPointer<UInt8>(inout localLen).toUIntNative() })
+    if (addrPtr != 0u64 && rawReadU64(addrPtr) != 0u64) {
+        saPtr = rawReadU64(addrPtr)
+        saLenPtr = addrPtr + 8u64
+    }
+
+    let lk = netSchdfdLock(inFd, SCHDFD_EV_READ)
+    if (lk != 0i32) {
+        let _ = netSockErrnoSet(lk)
+        return -1
+    }
+
+    var outFd: Int32 = -1i32
+    while (true) {
+        let r = netPalAccept4(inFd, saPtr, saLenPtr)
+        if (r.isOk()) {
+            outFd = r.valI32()
+            break
+        }
+        let e = r.errno()
+        if (e != SYS_EAGAIN) {
+            let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(e)
+            return -1
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(inFd, SCHDFD_EV_READ)
+        } else {
+            netSchdfdWaitInlockTimeout(inFd, SCHDFD_EV_READ, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1
+        }
+    }
+    let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+
+    let regErr = netSchdfdRegisterAndNetpollAdd(outFd)
+    if (regErr != 0i32) {
+        let _ = netPalClose(outFd)
+        let _ = netSockErrnoSet(regErr)
+        return -1
+    }
+    return netSockHandleMake(UInt32(outFd), netType, SOCK_HANDLE_CONNECTION)
+}
+
+// `CJ_MRT_SockAccept`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockAccept(sock: Int64, addrPtr: UInt64): Int64 {
+    return netSockAcceptTimeout(sock, addrPtr, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockConnectTimeout` (`sock.cpp:293-348`)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockConnectTimeout(
+    sock: Int64,
+    localAddrPtr: UInt64,
+    peerAddrPtr: UInt64,
+    timeoutNs: UInt64
+): Int64 {
+    if (peerAddrPtr == 0u64 || rawReadU64(peerAddrPtr) == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1
+    }
+    var netType: UInt32 = 0u32
+    var connFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout connFd).toUIntNative() })) != 0i32) {
+        return -1
+    }
+
+    let peerSa = rawReadU64(peerAddrPtr)
+    let peerLen = rawReadU32(peerAddrPtr + 8u64)
+
+    if (netType == NET_TYPE_UDP) {
+        if (localAddrPtr != 0u64 && rawReadU64(localAddrPtr) != 0u64) {
+            let br = netPalBind(connFd, rawReadU64(localAddrPtr), rawReadU32(localAddrPtr + 8u64))
+            if (br.isErr()) { let _ = netSockErrnoSet(br.errno()); return -1 }
+        }
+        let cr = netPalConnect(connFd, peerSa, peerLen)
+        if (cr.isErr()) { let _ = netSockErrnoSet(cr.errno()); return -1 }
+        return netSockHandleMake(UInt32(connFd), netType, SOCK_HANDLE_CONNECTION)
+    }
+
+    let lk = netSchdfdLock(connFd, SCHDFD_EV_WRITE)
+    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1 }
+
+    if (localAddrPtr != 0u64 && rawReadU64(localAddrPtr) != 0u64) {
+        let br = netPalBind(connFd, rawReadU64(localAddrPtr), rawReadU32(localAddrPtr + 8u64))
+        if (br.isErr()) {
+            let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(br.errno())
+            return -1
+        }
+    }
+
+    let cr = netPalConnect(connFd, peerSa, peerLen)
+    if (cr.isOk()) {
+        let np = netSchdfdNetpollAdd(connFd)
+        let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+        if (np != 0i32) { let _ = netSockErrnoSet(np); return -1 }
+        return netSockHandleMake(UInt32(connFd), netType, SOCK_HANDLE_CONNECTION)
+    }
+
+    let cErr = cr.errno()
+    if (cErr == NET_EINPROGRESS) {
+        let np = netSchdfdNetpollAdd(connFd)
+        if (np != 0i32) {
+            let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(np)
+            return -1
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(connFd, SCHDFD_EV_WRITE)
+        } else {
+            netSchdfdWaitInlockTimeout(connFd, SCHDFD_EV_WRITE, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1
+        }
+        var soErr: Int32 = 0i32
+        var soLen: UInt32 = 4u32
+        let gr = netPalGetSockOpt(connFd, NET_SOL_SOCKET, NET_SO_ERROR,
+            UInt64(unsafe { CPointer<UInt8>(inout soErr).toUIntNative() }),
+            UInt64(unsafe { CPointer<UInt8>(inout soLen).toUIntNative() }))
+        let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+        if (gr.isErr()) { let _ = netSockErrnoSet(gr.errno()); return -1 }
+        if (soErr != 0i32) { let _ = netSockErrnoSet(soErr); return -1 }
+        return netSockHandleMake(UInt32(connFd), netType, SOCK_HANDLE_CONNECTION)
+    }
+
+    let _ = netSchdfdUnlock(connFd, SCHDFD_EV_WRITE)
+    let _ = netSockErrnoSet(cErr)
+    return -1
+}
+
+// `CJ_MRT_SockConnect`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockConnect(sock: Int64, localAddrPtr: UInt64, peerAddrPtr: UInt64): Int64 {
+    return netSockConnectTimeout(sock, localAddrPtr, peerAddrPtr, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockDisconnect` (`udpsock.cpp:17-37`: connect to AF_UNSPEC)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockDisconnect(sock: Int64, isIPv6: Bool): Int32 {
+    let _ = isIPv6
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    var unspec: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64) // AF_UNSPEC == 0
+    let uAddr = UInt64(unsafe { CPointer<UInt8>(inout unspec).toUIntNative() })
+    let r = netPalConnect(rawFd, uAddr, NET_SOCKADDR_STORAGE_BYTES)
+    if (r.isErr()) {
+        // Linux UDP disconnect via AF_UNSPEC may return EAFNOSUPPORT (97) while succeeding
+        let e = r.errno()
+        if (e != 97i32) {
+            let _ = netSockErrnoSet(e)
+            return -1i32
+        }
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockClose`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockClose(sock: Int64): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let _ = netSchdfdDeregister(rawFd)
+    let cr = netPalClose(rawFd)
+    if (cr.isErr()) {
+        let _ = netSockErrnoSet(cr.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockShutdown`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockShutdown(sock: Int64): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let _ = netSchdfdWakeAll(rawFd)
+    let sr = netPalShutdown(rawFd, NET_SHUT_RDWR)
+    if (sr.isErr()) {
+        let _ = netSockErrnoSet(sr.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// =============================================================================
+// 5. Stream & Datagram I/O (Send/Recv/Sendto/Recvfrom + NonBlock + Wait)
+// =============================================================================
+
+// `CJ_MRT_SockSendTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSendTimeout(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    timeoutNs: UInt64
+): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let lk = netSchdfdLock(rawFd, SCHDFD_EV_WRITE)
+    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
+    while (true) {
+        let r = netPalSendto(rawFd, buf, UInt64(len), flags, 0u64, 0u32)
+        if (r.isOk()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            return r.valI32()
+        }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e != SYS_EAGAIN) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(e)
+            return -1i32
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(rawFd, SCHDFD_EV_WRITE)
+        } else {
+            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_WRITE, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1i32
+        }
+    }
+    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+    return -1i32
+}
+
+// `CJ_MRT_SockSend`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSend(sock: Int64, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    return netSockSendTimeout(sock, buf, len, flags, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockSendNonBlock`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSendNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    while (true) {
+        let r = netPalSendto(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u32)
+        if (r.isOk()) { return r.valI32() }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e == SYS_EAGAIN) {
+            let _ = netSockErrnoSet(ERRNO_SOCK_EAGAIN)
+        } else {
+            let _ = netSockErrnoSet(e)
+        }
+        return -1i32
+    }
+    return -1i32
+}
+
+// `CJ_MRT_SockWaitSendTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWaitSendTimeout(sock: Int64, timeoutNs: UInt64): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+        netSchdfdWait(rawFd, SCHDFD_EV_WRITE)
+    } else {
+        netSchdfdWaitTimeout(rawFd, SCHDFD_EV_WRITE, timeoutNs)
+    }
+    if (wErr != 0i32) {
+        let _ = netSockErrnoSet(mapWaitErr(wErr))
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockWaitSend`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWaitSend(sock: Int64): Int32 {
+    return netSockWaitSendTimeout(sock, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockRecvTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecvTimeout(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    timeoutNs: UInt64
+): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
+    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
+    while (true) {
+        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, 0u64, 0u64)
+        if (r.isOk()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            return r.valI32()
+        }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e != SYS_EAGAIN) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(e)
+            return -1i32
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(rawFd, SCHDFD_EV_READ)
+        } else {
+            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_READ, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1i32
+        }
+    }
+    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+    return -1i32
+}
+
+// `CJ_MRT_SockRecv`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecv(sock: Int64, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    return netSockRecvTimeout(sock, buf, len, flags, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockRecvNonBlock`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    while (true) {
+        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u64)
+        if (r.isOk()) { return r.valI32() }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e == SYS_EAGAIN) {
+            let _ = netSockErrnoSet(ERRNO_SOCK_EAGAIN)
+        } else {
+            let _ = netSockErrnoSet(e)
+        }
+        return -1i32
+    }
+    return -1i32
+}
+
+// `CJ_MRT_SockWaitRecvTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWaitRecvTimeout(sock: Int64, timeoutNs: UInt64): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+        netSchdfdWait(rawFd, SCHDFD_EV_READ)
+    } else {
+        netSchdfdWaitTimeout(rawFd, SCHDFD_EV_READ, timeoutNs)
+    }
+    if (wErr != 0i32) {
+        let _ = netSockErrnoSet(mapWaitErr(wErr))
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockWaitRecv`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWaitRecv(sock: Int64): Int32 {
+    return netSockWaitRecvTimeout(sock, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_SockSendtoTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSendtoTimeout(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    toAddrPtr: UInt64,
+    timeoutNs: UInt64
+): Int32 {
+    if (buf == 0u64 || toAddrPtr == 0u64 || rawReadU64(toAddrPtr) == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    if (netType == NET_TYPE_TCP) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
+        return -1i32
+    }
+    let saPtr = rawReadU64(toAddrPtr)
+    let saLen = rawReadU32(toAddrPtr + 8u64)
+    let lk = netSchdfdLock(rawFd, SCHDFD_EV_WRITE)
+    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
+    while (true) {
+        let r = netPalSendto(rawFd, buf, UInt64(len), flags, saPtr, saLen)
+        if (r.isOk()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            return r.valI32()
+        }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e != SYS_EAGAIN) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(e)
+            return -1i32
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(rawFd, SCHDFD_EV_WRITE)
+        } else {
+            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_WRITE, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1i32
+        }
+    }
+    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+    return -1i32
+}
+
+// `CJ_MRT_SockSendto`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSendto(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    toAddrPtr: UInt64
+): Int32 {
+    return netSockSendtoTimeout(sock, buf, len, flags, toAddrPtr, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockSendtoNonBlock`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockSendtoNonBlock(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    toAddrPtr: UInt64
+): Int32 {
+    if (buf == 0u64 || toAddrPtr == 0u64 || rawReadU64(toAddrPtr) == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let saPtr = rawReadU64(toAddrPtr)
+    let saLen = rawReadU32(toAddrPtr + 8u64)
+    while (true) {
+        let r = netPalSendto(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, saPtr, saLen)
+        if (r.isOk()) { return r.valI32() }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
+        return -1i32
+    }
+    return -1i32
+}
+
+// `CJ_MRT_SockRecvfromTimeout`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecvfromTimeout(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    fromAddrPtr: UInt64,
+    timeoutNs: UInt64
+): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    var dummyLen: UInt32 = 0u32
+    let saPtr = if (fromAddrPtr != 0u64 && rawReadU64(fromAddrPtr) != 0u64) {
+        rawReadU64(fromAddrPtr)
+    } else {
+        0u64
+    }
+    let saLenPtr = if (saPtr != 0u64) {
+        fromAddrPtr + 8u64
+    } else {
+        UInt64(unsafe { CPointer<UInt8>(inout dummyLen).toUIntNative() })
+    }
+
+    let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
+    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
+    while (true) {
+        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, saPtr, saLenPtr)
+        if (r.isOk()) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            return r.valI32()
+        }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e != SYS_EAGAIN) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(e)
+            return -1i32
+        }
+        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
+            netSchdfdWaitInlock(rawFd, SCHDFD_EV_READ)
+        } else {
+            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_READ, timeoutNs)
+        }
+        if (wErr != 0i32) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(mapWaitErr(wErr))
+            return -1i32
+        }
+    }
+    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+    return -1i32
+}
+
+// `CJ_SockRecvfrom`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecvfrom(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    fromAddrPtr: UInt64
+): Int32 {
+    return netSockRecvfromTimeout(sock, buf, len, flags, fromAddrPtr, SOCK_NO_TIMEOUT)
+}
+
+// `CJ_MRT_SockRecvfromNonBlock`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockRecvfromNonBlock(
+    sock: Int64,
+    buf: UInt64,
+    len: UInt32,
+    flags: Int32,
+    fromAddrPtr: UInt64
+): Int32 {
+    if (buf == 0u64 || len == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    var dummyLen: UInt32 = 0u32
+    let saPtr = if (fromAddrPtr != 0u64 && rawReadU64(fromAddrPtr) != 0u64) {
+        rawReadU64(fromAddrPtr)
+    } else {
+        0u64
+    }
+    let saLenPtr = if (saPtr != 0u64) {
+        fromAddrPtr + 8u64
+    } else {
+        UInt64(unsafe { CPointer<UInt8>(inout dummyLen).toUIntNative() })
+    }
+    while (true) {
+        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, saPtr, saLenPtr)
+        if (r.isOk()) { return r.valI32() }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
+        return -1i32
+    }
+    return -1i32
+}
+
+// =============================================================================
+// 6. KeepAlive, Local/Peer Address, Socket Options & Netpoll Wrappers
+// =============================================================================
+
+// `CJ_SockKeepAliveSet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockKeepAliveSet(sock: Int64, cfgPtr: UInt64): Int32 {
+    if (cfgPtr == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    if (netType != NET_TYPE_TCP) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
+        return -1i32
+    }
+    let err = netPalKeepAliveSet(rawFd, cfgPtr)
+    if (err != 0i32) {
+        let _ = netSockErrnoSet(err)
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockLocalAddrGet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockLocalAddrGet(sock: Int64, addrPtr: UInt64): Int32 {
+    if (addrPtr == 0u64 || rawReadU64(addrPtr) == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let r = netPalGetSockName(rawFd, rawReadU64(addrPtr), addrPtr + 8u64)
+    if (r.isErr()) {
+        let _ = netSockErrnoSet(r.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_MRT_SockPeerAddrGet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockPeerAddrGet(sock: Int64, addrPtr: UInt64): Int32 {
+    if (addrPtr == 0u64 || rawReadU64(addrPtr) == 0u64) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let r = netPalGetPeerName(rawFd, rawReadU64(addrPtr), addrPtr + 8u64)
+    if (r.isErr()) {
+        let _ = netSockErrnoSet(r.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_SockOptionSet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockOptionSet(
+    sock: Int64,
+    level: Int32,
+    optname: Int32,
+    optval: UInt64,
+    optlen: Int32
+): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let r = netPalSetSockOpt(rawFd, level, optname, optval, UInt32(optlen))
+    if (r.isErr()) {
+        let _ = netSockErrnoSet(r.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// `CJ_SockOptionGet`
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockOptionGet(
+    sock: Int64,
+    level: Int32,
+    optname: Int32,
+    optval: UInt64,
+    optlenPtr: UInt64
+): Int32 {
+    var netType: UInt32 = 0u32
+    var rawFd: Int32 = -1i32
+    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_BUTT),
+        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    let r = netPalGetSockOpt(rawFd, level, optname, optval, optlenPtr)
+    if (r.isErr()) {
+        let _ = netSockErrnoSet(r.errno())
+        return -1i32
+    }
+    return 0i32
+}
+
+// Netpoll / Notify direct exports (mirroring `NetPoll*` / `CJ_Netpoll*` surface)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollCreate(): UInt64 {
+    return schedLiveNetpollCreate()
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollExit(npfd: UInt64): UInt64 {
+    return schedLiveNetpollExit(npfd)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: UInt32): Int32 {
+    return schedLiveNetpollAdd(npfd, fd, data, events)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollDel(npfd: UInt64, fd: Int32): Int32 {
+    return schedLiveNetpollDel(npfd, fd)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollWait(npfd: UInt64, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): Int32 {
+    return schedLiveNetpollWait(npfd, eventsAddr, maxEvents, timeoutMs)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, arg: UInt64): UInt64 {
+    return schedLiveSchdpollNotifyAdd(fd, events, fnPtr, arg)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPollNotifyDel(fd: Int32, pd: UInt64): Int32 {
+    return schedLiveSchdpollNotifyDel(fd, pd)
+}

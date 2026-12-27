@@ -130,10 +130,56 @@ func testConcurrentBufferPublication(): Int64 {
     return 0
 }
 
+func testCpuProfileSampleEnvelopeAndHeapDump(): Int64 {
+    let fds = LibC.malloc<Int32>(count: 2)
+    if (unsafe { pipe(fds) } != 0i32) {
+        unsafe { LibC.free(fds) }
+        return fail("pipe setup for cpu profile")
+    }
+    let rFd = unsafe { fds.read(0) }
+    let wFd = unsafe { fds.read(1) }
+    unsafe { LibC.free(fds) }
+
+    if (!diagStartCpuProfiling()) {
+        let _ = sysClose(rFd); let _ = sysClose(wFd)
+        return fail("diagStartCpuProfiling")
+    }
+    if (!diagRecordCpuSample(0x1111_2222u64, 101u64)) { return fail("record sample 0") }
+    if (!diagRecordCpuSample(0x3333_4444u64, 202u64)) { return fail("record sample 1") }
+    if (diagGetCpuSampleCount() != 2u64) { return fail("sample count == 2") }
+    if (!diagStopCpuProfiling(wFd)) { return fail("diagStopCpuProfiling(wFd)") }
+    if (!diagDumpHeap(wFd)) { return fail("diagDumpHeap(wFd)") }
+    let _ = sysClose(wFd)
+
+    // Expect: CPU profile (24B header + 8B count + 2*16B samples = 64B) + Heap dump (32B) = 96B
+    let buf = LibC.malloc<UInt8>(count: 128)
+    var got: UInt64 = 0u64
+    while (got < 96u64) {
+        let r = sysRead(rFd, unsafe { buf + Int64(got) }, 96u64 - got)
+        if (r.isErr() || r.valU64() == 0u64) { break }
+        got = got + r.valU64()
+    }
+    let _ = sysClose(rFd)
+    let addr = UInt64(buf.toUIntNative())
+    let magicOk = rawReadU8(addr) == 0x43u8 && rawReadU8(addr + 1u64) == 0x4Au8 &&
+        rawReadU8(addr + 2u64) == 0x44u8 && rawReadU8(addr + 3u64) == 0x47u8 &&
+        rawReadU8(addr + 5u64) == 2u8
+    let cnt = rawReadU64(addr + 24u64)
+    let pc0 = rawReadU64(addr + 32u64)
+    let tid1 = rawReadU64(addr + 56u64)
+    let heapKind = rawReadU8(addr + 64u64 + 5u64)
+    unsafe { LibC.free(buf) }
+    if (got != 96u64 || !magicOk || cnt != 2u64 || pc0 != 0x1111_2222u64 || tid1 != 202u64 || heapKind != 1u8) {
+        return fail("cpu profile & heap dump envelope verification")
+    }
+    return 0
+}
+
 main(): Int64 {
     if (testDiagWriteAdvancesShortWrites() != 0) { return 1 }
     if (testConcurrentProfilingTransitions() != 0) { return 2 }
     if (testConcurrentBufferPublication() != 0) { return 3 }
-    println("[PASS] rt_diag retry, atomic profiling, and buffer publication tests")
+    if (testCpuProfileSampleEnvelopeAndHeapDump() != 0) { return 4 }
+    println("[PASS] rt_diag retry, atomic profiling, sample envelope, and buffer publication tests")
     return 0
 }
