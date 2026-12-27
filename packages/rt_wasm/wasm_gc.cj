@@ -907,6 +907,7 @@ public func cjwCollectInternal(): UInt64 {
         return 0u64
     }
     g_inGc = 1u8
+    unsafe { cjw_world_stop() }
     refreshFastBudget()
     let startUs = unsafe { cjw_selfhost_now_us() }
     g_gcMemEnd = UInt64(wasmMemorySizePages()) * UInt64(CJW_WASM_PAGE)
@@ -943,6 +944,7 @@ public func cjwCollectInternal(): UInt64 {
     g_gcTimeUs += unsafe { cjw_selfhost_now_us() } - startUs
     unsafe { cjw_selfhost_gc_hook(1i32) }
     g_inGc = 0u8
+    unsafe { cjw_world_resume() }
     refreshFastBudget()
     return freed
 }

@@ -26,22 +26,9 @@ foreign func memmove(dst: CPointer<Unit>, src: CPointer<Unit>, n: UIntNative): C
 @FastNative
 foreign func _exit(status: Int32): Unit
 
-// Host seam implemented by CjWasmSelfhostShim.c.
-foreign func cjw_selfhost_fail(errCode: UInt32, exitCode: Int32): Unit
-foreign func cjw_selfhost_heap_ready(): Unit
-foreign func cjw_selfhost_memory_grow(pages: UInt32): UInt32
-foreign func cjw_selfhost_memory_size(): UInt32
-foreign func cjw_selfhost_env(which: UInt32): UInt32
-foreign func cjw_selfhost_now_us(): UInt64
-foreign func cjw_selfhost_invoke_finalizer(obj: UInt32, method: UInt32): Unit
-foreign func cjw_selfhost_gc_hook(phase: Int32): Unit
-foreign func cjw_selfhost_alloc_redzone(size: UInt32): UInt32
-
-// Implemented by CjWasmThreads.c, CjWasmJspi.c and CjWasmHandles.c.
-foreign func cjw_in_exclusive_scope(): Bool
-foreign func cjw_context(): CPointer<Unit>
-foreign func cjw_trace_contexts(chain: CFunc<(UInt32) -> Unit>, root: CFunc<(UInt32, UInt32) -> Unit>): Unit
-foreign func cjw_trace_suspended(chain: CFunc<(UInt32) -> Unit>, root: CFunc<(UInt32, UInt32) -> Unit>): Unit
+// All host seam (`cjw_selfhost_*`), threading (`cjw_context`, `cjw_trace_contexts`,
+// `cjw_in_exclusive_scope`, `cjw_heap_lock/unlock`, `cjw_world_stop/resume`), and
+// JSPI (`cjw_trace_suspended`) routines are defined in pure Cangjie in this package.
 
 public const CJW_WASM_PAGE: UInt32 = 65536u32
 public const CJW_BLOCK_SHIFT: UInt32 = 12u32
@@ -989,7 +976,7 @@ func popCell(cur: CPointer<UInt32>, freeBits: UInt64): CPointer<UInt8> {
 @OverflowWrapping
 func allocFast(size: UInt32): CPointer<UInt8> {
     let remain = g_fastRemain
-    if (remain == 0u32 || size >= CJW_SMALL_MAX) { return CPointer<UInt8>() }
+    if (remain == 0u32 || g_wasmThreadsActive != 0u8 || size >= CJW_SMALL_MAX) { return CPointer<UInt8>() }
     unsafe {
         let cur = CPointer<UInt32>(g_granuleCursor.read(Int64((size + CJW_GRANULE) >> CJW_GRANULE_SHIFT)))
         let cell = cur.read(CUR_CELL)
@@ -1211,18 +1198,24 @@ func allocSlow(size: UInt32, cls: UInt32, cursorPtr: CPointer<CjwAllocCursor>): 
 public func cjw_heap_alloc(reqSize: UInt32): UInt32 {
     let p = allocFast(reqSize)
     if (!p.isNull()) { return UInt32(p.toUIntNative()) }
+    let locked = g_wasmThreadsActive != 0u8
+    if (locked) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     var size = reqSize
     if (size == 0u32) { size = CJW_GRANULE }
     if (size > 0x80000000u32) {
+        if (locked) { unsafe { cjw_heap_unlock() } }
         cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
         return 0u32
     }
     let cls = sizeClassOf(size + 1u32)
-    if (cls == CJW_NCLASSES) {
-        return allocSlow(size, cls, CPointer<CjwAllocCursor>())
+    let res = if (cls == CJW_NCLASSES) {
+        allocSlow(size, cls, CPointer<CjwAllocCursor>())
+    } else {
+        allocSlow(size, cls, unsafe { p_cursors() + Int64(cls) })
     }
-    return allocSlow(size, cls, unsafe { p_cursors() + Int64(cls) })
+    if (locked) { unsafe { cjw_heap_unlock() } }
+    return res
 }
 
 @C

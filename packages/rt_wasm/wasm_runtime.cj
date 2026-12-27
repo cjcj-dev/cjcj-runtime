@@ -53,22 +53,24 @@ public func CJ_MCC_WriteRefField_Weak(ref: UInt32, _: UInt32, field: UInt32): Un
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func CJ_MCC_AtomicReadReference(_: UInt32, field: UInt32, _: Int32): UInt32 { return wasmReadU32(field) }
+public func CJ_MCC_AtomicReadReference(_: UInt32, field: UInt32, _: Int32): UInt32 {
+    return wasmAtomicLoadU32(field, CJW_MEM_SEQ_CST)
+}
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func CJ_MCC_AtomicWriteReference(ref: UInt32, _: UInt32, field: UInt32, _: Int32): Unit { wasmWriteU32(field, ref) }
+public func CJ_MCC_AtomicWriteReference(ref: UInt32, _: UInt32, field: UInt32, _: Int32): Unit {
+    wasmAtomicStoreU32(field, ref, CJW_MEM_SEQ_CST)
+}
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_AtomicSwapReference(ref: UInt32, _: UInt32, field: UInt32, _: Int32): UInt32 {
-    let old = wasmReadU32(field)
-    wasmWriteU32(field, ref)
-    return old
+    return wasmAtomicSwapU32(field, ref, CJW_MEM_SEQ_CST)
 }
 
 @C
@@ -77,10 +79,7 @@ public func CJ_MCC_AtomicSwapReference(ref: UInt32, _: UInt32, field: UInt32, _:
 @OverflowWrapping
 public func CJ_MCC_AtomicCompareAndSwapReference(oldRef: UInt32, newRef: UInt32, _: UInt32,
     field: UInt32, _: Int32, _: Int32): Bool {
-    let observed = wasmReadU32(field)
-    if (observed != oldRef) { return false }
-    wasmWriteU32(field, newRef)
-    return true
+    return wasmAtomicCasU32(field, oldRef, newRef)
 }
 
 @NoHeapAlloc
