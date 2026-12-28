@@ -84,7 +84,7 @@ public struct CjSafepointFrameX64 {
 }
 
 // =============================================================================
-// 2. Foreign Assembly Declarations (.S Surface)
+// 2. Foreign Assembly Declarations (globalAsm entry points)
 // =============================================================================
 
 @FastNative
@@ -159,7 +159,7 @@ foreign func cj_cpu_ticks(): UInt64
 @FastNative
 foreign func cj_rt_root_slot(idx: UInt64): CPointer<UInt64>
 
-// Stage-A/B Hardware Lock-Free Atomics (x86_64.S / aarch64.S)
+// Stage-A/B Hardware Lock-Free Atomics (asm/x86_64.cj and asm/aarch64.cj)
 @FastNative
 foreign func cj_atomic_load_u32(ptr: CPointer<UInt32>, order: Int32): UInt32
 @FastNative
@@ -411,7 +411,7 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
 @Frozen
 public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
     var value = 0u32
-    unsafe { asm!("mov {value:e}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("mov {value:e}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
     return value
 }
 
@@ -423,7 +423,7 @@ public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
 @Frozen
 public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
     var value = 0u32
-    unsafe { asm!("ldar {value:w}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("ldar {value:w}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
     return value
 }
 
@@ -436,9 +436,9 @@ public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
 public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, order: Int32): Unit {
     if (order == 5i32) {
         var word = val
-        unsafe { asm!("xchg [{ptr}], {word:e}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
+        unsafe { asm("xchg [{ptr}], {word:e}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
     } else {
-        unsafe { asm!("mov [{ptr}], {val:e}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+        unsafe { asm("mov [{ptr}], {val:e}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
     }
 }
 
@@ -449,7 +449,7 @@ public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, order: Int32):
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, _: Int32): Unit {
-    unsafe { asm!("stlr {val:w}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("stlr {val:w}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
 }
 
 @OverflowWrapping
@@ -478,7 +478,7 @@ public func asmAtomicXchgU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
 @Frozen
 public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     var old = val
-    unsafe { asm!("lock xadd [{ptr}], {old:e}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("lock xadd [{ptr}], {old:e}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
     return old
 }
 
@@ -493,7 +493,7 @@ public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     var next = 0u32
     var status = 0u32
     unsafe {
-        asm!("2: ldaxr {old:w}, [{ptr}]\nadd {next:w}, {old:w}, {val:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, 2b",
+        asm("2: ldaxr {old:w}, [{ptr}]\nadd {next:w}, {old:w}, {val:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, 2b",
             old = out("reg") old, next = out("reg") next, status = out("reg") status,
             ptr = in("reg") ptr, val = in("reg") val, options(nostack))
     }
@@ -526,7 +526,7 @@ public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
 @Frozen
 public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
     var value = 0u64
-    unsafe { asm!("mov {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("mov {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
     return value
 }
 
@@ -538,7 +538,7 @@ public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
 @Frozen
 public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
     var value = 0u64
-    unsafe { asm!("ldar {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("ldar {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
     return value
 }
 
@@ -551,9 +551,9 @@ public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
 public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, order: Int32): Unit {
     if (order == 5i32) {
         var word = val
-        unsafe { asm!("xchg [{ptr}], {word}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
+        unsafe { asm("xchg [{ptr}], {word}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
     } else {
-        unsafe { asm!("mov [{ptr}], {val}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+        unsafe { asm("mov [{ptr}], {val}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
     }
 }
 
@@ -564,7 +564,7 @@ public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, order: Int32):
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, _: Int32): Unit {
-    unsafe { asm!("stlr {val}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("stlr {val}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
 }
 
 @OverflowWrapping
@@ -593,7 +593,7 @@ public func asmAtomicXchgU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
 @Frozen
 public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
     var old = val
-    unsafe { asm!("lock xadd [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("lock xadd [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
     return old
 }
 
@@ -608,7 +608,7 @@ public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
     var next = 0u64
     var status = 0u32
     unsafe {
-        asm!("2: ldaxr {old}, [{ptr}]\nadd {next}, {old}, {val}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, 2b",
+        asm("2: ldaxr {old}, [{ptr}]\nadd {next}, {old}, {val}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, 2b",
             old = out("reg") old, next = out("reg") next, status = out("reg") status,
             ptr = in("reg") ptr, val = in("reg") val, options(nostack))
     }

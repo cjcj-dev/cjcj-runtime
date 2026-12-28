@@ -19,7 +19,7 @@ import rt_zgc.{zU64ToU64Ptr, Z_POINTER_REMEMBERED_MASK}
 // -----------------------------------------------------------------------------
 // Package-local atomics. On x86_64 each one is a single inline instruction, so the
 // hot paths below stay leaf functions; other targets call the rt_mem primitives.
-// asm! without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
+// asm without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
 // load and a plain store is a release store.
 // -----------------------------------------------------------------------------
 @When[arch == "x86_64"]
@@ -30,7 +30,7 @@ import rt_zgc.{zU64ToU64Ptr, Z_POINTER_REMEMBERED_MASK}
 @Frozen
 func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
     var out = 0u64
-    unsafe { asm!("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
     return out
 }
 
@@ -52,7 +52,7 @@ func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
 @Frozen
 func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
     var old = value
-    unsafe { asm!("xchg [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("xchg [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
     return old
 }
 
@@ -74,7 +74,7 @@ func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
 @Frozen
 func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
     var old = expected
-    unsafe { asm!("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
     return old
 }
 
@@ -112,7 +112,7 @@ func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
 @Frozen
 func zxCtz(value: UInt64): UInt64 {
     var out = 0u64
-    unsafe { asm!("rep bsf {out}, {value}", out = out("reg") out, value = in("reg") value, options(nostack, nomem, pure)) }
+    unsafe { asm("rep bsf {out}, {value}", out = out("reg") out, value = in("reg") value, options(nostack, nomem, pure)) }
     return out
 }
 
@@ -125,7 +125,7 @@ func zxCtz(value: UInt64): UInt64 {
 func zxCtz(value: UInt64): UInt64 {
     var out = 0u64
     unsafe {
-        asm!("rbit {out}, {value}\nclz {out}, {out}", out = out("reg") out,
+        asm("rbit {out}, {value}\nclz {out}, {out}", out = out("reg") out,
             value = in("reg") value, options(nostack, nomem, pure))
     }
     return out

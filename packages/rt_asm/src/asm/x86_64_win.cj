@@ -11,8 +11,8 @@
 //     `.seh_savereg`/`.seh_savexmm`/`.seh_endprologue`/`.seh_endproc` unwind metadata
 //
 // Ports all irreducible stubs matching:
-//   - `packages/rt_asm/src/x86_64.S` (L0a substrate, CJThread switch, atomics, hooks)
-//   - `packages/rt_asm/src/cpu_gate_x86_64.S` (Win64 `_CGP_cjcj_cpu_gate`)
+//   - `packages/rt_asm/src/asm/x86_64.cj` (L0a substrate, CJThread switch, atomics, hooks)
+//   - `packages/rt_asm/src/asm/cpu_gate_x86_64.cj` (Win64 `_CGP_cjcj_cpu_gate`)
 //   - `src/cjcj_abi_bridge.S` (freestanding `_CGP*` stubs, `__atomic_*`, `*.ti`)
 //   - `runtime/src/arch/x86_64_windows/*.S` (C2N, N2C, I2N, CalleeSavedStub,
 //     HandleSafepoint, HandleReturnSafepoint, StackGrowStub, ThrowStackOverflowStub,
@@ -22,49 +22,22 @@
 // 0. BSS Runtime State & Constants
 // =============================================================================
 
-#define CJTHREAD_THREAD_OFFSET      0x10
-#define CJTHREAD_CONTEXT_OFFSET     0x18
-#define THREAD_CJTHREAD_OFFSET      0x10
-#define THREAD_CJTHREAD0_OFFSET     0x18
-#define THREAD_PROCESSOR_OFFSET     0x38
+package rt_asm
 
-// CJThreadContext offsets matching `context_offset.h` (`#ifdef MRT_WINDOWS`)
-#define CONTEXT_RSP                 0x00
-#define CONTEXT_RBP                 0x08
-#define CONTEXT_RBX                 0x10
-#define CONTEXT_RIP                 0x18
-#define CONTEXT_R12                 0x20
-#define CONTEXT_R13                 0x28
-#define CONTEXT_R14                 0x30
-#define CONTEXT_R15                 0x38
-#define CONTEXT_MXCSR               0x40
-#define CONTEXT_FPU_CW              0x44
-#define CONTEXT_RDI                 0x48
-#define CONTEXT_RSI                 0x50
-#define CONTEXT_XMM6                0x58
-#define CONTEXT_XMM7                0x68
-#define CONTEXT_XMM8                0x78
-#define CONTEXT_XMM9                0x88
-#define CONTEXT_XMM10               0x98
-#define CONTEXT_XMM11               0xA8
-#define CONTEXT_XMM12               0xB8
-#define CONTEXT_XMM13               0xC8
-#define CONTEXT_XMM14               0xD8
-#define CONTEXT_XMM15               0xE8
-#define CONTEXT_GS_STACK_LOW        0xF8
-#define CONTEXT_GS_STACK_HIGH       0x100
-#define CONTEXT_GS_STACK_DEALLOC    0x108
+@When[asm_arch == "x86_64" && asm_os == "windows"]
+globalAsm(#"
+// CJThreadContext byte offsets come from 00_context.cj and sched_live.cj.
 
-#define C2NStubFrameSize                    (8 * 46)
-#define N2CStubFrameSize                    (8 * 52)
-#define I2NStubFrameSize                    (8 * 34)
-#define CalleeSavedRegistersStubFrameSize   (12 * 8)
-#define CalleeSavedRegistersStubFrameSize1  (14 * 8)
-#define SafepointStubFrameSize              (8 * 46 + 32)
-#define ReturnSafepointStubFrameSize        (8 * 46 + 32)
-#define StackGrowStubFrame                  (8 * 46 + 32)
-#define ExclusiveScopeFrameSize             (8 * 26)
-#define EHContextFrameSize                  (240 + 32 + 8)
+    .equ .LC2NStubFrameSize, (8 * 46)
+    .equ .LN2CStubFrameSize, (8 * 52)
+    .equ .LI2NStubFrameSize, (8 * 34)
+    .equ .LCalleeSavedRegistersStubFrameSize, (12 * 8)
+    .equ .LCalleeSavedRegistersStubFrameSize1, (14 * 8)
+    .equ .LSafepointStubFrameSize, (8 * 46 + 32)
+    .equ .LReturnSafepointStubFrameSize, (8 * 46 + 32)
+    .equ .LStackGrowStubFrame, (8 * 46 + 32)
+    .equ .LExclusiveScopeFrameSize, (8 * 26)
+    .equ .LEHContextFrameSize, (240 + 32 + 8)
 
     .bss
     .p2align 3
@@ -80,16 +53,22 @@ cj_rt_root_slots_bss:   .zero 64
     .p2align 4, 0x90
 
 // =============================================================================
-// 1. Syscall Shim (Win64 has no Linux syscall ABI; dispatch optional hook or -ENOSYS)
+// 1. Syscall Shim (Win64 has no Linux syscall ABI, dispatch optional hook or -ENOSYS)
 // =============================================================================
 
-    .def cj_win_set_syscall_hook; .scl 2; .type 32; .endef
+    .def cj_win_set_syscall_hook
+    .scl 2
+    .type 32
+    .endef
     .globl cj_win_set_syscall_hook
 cj_win_set_syscall_hook:
     movq    %rcx, g_cj_win_syscall_hook(%rip)
     retq
 
-    .def cj_sys_syscall6; .scl 2; .type 32; .endef
+    .def cj_sys_syscall6
+    .scl 2
+    .type 32
+    .endef
     .globl cj_sys_syscall6
 cj_sys_syscall6:
     movq    g_cj_win_syscall_hook(%rip), %rax
@@ -109,19 +88,22 @@ cj_sys_syscall6:
     .seh_endprologue
     xorl    %ebp, %ebp
     movq    %r13, %rcx
-    # Entry RSP is 0 mod 16. Reserve 32 bytes of Win64 shadow space, so the
-    # call site remains RSP = 0 mod 16; callq then pushes the return address.
+    // Entry RSP is 0 mod 16. Reserve 32 bytes of Win64 shadow space, so the
+    // call site remains RSP = 0 mod 16, callq then pushes the return address.
     subq    $32, %rsp
     callq   *%r12
     ud2
     .seh_endproc
 
-    .def cj_ctx_init; .scl 2; .type 32; .endef
+    .def cj_ctx_init
+    .scl 2
+    .type 32
+    .endef
     .globl cj_ctx_init
 cj_ctx_init:
     andq    $-16, %rdx
-    # (stackTop & -16) is 0 mod 16; subtracting 32 keeps the fresh entry RSP
-    # at 0 mod 16. The trampoline's separate subq $32 reserves shadow space.
+    // (stackTop & -16) is 0 mod 16, subtracting 32 keeps the fresh entry RSP
+    // at 0 mod 16. The trampoline's separate subq $32 reserves shadow space.
     subq    $32, %rdx
     movq    $0, (%rdx)
     movq    %rdx, 0x00(%rcx)
@@ -140,7 +122,10 @@ cj_ctx_init:
     movq    $0, 0xf8(%rcx)
     retq
 
-    .def cj_ctx_swap; .scl 2; .type 32; .endef
+    .def cj_ctx_swap
+    .scl 2
+    .type 32
+    .endef
     .globl cj_ctx_swap
 cj_ctx_swap:
     leaq    8(%rsp), %rax
@@ -157,11 +142,16 @@ cj_ctx_swap:
     movq    %rax, 0x48(%rcx)
     stmxcsr 0x50(%rcx)
     fnstcw  0x54(%rcx)
-    movdqu  %xmm6,  0x58(%rcx); movdqu %xmm7,  0x68(%rcx)
-    movdqu  %xmm8,  0x78(%rcx); movdqu %xmm9,  0x88(%rcx)
-    movdqu  %xmm10, 0x98(%rcx); movdqu %xmm11, 0xa8(%rcx)
-    movdqu  %xmm12, 0xb8(%rcx); movdqu %xmm13, 0xc8(%rcx)
-    movdqu  %xmm14, 0xd8(%rcx); movdqu %xmm15, 0xe8(%rcx)
+    movdqu  %xmm6,  0x58(%rcx)
+    movdqu %xmm7,  0x68(%rcx)
+    movdqu  %xmm8,  0x78(%rcx)
+    movdqu %xmm9,  0x88(%rcx)
+    movdqu  %xmm10, 0x98(%rcx)
+    movdqu %xmm11, 0xa8(%rcx)
+    movdqu  %xmm12, 0xb8(%rcx)
+    movdqu %xmm13, 0xc8(%rcx)
+    movdqu  %xmm14, 0xd8(%rcx)
+    movdqu %xmm15, 0xe8(%rcx)
     movq    0x00(%rdx), %rsp
     movq    0x08(%rdx), %rbp
     movq    0x10(%rdx), %rbx
@@ -173,11 +163,16 @@ cj_ctx_swap:
     movq    0x40(%rdx), %r15
     ldmxcsr 0x50(%rdx)
     fldcw   0x54(%rdx)
-    movdqu  0x58(%rdx), %xmm6;  movdqu 0x68(%rdx), %xmm7
-    movdqu  0x78(%rdx), %xmm8;  movdqu 0x88(%rdx), %xmm9
-    movdqu  0x98(%rdx), %xmm10; movdqu 0xa8(%rdx), %xmm11
-    movdqu  0xb8(%rdx), %xmm12; movdqu 0xc8(%rdx), %xmm13
-    movdqu  0xd8(%rdx), %xmm14; movdqu 0xe8(%rdx), %xmm15
+    movdqu  0x58(%rdx), %xmm6
+    movdqu 0x68(%rdx), %xmm7
+    movdqu  0x78(%rdx), %xmm8
+    movdqu 0x88(%rdx), %xmm9
+    movdqu  0x98(%rdx), %xmm10
+    movdqu 0xa8(%rdx), %xmm11
+    movdqu  0xb8(%rdx), %xmm12
+    movdqu 0xc8(%rdx), %xmm13
+    movdqu  0xd8(%rdx), %xmm14
+    movdqu 0xe8(%rdx), %xmm15
     movq    0x48(%rdx), %rax
     jmpq    *%rax
 
@@ -187,134 +182,152 @@ cj_ctx_swap:
 
 .macro WinCjCtxSave c
     leaq    8(%rsp), %r11
-    movq    %r11, CONTEXT_RSP(\c)
-    movq    %rbp, CONTEXT_RBP(\c)
-    movq    %rbx, CONTEXT_RBX(\c)
+    movq    %r11, LX64_CTX_RSP(\c)
+    movq    %rbp, LX64_CTX_RBP(\c)
+    movq    %rbx, LX64_CTX_RBX(\c)
     movq    (%rsp), %r11
-    movq    %r11, CONTEXT_RIP(\c)
-    movq    %r12, CONTEXT_R12(\c)
-    movq    %r13, CONTEXT_R13(\c)
-    movq    %r14, CONTEXT_R14(\c)
-    movq    %r15, CONTEXT_R15(\c)
-    stmxcsr CONTEXT_MXCSR(\c)
-    fnstcw  CONTEXT_FPU_CW(\c)
-    movq    %rdi, CONTEXT_RDI(\c)
-    movq    %rsi, CONTEXT_RSI(\c)
-    movdqu  %xmm6,  CONTEXT_XMM6(\c)
-    movdqu  %xmm7,  CONTEXT_XMM7(\c)
-    movdqu  %xmm8,  CONTEXT_XMM8(\c)
-    movdqu  %xmm9,  CONTEXT_XMM9(\c)
-    movdqu  %xmm10, CONTEXT_XMM10(\c)
-    movdqu  %xmm11, CONTEXT_XMM11(\c)
-    movdqu  %xmm12, CONTEXT_XMM12(\c)
-    movdqu  %xmm13, CONTEXT_XMM13(\c)
-    movdqu  %xmm14, CONTEXT_XMM14(\c)
-    movdqu  %xmm15, CONTEXT_XMM15(\c)
+    movq    %r11, LX64_CTX_RIP(\c)
+    movq    %r12, LX64_CTX_R12(\c)
+    movq    %r13, LX64_CTX_R13(\c)
+    movq    %r14, LX64_CTX_R14(\c)
+    movq    %r15, LX64_CTX_R15(\c)
+    stmxcsr LX64_CTX_MXCSR(\c)
+    fnstcw  LX64_CTX_FPU_CW(\c)
+    movq    %rdi, LX64_CTX_RDI(\c)
+    movq    %rsi, LX64_CTX_RSI(\c)
+    movdqu  %xmm6,  LX64_CTX_XMM6(\c)
+    movdqu  %xmm7,  LX64_CTX_XMM7(\c)
+    movdqu  %xmm8,  LX64_CTX_XMM8(\c)
+    movdqu  %xmm9,  LX64_CTX_XMM9(\c)
+    movdqu  %xmm10, LX64_CTX_XMM10(\c)
+    movdqu  %xmm11, LX64_CTX_XMM11(\c)
+    movdqu  %xmm12, LX64_CTX_XMM12(\c)
+    movdqu  %xmm13, LX64_CTX_XMM13(\c)
+    movdqu  %xmm14, LX64_CTX_XMM14(\c)
+    movdqu  %xmm15, LX64_CTX_XMM15(\c)
     movq    %gs:0x10, %r11
-    movq    %r11, CONTEXT_GS_STACK_LOW(\c)
+    movq    %r11, LX64_CTX_GS_STACK_LOW(\c)
     movq    %gs:0x08, %r11
-    movq    %r11, CONTEXT_GS_STACK_HIGH(\c)
+    movq    %r11, LX64_CTX_GS_STACK_HIGH(\c)
     movq    %gs:0x1478, %r11
-    movq    %r11, CONTEXT_GS_STACK_DEALLOC(\c)
+    movq    %r11, LX64_CTX_GS_STACK_DEALLOC(\c)
 .endm
 
 .macro WinCjCtxResume c
-    movq    CONTEXT_RSP(\c), %rsp
-    movq    CONTEXT_RBP(\c), %rbp
-    movq    CONTEXT_RBX(\c), %rbx
-    movq    CONTEXT_RIP(\c), %r11
-    movq    CONTEXT_R12(\c), %r12
-    movq    CONTEXT_R13(\c), %r13
-    movq    CONTEXT_R14(\c), %r14
-    movq    CONTEXT_R15(\c), %r15
-    ldmxcsr CONTEXT_MXCSR(\c)
-    fldcw   CONTEXT_FPU_CW(\c)
-    movq    CONTEXT_RDI(\c), %rdi
-    movq    CONTEXT_RSI(\c), %rsi
-    movdqu  CONTEXT_XMM6(\c),  %xmm6
-    movdqu  CONTEXT_XMM7(\c),  %xmm7
-    movdqu  CONTEXT_XMM8(\c),  %xmm8
-    movdqu  CONTEXT_XMM9(\c),  %xmm9
-    movdqu  CONTEXT_XMM10(\c), %xmm10
-    movdqu  CONTEXT_XMM11(\c), %xmm11
-    movdqu  CONTEXT_XMM12(\c), %xmm12
-    movdqu  CONTEXT_XMM13(\c), %xmm13
-    movdqu  CONTEXT_XMM14(\c), %xmm14
-    movdqu  CONTEXT_XMM15(\c), %xmm15
-    movq    CONTEXT_GS_STACK_LOW(\c), %r10
+    movq    LX64_CTX_RSP(\c), %rsp
+    movq    LX64_CTX_RBP(\c), %rbp
+    movq    LX64_CTX_RBX(\c), %rbx
+    movq    LX64_CTX_RIP(\c), %r11
+    movq    LX64_CTX_R12(\c), %r12
+    movq    LX64_CTX_R13(\c), %r13
+    movq    LX64_CTX_R14(\c), %r14
+    movq    LX64_CTX_R15(\c), %r15
+    ldmxcsr LX64_CTX_MXCSR(\c)
+    fldcw   LX64_CTX_FPU_CW(\c)
+    movq    LX64_CTX_RDI(\c), %rdi
+    movq    LX64_CTX_RSI(\c), %rsi
+    movdqu  LX64_CTX_XMM6(\c),  %xmm6
+    movdqu  LX64_CTX_XMM7(\c),  %xmm7
+    movdqu  LX64_CTX_XMM8(\c),  %xmm8
+    movdqu  LX64_CTX_XMM9(\c),  %xmm9
+    movdqu  LX64_CTX_XMM10(\c), %xmm10
+    movdqu  LX64_CTX_XMM11(\c), %xmm11
+    movdqu  LX64_CTX_XMM12(\c), %xmm12
+    movdqu  LX64_CTX_XMM13(\c), %xmm13
+    movdqu  LX64_CTX_XMM14(\c), %xmm14
+    movdqu  LX64_CTX_XMM15(\c), %xmm15
+    movq    LX64_CTX_GS_STACK_LOW(\c), %r10
     movq    %r10, %gs:0x10
-    movq    CONTEXT_GS_STACK_HIGH(\c), %r10
+    movq    LX64_CTX_GS_STACK_HIGH(\c), %r10
     movq    %r10, %gs:0x08
-    movq    CONTEXT_GS_STACK_DEALLOC(\c), %r10
+    movq    LX64_CTX_GS_STACK_DEALLOC(\c), %r10
     movq    %r10, %gs:0x1478
     jmpq    *%r11
 .endm
 
 .macro WinCjRebind cur, dst, thr, gslot
-    movq    $0, CJTHREAD_THREAD_OFFSET(\cur)
-    movq    \thr, CJTHREAD_THREAD_OFFSET(\dst)
-    movq    \dst, THREAD_CJTHREAD_OFFSET(\thr)
+    movq    $0, LCJT_OFF_THREAD(\cur)
+    movq    \thr, LCJT_OFF_THREAD(\dst)
+    movq    \dst, LTHR_OFF_CJTHREAD(\thr)
     movq    \dst, (\gslot)
 .endm
 
-    .def CJThreadMcall; .scl 2; .type 32; .endef
+    .def CJThreadMcall
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadMcall
 CJThreadMcall:
     movq    %rcx, %r9
     movq    (%rdx), %rcx
-    leaq    CJTHREAD_CONTEXT_OFFSET(%rcx), %r8
+    leaq    LCJT_OFF_CONTEXT(%rcx), %r8
     WinCjCtxSave %r8
-    movq    CJTHREAD_THREAD_OFFSET(%rcx), %r8
-    movq    THREAD_CJTHREAD0_OFFSET(%r8), %r10
+    movq    LCJT_OFF_THREAD(%rcx), %r8
+    movq    LTHR_OFF_CJTHREAD0(%r8), %r10
     WinCjRebind %rcx, %r10, %r8, %rdx
-    leaq    CJTHREAD_CONTEXT_OFFSET(%r10), %r8
-    movq    CONTEXT_RSP(%r8), %rsp
-    ldmxcsr CONTEXT_MXCSR(%r8)
-    fldcw   CONTEXT_FPU_CW(%r8)
+    leaq    LCJT_OFF_CONTEXT(%r10), %r8
+    movq    LX64_CTX_RSP(%r8), %rsp
+    ldmxcsr LX64_CTX_MXCSR(%r8)
+    fldcw   LX64_CTX_FPU_CW(%r8)
     jmpq    *%r9
 
-    .def CJThreadMcallNosave; .scl 2; .type 32; .endef
+    .def CJThreadMcallNosave
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadMcallNosave
 CJThreadMcallNosave:
     movq    %rcx, %r9
     movq    (%rdx), %rcx
-    movq    CJTHREAD_THREAD_OFFSET(%rcx), %r8
-    movq    THREAD_CJTHREAD0_OFFSET(%r8), %r10
+    movq    LCJT_OFF_THREAD(%rcx), %r8
+    movq    LTHR_OFF_CJTHREAD0(%r8), %r10
     WinCjRebind %rcx, %r10, %r8, %rdx
-    leaq    CJTHREAD_CONTEXT_OFFSET(%r10), %r8
-    movq    CONTEXT_RSP(%r8), %rsp
-    ldmxcsr CONTEXT_MXCSR(%r8)
-    fldcw   CONTEXT_FPU_CW(%r8)
+    leaq    LCJT_OFF_CONTEXT(%r10), %r8
+    movq    LX64_CTX_RSP(%r8), %rsp
+    ldmxcsr LX64_CTX_MXCSR(%r8)
+    fldcw   LX64_CTX_FPU_CW(%r8)
     jmpq    *%r9
 
-    .def CJThreadExecute; .scl 2; .type 32; .endef
+    .def CJThreadExecute
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadExecute
 CJThreadExecute:
     movq    (%rdx), %r8
-    movq    CJTHREAD_THREAD_OFFSET(%r8), %r9
+    movq    LCJT_OFF_THREAD(%r8), %r9
     WinCjRebind %r8, %rcx, %r9, %rdx
-    leaq    CJTHREAD_CONTEXT_OFFSET(%rcx), %r9
+    leaq    LCJT_OFF_CONTEXT(%rcx), %r9
     WinCjCtxResume %r9
 
-    .def CJThreadContextInit; .scl 2; .type 32; .endef
+    .def CJThreadContextInit
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadContextInit
 CJThreadContextInit:
-    movq    %rdx, CONTEXT_RIP(%rcx)
-    movq    $0, CONTEXT_RBP(%rcx)
+    movq    %rdx, LX64_CTX_RIP(%rcx)
+    movq    $0, LX64_CTX_RBP(%rcx)
     subq    $0x28, %r8
     movq    $0, (%r8)
-    movq    %r8, CONTEXT_RSP(%rcx)
-    stmxcsr CONTEXT_MXCSR(%rcx)
-    fnstcw  CONTEXT_FPU_CW(%rcx)
+    movq    %r8, LX64_CTX_RSP(%rcx)
+    stmxcsr LX64_CTX_MXCSR(%rcx)
+    fnstcw  LX64_CTX_FPU_CW(%rcx)
     retq
 
-    .def CJThreadContextGet; .scl 2; .type 32; .endef
+    .def CJThreadContextGet
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadContextGet
 CJThreadContextGet:
     WinCjCtxSave %rcx
     retq
 
-    .def CJThreadContextSet; .scl 2; .type 32; .endef
+    .def CJThreadContextSet
+    .scl 2
+    .type 32
+    .endef
     .globl CJThreadContextSet
 CJThreadContextSet:
     WinCjCtxResume %rcx
@@ -323,7 +336,10 @@ CJThreadContextSet:
 // 3. Stack-Pivot Trampoline (`cj_stack_pivot_call`, `cj_call_on_system_stack`)
 // =============================================================================
 
-    .def cj_stack_pivot_call; .scl 2; .type 32; .endef
+    .def cj_stack_pivot_call
+    .scl 2
+    .type 32
+    .endef
     .globl cj_stack_pivot_call
     .globl cj_call_on_system_stack
 cj_stack_pivot_call:
@@ -352,13 +368,19 @@ cj_call_on_system_stack:
 // 4. Safepoint Poll Trampoline (`cj_set_safepoint_handler`, `cj_safepoint_poll_trampoline`)
 // =============================================================================
 
-    .def cj_set_safepoint_handler; .scl 2; .type 32; .endef
+    .def cj_set_safepoint_handler
+    .scl 2
+    .type 32
+    .endef
     .globl cj_set_safepoint_handler
 cj_set_safepoint_handler:
     movq    %rcx, g_cj_safepoint_handler(%rip)
     retq
 
-    .def cj_safepoint_poll_trampoline; .scl 2; .type 32; .endef
+    .def cj_safepoint_poll_trampoline
+    .scl 2
+    .type 32
+    .endef
     .globl cj_safepoint_poll_trampoline
     .globl cj_safepoint_stub_entry
 cj_safepoint_poll_trampoline:
@@ -369,31 +391,59 @@ cj_safepoint_stub_entry:
     movq    %rsp, %rbp
     subq    $416, %rsp
     .seh_stackalloc 416
-    // Layout: [0..31](%rsp) = 32B Win64 shadow space; [32..415](%rsp) = 384B CjSafepointFrameX64.
-    movq    %rbx,   40(%rsp); .seh_savereg %rbx,   40
-    movq    %rdi,   64(%rsp); .seh_savereg %rdi,   64
-    movq    %rsi,   72(%rsp); .seh_savereg %rsi,   72
-    movq    %r12,  120(%rsp); .seh_savereg %r12,  120
-    movq    %r13,  128(%rsp); .seh_savereg %r13,  128
-    movq    %r14,  136(%rsp); .seh_savereg %r14,  136
-    movq    %r15,  144(%rsp); .seh_savereg %r15,  144
-    movdqu  %xmm6,  256(%rsp); .seh_savexmm %xmm6,  256
-    movdqu  %xmm7,  272(%rsp); .seh_savexmm %xmm7,  272
-    movdqu  %xmm8,  288(%rsp); .seh_savexmm %xmm8,  288
-    movdqu  %xmm9,  304(%rsp); .seh_savexmm %xmm9,  304
-    movdqu  %xmm10, 320(%rsp); .seh_savexmm %xmm10, 320
-    movdqu  %xmm11, 336(%rsp); .seh_savexmm %xmm11, 336
-    movdqu  %xmm12, 352(%rsp); .seh_savexmm %xmm12, 352
-    movdqu  %xmm13, 368(%rsp); .seh_savexmm %xmm13, 368
-    movdqu  %xmm14, 384(%rsp); .seh_savexmm %xmm14, 384
-    movdqu  %xmm15, 400(%rsp); .seh_savexmm %xmm15, 400
+    // Layout: [0..31](%rsp) = 32B Win64 shadow space, [32..415](%rsp) = 384B CjSafepointFrameX64.
+    movq    %rbx,   40(%rsp)
+    .seh_savereg %rbx,   40
+    movq    %rdi,   64(%rsp)
+    .seh_savereg %rdi,   64
+    movq    %rsi,   72(%rsp)
+    .seh_savereg %rsi,   72
+    movq    %r12,  120(%rsp)
+    .seh_savereg %r12,  120
+    movq    %r13,  128(%rsp)
+    .seh_savereg %r13,  128
+    movq    %r14,  136(%rsp)
+    .seh_savereg %r14,  136
+    movq    %r15,  144(%rsp)
+    .seh_savereg %r15,  144
+    movdqu  %xmm6,  256(%rsp)
+    .seh_savexmm %xmm6,  256
+    movdqu  %xmm7,  272(%rsp)
+    .seh_savexmm %xmm7,  272
+    movdqu  %xmm8,  288(%rsp)
+    .seh_savexmm %xmm8,  288
+    movdqu  %xmm9,  304(%rsp)
+    .seh_savexmm %xmm9,  304
+    movdqu  %xmm10, 320(%rsp)
+    .seh_savexmm %xmm10, 320
+    movdqu  %xmm11, 336(%rsp)
+    .seh_savexmm %xmm11, 336
+    movdqu  %xmm12, 352(%rsp)
+    .seh_savexmm %xmm12, 352
+    movdqu  %xmm13, 368(%rsp)
+    .seh_savexmm %xmm13, 368
+    movdqu  %xmm14, 384(%rsp)
+    .seh_savexmm %xmm14, 384
+    movdqu  %xmm15, 400(%rsp)
+    .seh_savexmm %xmm15, 400
     .seh_endprologue
-    movq    %rax,   32(%rsp); movq %rcx,  48(%rsp); movq %rdx,  56(%rsp)
-    movq    %rbp,   80(%rsp); movq %r8,   88(%rsp); movq %r9,   96(%rsp)
-    movq    %r10,  104(%rsp); movq %r11, 112(%rsp)
-    pushfq; popq %rax; movq %rax, 152(%rsp)
-    movdqu  %xmm0, 160(%rsp); movdqu %xmm1, 176(%rsp); movdqu %xmm2, 192(%rsp)
-    movdqu  %xmm3, 208(%rsp); movdqu %xmm4, 224(%rsp); movdqu %xmm5, 240(%rsp)
+    movq    %rax,   32(%rsp)
+    movq %rcx,  48(%rsp)
+    movq %rdx,  56(%rsp)
+    movq    %rbp,   80(%rsp)
+    movq %r8,   88(%rsp)
+    movq %r9,   96(%rsp)
+    movq    %r10,  104(%rsp)
+    movq %r11, 112(%rsp)
+    pushfq
+    popq %rax
+    movq %rax, 152(%rsp)
+    movdqu  %xmm0, 160(%rsp)
+    movdqu %xmm1, 176(%rsp)
+    movdqu %xmm2, 192(%rsp)
+    movdqu  %xmm3, 208(%rsp)
+    movdqu %xmm4, 224(%rsp)
+    movdqu %xmm5, 240(%rsp)
     movq    g_cj_safepoint_handler(%rip), %rax
     testq   %rax, %rax
     jz      1f
@@ -401,15 +451,39 @@ cj_safepoint_stub_entry:
     movq    %r15, %rdx
     callq   *%rax
 1:
-    movdqu  160(%rsp), %xmm0;  movdqu 176(%rsp), %xmm1;  movdqu 192(%rsp), %xmm2;  movdqu 208(%rsp), %xmm3
-    movdqu  224(%rsp), %xmm4;  movdqu 240(%rsp), %xmm5;  movdqu 256(%rsp), %xmm6;  movdqu 272(%rsp), %xmm7
-    movdqu  288(%rsp), %xmm8;  movdqu 304(%rsp), %xmm9;  movdqu 320(%rsp), %xmm10; movdqu 336(%rsp), %xmm11
-    movdqu  352(%rsp), %xmm12; movdqu 368(%rsp), %xmm13; movdqu 384(%rsp), %xmm14; movdqu 400(%rsp), %xmm15
-    movq    152(%rsp), %rax; pushq %rax; popfq
-    movq     32(%rsp), %rax; movq  40(%rsp), %rbx; movq  48(%rsp), %rcx; movq  56(%rsp), %rdx
-    movq     64(%rsp), %rdi; movq  72(%rsp), %rsi; movq  88(%rsp), %r8;  movq  96(%rsp), %r9
-    movq    104(%rsp), %r10; movq 112(%rsp), %r11; movq 120(%rsp), %r12; movq 128(%rsp), %r13
-    movq    136(%rsp), %r14; movq 144(%rsp), %r15
+    movdqu  160(%rsp), %xmm0
+    movdqu 176(%rsp), %xmm1
+    movdqu 192(%rsp), %xmm2
+    movdqu 208(%rsp), %xmm3
+    movdqu  224(%rsp), %xmm4
+    movdqu 240(%rsp), %xmm5
+    movdqu 256(%rsp), %xmm6
+    movdqu 272(%rsp), %xmm7
+    movdqu  288(%rsp), %xmm8
+    movdqu 304(%rsp), %xmm9
+    movdqu 320(%rsp), %xmm10
+    movdqu 336(%rsp), %xmm11
+    movdqu  352(%rsp), %xmm12
+    movdqu 368(%rsp), %xmm13
+    movdqu 384(%rsp), %xmm14
+    movdqu 400(%rsp), %xmm15
+    movq    152(%rsp), %rax
+    pushq %rax
+    popfq
+    movq     32(%rsp), %rax
+    movq  40(%rsp), %rbx
+    movq  48(%rsp), %rcx
+    movq  56(%rsp), %rdx
+    movq     64(%rsp), %rdi
+    movq  72(%rsp), %rsi
+    movq  88(%rsp), %r8
+    movq  96(%rsp), %r9
+    movq    104(%rsp), %r10
+    movq 112(%rsp), %r11
+    movq 120(%rsp), %r12
+    movq 128(%rsp), %r13
+    movq    136(%rsp), %r14
+    movq 144(%rsp), %r15
     addq    $416, %rsp
     popq    %rbp
     retq
@@ -419,166 +493,344 @@ cj_safepoint_stub_entry:
 // 5. Hardware TLS (TEB `%gs:0x30`), SP/FP Probes, Pause, Cycle Counter & BSS Root Slots
 // =============================================================================
 
-    .def cj_read_sp; .scl 2; .type 32; .endef
+    .def cj_read_sp
+    .scl 2
+    .type 32
+    .endef
     .globl cj_read_sp
-cj_read_sp:         leaq 8(%rsp), %rax; retq
+cj_read_sp:         leaq 8(%rsp), %rax
+    retq
 
-    .def cj_read_fp; .scl 2; .type 32; .endef
+    .def cj_read_fp
+    .scl 2
+    .type 32
+    .endef
     .globl cj_read_fp
-cj_read_fp:         movq %rbp, %rax; retq
+cj_read_fp:         movq %rbp, %rax
+    retq
 
-    .def cj_tls_base; .scl 2; .type 32; .endef
+    .def cj_tls_base
+    .scl 2
+    .type 32
+    .endef
     .globl cj_tls_base
-cj_tls_base:        movq %gs:0x30, %rax; retq
+cj_tls_base:        movq %gs:0x30, %rax
+    retq
 
-    .def cj_get_managed_tls; .scl 2; .type 32; .endef
+    .def cj_get_managed_tls
+    .scl 2
+    .type 32
+    .endef
     .globl cj_get_managed_tls
-cj_get_managed_tls: movq %r15, %rax; retq
+cj_get_managed_tls: movq %r15, %rax
+    retq
 
-    .def cj_cpu_pause; .scl 2; .type 32; .endef
+    .def cj_cpu_pause
+    .scl 2
+    .type 32
+    .endef
     .globl cj_cpu_pause
-cj_cpu_pause:       pause; retq
+cj_cpu_pause:       pause
+    retq
 
-    .def cj_cpu_ticks; .scl 2; .type 32; .endef
+    .def cj_cpu_ticks
+    .scl 2
+    .type 32
+    .endef
     .globl cj_cpu_ticks
-cj_cpu_ticks:       rdtsc; shlq $32, %rdx; orq %rdx, %rax; retq
+cj_cpu_ticks:       rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    retq
 
-    .def cj_rt_root_slot; .scl 2; .type 32; .endef
+    .def cj_rt_root_slot
+    .scl 2
+    .type 32
+    .endef
     .globl cj_rt_root_slot
-cj_rt_root_slot:    andq $7, %rcx; leaq cj_rt_root_slots_bss(%rip), %rax; leaq (%rax,%rcx,8), %rax; retq
+cj_rt_root_slot:    andq $7, %rcx
+    leaq cj_rt_root_slots_bss(%rip), %rax
+    leaq (%rax,%rcx,8), %rax
+    retq
 
 // =============================================================================
 // 6. Hardware Lock-Free Atomics (Win64 ABI: ptr=%rcx, val/exp=%rdx, order/des=%r8)
 // =============================================================================
 
-    .def cj_atomic_load_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_load_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_load_u32
-cj_atomic_load_u32:      movl (%rcx), %eax; retq
+cj_atomic_load_u32:      movl (%rcx), %eax
+    retq
 
-    .def cj_atomic_store_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_store_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_store_u32
-cj_atomic_store_u32:     cmpl $5, %r8d; je 1f; movl %edx, (%rcx); retq
-1:                       xchgl %edx, (%rcx); retq
+cj_atomic_store_u32:     cmpl $5, %r8d
+    je 1f
+    movl %edx, (%rcx)
+    retq
+1:                       xchgl %edx, (%rcx)
+    retq
 
-    .def cj_atomic_cas_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_cas_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_cas_u32
-cj_atomic_cas_u32:       movl %edx, %eax; lock cmpxchgl %r8d, (%rcx); retq
+cj_atomic_cas_u32:       movl %edx, %eax
+    lock cmpxchgl %r8d, (%rcx)
+    retq
 
-    .def cj_atomic_xchg_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_xchg_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_xchg_u32
-cj_atomic_xchg_u32:      movl %edx, %eax; xchgl %eax, (%rcx); retq
+cj_atomic_xchg_u32:      movl %edx, %eax
+    xchgl %eax, (%rcx)
+    retq
 
-    .def cj_atomic_fetch_add_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_add_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_add_u32
-cj_atomic_fetch_add_u32: movl %edx, %eax; lock xaddl %eax, (%rcx); retq
+cj_atomic_fetch_add_u32: movl %edx, %eax
+    lock xaddl %eax, (%rcx)
+    retq
 
-    .def cj_atomic_fetch_or_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_or_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_or_u32
 cj_atomic_fetch_or_u32:  movl (%rcx), %eax
-1:                       movl %eax, %r9d; orl %edx, %r9d; lock cmpxchgl %r9d, (%rcx); jnz 1b; retq
+1:                       movl %eax, %r9d
+    orl %edx, %r9d
+    lock cmpxchgl %r9d, (%rcx)
+    jnz 1b
+    retq
 
-    .def cj_atomic_fetch_and_u32; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_and_u32
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_and_u32
 cj_atomic_fetch_and_u32: movl (%rcx), %eax
-1:                       movl %eax, %r9d; andl %edx, %r9d; lock cmpxchgl %r9d, (%rcx); jnz 1b; retq
+1:                       movl %eax, %r9d
+    andl %edx, %r9d
+    lock cmpxchgl %r9d, (%rcx)
+    jnz 1b
+    retq
 
-    .def cj_atomic_load_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_load_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_load_u64
-cj_atomic_load_u64:      movq (%rcx), %rax; retq
+cj_atomic_load_u64:      movq (%rcx), %rax
+    retq
 
-    .def cj_atomic_store_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_store_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_store_u64
-cj_atomic_store_u64:     cmpl $5, %r8d; je 1f; movq %rdx, (%rcx); retq
-1:                       xchgq %rdx, (%rcx); retq
+cj_atomic_store_u64:     cmpl $5, %r8d
+    je 1f
+    movq %rdx, (%rcx)
+    retq
+1:                       xchgq %rdx, (%rcx)
+    retq
 
-    .def cj_atomic_cas_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_cas_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_cas_u64
-cj_atomic_cas_u64:       movq %rdx, %rax; lock cmpxchgq %r8, (%rcx); retq
+cj_atomic_cas_u64:       movq %rdx, %rax
+    lock cmpxchgq %r8, (%rcx)
+    retq
 
-    .def cj_atomic_xchg_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_xchg_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_xchg_u64
-cj_atomic_xchg_u64:      movq %rdx, %rax; xchgq %rax, (%rcx); retq
+cj_atomic_xchg_u64:      movq %rdx, %rax
+    xchgq %rax, (%rcx)
+    retq
 
-    .def cj_atomic_fetch_add_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_add_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_add_u64
-cj_atomic_fetch_add_u64: movq %rdx, %rax; lock xaddq %rax, (%rcx); retq
+cj_atomic_fetch_add_u64: movq %rdx, %rax
+    lock xaddq %rax, (%rcx)
+    retq
 
-    .def cj_atomic_fetch_or_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_or_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_or_u64
 cj_atomic_fetch_or_u64:  movq (%rcx), %rax
-1:                       movq %rax, %r9; orq %rdx, %r9; lock cmpxchgq %r9, (%rcx); jnz 1b; retq
+1:                       movq %rax, %r9
+    orq %rdx, %r9
+    lock cmpxchgq %r9, (%rcx)
+    jnz 1b
+    retq
 
-    .def cj_atomic_fetch_and_u64; .scl 2; .type 32; .endef
+    .def cj_atomic_fetch_and_u64
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fetch_and_u64
 cj_atomic_fetch_and_u64: movq (%rcx), %rax
-1:                       movq %rax, %r9; andq %rdx, %r9; lock cmpxchgq %r9, (%rcx); jnz 1b; retq
+1:                       movq %rax, %r9
+    andq %rdx, %r9
+    lock cmpxchgq %r9, (%rcx)
+    jnz 1b
+    retq
 
-    .def cj_atomic_fence_acq; .scl 2; .type 32; .endef
+    .def cj_atomic_fence_acq
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fence_acq
     .globl cj_atomic_fence_rel
 cj_atomic_fence_acq:
 cj_atomic_fence_rel:     retq
 
-    .def cj_atomic_fence_seqcst; .scl 2; .type 32; .endef
+    .def cj_atomic_fence_seqcst
+    .scl 2
+    .type 32
+    .endef
     .globl cj_atomic_fence_seqcst
-cj_atomic_fence_seqcst:  mfence; retq
+cj_atomic_fence_seqcst:  mfence
+    retq
 
 // Internal C11-style acquire/release atomic helpers (`rt_obj/object_header.cj`, Win64 ABI)
-    .def __atomic_load_2; .scl 2; .type 32; .endef
+    .def __atomic_load_2
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_load_2
-__atomic_load_2:         movzwl (%rcx), %eax; retq
+__atomic_load_2:         movzwl (%rcx), %eax
+    retq
 
-    .def __atomic_load_4; .scl 2; .type 32; .endef
+    .def __atomic_load_4
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_load_4
-__atomic_load_4:         movl (%rcx), %eax; retq
+__atomic_load_4:         movl (%rcx), %eax
+    retq
 
-    .def __atomic_load_8; .scl 2; .type 32; .endef
+    .def __atomic_load_8
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_load_8
-__atomic_load_8:         movq (%rcx), %rax; retq
+__atomic_load_8:         movq (%rcx), %rax
+    retq
 
-    .def __atomic_store_2; .scl 2; .type 32; .endef
+    .def __atomic_store_2
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_store_2
-__atomic_store_2:        xchgw %dx, (%rcx); retq
+__atomic_store_2:        xchgw %dx, (%rcx)
+    retq
 
-    .def __atomic_store_4; .scl 2; .type 32; .endef
+    .def __atomic_store_4
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_store_4
-__atomic_store_4:        cmpl $5, %r8d; je 1f; movl %edx, (%rcx); retq
-1:                       xchgl %edx, (%rcx); retq
+__atomic_store_4:        cmpl $5, %r8d
+    je 1f
+    movl %edx, (%rcx)
+    retq
+1:                       xchgl %edx, (%rcx)
+    retq
 
-    .def __atomic_store_8; .scl 2; .type 32; .endef
+    .def __atomic_store_8
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_store_8
-__atomic_store_8:        cmpl $5, %r8d; je 1f; movq %rdx, (%rcx); retq
-1:                       xchgq %rdx, (%rcx); retq
+__atomic_store_8:        cmpl $5, %r8d
+    je 1f
+    movq %rdx, (%rcx)
+    retq
+1:                       xchgq %rdx, (%rcx)
+    retq
 
-    .def __atomic_fetch_or_2; .scl 2; .type 32; .endef
+    .def __atomic_fetch_or_2
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_fetch_or_2
 __atomic_fetch_or_2:     movzwl (%rcx), %eax
-1:                       movl %eax, %r9d; orl %edx, %r9d; lock cmpxchgw %r9w, (%rcx); jne 1b
-                         movzwl %ax, %eax; retq
+1:                       movl %eax, %r9d
+    orl %edx, %r9d
+    lock cmpxchgw %r9w, (%rcx)
+    jne 1b
+                         movzwl %ax, %eax
+    retq
 
-    .def __atomic_fetch_and_2; .scl 2; .type 32; .endef
+    .def __atomic_fetch_and_2
+    .scl 2
+    .type 32
+    .endef
     .globl __atomic_fetch_and_2
 __atomic_fetch_and_2:    movzwl (%rcx), %eax
-1:                       movl %eax, %r9d; andl %edx, %r9d; lock cmpxchgw %r9w, (%rcx); jne 1b
-                         movzwl %ax, %eax; retq
+1:                       movl %eax, %r9d
+    andl %edx, %r9d
+    lock cmpxchgw %r9w, (%rcx)
+    jne 1b
+                         movzwl %ax, %eax
+    retq
 
 // =============================================================================
 // 7. Frame-Preserving Hook Tables & Indirect C Callback Trampoline (Win64 ABI)
 // =============================================================================
 
-    .def cj_sync_set_hooks; .scl 2; .type 32; .endef
+    .def cj_sync_set_hooks
+    .scl 2
+    .type 32
+    .endef
     .globl cj_sync_set_hooks
-cj_sync_set_hooks:       movq %rcx, g_cj_sync_hooks(%rip); retq
+cj_sync_set_hooks:       movq %rcx, g_cj_sync_hooks(%rip)
+    retq
 
-    .def cj_sched_set_hooks; .scl 2; .type 32; .endef
+    .def cj_sched_set_hooks
+    .scl 2
+    .type 32
+    .endef
     .globl cj_sched_set_hooks
-cj_sched_set_hooks:      movq %rcx, g_cj_sched_hooks(%rip); retq
+cj_sched_set_hooks:      movq %rcx, g_cj_sched_hooks(%rip)
+    retq
 
-    .def cj_api_set_hooks; .scl 2; .type 32; .endef
+    .def cj_api_set_hooks
+    .scl 2
+    .type 32
+    .endef
     .globl cj_api_set_hooks
-cj_api_set_hooks:        movq %rcx, g_cj_api_hooks(%rip); retq
+cj_api_set_hooks:        movq %rcx, g_cj_api_hooks(%rip)
+    retq
 
-    .def cj_sync_hook_call; .scl 2; .type 32; .endef
+    .def cj_sync_hook_call
+    .scl 2
+    .type 32
+    .endef
     .globl cj_sync_hook_call
 cj_sync_hook_call:
     .seh_proc cj_sync_hook_call
@@ -604,7 +856,10 @@ cj_sync_hook_call:
     retq
     .seh_endproc
 
-    .def cj_sched_hook_call; .scl 2; .type 32; .endef
+    .def cj_sched_hook_call
+    .scl 2
+    .type 32
+    .endef
     .globl cj_sched_hook_call
 cj_sched_hook_call:
     .seh_proc cj_sched_hook_call
@@ -631,7 +886,10 @@ cj_sched_hook_call:
     retq
     .seh_endproc
 
-    .def cj_call_fn3_with_tls; .scl 2; .type 32; .endef
+    .def cj_call_fn3_with_tls
+    .scl 2
+    .type 32
+    .endef
     .globl cj_call_fn3_with_tls
     .seh_proc cj_call_fn3_with_tls
 cj_call_fn3_with_tls:
@@ -659,13 +917,19 @@ cj_call_fn3_with_tls:
     retq
     .seh_endproc
 
-    .def cj_tls_call_return_pc; .scl 2; .type 32; .endef
+    .def cj_tls_call_return_pc
+    .scl 2
+    .type 32
+    .endef
     .globl cj_tls_call_return_pc
 cj_tls_call_return_pc:
     leaq    .Lwin_tls_call_return(%rip), %rax
     retq
 
-    .def cj_call_fn3; .scl 2; .type 32; .endef
+    .def cj_call_fn3
+    .scl 2
+    .type 32
+    .endef
     .globl cj_call_fn3
 cj_call_fn3:
     .seh_proc cj_call_fn3
@@ -688,7 +952,10 @@ cj_call_fn3:
     retq
     .seh_endproc
 
-    .def cj_api_hook_call; .scl 2; .type 32; .endef
+    .def cj_api_hook_call
+    .scl 2
+    .type 32
+    .endef
     .globl cj_api_hook_call
 cj_api_hook_call:
     .seh_proc cj_api_hook_call
@@ -719,7 +986,10 @@ cj_api_hook_call:
 // 8. Irreducible Win64 Runtime Stubs (`C2N`, `N2C`, `I2N`, `ApplyCangjieMethod`)
 // =============================================================================
 
-    .def CJ_MCC_C2NStub; .scl 2; .type 32; .endef
+    .def CJ_MCC_C2NStub
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_C2NStub
     .p2align 4, 0x90
 CJ_MCC_C2NStub:
@@ -741,8 +1011,8 @@ CJ_MCC_C2NStub:
     .seh_pushreg %rsi
     pushq   %rbx
     .seh_pushreg %rbx
-    subq    $(C2NStubFrameSize - 56), %rsp
-    .seh_stackalloc C2NStubFrameSize - 56
+    subq    $(.LC2NStubFrameSize - 56), %rsp
+    .seh_stackalloc .LC2NStubFrameSize - 56
     movq    %rsp, %rsi
     .seh_setframe %rsi, 0
 
@@ -756,16 +1026,26 @@ CJ_MCC_C2NStub:
     movapd  %xmm2, -144(%rbp)
     movapd  %xmm3, -160(%rbp)
 
-    movapd  %xmm6,  -176(%rbp); .seh_savexmm %xmm6,  C2NStubFrameSize - 176
-    movapd  %xmm7,  -192(%rbp); .seh_savexmm %xmm7,  C2NStubFrameSize - 192
-    movapd  %xmm8,  -208(%rbp); .seh_savexmm %xmm8,  C2NStubFrameSize - 208
-    movapd  %xmm9,  -224(%rbp); .seh_savexmm %xmm9,  C2NStubFrameSize - 224
-    movapd  %xmm10, -240(%rbp); .seh_savexmm %xmm10, C2NStubFrameSize - 240
-    movapd  %xmm11, -256(%rbp); .seh_savexmm %xmm11, C2NStubFrameSize - 256
-    movapd  %xmm12, -272(%rbp); .seh_savexmm %xmm12, C2NStubFrameSize - 272
-    movapd  %xmm13, -288(%rbp); .seh_savexmm %xmm13, C2NStubFrameSize - 288
-    movapd  %xmm14, -304(%rbp); .seh_savexmm %xmm14, C2NStubFrameSize - 304
-    movapd  %xmm15, -320(%rbp); .seh_savexmm %xmm15, C2NStubFrameSize - 320
+    movapd  %xmm6,  -176(%rbp)
+    .seh_savexmm %xmm6,  .LC2NStubFrameSize - 176
+    movapd  %xmm7,  -192(%rbp)
+    .seh_savexmm %xmm7,  .LC2NStubFrameSize - 192
+    movapd  %xmm8,  -208(%rbp)
+    .seh_savexmm %xmm8,  .LC2NStubFrameSize - 208
+    movapd  %xmm9,  -224(%rbp)
+    .seh_savexmm %xmm9,  .LC2NStubFrameSize - 224
+    movapd  %xmm10, -240(%rbp)
+    .seh_savexmm %xmm10, .LC2NStubFrameSize - 240
+    movapd  %xmm11, -256(%rbp)
+    .seh_savexmm %xmm11, .LC2NStubFrameSize - 256
+    movapd  %xmm12, -272(%rbp)
+    .seh_savexmm %xmm12, .LC2NStubFrameSize - 272
+    movapd  %xmm13, -288(%rbp)
+    .seh_savexmm %xmm13, .LC2NStubFrameSize - 288
+    movapd  %xmm14, -304(%rbp)
+    .seh_savexmm %xmm14, .LC2NStubFrameSize - 304
+    movapd  %xmm15, -320(%rbp)
+    .seh_savexmm %xmm15, .LC2NStubFrameSize - 320
     .seh_endprologue
     .globl windowsC2NBodyStart
 windowsC2NBodyStart:
@@ -845,7 +1125,7 @@ windowsC2NBodyEnd:
     movapd  -288(%rbp), %xmm13
     movapd  -304(%rbp), %xmm14
     movapd  -320(%rbp), %xmm15
-    leaq    (C2NStubFrameSize - 56)(%rsi), %rsp
+    leaq    (.LC2NStubFrameSize - 56)(%rsi), %rsp
     popq    %rbx
     popq    %rsi
     popq    %rdi
@@ -876,7 +1156,10 @@ windowsC2NFailureEnd:
     jmp     .L_c2n_stack_check
     .seh_endproc
 
-    .def CJ_MCC_N2CStub; .scl 2; .type 32; .endef
+    .def CJ_MCC_N2CStub
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_N2CStub
     .p2align 4, 0x90
 CJ_MCC_N2CStub:
@@ -892,19 +1175,25 @@ CJ_MCC_N2CStub:
     pushq   %rsi
     .seh_pushreg %rsi
     leaq    32(%rsp), %rbp
-    subq    $(N2CStubFrameSize - 32), %rsp
-    .seh_stackalloc N2CStubFrameSize - 32
+    subq    $(.LN2CStubFrameSize - 32), %rsp
+    .seh_stackalloc .LN2CStubFrameSize - 32
     movq    %rsp, %rsi
     .seh_setframe %rsi, 0
 
     movq    -32(%rbp), %r11
     movq    %r11, -112(%rbp)
-    movq    %r15,  -72(%rbp); .seh_savereg %r15, N2CStubFrameSize - 72
-    movq    %r14,  -80(%rbp); .seh_savereg %r14, N2CStubFrameSize - 80
-    movq    %r13,  -88(%rbp); .seh_savereg %r13, N2CStubFrameSize - 88
-    movq    %r12,  -96(%rbp); .seh_savereg %r12, N2CStubFrameSize - 96
-    movq    %rdi, -104(%rbp); .seh_savereg %rdi, N2CStubFrameSize - 104
-    movq    %rbx, -120(%rbp); .seh_savereg %rbx, N2CStubFrameSize - 120
+    movq    %r15,  -72(%rbp)
+    .seh_savereg %r15, .LN2CStubFrameSize - 72
+    movq    %r14,  -80(%rbp)
+    .seh_savereg %r14, .LN2CStubFrameSize - 80
+    movq    %r13,  -88(%rbp)
+    .seh_savereg %r13, .LN2CStubFrameSize - 88
+    movq    %r12,  -96(%rbp)
+    .seh_savereg %r12, .LN2CStubFrameSize - 96
+    movq    %rdi, -104(%rbp)
+    .seh_savereg %rdi, .LN2CStubFrameSize - 104
+    movq    %rbx, -120(%rbp)
+    .seh_savereg %rbx, .LN2CStubFrameSize - 120
 
     movq    %rcx, -128(%rbp)
     movq    %rdx, -136(%rbp)
@@ -916,16 +1205,26 @@ CJ_MCC_N2CStub:
     movapd  %xmm2, -208(%rbp)
     movapd  %xmm3, -224(%rbp)
 
-    movapd  %xmm6,  -240(%rbp); .seh_savexmm %xmm6,  N2CStubFrameSize - 240
-    movapd  %xmm7,  -256(%rbp); .seh_savexmm %xmm7,  N2CStubFrameSize - 256
-    movapd  %xmm8,  -272(%rbp); .seh_savexmm %xmm8,  N2CStubFrameSize - 272
-    movapd  %xmm9,  -288(%rbp); .seh_savexmm %xmm9,  N2CStubFrameSize - 288
-    movapd  %xmm10, -304(%rbp); .seh_savexmm %xmm10, N2CStubFrameSize - 304
-    movapd  %xmm11, -320(%rbp); .seh_savexmm %xmm11, N2CStubFrameSize - 320
-    movapd  %xmm12, -336(%rbp); .seh_savexmm %xmm12, N2CStubFrameSize - 336
-    movapd  %xmm13, -352(%rbp); .seh_savexmm %xmm13, N2CStubFrameSize - 352
-    movapd  %xmm14, -368(%rbp); .seh_savexmm %xmm14, N2CStubFrameSize - 368
-    movapd  %xmm15, -384(%rbp); .seh_savexmm %xmm15, N2CStubFrameSize - 384
+    movapd  %xmm6,  -240(%rbp)
+    .seh_savexmm %xmm6,  .LN2CStubFrameSize - 240
+    movapd  %xmm7,  -256(%rbp)
+    .seh_savexmm %xmm7,  .LN2CStubFrameSize - 256
+    movapd  %xmm8,  -272(%rbp)
+    .seh_savexmm %xmm8,  .LN2CStubFrameSize - 272
+    movapd  %xmm9,  -288(%rbp)
+    .seh_savexmm %xmm9,  .LN2CStubFrameSize - 288
+    movapd  %xmm10, -304(%rbp)
+    .seh_savexmm %xmm10, .LN2CStubFrameSize - 304
+    movapd  %xmm11, -320(%rbp)
+    .seh_savexmm %xmm11, .LN2CStubFrameSize - 320
+    movapd  %xmm12, -336(%rbp)
+    .seh_savexmm %xmm12, .LN2CStubFrameSize - 336
+    movapd  %xmm13, -352(%rbp)
+    .seh_savexmm %xmm13, .LN2CStubFrameSize - 352
+    movapd  %xmm14, -368(%rbp)
+    .seh_savexmm %xmm14, .LN2CStubFrameSize - 368
+    movapd  %xmm15, -384(%rbp)
+    .seh_savexmm %xmm15, .LN2CStubFrameSize - 384
     .seh_endprologue
 
     callq   MRT_NewForeignCJThread
@@ -1011,7 +1310,7 @@ unwindPCForN2CStub:
     movapd  -352(%rbp), %xmm13
     movapd  -368(%rbp), %xmm14
     movapd  -384(%rbp), %xmm15
-    leaq    (N2CStubFrameSize - 32)(%rsi), %rsp
+    leaq    (.LN2CStubFrameSize - 32)(%rsi), %rsp
     popq    %rsi
     popq    %rcx
     popq    %rcx
@@ -1020,8 +1319,11 @@ unwindPCForN2CStub:
     retq    $16
     .seh_endproc
 
-// Win64 I2NStub: args in rcx/rdx/r8/r9 + xmm0..xmm3; stack[48(%rbp)]=calleeAddr, stack[56(%rbp)]=threadLocalData
-    .def CJ_MCC_I2NStub; .scl 2; .type 32; .endef
+// Win64 I2NStub: args in rcx/rdx/r8/r9 + xmm0..xmm3, stack[48(%rbp)]=calleeAddr, stack[56(%rbp)]=threadLocalData
+    .def CJ_MCC_I2NStub
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_I2NStub
     .p2align 4, 0x90
 CJ_MCC_I2NStub:
@@ -1029,8 +1331,8 @@ CJ_MCC_I2NStub:
     pushq   %rbp
     .seh_pushreg %rbp
     movq    %rsp, %rbp
-    subq    $I2NStubFrameSize, %rsp
-    .seh_stackalloc I2NStubFrameSize
+    subq    $.LI2NStubFrameSize, %rsp
+    .seh_stackalloc .LI2NStubFrameSize
     .seh_endprologue
 
     movq    %rcx, -8(%rbp)
@@ -1079,18 +1381,24 @@ CJ_MCC_I2NStub:
 
     movq    -144(%rbp), %rax
     movapd  -160(%rbp), %xmm0
-    addq    $I2NStubFrameSize, %rsp
+    addq    $.LI2NStubFrameSize, %rsp
     popq    %rbp
     retq
     .seh_endproc
 
-    .def CJ_MCC_I2NStubEnd; .scl 2; .type 32; .endef
+    .def CJ_MCC_I2NStubEnd
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_I2NStubEnd
 CJ_MCC_I2NStubEnd:
     nop
     retq
 
-    .def ExecuteCangjieStub; .scl 2; .type 32; .endef
+    .def ExecuteCangjieStub
+    .scl 2
+    .type 32
+    .endef
     .globl ExecuteCangjieStub
     .p2align 4, 0x90
 ExecuteCangjieStub:
@@ -1123,7 +1431,10 @@ ExecuteCangjieStub:
     retq
     .seh_endproc
 
-    .def ApplyCangjieMethodStub; .scl 2; .type 32; .endef
+    .def ApplyCangjieMethodStub
+    .scl 2
+    .type 32
+    .endef
     .globl ApplyCangjieMethodStub
     .globl ApplyCangjieMethodStubFloat32
     .globl ApplyCangjieMethodStubFloat64
@@ -1143,19 +1454,25 @@ ApplyCangjieMethodStubFloat64:
     pushq   %rsi
     .seh_pushreg %rsi
     leaq    32(%rsp), %rbp
-    subq    $(N2CStubFrameSize - 32), %rsp
-    .seh_stackalloc N2CStubFrameSize - 32
+    subq    $(.LN2CStubFrameSize - 32), %rsp
+    .seh_stackalloc .LN2CStubFrameSize - 32
     movq    %rsp, %rsi
     .seh_setframe %rsi, 0
 
     movq    -32(%rbp), %r11
     movq    %r11, -112(%rbp)
-    movq    %r15,  -72(%rbp); .seh_savereg %r15, N2CStubFrameSize - 72
-    movq    %r14,  -80(%rbp); .seh_savereg %r14, N2CStubFrameSize - 80
-    movq    %r13,  -88(%rbp); .seh_savereg %r13, N2CStubFrameSize - 88
-    movq    %r12,  -96(%rbp); .seh_savereg %r12, N2CStubFrameSize - 96
-    movq    %rdi, -104(%rbp); .seh_savereg %rdi, N2CStubFrameSize - 104
-    movq    %rbx, -120(%rbp); .seh_savereg %rbx, N2CStubFrameSize - 120
+    movq    %r15,  -72(%rbp)
+    .seh_savereg %r15, .LN2CStubFrameSize - 72
+    movq    %r14,  -80(%rbp)
+    .seh_savereg %r14, .LN2CStubFrameSize - 80
+    movq    %r13,  -88(%rbp)
+    .seh_savereg %r13, .LN2CStubFrameSize - 88
+    movq    %r12,  -96(%rbp)
+    .seh_savereg %r12, .LN2CStubFrameSize - 96
+    movq    %rdi, -104(%rbp)
+    .seh_savereg %rdi, .LN2CStubFrameSize - 104
+    movq    %rbx, -120(%rbp)
+    .seh_savereg %rbx, .LN2CStubFrameSize - 120
 
     movq    %rcx, -128(%rbp)
     movq    %rdx, -136(%rbp)
@@ -1167,16 +1484,26 @@ ApplyCangjieMethodStubFloat64:
     movq    %xmm2, -208(%rbp)
     movq    %xmm3, -224(%rbp)
 
-    movapd  %xmm6,  -240(%rbp); .seh_savexmm %xmm6,  N2CStubFrameSize - 240
-    movapd  %xmm7,  -256(%rbp); .seh_savexmm %xmm7,  N2CStubFrameSize - 256
-    movapd  %xmm8,  -272(%rbp); .seh_savexmm %xmm8,  N2CStubFrameSize - 272
-    movapd  %xmm9,  -288(%rbp); .seh_savexmm %xmm9,  N2CStubFrameSize - 288
-    movapd  %xmm10, -304(%rbp); .seh_savexmm %xmm10, N2CStubFrameSize - 304
-    movapd  %xmm11, -320(%rbp); .seh_savexmm %xmm11, N2CStubFrameSize - 320
-    movapd  %xmm12, -336(%rbp); .seh_savexmm %xmm12, N2CStubFrameSize - 336
-    movapd  %xmm13, -352(%rbp); .seh_savexmm %xmm13, N2CStubFrameSize - 352
-    movapd  %xmm14, -368(%rbp); .seh_savexmm %xmm14, N2CStubFrameSize - 368
-    movapd  %xmm15, -384(%rbp); .seh_savexmm %xmm15, N2CStubFrameSize - 384
+    movapd  %xmm6,  -240(%rbp)
+    .seh_savexmm %xmm6,  .LN2CStubFrameSize - 240
+    movapd  %xmm7,  -256(%rbp)
+    .seh_savexmm %xmm7,  .LN2CStubFrameSize - 256
+    movapd  %xmm8,  -272(%rbp)
+    .seh_savexmm %xmm8,  .LN2CStubFrameSize - 272
+    movapd  %xmm9,  -288(%rbp)
+    .seh_savexmm %xmm9,  .LN2CStubFrameSize - 288
+    movapd  %xmm10, -304(%rbp)
+    .seh_savexmm %xmm10, .LN2CStubFrameSize - 304
+    movapd  %xmm11, -320(%rbp)
+    .seh_savexmm %xmm11, .LN2CStubFrameSize - 320
+    movapd  %xmm12, -336(%rbp)
+    .seh_savexmm %xmm12, .LN2CStubFrameSize - 336
+    movapd  %xmm13, -352(%rbp)
+    .seh_savexmm %xmm13, .LN2CStubFrameSize - 352
+    movapd  %xmm14, -368(%rbp)
+    .seh_savexmm %xmm14, .LN2CStubFrameSize - 368
+    movapd  %xmm15, -384(%rbp)
+    .seh_savexmm %xmm15, .LN2CStubFrameSize - 384
     .seh_endprologue
 
     movq    -128(%rbp), %rcx
@@ -1237,7 +1564,7 @@ ApplyCangjieMethodStubFloat64:
     movapd  -352(%rbp), %xmm13
     movapd  -368(%rbp), %xmm14
     movapd  -384(%rbp), %xmm15
-    leaq    (N2CStubFrameSize - 32)(%rsi), %rsp
+    leaq    (.LN2CStubFrameSize - 32)(%rsi), %rsp
     popq    %rsi
     popq    %rcx
     popq    %rcx
@@ -1251,24 +1578,34 @@ ApplyCangjieMethodStubFloat64:
 // =============================================================================
 
     .macro CalleeSavedRegistersStub, funcName, funcNameStub
-    .def \funcNameStub; .scl 2; .type 32; .endef
+    .def \funcNameStub
+    .scl 2
+    .type 32
+    .endef
     .globl \funcNameStub
     .p2align 4, 0x90
 \funcNameStub:
     .seh_proc \funcNameStub
     pushq   %rbp
     .seh_pushreg %rbp
-    subq    $CalleeSavedRegistersStubFrameSize, %rsp
-    .seh_stackalloc CalleeSavedRegistersStubFrameSize
-    leaq    CalleeSavedRegistersStubFrameSize(%rsp), %rbp
-    .seh_setframe %rbp, CalleeSavedRegistersStubFrameSize
-    movq    %r15,  -8(%rbp); .seh_savereg %r15, CalleeSavedRegistersStubFrameSize - 8
-    movq    %r14, -16(%rbp); .seh_savereg %r14, CalleeSavedRegistersStubFrameSize - 16
-    movq    %r13, -24(%rbp); .seh_savereg %r13, CalleeSavedRegistersStubFrameSize - 24
-    movq    %r12, -32(%rbp); .seh_savereg %r12, CalleeSavedRegistersStubFrameSize - 32
-    movq    %rdi, -40(%rbp); .seh_savereg %rdi, CalleeSavedRegistersStubFrameSize - 40
-    movq    %rsi, -48(%rbp); .seh_savereg %rsi, CalleeSavedRegistersStubFrameSize - 48
-    movq    %rbx, -56(%rbp); .seh_savereg %rbx, CalleeSavedRegistersStubFrameSize - 56
+    subq    $.LCalleeSavedRegistersStubFrameSize, %rsp
+    .seh_stackalloc .LCalleeSavedRegistersStubFrameSize
+    leaq    .LCalleeSavedRegistersStubFrameSize(%rsp), %rbp
+    .seh_setframe %rbp, .LCalleeSavedRegistersStubFrameSize
+    movq    %r15,  -8(%rbp)
+    .seh_savereg %r15, .LCalleeSavedRegistersStubFrameSize - 8
+    movq    %r14, -16(%rbp)
+    .seh_savereg %r14, .LCalleeSavedRegistersStubFrameSize - 16
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, .LCalleeSavedRegistersStubFrameSize - 24
+    movq    %r12, -32(%rbp)
+    .seh_savereg %r12, .LCalleeSavedRegistersStubFrameSize - 32
+    movq    %rdi, -40(%rbp)
+    .seh_savereg %rdi, .LCalleeSavedRegistersStubFrameSize - 40
+    movq    %rsi, -48(%rbp)
+    .seh_savereg %rsi, .LCalleeSavedRegistersStubFrameSize - 48
+    movq    %rbx, -56(%rbp)
+    .seh_savereg %rbx, .LCalleeSavedRegistersStubFrameSize - 56
     .seh_endprologue
     callq   \funcName
     movq    %rax, -64(%rbp)
@@ -1291,24 +1628,34 @@ ApplyCangjieMethodStubFloat64:
     .endm
 
     .macro CalleeSavedRegistersStubWithMoreArgs, funcName, funcNameStub
-    .def \funcNameStub; .scl 2; .type 32; .endef
+    .def \funcNameStub
+    .scl 2
+    .type 32
+    .endef
     .globl \funcNameStub
     .p2align 4, 0x90
 \funcNameStub:
     .seh_proc \funcNameStub
     pushq   %rbp
     .seh_pushreg %rbp
-    subq    $CalleeSavedRegistersStubFrameSize1, %rsp
-    .seh_stackalloc CalleeSavedRegistersStubFrameSize1
-    leaq    CalleeSavedRegistersStubFrameSize1(%rsp), %rbp
-    .seh_setframe %rbp, CalleeSavedRegistersStubFrameSize1
-    movq    %r15,  -8(%rbp); .seh_savereg %r15, CalleeSavedRegistersStubFrameSize1 - 8
-    movq    %r14, -16(%rbp); .seh_savereg %r14, CalleeSavedRegistersStubFrameSize1 - 16
-    movq    %r13, -24(%rbp); .seh_savereg %r13, CalleeSavedRegistersStubFrameSize1 - 24
-    movq    %r12, -32(%rbp); .seh_savereg %r12, CalleeSavedRegistersStubFrameSize1 - 32
-    movq    %rdi, -40(%rbp); .seh_savereg %rdi, CalleeSavedRegistersStubFrameSize1 - 40
-    movq    %rsi, -48(%rbp); .seh_savereg %rsi, CalleeSavedRegistersStubFrameSize1 - 48
-    movq    %rbx, -56(%rbp); .seh_savereg %rbx, CalleeSavedRegistersStubFrameSize1 - 56
+    subq    $.LCalleeSavedRegistersStubFrameSize1, %rsp
+    .seh_stackalloc .LCalleeSavedRegistersStubFrameSize1
+    leaq    .LCalleeSavedRegistersStubFrameSize1(%rsp), %rbp
+    .seh_setframe %rbp, .LCalleeSavedRegistersStubFrameSize1
+    movq    %r15,  -8(%rbp)
+    .seh_savereg %r15, .LCalleeSavedRegistersStubFrameSize1 - 8
+    movq    %r14, -16(%rbp)
+    .seh_savereg %r14, .LCalleeSavedRegistersStubFrameSize1 - 16
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, .LCalleeSavedRegistersStubFrameSize1 - 24
+    movq    %r12, -32(%rbp)
+    .seh_savereg %r12, .LCalleeSavedRegistersStubFrameSize1 - 32
+    movq    %rdi, -40(%rbp)
+    .seh_savereg %rdi, .LCalleeSavedRegistersStubFrameSize1 - 40
+    movq    %rsi, -48(%rbp)
+    .seh_savereg %rsi, .LCalleeSavedRegistersStubFrameSize1 - 48
+    movq    %rbx, -56(%rbp)
+    .seh_savereg %rbx, .LCalleeSavedRegistersStubFrameSize1 - 56
     .seh_endprologue
     movq    0x30(%rbp), %rax
     movq    %rax, -80(%rbp)
@@ -1333,24 +1680,34 @@ ApplyCangjieMethodStubFloat64:
     .endm
 
     .macro LocalRegionStub, funcName, funcNameStub
-    .def \funcNameStub; .scl 2; .type 32; .endef
+    .def \funcNameStub
+    .scl 2
+    .type 32
+    .endef
     .globl \funcNameStub
     .p2align 4, 0x90
 \funcNameStub:
     .seh_proc \funcNameStub
     pushq   %rbp
     .seh_pushreg %rbp
-    subq    $CalleeSavedRegistersStubFrameSize, %rsp
-    .seh_stackalloc CalleeSavedRegistersStubFrameSize
-    leaq    CalleeSavedRegistersStubFrameSize(%rsp), %rbp
-    .seh_setframe %rbp, CalleeSavedRegistersStubFrameSize
-    movq    %r15,  -8(%rbp); .seh_savereg %r15, CalleeSavedRegistersStubFrameSize - 8
-    movq    %r14, -16(%rbp); .seh_savereg %r14, CalleeSavedRegistersStubFrameSize - 16
-    movq    %r13, -24(%rbp); .seh_savereg %r13, CalleeSavedRegistersStubFrameSize - 24
-    movq    %r12, -32(%rbp); .seh_savereg %r12, CalleeSavedRegistersStubFrameSize - 32
-    movq    %rdi, -40(%rbp); .seh_savereg %rdi, CalleeSavedRegistersStubFrameSize - 40
-    movq    %rsi, -48(%rbp); .seh_savereg %rsi, CalleeSavedRegistersStubFrameSize - 48
-    movq    %rbx, -56(%rbp); .seh_savereg %rbx, CalleeSavedRegistersStubFrameSize - 56
+    subq    $.LCalleeSavedRegistersStubFrameSize, %rsp
+    .seh_stackalloc .LCalleeSavedRegistersStubFrameSize
+    leaq    .LCalleeSavedRegistersStubFrameSize(%rsp), %rbp
+    .seh_setframe %rbp, .LCalleeSavedRegistersStubFrameSize
+    movq    %r15,  -8(%rbp)
+    .seh_savereg %r15, .LCalleeSavedRegistersStubFrameSize - 8
+    movq    %r14, -16(%rbp)
+    .seh_savereg %r14, .LCalleeSavedRegistersStubFrameSize - 16
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, .LCalleeSavedRegistersStubFrameSize - 24
+    movq    %r12, -32(%rbp)
+    .seh_savereg %r12, .LCalleeSavedRegistersStubFrameSize - 32
+    movq    %rdi, -40(%rbp)
+    .seh_savereg %rdi, .LCalleeSavedRegistersStubFrameSize - 40
+    movq    %rsi, -48(%rbp)
+    .seh_savereg %rsi, .LCalleeSavedRegistersStubFrameSize - 48
+    movq    %rbx, -56(%rbp)
+    .seh_savereg %rbx, .LCalleeSavedRegistersStubFrameSize - 56
     .seh_endprologue
     movq    %rbp, %rcx
     callq   MRT_GetStubCallerFrameAddress
@@ -1372,7 +1729,10 @@ ApplyCangjieMethodStubFloat64:
 
     .globl unwindPCForC2RStubStart
 unwindPCForC2RStubStart:
-    .def CJ_MCC_ThrowException; .scl 2; .type 32; .endef
+    .def CJ_MCC_ThrowException
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_ThrowException
     .p2align 4, 0x90
 CJ_MCC_ThrowException:
@@ -1510,7 +1870,10 @@ unwindPCForC2RStubEnd:
 // 10. HandleSafepoint, HandleReturnSafepoint, StackGrowStub, ThrowStackOverflowError
 // =============================================================================
 
-    .def CJ_MCC_HandleSafepoint; .scl 2; .type 32; .endef
+    .def CJ_MCC_HandleSafepoint
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_HandleSafepoint
     .p2align 4, 0x90
 CJ_MCC_HandleSafepoint:
@@ -1518,38 +1881,55 @@ CJ_MCC_HandleSafepoint:
     pushq   %rbp
     .seh_pushreg %rbp
     movq    %rsp, %rbp
-    subq    $SafepointStubFrameSize, %rsp
-    .seh_stackalloc SafepointStubFrameSize
+    subq    $.LSafepointStubFrameSize, %rsp
+    .seh_stackalloc .LSafepointStubFrameSize
     movq    %rax,   -8(%rbp)
-    movq    %rbx,  -16(%rbp); .seh_savereg %rbx, SafepointStubFrameSize - 16
+    movq    %rbx,  -16(%rbp)
+    .seh_savereg %rbx, .LSafepointStubFrameSize - 16
     movq    %rcx,  -24(%rbp)
     movq    %rdx,  -32(%rbp)
-    movq    %rdi,  -40(%rbp); .seh_savereg %rdi, SafepointStubFrameSize - 40
-    movq    %rsi,  -48(%rbp); .seh_savereg %rsi, SafepointStubFrameSize - 48
+    movq    %rdi,  -40(%rbp)
+    .seh_savereg %rdi, .LSafepointStubFrameSize - 40
+    movq    %rsi,  -48(%rbp)
+    .seh_savereg %rsi, .LSafepointStubFrameSize - 48
     movq    %r8,   -56(%rbp)
     movq    %r9,   -64(%rbp)
     movq    %r10,  -72(%rbp)
     movq    %r11,  -80(%rbp)
-    movq    %r12,  -88(%rbp); .seh_savereg %r12, SafepointStubFrameSize - 88
-    movq    %r13,  -96(%rbp); .seh_savereg %r13, SafepointStubFrameSize - 96
-    movq    %r14, -104(%rbp); .seh_savereg %r14, SafepointStubFrameSize - 104
-    movq    %r15, -112(%rbp); .seh_savereg %r15, SafepointStubFrameSize - 112
+    movq    %r12,  -88(%rbp)
+    .seh_savereg %r12, .LSafepointStubFrameSize - 88
+    movq    %r13,  -96(%rbp)
+    .seh_savereg %r13, .LSafepointStubFrameSize - 96
+    movq    %r14, -104(%rbp)
+    .seh_savereg %r14, .LSafepointStubFrameSize - 104
+    movq    %r15, -112(%rbp)
+    .seh_savereg %r15, .LSafepointStubFrameSize - 112
     movapd  %xmm0, -128(%rbp)
     movapd  %xmm1, -144(%rbp)
     movapd  %xmm2, -160(%rbp)
     movapd  %xmm3, -176(%rbp)
     movapd  %xmm4, -192(%rbp)
     movapd  %xmm5, -208(%rbp)
-    movapd  %xmm6,  -224(%rbp); .seh_savexmm %xmm6,  SafepointStubFrameSize - 224
-    movapd  %xmm7,  -240(%rbp); .seh_savexmm %xmm7,  SafepointStubFrameSize - 240
-    movapd  %xmm8,  -256(%rbp); .seh_savexmm %xmm8,  SafepointStubFrameSize - 256
-    movapd  %xmm9,  -272(%rbp); .seh_savexmm %xmm9,  SafepointStubFrameSize - 272
-    movapd  %xmm10, -288(%rbp); .seh_savexmm %xmm10, SafepointStubFrameSize - 288
-    movapd  %xmm11, -304(%rbp); .seh_savexmm %xmm11, SafepointStubFrameSize - 304
-    movapd  %xmm12, -320(%rbp); .seh_savexmm %xmm12, SafepointStubFrameSize - 320
-    movapd  %xmm13, -336(%rbp); .seh_savexmm %xmm13, SafepointStubFrameSize - 336
-    movapd  %xmm14, -352(%rbp); .seh_savexmm %xmm14, SafepointStubFrameSize - 352
-    movapd  %xmm15, -368(%rbp); .seh_savexmm %xmm15, SafepointStubFrameSize - 368
+    movapd  %xmm6,  -224(%rbp)
+    .seh_savexmm %xmm6,  .LSafepointStubFrameSize - 224
+    movapd  %xmm7,  -240(%rbp)
+    .seh_savexmm %xmm7,  .LSafepointStubFrameSize - 240
+    movapd  %xmm8,  -256(%rbp)
+    .seh_savexmm %xmm8,  .LSafepointStubFrameSize - 256
+    movapd  %xmm9,  -272(%rbp)
+    .seh_savexmm %xmm9,  .LSafepointStubFrameSize - 272
+    movapd  %xmm10, -288(%rbp)
+    .seh_savexmm %xmm10, .LSafepointStubFrameSize - 288
+    movapd  %xmm11, -304(%rbp)
+    .seh_savexmm %xmm11, .LSafepointStubFrameSize - 304
+    movapd  %xmm12, -320(%rbp)
+    .seh_savexmm %xmm12, .LSafepointStubFrameSize - 320
+    movapd  %xmm13, -336(%rbp)
+    .seh_savexmm %xmm13, .LSafepointStubFrameSize - 336
+    movapd  %xmm14, -352(%rbp)
+    .seh_savexmm %xmm14, .LSafepointStubFrameSize - 352
+    movapd  %xmm15, -368(%rbp)
+    .seh_savexmm %xmm15, .LSafepointStubFrameSize - 368
     .seh_endprologue
     .globl windowsSafepointBodyStart
 windowsSafepointBodyStart:
@@ -1571,20 +1951,44 @@ unwindPCForSafepointHandlerStub:
     callq   MRT_CompleteWindowsExceptionReturn
     .globl windowsSafepointBodyEnd
 windowsSafepointBodyEnd:
-    movq     -8(%rbp), %rax; movq  -16(%rbp), %rbx; movq  -24(%rbp), %rcx; movq  -32(%rbp), %rdx
-    movq    -40(%rbp), %rdi; movq  -48(%rbp), %rsi; movq  -56(%rbp), %r8;  movq  -64(%rbp), %r9
-    movq    -72(%rbp), %r10; movq  -80(%rbp), %r11; movq  -88(%rbp), %r12; movq  -96(%rbp), %r13
+    movq     -8(%rbp), %rax
+    movq  -16(%rbp), %rbx
+    movq  -24(%rbp), %rcx
+    movq  -32(%rbp), %rdx
+    movq    -40(%rbp), %rdi
+    movq  -48(%rbp), %rsi
+    movq  -56(%rbp), %r8
+    movq  -64(%rbp), %r9
+    movq    -72(%rbp), %r10
+    movq  -80(%rbp), %r11
+    movq  -88(%rbp), %r12
+    movq  -96(%rbp), %r13
     movq   -104(%rbp), %r14
-    movapd -128(%rbp), %xmm0;  movapd -144(%rbp), %xmm1;  movapd -160(%rbp), %xmm2;  movapd -176(%rbp), %xmm3
-    movapd -192(%rbp), %xmm4;  movapd -208(%rbp), %xmm5;  movapd -224(%rbp), %xmm6;  movapd -240(%rbp), %xmm7
-    movapd -256(%rbp), %xmm8;  movapd -272(%rbp), %xmm9;  movapd -288(%rbp), %xmm10; movapd -304(%rbp), %xmm11
-    movapd -320(%rbp), %xmm12; movapd -336(%rbp), %xmm13; movapd -352(%rbp), %xmm14; movapd -368(%rbp), %xmm15
-    addq    $SafepointStubFrameSize, %rsp
+    movapd -128(%rbp), %xmm0
+    movapd -144(%rbp), %xmm1
+    movapd -160(%rbp), %xmm2
+    movapd -176(%rbp), %xmm3
+    movapd -192(%rbp), %xmm4
+    movapd -208(%rbp), %xmm5
+    movapd -224(%rbp), %xmm6
+    movapd -240(%rbp), %xmm7
+    movapd -256(%rbp), %xmm8
+    movapd -272(%rbp), %xmm9
+    movapd -288(%rbp), %xmm10
+    movapd -304(%rbp), %xmm11
+    movapd -320(%rbp), %xmm12
+    movapd -336(%rbp), %xmm13
+    movapd -352(%rbp), %xmm14
+    movapd -368(%rbp), %xmm15
+    addq    $.LSafepointStubFrameSize, %rsp
     popq    %rbp
     retq
     .seh_endproc
 
-    .def CJ_MCC_HandleReturnSafepoint; .scl 2; .type 32; .endef
+    .def CJ_MCC_HandleReturnSafepoint
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_HandleReturnSafepoint
     .p2align 4, 0x90
 CJ_MCC_HandleReturnSafepoint:
@@ -1592,38 +1996,55 @@ CJ_MCC_HandleReturnSafepoint:
     pushq   %rbp
     .seh_pushreg %rbp
     movq    %rsp, %rbp
-    subq    $ReturnSafepointStubFrameSize, %rsp
-    .seh_stackalloc ReturnSafepointStubFrameSize
+    subq    $.LReturnSafepointStubFrameSize, %rsp
+    .seh_stackalloc .LReturnSafepointStubFrameSize
     movq    %rax,   -8(%rbp)
-    movq    %rbx,  -16(%rbp); .seh_savereg %rbx, 384
+    movq    %rbx,  -16(%rbp)
+    .seh_savereg %rbx, 384
     movq    %rcx,  -24(%rbp)
     movq    %rdx,  -32(%rbp)
-    movq    %rdi,  -40(%rbp); .seh_savereg %rdi, 360
-    movq    %rsi,  -48(%rbp); .seh_savereg %rsi, 352
+    movq    %rdi,  -40(%rbp)
+    .seh_savereg %rdi, 360
+    movq    %rsi,  -48(%rbp)
+    .seh_savereg %rsi, 352
     movq    %r8,   -56(%rbp)
     movq    %r9,   -64(%rbp)
     movq    %r10,  -72(%rbp)
     movq    %r11,  -80(%rbp)
-    movq    %r12,  -88(%rbp); .seh_savereg %r12, 312
-    movq    %r13,  -96(%rbp); .seh_savereg %r13, 304
-    movq    %r14, -104(%rbp); .seh_savereg %r14, 296
-    movq    %r15, -112(%rbp); .seh_savereg %r15, 288
+    movq    %r12,  -88(%rbp)
+    .seh_savereg %r12, 312
+    movq    %r13,  -96(%rbp)
+    .seh_savereg %r13, 304
+    movq    %r14, -104(%rbp)
+    .seh_savereg %r14, 296
+    movq    %r15, -112(%rbp)
+    .seh_savereg %r15, 288
     movapd  %xmm0, -128(%rbp)
     movapd  %xmm1, -144(%rbp)
     movapd  %xmm2, -160(%rbp)
     movapd  %xmm3, -176(%rbp)
     movapd  %xmm4, -192(%rbp)
     movapd  %xmm5, -208(%rbp)
-    movapd  %xmm6,  -224(%rbp); .seh_savexmm %xmm6,  176
-    movapd  %xmm7,  -240(%rbp); .seh_savexmm %xmm7,  160
-    movapd  %xmm8,  -256(%rbp); .seh_savexmm %xmm8,  144
-    movapd  %xmm9,  -272(%rbp); .seh_savexmm %xmm9,  128
-    movapd  %xmm10, -288(%rbp); .seh_savexmm %xmm10, 112
-    movapd  %xmm11, -304(%rbp); .seh_savexmm %xmm11,  96
-    movapd  %xmm12, -320(%rbp); .seh_savexmm %xmm12,  80
-    movapd  %xmm13, -336(%rbp); .seh_savexmm %xmm13,  64
-    movapd  %xmm14, -352(%rbp); .seh_savexmm %xmm14,  48
-    movapd  %xmm15, -368(%rbp); .seh_savexmm %xmm15,  32
+    movapd  %xmm6,  -224(%rbp)
+    .seh_savexmm %xmm6,  176
+    movapd  %xmm7,  -240(%rbp)
+    .seh_savexmm %xmm7,  160
+    movapd  %xmm8,  -256(%rbp)
+    .seh_savexmm %xmm8,  144
+    movapd  %xmm9,  -272(%rbp)
+    .seh_savexmm %xmm9,  128
+    movapd  %xmm10, -288(%rbp)
+    .seh_savexmm %xmm10, 112
+    movapd  %xmm11, -304(%rbp)
+    .seh_savexmm %xmm11,  96
+    movapd  %xmm12, -320(%rbp)
+    .seh_savexmm %xmm12,  80
+    movapd  %xmm13, -336(%rbp)
+    .seh_savexmm %xmm13,  64
+    movapd  %xmm14, -352(%rbp)
+    .seh_savexmm %xmm14,  48
+    movapd  %xmm15, -368(%rbp)
+    .seh_savexmm %xmm15,  32
     .seh_endprologue
     .globl windowsReturnSafepointBodyStart
 windowsReturnSafepointBodyStart:
@@ -1645,20 +2066,44 @@ unwindPCForReturnSafepointHandlerStub:
     callq   MRT_CompleteWindowsExceptionReturn
     .globl windowsReturnSafepointBodyEnd
 windowsReturnSafepointBodyEnd:
-    movq     -8(%rbp), %rax; movq  -16(%rbp), %rbx; movq  -24(%rbp), %rcx; movq  -32(%rbp), %rdx
-    movq    -40(%rbp), %rdi; movq  -48(%rbp), %rsi; movq  -56(%rbp), %r8;  movq  -64(%rbp), %r9
-    movq    -72(%rbp), %r10; movq  -80(%rbp), %r11; movq  -88(%rbp), %r12; movq  -96(%rbp), %r13
+    movq     -8(%rbp), %rax
+    movq  -16(%rbp), %rbx
+    movq  -24(%rbp), %rcx
+    movq  -32(%rbp), %rdx
+    movq    -40(%rbp), %rdi
+    movq  -48(%rbp), %rsi
+    movq  -56(%rbp), %r8
+    movq  -64(%rbp), %r9
+    movq    -72(%rbp), %r10
+    movq  -80(%rbp), %r11
+    movq  -88(%rbp), %r12
+    movq  -96(%rbp), %r13
     movq   -104(%rbp), %r14
-    movapd -128(%rbp), %xmm0;  movapd -144(%rbp), %xmm1;  movapd -160(%rbp), %xmm2;  movapd -176(%rbp), %xmm3
-    movapd -192(%rbp), %xmm4;  movapd -208(%rbp), %xmm5;  movapd -224(%rbp), %xmm6;  movapd -240(%rbp), %xmm7
-    movapd -256(%rbp), %xmm8;  movapd -272(%rbp), %xmm9;  movapd -288(%rbp), %xmm10; movapd -304(%rbp), %xmm11
-    movapd -320(%rbp), %xmm12; movapd -336(%rbp), %xmm13; movapd -352(%rbp), %xmm14; movapd -368(%rbp), %xmm15
-    addq    $ReturnSafepointStubFrameSize, %rsp
+    movapd -128(%rbp), %xmm0
+    movapd -144(%rbp), %xmm1
+    movapd -160(%rbp), %xmm2
+    movapd -176(%rbp), %xmm3
+    movapd -192(%rbp), %xmm4
+    movapd -208(%rbp), %xmm5
+    movapd -224(%rbp), %xmm6
+    movapd -240(%rbp), %xmm7
+    movapd -256(%rbp), %xmm8
+    movapd -272(%rbp), %xmm9
+    movapd -288(%rbp), %xmm10
+    movapd -304(%rbp), %xmm11
+    movapd -320(%rbp), %xmm12
+    movapd -336(%rbp), %xmm13
+    movapd -352(%rbp), %xmm14
+    movapd -368(%rbp), %xmm15
+    addq    $.LReturnSafepointStubFrameSize, %rsp
     popq    %rbp
     retq
     .seh_endproc
 
-    .def CJ_MCC_StackGrowStub; .scl 2; .type 32; .endef
+    .def CJ_MCC_StackGrowStub
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_StackGrowStub
     .p2align 4, 0x90
 CJ_MCC_StackGrowStub:
@@ -1666,38 +2111,55 @@ CJ_MCC_StackGrowStub:
     pushq   %rbp
     .seh_pushreg %rbp
     movq    %rsp, %rbp
-    subq    $StackGrowStubFrame, %rsp
-    .seh_stackalloc StackGrowStubFrame
+    subq    $.LStackGrowStubFrame, %rsp
+    .seh_stackalloc .LStackGrowStubFrame
     movq    %rax,   -8(%rbp)
-    movq    %rbx,  -16(%rbp); .seh_savereg %rbx, StackGrowStubFrame - 16
+    movq    %rbx,  -16(%rbp)
+    .seh_savereg %rbx, .LStackGrowStubFrame - 16
     movq    %rcx,  -24(%rbp)
     movq    %rdx,  -32(%rbp)
-    movq    %rdi,  -40(%rbp); .seh_savereg %rdi, StackGrowStubFrame - 40
-    movq    %rsi,  -48(%rbp); .seh_savereg %rsi, StackGrowStubFrame - 48
+    movq    %rdi,  -40(%rbp)
+    .seh_savereg %rdi, .LStackGrowStubFrame - 40
+    movq    %rsi,  -48(%rbp)
+    .seh_savereg %rsi, .LStackGrowStubFrame - 48
     movq    %r8,   -56(%rbp)
     movq    %r9,   -64(%rbp)
     movq    %r10,  -72(%rbp)
     movq    %r11,  -80(%rbp)
-    movq    %r12,  -88(%rbp); .seh_savereg %r12, StackGrowStubFrame - 88
-    movq    %r13,  -96(%rbp); .seh_savereg %r13, StackGrowStubFrame - 96
-    movq    %r14, -104(%rbp); .seh_savereg %r14, StackGrowStubFrame - 104
-    movq    %r15, -112(%rbp); .seh_savereg %r15, StackGrowStubFrame - 112
+    movq    %r12,  -88(%rbp)
+    .seh_savereg %r12, .LStackGrowStubFrame - 88
+    movq    %r13,  -96(%rbp)
+    .seh_savereg %r13, .LStackGrowStubFrame - 96
+    movq    %r14, -104(%rbp)
+    .seh_savereg %r14, .LStackGrowStubFrame - 104
+    movq    %r15, -112(%rbp)
+    .seh_savereg %r15, .LStackGrowStubFrame - 112
     movapd  %xmm0, -128(%rbp)
     movapd  %xmm1, -144(%rbp)
     movapd  %xmm2, -160(%rbp)
     movapd  %xmm3, -176(%rbp)
     movapd  %xmm4, -192(%rbp)
     movapd  %xmm5, -208(%rbp)
-    movapd  %xmm6,  -224(%rbp); .seh_savexmm %xmm6,  StackGrowStubFrame - 224
-    movapd  %xmm7,  -240(%rbp); .seh_savexmm %xmm7,  StackGrowStubFrame - 240
-    movapd  %xmm8,  -256(%rbp); .seh_savexmm %xmm8,  StackGrowStubFrame - 256
-    movapd  %xmm9,  -272(%rbp); .seh_savexmm %xmm9,  StackGrowStubFrame - 272
-    movapd  %xmm10, -288(%rbp); .seh_savexmm %xmm10, StackGrowStubFrame - 288
-    movapd  %xmm11, -304(%rbp); .seh_savexmm %xmm11, StackGrowStubFrame - 304
-    movapd  %xmm12, -320(%rbp); .seh_savexmm %xmm12, StackGrowStubFrame - 320
-    movapd  %xmm13, -336(%rbp); .seh_savexmm %xmm13, StackGrowStubFrame - 336
-    movapd  %xmm14, -352(%rbp); .seh_savexmm %xmm14, StackGrowStubFrame - 352
-    movapd  %xmm15, -368(%rbp); .seh_savexmm %xmm15, StackGrowStubFrame - 368
+    movapd  %xmm6,  -224(%rbp)
+    .seh_savexmm %xmm6,  .LStackGrowStubFrame - 224
+    movapd  %xmm7,  -240(%rbp)
+    .seh_savexmm %xmm7,  .LStackGrowStubFrame - 240
+    movapd  %xmm8,  -256(%rbp)
+    .seh_savexmm %xmm8,  .LStackGrowStubFrame - 256
+    movapd  %xmm9,  -272(%rbp)
+    .seh_savexmm %xmm9,  .LStackGrowStubFrame - 272
+    movapd  %xmm10, -288(%rbp)
+    .seh_savexmm %xmm10, .LStackGrowStubFrame - 288
+    movapd  %xmm11, -304(%rbp)
+    .seh_savexmm %xmm11, .LStackGrowStubFrame - 304
+    movapd  %xmm12, -320(%rbp)
+    .seh_savexmm %xmm12, .LStackGrowStubFrame - 320
+    movapd  %xmm13, -336(%rbp)
+    .seh_savexmm %xmm13, .LStackGrowStubFrame - 336
+    movapd  %xmm14, -352(%rbp)
+    .seh_savexmm %xmm14, .LStackGrowStubFrame - 352
+    movapd  %xmm15, -368(%rbp)
+    .seh_savexmm %xmm15, .LStackGrowStubFrame - 368
     .seh_endprologue
     .globl windowsStackGrowBodyStart
 windowsStackGrowBodyStart:
@@ -1707,7 +2169,7 @@ windowsStackGrowBodyStart:
     movq    %r15, %r9
     callq   MRT_UpdateUwContext
     movq    %rsp, %rcx
-    addq    $StackGrowStubFrame, %rcx
+    addq    $.LStackGrowStubFrame, %rcx
     movq    -8(%rbp), %rdx
     movq    8(%rbp), %r8
     callq   MRT_StackGrow
@@ -1729,15 +2191,36 @@ unwindPCForStackGrowStub:
     callq   MRT_CompleteWindowsExceptionReturn
     .globl windowsStackGrowBodyEnd
 windowsStackGrowBodyEnd:
-    movq     -8(%rbp), %rax; movq  -16(%rbp), %rbx; movq  -24(%rbp), %rcx; movq  -32(%rbp), %rdx
-    movq    -40(%rbp), %rdi; movq  -48(%rbp), %rsi; movq  -56(%rbp), %r8;  movq  -64(%rbp), %r9
-    movq    -72(%rbp), %r10; movq  -80(%rbp), %r11; movq  -88(%rbp), %r12; movq  -96(%rbp), %r13
+    movq     -8(%rbp), %rax
+    movq  -16(%rbp), %rbx
+    movq  -24(%rbp), %rcx
+    movq  -32(%rbp), %rdx
+    movq    -40(%rbp), %rdi
+    movq  -48(%rbp), %rsi
+    movq  -56(%rbp), %r8
+    movq  -64(%rbp), %r9
+    movq    -72(%rbp), %r10
+    movq  -80(%rbp), %r11
+    movq  -88(%rbp), %r12
+    movq  -96(%rbp), %r13
     movq   -104(%rbp), %r14
-    movapd -128(%rbp), %xmm0;  movapd -144(%rbp), %xmm1;  movapd -160(%rbp), %xmm2;  movapd -176(%rbp), %xmm3
-    movapd -192(%rbp), %xmm4;  movapd -208(%rbp), %xmm5;  movapd -224(%rbp), %xmm6;  movapd -240(%rbp), %xmm7
-    movapd -256(%rbp), %xmm8;  movapd -272(%rbp), %xmm9;  movapd -288(%rbp), %xmm10; movapd -304(%rbp), %xmm11
-    movapd -320(%rbp), %xmm12; movapd -336(%rbp), %xmm13; movapd -352(%rbp), %xmm14; movapd -368(%rbp), %xmm15
-    addq    $StackGrowStubFrame, %rsp
+    movapd -128(%rbp), %xmm0
+    movapd -144(%rbp), %xmm1
+    movapd -160(%rbp), %xmm2
+    movapd -176(%rbp), %xmm3
+    movapd -192(%rbp), %xmm4
+    movapd -208(%rbp), %xmm5
+    movapd -224(%rbp), %xmm6
+    movapd -240(%rbp), %xmm7
+    movapd -256(%rbp), %xmm8
+    movapd -272(%rbp), %xmm9
+    movapd -288(%rbp), %xmm10
+    movapd -304(%rbp), %xmm11
+    movapd -320(%rbp), %xmm12
+    movapd -336(%rbp), %xmm13
+    movapd -352(%rbp), %xmm14
+    movapd -368(%rbp), %xmm15
+    addq    $.LStackGrowStubFrame, %rsp
     popq    %rbp
     retq
 .Lwin_stack_grow_overflow:
@@ -1747,20 +2230,44 @@ windowsStackGrowBodyEnd:
     callq   rtDeleteC2N
     callq   _CN5rt_eh25ehTakeStackOverflowObjectHv
     movq    %rax, -24(%rbp)
-    movq     -8(%rbp), %rax; movq  -16(%rbp), %rbx; movq  -24(%rbp), %rcx; movq  -32(%rbp), %rdx
-    movq    -40(%rbp), %rdi; movq  -48(%rbp), %rsi; movq  -56(%rbp), %r8;  movq  -64(%rbp), %r9
-    movq    -72(%rbp), %r10; movq  -80(%rbp), %r11; movq  -88(%rbp), %r12; movq  -96(%rbp), %r13
+    movq     -8(%rbp), %rax
+    movq  -16(%rbp), %rbx
+    movq  -24(%rbp), %rcx
+    movq  -32(%rbp), %rdx
+    movq    -40(%rbp), %rdi
+    movq  -48(%rbp), %rsi
+    movq  -56(%rbp), %r8
+    movq  -64(%rbp), %r9
+    movq    -72(%rbp), %r10
+    movq  -80(%rbp), %r11
+    movq  -88(%rbp), %r12
+    movq  -96(%rbp), %r13
     movq   -104(%rbp), %r14
-    movapd -128(%rbp), %xmm0;  movapd -144(%rbp), %xmm1;  movapd -160(%rbp), %xmm2;  movapd -176(%rbp), %xmm3
-    movapd -192(%rbp), %xmm4;  movapd -208(%rbp), %xmm5;  movapd -224(%rbp), %xmm6;  movapd -240(%rbp), %xmm7
-    movapd -256(%rbp), %xmm8;  movapd -272(%rbp), %xmm9;  movapd -288(%rbp), %xmm10; movapd -304(%rbp), %xmm11
-    movapd -320(%rbp), %xmm12; movapd -336(%rbp), %xmm13; movapd -352(%rbp), %xmm14; movapd -368(%rbp), %xmm15
-    addq    $StackGrowStubFrame, %rsp
+    movapd -128(%rbp), %xmm0
+    movapd -144(%rbp), %xmm1
+    movapd -160(%rbp), %xmm2
+    movapd -176(%rbp), %xmm3
+    movapd -192(%rbp), %xmm4
+    movapd -208(%rbp), %xmm5
+    movapd -224(%rbp), %xmm6
+    movapd -240(%rbp), %xmm7
+    movapd -256(%rbp), %xmm8
+    movapd -272(%rbp), %xmm9
+    movapd -288(%rbp), %xmm10
+    movapd -304(%rbp), %xmm11
+    movapd -320(%rbp), %xmm12
+    movapd -336(%rbp), %xmm13
+    movapd -352(%rbp), %xmm14
+    movapd -368(%rbp), %xmm15
+    addq    $.LStackGrowStubFrame, %rsp
     popq    %rbp
     jmp     CJ_MCC_ThrowException
     .seh_endproc
 
-    .def CJ_MCC_ThrowStackOverflowError; .scl 2; .type 32; .endef
+    .def CJ_MCC_ThrowStackOverflowError
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_ThrowStackOverflowError
     .p2align 4, 0x90
 CJ_MCC_ThrowStackOverflowError:
@@ -1771,13 +2278,20 @@ CJ_MCC_ThrowStackOverflowError:
     .seh_stackalloc 96
     leaq    96(%rsp), %rbp
     .seh_setframe %rbp, 96
-    movq    %r15,  -8(%rbp); .seh_savereg %r15, 88
-    movq    %r14, -16(%rbp); .seh_savereg %r14, 80
-    movq    %r13, -24(%rbp); .seh_savereg %r13, 72
-    movq    %r12, -32(%rbp); .seh_savereg %r12, 64
-    movq    %rdi, -40(%rbp); .seh_savereg %rdi, 56
-    movq    %rsi, -48(%rbp); .seh_savereg %rsi, 48
-    movq    %rbx, -56(%rbp); .seh_savereg %rbx, 40
+    movq    %r15,  -8(%rbp)
+    .seh_savereg %r15, 88
+    movq    %r14, -16(%rbp)
+    .seh_savereg %r14, 80
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, 72
+    movq    %r12, -32(%rbp)
+    .seh_savereg %r12, 64
+    movq    %rdi, -40(%rbp)
+    .seh_savereg %rdi, 56
+    movq    %rsi, -48(%rbp)
+    .seh_savereg %rsi, 48
+    movq    %rbx, -56(%rbp)
+    .seh_savereg %rbx, 40
     .seh_endprologue
     .globl windowsStackOverflowBodyStart
 windowsStackOverflowBodyStart:
@@ -1803,7 +2317,10 @@ windowsStackOverflowBodyEnd:
 // 11. ExclusiveScope, ExecuteExclusiveCangjieStub, GetContextWin64, RestoreContextForEH
 // =============================================================================
 
-    .def ExclusiveScopeDebugInfo; .scl 2; .type 32; .endef
+    .def ExclusiveScopeDebugInfo
+    .scl 2
+    .type 32
+    .endef
     .globl ExclusiveScopeDebugInfo
     .p2align 4, 0x90
 ExclusiveScopeDebugInfo:
@@ -1814,16 +2331,20 @@ ExclusiveScopeDebugInfo:
     .seh_stackalloc 64
     leaq    64(%rsp), %rbp
     .seh_setframe %rbp, 64
-    movq    %rbx,  -8(%rbp); .seh_savereg %rbx, 56
-    movq    %r12, -16(%rbp); .seh_savereg %r12, 48
-    movq    %r13, -24(%rbp); .seh_savereg %r13, 40
-    movq    %r14, -32(%rbp); .seh_savereg %r14, 32
+    movq    %rbx,  -8(%rbp)
+    .seh_savereg %rbx, 56
+    movq    %r12, -16(%rbp)
+    .seh_savereg %r12, 48
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, 40
+    movq    %r14, -32(%rbp)
+    .seh_savereg %r14, 32
     .seh_endprologue
     callq   CJ_CJThreadGetHandle
     testq   %rax, %rax
     jz      .L_debug_done
     movq    %rax, %rbx
-    movq    CJTHREAD_THREAD_OFFSET(%rax), %r12
+    movq    LCJT_OFF_THREAD(%rax), %r12
     testq   %r12, %r12
     jz      .L_debug_done
     movq    %r12, %rcx
@@ -1831,7 +2352,7 @@ ExclusiveScopeDebugInfo:
     testq   %rax, %rax
     jz      .L_debug_done
     movq    %rax, %r13
-    movq    CONTEXT_RSP(%r13), %r14
+    movq    LX64_CTX_RSP(%r13), %r14
 .L_debug_done:
     movq     -8(%rbp), %rbx
     movq    -16(%rbp), %r12
@@ -1842,24 +2363,34 @@ ExclusiveScopeDebugInfo:
     retq
     .seh_endproc
 
-    .def CJ_MCC_ExclusiveScope; .scl 2; .type 32; .endef
+    .def CJ_MCC_ExclusiveScope
+    .scl 2
+    .type 32
+    .endef
     .globl CJ_MCC_ExclusiveScope
     .p2align 4, 0x90
 CJ_MCC_ExclusiveScope:
     .seh_proc CJ_MCC_ExclusiveScope
     pushq   %rbp
     .seh_pushreg %rbp
-    subq    $ExclusiveScopeFrameSize, %rsp
-    .seh_stackalloc ExclusiveScopeFrameSize
-    leaq    ExclusiveScopeFrameSize(%rsp), %rbp
-    .seh_setframe %rbp, ExclusiveScopeFrameSize
-    movq    %r15,  -8(%rbp); .seh_savereg %r15, ExclusiveScopeFrameSize - 8
-    movq    %r14, -16(%rbp); .seh_savereg %r14, ExclusiveScopeFrameSize - 16
-    movq    %r13, -24(%rbp); .seh_savereg %r13, ExclusiveScopeFrameSize - 24
-    movq    %r12, -32(%rbp); .seh_savereg %r12, ExclusiveScopeFrameSize - 32
-    movq    %rdi, -40(%rbp); .seh_savereg %rdi, ExclusiveScopeFrameSize - 40
-    movq    %rsi, -48(%rbp); .seh_savereg %rsi, ExclusiveScopeFrameSize - 48
-    movq    %rbx, -56(%rbp); .seh_savereg %rbx, ExclusiveScopeFrameSize - 56
+    subq    $.LExclusiveScopeFrameSize, %rsp
+    .seh_stackalloc .LExclusiveScopeFrameSize
+    leaq    .LExclusiveScopeFrameSize(%rsp), %rbp
+    .seh_setframe %rbp, .LExclusiveScopeFrameSize
+    movq    %r15,  -8(%rbp)
+    .seh_savereg %r15, .LExclusiveScopeFrameSize - 8
+    movq    %r14, -16(%rbp)
+    .seh_savereg %r14, .LExclusiveScopeFrameSize - 16
+    movq    %r13, -24(%rbp)
+    .seh_savereg %r13, .LExclusiveScopeFrameSize - 24
+    movq    %r12, -32(%rbp)
+    .seh_savereg %r12, .LExclusiveScopeFrameSize - 32
+    movq    %rdi, -40(%rbp)
+    .seh_savereg %rdi, .LExclusiveScopeFrameSize - 40
+    movq    %rsi, -48(%rbp)
+    .seh_savereg %rsi, .LExclusiveScopeFrameSize - 48
+    movq    %rbx, -56(%rbp)
+    .seh_savereg %rbx, .LExclusiveScopeFrameSize - 56
     .seh_endprologue
     .globl windowsExclusiveBodyStart
 windowsExclusiveBodyStart:
@@ -1870,11 +2401,11 @@ windowsExclusiveBodyStart:
     testq   %rax, %rax
     jz      .L_exc_direct
     movq    %rax, -80(%rbp)
-    movq    CJTHREAD_THREAD_OFFSET(%rax), %r12
+    movq    LCJT_OFF_THREAD(%rax), %r12
     testq   %r12, %r12
     jz      .L_exc_direct
     movq    %r12, -88(%rbp)
-    movq    THREAD_PROCESSOR_OFFSET(%r12), %r11
+    movq    LTHR_OFF_PROCESSOR(%r12), %r11
     movq    %r11, -168(%rbp)
 
     movq    -72(%rbp), %rcx
@@ -1899,21 +2430,21 @@ unwindPCForExclusiveStub:
     movq    %rsp, -104(%rbp)
 
     movq    -80(%rbp), %rax
-    leaq    CJTHREAD_CONTEXT_OFFSET(%rax), %r14
+    leaq    LCJT_OFF_CONTEXT(%rax), %r14
     leaq    8(%rsp), %r11
-    movq    %r11, CONTEXT_RSP(%r14)
-    movq    %rbp, CONTEXT_RBP(%r14)
-    movq    %rbx, CONTEXT_RBX(%r14)
+    movq    %r11, LX64_CTX_RSP(%r14)
+    movq    %rbp, LX64_CTX_RBP(%r14)
+    movq    %rbx, LX64_CTX_RBX(%r14)
     movq    (%rsp), %r11
-    movq    %r11, CONTEXT_RIP(%r14)
-    movq    %r12, CONTEXT_R12(%r14)
-    movq    %r13, CONTEXT_R13(%r14)
+    movq    %r11, LX64_CTX_RIP(%r14)
+    movq    %r12, LX64_CTX_R12(%r14)
+    movq    %r13, LX64_CTX_R13(%r14)
     movq    -16(%rbp), %r11
-    movq    %r11, CONTEXT_R14(%r14)
+    movq    %r11, LX64_CTX_R14(%r14)
     movq    -8(%rbp), %r11
-    movq    %r11, CONTEXT_R15(%r14)
-    stmxcsr CONTEXT_MXCSR(%r14)
-    fnstcw  CONTEXT_FPU_CW(%r14)
+    movq    %r11, LX64_CTX_R15(%r14)
+    stmxcsr LX64_CTX_MXCSR(%r14)
+    fnstcw  LX64_CTX_FPU_CW(%r14)
 
     movq    -80(%rbp), %rcx
     callq   IsExclusiveCJThread
@@ -1925,13 +2456,13 @@ unwindPCForExclusiveStub:
     testq   %rax, %rax
     jz      .L_exc_no_os_stack
     movq    %rax, %r15
-    movq    CONTEXT_RSP(%r15), %rax
+    movq    LX64_CTX_RSP(%r15), %rax
     testq   %rax, %rax
     jz      .L_exc_no_os_stack
 
     movq    %rax, %rsp
-    ldmxcsr CONTEXT_MXCSR(%r15)
-    fldcw   CONTEXT_FPU_CW(%r15)
+    ldmxcsr LX64_CTX_MXCSR(%r15)
+    fldcw   LX64_CTX_FPU_CW(%r15)
     subq    $128, %rsp
     andq    $-16, %rsp
     subq    $32, %rsp
@@ -2024,7 +2555,10 @@ windowsExclusiveBodyEnd:
     retq
     .seh_endproc
 
-    .def ExecuteExclusiveCangjieStub; .scl 2; .type 32; .endef
+    .def ExecuteExclusiveCangjieStub
+    .scl 2
+    .type 32
+    .endef
     .globl ExecuteExclusiveCangjieStub
     .p2align 4, 0x90
 ExecuteExclusiveCangjieStub:
@@ -2035,11 +2569,16 @@ ExecuteExclusiveCangjieStub:
     .seh_stackalloc 176
     leaq    176(%rsp), %rbp
     .seh_setframe %rbp, 176
-    movq    %r15, -32(%rbp); .seh_savereg %r15, 176 - 32
-    movq    %r14, -40(%rbp); .seh_savereg %r14, 176 - 40
-    movq    %r13, -48(%rbp); .seh_savereg %r13, 176 - 48
-    movq    %r12, -56(%rbp); .seh_savereg %r12, 176 - 56
-    movq    %rbx, -64(%rbp); .seh_savereg %rbx, 176 - 64
+    movq    %r15, -32(%rbp)
+    .seh_savereg %r15, 176 - 32
+    movq    %r14, -40(%rbp)
+    .seh_savereg %r14, 176 - 40
+    movq    %r13, -48(%rbp)
+    .seh_savereg %r13, 176 - 48
+    movq    %r12, -56(%rbp)
+    .seh_savereg %r12, 176 - 56
+    movq    %rbx, -64(%rbp)
+    .seh_savereg %rbx, 176 - 64
     .seh_endprologue
     movq    %rcx, -72(%rbp)
     movq    %r8,  -80(%rbp)
@@ -2074,7 +2613,10 @@ unwindPCForExclusiveStubFull:
     retq
     .seh_endproc
 
-    .def GetContextWin64; .scl 2; .type 32; .endef
+    .def GetContextWin64
+    .scl 2
+    .type 32
+    .endef
     .globl GetContextWin64
     .p2align 4, 0x90
 GetContextWin64:
@@ -2096,7 +2638,10 @@ GetContextWin64:
 // (`CalleeSavedRegisterContext.h:77-97`) at 32(%rsp) above 32B shadow space,
 // calls `MRT_RestoreContext(&ctx)`, zeroes return regs, restores all Win64
 // callee-saved GPRs + XMM6-XMM15 + RBP + RSP, and transfers to landing pad.
-    .def RestoreContextForEH; .scl 2; .type 32; .endef
+    .def RestoreContextForEH
+    .scl 2
+    .type 32
+    .endef
     .globl RestoreContextForEH
     .p2align 4, 0x90
 RestoreContextForEH:
@@ -2105,13 +2650,13 @@ RestoreContextForEH:
     .seh_stackalloc 8
     pushq   %rbp
     .seh_pushreg %rbp
-    subq    $EHContextFrameSize, %rsp
-    .seh_stackalloc EHContextFrameSize
+    subq    $.LEHContextFrameSize, %rsp
+    .seh_stackalloc .LEHContextFrameSize
     .seh_endprologue
 
     callq   MRT_GetTopManagedPC
-    movq    (EHContextFrameSize + 8)(%rsp), %r10
-    movq    %rax, (EHContextFrameSize + 8)(%rsp)
+    movq    (.LEHContextFrameSize + 8)(%rsp), %r10
+    movq    %rax, (.LEHContextFrameSize + 8)(%rsp)
 
     movq    %rbx,  (32 + 0x00)(%rsp)
     movq    %rsi,  (32 + 0x08)(%rsp)
@@ -2170,7 +2715,10 @@ RestoreContextForEH:
 // =============================================================================
 
     .macro WinFreestandingPkgStub, symName
-    .def \symName; .scl 2; .type 32; .endef
+    .def \symName
+    .scl 2
+    .type 32
+    .endef
     .globl \symName
     .p2align 4, 0x90
 \symName:
@@ -2314,7 +2862,10 @@ RestoreContextForEH:
 .Lwin_gate_skip\@:
 .endm
 
-    .def _CGP_cjcj_cpu_gate; .scl 2; .type 32; .endef
+    .def _CGP_cjcj_cpu_gate
+    .scl 2
+    .type 32
+    .endef
     .globl _CGP_cjcj_cpu_gate
     .p2align 4, 0x90
 _CGP_cjcj_cpu_gate:
@@ -2435,3 +2986,4 @@ _CGP_cjcj_cpu_gate:
 cjcj_dll_entry:
     movl $1, %eax
     retq
+"#, options(att_syntax))

@@ -7,65 +7,68 @@
 // Standalone Linux AArch64 Cangjie module startup/metadata object (`cjstart.o`).
 // Linked into user executables/DSOs (NOT into libcangjie-runtime.so).
 
-#if !defined(__aarch64__)
-#error "cjstart_aarch64.S supports only aarch64 ELF targets"
-#endif
+package rt_asm
 
+@When[asm_os == "android" || asm_os == "ohos"]
+globalAsm(".equ .Lmobile, 1", options(att_syntax))
+
+@When[asm_arch == "aarch64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .text
     .p2align 2
     .type   __CJ_Init_Start, %function
 __CJ_Init_Start:
     .cfi_startproc
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     paciasp
-#endif
+    .endif
     str     x30, [sp, #-16]!
     .cfi_def_cfa_offset 16
     .cfi_offset x30, -16
     adrp    x0, __CJMetadataStart
     add     x0, x0, :lo12:__CJMetadataStart
     mov     w1, #1
-#if defined(__ANDROID__) || defined(__OHOS__)
+    .ifdef .Lmobile
     adrp    x2, __CJ_ImageRetainV1
     add     x2, x2, :lo12:__CJ_ImageRetainV1
     bl      _CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm
-#else
+    .else
     bl      _CN9rt_loader19loaderLibraryOnLoadHmj
-#endif
+    .endif
     ldr     x30, [sp], #16
     .cfi_def_cfa_offset 0
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     autiasp
-#endif
+    .endif
     ret
     .cfi_endproc
     .size   __CJ_Init_Start, .-__CJ_Init_Start
 
-#if defined(__ANDROID__) || defined(__OHOS__)
+    .ifdef .Lmobile
     .globl  __CJ_ImageRetainV1
     .protected __CJ_ImageRetainV1
     .type   __CJ_ImageRetainV1, %function
 __CJ_ImageRetainV1:
     .cfi_startproc
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     paciasp
     .cfi_negate_ra_state
-#endif
+    .endif
     str     x30, [sp, #-16]!
     .cfi_def_cfa_offset 16
     .cfi_offset x30, -16
     bl      dlopen
     ldr     x30, [sp], #16
     .cfi_restore x30
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     autiasp
     .cfi_negate_ra_state
-#endif
+    .endif
     .cfi_def_cfa_offset 0
     ret
     .cfi_endproc
     .size   __CJ_ImageRetainV1, .-__CJ_ImageRetainV1
-#endif
+    .endif
 
     .section .init_array.0,"aw",%init_array
     .p2align 3
@@ -76,9 +79,9 @@ __CJ_ImageRetainV1:
     .type   __CJ_Fini_End, %function
 __CJ_Fini_End:
     .cfi_startproc
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     paciasp
-#endif
+    .endif
     str     x30, [sp, #-16]!
     .cfi_def_cfa_offset 16
     .cfi_offset x30, -16
@@ -87,9 +90,9 @@ __CJ_Fini_End:
     bl      _CN9rt_loader19loaderLibraryUnLoadHm
     ldr     x30, [sp], #16
     .cfi_def_cfa_offset 0
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     autiasp
-#endif
+    .endif
     ret
     .cfi_endproc
     .size   __CJ_Fini_End, .-__CJ_Fini_End
@@ -144,3 +147,4 @@ __CJMetadataStart:
     CJMETA_RANGE cjmeta_funcmap3, aR
 
     .section .note.GNU-stack,"",%progbits
+"#, options(att_syntax))

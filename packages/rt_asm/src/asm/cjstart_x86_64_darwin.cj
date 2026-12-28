@@ -7,6 +7,10 @@
 // Standalone Apple x86_64 (macOS / iOS Simulator) Cangjie module
 // startup/metadata object (`cjstart.o`).
 
+package rt_asm
+
+@When[asm_arch == "x86_64" && asm_os == "darwin"]
+globalAsm(#"
     .text
     .globl __CJ_Init_Start
     .p2align 4, 0x90
@@ -101,3 +105,4 @@ __CJMetadataStart:
     .section __DATA,__mod_term_func,mod_term_funcs
     .p2align 3
     .quad __CJ_Fini_End
+"#, options(att_syntax))

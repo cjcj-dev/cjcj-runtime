@@ -62,7 +62,7 @@ const SCHED_SYS_NR_CLOCK_NANOSLEEP: Int64 = 230
 const SCHED_SYS_NR_CLOCK_NANOSLEEP: Int64 = 115
 
 // Direct `@FastNative` (`gc-leaf-function`) binding to Layer 0a `cj_stack_pivot_call`
-// (`packages/rt_asm/src/{x86_64.S:97,aarch64.S:107}`) so `handshakeOpExecuteOn` dispatches
+// (`packages/rt_asm/src/asm/{x86_64,aarch64}.cj`) so `handshakeOpExecuteOn` dispatches
 // `@C` handshake closures with 0 `.c` shims and 0 `CJ_MCC_C2NStub` saferegion transitions
 // while holding `targetLifecycleLock`.
 @FastNative

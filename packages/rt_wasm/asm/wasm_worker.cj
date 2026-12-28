@@ -1,5 +1,9 @@
-#ifdef CJW_THREADS
+package rt_wasm
+
 // wasi-libc initializes __tls_base separately on the main and pthread stacks.
+// The host consumes the wasi-libc startup block passed to wasi_thread_start.
+@When[cjw_threads == "on"]
+globalAsm(#"
     .globaltype __tls_base, i32
     .globl cjw_worker_base
 cjw_worker_base:
@@ -9,16 +13,23 @@ cjw_worker_base:
     i32.add
     end_function
 
-// Preserve the host's spawn contract. The argument is the wasi-libc startup
-// block consumed by wasi_thread_start, not a task or a function pointer.
     .functype cjw_host_spawn (i32) -> (i32)
-#ifdef CJW_JS
+"#, options(att_syntax))
+
+@When[cjw_threads == "on" && asm_os == "js"]
+globalAsm(#"
     .import_module cjw_host_spawn, env
     .import_name cjw_host_spawn, cjw_thread_spawn
-#else
+"#, options(att_syntax))
+
+@When[cjw_threads == "on" && asm_os != "js"]
+globalAsm(#"
     .import_module cjw_host_spawn, wasi
     .import_name cjw_host_spawn, "thread-spawn"
-#endif
+"#, options(att_syntax))
+
+@When[cjw_threads == "on"]
+globalAsm(#"
     .globl cjw_default_spawn
 cjw_default_spawn:
     .functype cjw_default_spawn (i32) -> (i32)
@@ -27,7 +38,10 @@ cjw_default_spawn:
     end_function
 
     .section .tbss.cjw_worker,"T",@
-#else
+"#, options(att_syntax))
+
+@When[cjw_threads == "off"]
+globalAsm(#"
     .globl cjw_worker_base
 cjw_worker_base:
     .functype cjw_worker_base () -> (i32)
@@ -35,9 +49,11 @@ cjw_worker_base:
     end_function
 
     .section .bss.cjw_worker,"",@
-#endif
-// Compiler root accesses and WORKER_ROOT share the first of five u32 slots,
+"#, options(att_syntax))
+
+// The compiler root and WORKER_ROOT share the first of five u32 slots,
 // followed by the 76-byte CjwExecContext.
+globalAsm(#"
     .p2align 2
     .globl __cj_root_top
     .type __cj_root_top,@object
@@ -46,3 +62,4 @@ __cj_root_top:
     .skip 96
     .size __cj_root_top, 4
     .size cjw_worker, 96
+"#, options(att_syntax))

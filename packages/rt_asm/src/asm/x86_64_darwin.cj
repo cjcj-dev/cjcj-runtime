@@ -10,6 +10,10 @@
 // 0. BSS Root & Hook Tables
 // =============================================================================
 
+package rt_asm
+
+@When[asm_arch == "x86_64" && asm_os == "darwin"]
+globalAsm(#"
     .section __DATA,__bss
     .p2align 3
     .globl _g_cj_safepoint_handler
@@ -106,37 +110,37 @@ Lsys6_enosys:
 
 .macro CjCtxSave c
     leaq 8(%rsp), %r11
-    movq %r11, 0x00(\c)
-    movq %rbp, 0x08(\c)
-    movq %rbx, 0x10(\c)
+    movq %r11, LX64_CTX_RSP(\c)
+    movq %rbp, LX64_CTX_RBP(\c)
+    movq %rbx, LX64_CTX_RBX(\c)
     movq (%rsp), %r11
-    movq %r11, 0x18(\c)
-    movq %r12, 0x20(\c)
-    movq %r13, 0x28(\c)
-    movq %r14, 0x30(\c)
-    movq %r15, 0x38(\c)
-    stmxcsr 0x40(\c)
-    fnstcw  0x44(\c)
+    movq %r11, LX64_CTX_RIP(\c)
+    movq %r12, LX64_CTX_R12(\c)
+    movq %r13, LX64_CTX_R13(\c)
+    movq %r14, LX64_CTX_R14(\c)
+    movq %r15, LX64_CTX_R15(\c)
+    stmxcsr LX64_CTX_MXCSR(\c)
+    fnstcw  LX64_CTX_FPU_CW(\c)
 .endm
 
 .macro CjCtxResume c
-    movq 0x00(\c), %rsp
-    movq 0x08(\c), %rbp
-    movq 0x10(\c), %rbx
-    movq 0x18(\c), %r11
-    movq 0x20(\c), %r12
-    movq 0x28(\c), %r13
-    movq 0x30(\c), %r14
-    movq 0x38(\c), %r15
-    ldmxcsr 0x40(\c)
-    fldcw   0x44(\c)
+    movq LX64_CTX_RSP(\c), %rsp
+    movq LX64_CTX_RBP(\c), %rbp
+    movq LX64_CTX_RBX(\c), %rbx
+    movq LX64_CTX_RIP(\c), %r11
+    movq LX64_CTX_R12(\c), %r12
+    movq LX64_CTX_R13(\c), %r13
+    movq LX64_CTX_R14(\c), %r14
+    movq LX64_CTX_R15(\c), %r15
+    ldmxcsr LX64_CTX_MXCSR(\c)
+    fldcw   LX64_CTX_FPU_CW(\c)
     jmpq *%r11
 .endm
 
 .macro CjRebind cur, dst, thr, gslot
-    movq $0,   0x10(\cur)
-    movq \thr, 0x10(\dst)
-    movq \dst, 0x10(\thr)
+    movq $0,   LCJT_OFF_THREAD(\cur)
+    movq \thr, LCJT_OFF_THREAD(\dst)
+    movq \dst, LTHR_OFF_CJTHREAD(\thr)
     movq \dst, (\gslot)
 .endm
 
@@ -152,18 +156,18 @@ _cj_ctx_init:
     andq $-16, %rsi
     subq $16, %rsi
     movq $0, (%rsi)
-    movq %rsi, 0x00(%rdi)
-    movq $0,   0x08(%rdi)
-    movq $0,   0x10(%rdi)
+    movq %rsi, LX64_CTX_RSP(%rdi)
+    movq $0,   LX64_CTX_RBP(%rdi)
+    movq $0,   LX64_CTX_RBX(%rdi)
     leaq Lcj_ctx_trampoline(%rip), %rax
-    movq %rax, 0x18(%rdi)
-    movq %rdx, 0x20(%rdi)
-    movq %rcx, 0x28(%rdi)
-    movq $0,   0x30(%rdi)
-    movq %r15, 0x38(%rdi)
-    stmxcsr 0x40(%rdi)
-    fnstcw  0x44(%rdi)
-    movq $0,   0x48(%rdi)
+    movq %rax, LX64_CTX_RIP(%rdi)
+    movq %rdx, LX64_CTX_R12(%rdi)
+    movq %rcx, LX64_CTX_R13(%rdi)
+    movq $0,   LX64_CTX_R14(%rdi)
+    movq %r15, LX64_CTX_R15(%rdi)
+    stmxcsr LX64_CTX_MXCSR(%rdi)
+    fnstcw  LX64_CTX_FPU_CW(%rdi)
+    movq $0,   LX64_CTX_SIZE(%rdi)
     retq
     .cfi_endproc
 
@@ -179,14 +183,14 @@ _CJThreadMcall:
     .cfi_startproc
     movq %rdi, %r9
     movq (%rsi), %rdi
-    leaq 0x18(%rdi), %rdx
+    leaq LCJT_OFF_CONTEXT(%rdi), %rdx
     CjCtxSave %rdx
-    movq 0x10(%rdi), %rdx
-    movq 0x18(%rdx), %rcx
+    movq LCJT_OFF_THREAD(%rdi), %rdx
+    movq LTHR_OFF_CJTHREAD0(%rdx), %rcx
     CjRebind %rdi, %rcx, %rdx, %rsi
-    movq 0x18(%rcx), %rsp
-    ldmxcsr 0x58(%rcx)
-    fldcw   0x5c(%rcx)
+    movq LCJT_OFF_CONTEXT(%rcx), %rsp
+    ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
+    fldcw   LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
     jmpq *%r9
     .cfi_endproc
 
@@ -195,12 +199,12 @@ _CJThreadMcallNosave:
     .cfi_startproc
     movq %rdi, %r9
     movq (%rsi), %rdi
-    movq 0x10(%rdi), %rdx
-    movq 0x18(%rdx), %rcx
+    movq LCJT_OFF_THREAD(%rdi), %rdx
+    movq LTHR_OFF_CJTHREAD0(%rdx), %rcx
     CjRebind %rdi, %rcx, %rdx, %rsi
-    movq 0x18(%rcx), %rsp
-    ldmxcsr 0x58(%rcx)
-    fldcw   0x5c(%rcx)
+    movq LCJT_OFF_CONTEXT(%rcx), %rsp
+    ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
+    fldcw   LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
     jmpq *%r9
     .cfi_endproc
 
@@ -208,22 +212,22 @@ _CJThreadMcallNosave:
 _CJThreadExecute:
     .cfi_startproc
     movq (%rsi), %rcx
-    movq 0x10(%rcx), %rdx
+    movq LCJT_OFF_THREAD(%rcx), %rdx
     CjRebind %rcx, %rdi, %rdx, %rsi
-    leaq 0x18(%rdi), %rdx
+    leaq LCJT_OFF_CONTEXT(%rdi), %rdx
     CjCtxResume %rdx
     .cfi_endproc
 
     .globl _CJThreadContextInit
 _CJThreadContextInit:
     .cfi_startproc
-    movq %rsi, 0x18(%rdi)
-    movq $0,   0x08(%rdi)
+    movq %rsi, LX64_CTX_RIP(%rdi)
+    movq $0,   LX64_CTX_RBP(%rdi)
     subq $8,   %rdx
     movq $0,   (%rdx)
-    movq %rdx, 0x00(%rdi)
-    stmxcsr 0x40(%rdi)
-    fnstcw  0x44(%rdi)
+    movq %rdx, LX64_CTX_RSP(%rdi)
+    stmxcsr LX64_CTX_MXCSR(%rdi)
+    fnstcw  LX64_CTX_FPU_CW(%rdi)
     retq
     .cfi_endproc
 
@@ -289,15 +293,40 @@ _cj_safepoint_stub_entry:
     movq  %rsp, %rbp
     .cfi_def_cfa_register %rbp
     subq  $384, %rsp
-    movq %rax,   0(%rsp); movq %rbx,   8(%rsp); movq %rcx,  16(%rsp); movq %rdx,  24(%rsp)
-    movq %rdi,  32(%rsp); movq %rsi,  40(%rsp); movq %rbp,  48(%rsp); movq %r8,   56(%rsp)
-    movq %r9,   64(%rsp); movq %r10,  72(%rsp); movq %r11,  80(%rsp); movq %r12,  88(%rsp)
-    movq %r13,  96(%rsp); movq %r14, 104(%rsp); movq %r15, 112(%rsp)
-    pushfq; popq %rax; movq %rax, 120(%rsp)
-    movdqu %xmm0,  128(%rsp); movdqu %xmm1,  144(%rsp); movdqu %xmm2,  160(%rsp); movdqu %xmm3,  176(%rsp)
-    movdqu %xmm4,  192(%rsp); movdqu %xmm5,  208(%rsp); movdqu %xmm6,  224(%rsp); movdqu %xmm7,  240(%rsp)
-    movdqu %xmm8,  256(%rsp); movdqu %xmm9,  272(%rsp); movdqu %xmm10, 288(%rsp); movdqu %xmm11, 304(%rsp)
-    movdqu %xmm12, 320(%rsp); movdqu %xmm13, 336(%rsp); movdqu %xmm14, 352(%rsp); movdqu %xmm15, 368(%rsp)
+    movq %rax,   0(%rsp)
+    movq %rbx,   8(%rsp)
+    movq %rcx,  16(%rsp)
+    movq %rdx,  24(%rsp)
+    movq %rdi,  32(%rsp)
+    movq %rsi,  40(%rsp)
+    movq %rbp,  48(%rsp)
+    movq %r8,   56(%rsp)
+    movq %r9,   64(%rsp)
+    movq %r10,  72(%rsp)
+    movq %r11,  80(%rsp)
+    movq %r12,  88(%rsp)
+    movq %r13,  96(%rsp)
+    movq %r14, 104(%rsp)
+    movq %r15, 112(%rsp)
+    pushfq
+    popq %rax
+    movq %rax, 120(%rsp)
+    movdqu %xmm0,  128(%rsp)
+    movdqu %xmm1,  144(%rsp)
+    movdqu %xmm2,  160(%rsp)
+    movdqu %xmm3,  176(%rsp)
+    movdqu %xmm4,  192(%rsp)
+    movdqu %xmm5,  208(%rsp)
+    movdqu %xmm6,  224(%rsp)
+    movdqu %xmm7,  240(%rsp)
+    movdqu %xmm8,  256(%rsp)
+    movdqu %xmm9,  272(%rsp)
+    movdqu %xmm10, 288(%rsp)
+    movdqu %xmm11, 304(%rsp)
+    movdqu %xmm12, 320(%rsp)
+    movdqu %xmm13, 336(%rsp)
+    movdqu %xmm14, 352(%rsp)
+    movdqu %xmm15, 368(%rsp)
     movq _g_cj_safepoint_handler(%rip), %rax
     testq %rax, %rax
     jz   Lsp_tramp_restore
@@ -305,15 +334,39 @@ _cj_safepoint_stub_entry:
     movq %r15, %rsi
     callq *%rax
 Lsp_tramp_restore:
-    movdqu 128(%rsp), %xmm0;  movdqu 144(%rsp), %xmm1;  movdqu 160(%rsp), %xmm2;  movdqu 176(%rsp), %xmm3
-    movdqu 192(%rsp), %xmm4;  movdqu 208(%rsp), %xmm5;  movdqu 224(%rsp), %xmm6;  movdqu 240(%rsp), %xmm7
-    movdqu 256(%rsp), %xmm8;  movdqu 272(%rsp), %xmm9;  movdqu 288(%rsp), %xmm10; movdqu 304(%rsp), %xmm11
-    movdqu 320(%rsp), %xmm12; movdqu 336(%rsp), %xmm13; movdqu 352(%rsp), %xmm14; movdqu 368(%rsp), %xmm15
-    movq 120(%rsp), %rax; pushq %rax; popfq
-    movq   0(%rsp), %rax; movq   8(%rsp), %rbx; movq  16(%rsp), %rcx; movq  24(%rsp), %rdx
-    movq  32(%rsp), %rdi; movq  40(%rsp), %rsi; movq  56(%rsp), %r8;  movq  64(%rsp), %r9
-    movq  72(%rsp), %r10; movq  80(%rsp), %r11; movq  88(%rsp), %r12; movq  96(%rsp), %r13
-    movq 104(%rsp), %r14; movq 112(%rsp), %r15
+    movdqu 128(%rsp), %xmm0
+    movdqu 144(%rsp), %xmm1
+    movdqu 160(%rsp), %xmm2
+    movdqu 176(%rsp), %xmm3
+    movdqu 192(%rsp), %xmm4
+    movdqu 208(%rsp), %xmm5
+    movdqu 224(%rsp), %xmm6
+    movdqu 240(%rsp), %xmm7
+    movdqu 256(%rsp), %xmm8
+    movdqu 272(%rsp), %xmm9
+    movdqu 288(%rsp), %xmm10
+    movdqu 304(%rsp), %xmm11
+    movdqu 320(%rsp), %xmm12
+    movdqu 336(%rsp), %xmm13
+    movdqu 352(%rsp), %xmm14
+    movdqu 368(%rsp), %xmm15
+    movq 120(%rsp), %rax
+    pushq %rax
+    popfq
+    movq   0(%rsp), %rax
+    movq   8(%rsp), %rbx
+    movq  16(%rsp), %rcx
+    movq  24(%rsp), %rdx
+    movq  32(%rsp), %rdi
+    movq  40(%rsp), %rsi
+    movq  56(%rsp), %r8
+    movq  64(%rsp), %r9
+    movq  72(%rsp), %r10
+    movq  80(%rsp), %r11
+    movq  88(%rsp), %r12
+    movq  96(%rsp), %r13
+    movq 104(%rsp), %r14
+    movq 112(%rsp), %r15
     movq %rbp, %rsp
     popq %rbp
     .cfi_def_cfa %rsp, 8
@@ -1323,33 +1376,72 @@ l___cj_personality_v0$:
     .cfi_offset %rbp, -16
     movq  %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    pushq %rax; .cfi_rel_offset %rax, -8
-    pushq %rbx; .cfi_rel_offset %rbx, -16
-    pushq %rcx; .cfi_rel_offset %rcx, -24
-    pushq %rdx; .cfi_rel_offset %rdx, -32
-    pushq %rdi; .cfi_rel_offset %rdi, -40
-    pushq %rsi; .cfi_rel_offset %rsi, -48
-    pushq %rsp; .cfi_rel_offset %rsp, -56
-    pushq %r8;  .cfi_rel_offset %r8,  -64
-    pushq %r9;  .cfi_rel_offset %r9,  -72
-    pushq %r10; .cfi_rel_offset %r10, -80
-    pushq %r11; .cfi_rel_offset %r11, -88
-    pushq %r12; .cfi_rel_offset %r12, -96
-    pushq %r13; .cfi_rel_offset %r13, -104
-    pushq %r14; .cfi_rel_offset %r14, -112
-    pushq %r15; .cfi_rel_offset %r15, -120
+    pushq %rax
+    .cfi_rel_offset %rax, -8
+    pushq %rbx
+    .cfi_rel_offset %rbx, -16
+    pushq %rcx
+    .cfi_rel_offset %rcx, -24
+    pushq %rdx
+    .cfi_rel_offset %rdx, -32
+    pushq %rdi
+    .cfi_rel_offset %rdi, -40
+    pushq %rsi
+    .cfi_rel_offset %rsi, -48
+    pushq %rsp
+    .cfi_rel_offset %rsp, -56
+    pushq %r8
+    .cfi_rel_offset %r8,  -64
+    pushq %r9
+    .cfi_rel_offset %r9,  -72
+    pushq %r10
+    .cfi_rel_offset %r10, -80
+    pushq %r11
+    .cfi_rel_offset %r11, -88
+    pushq %r12
+    .cfi_rel_offset %r12, -96
+    pushq %r13
+    .cfi_rel_offset %r13, -104
+    pushq %r14
+    .cfi_rel_offset %r14, -112
+    pushq %r15
+    .cfi_rel_offset %r15, -120
     subq  $264, %rsp
-    movapd %xmm0,   0(%rsp); movapd %xmm1,  16(%rsp); movapd %xmm2,  32(%rsp); movapd %xmm3,  48(%rsp)
-    movapd %xmm4,  64(%rsp); movapd %xmm5,  80(%rsp); movapd %xmm6,  96(%rsp); movapd %xmm7, 112(%rsp)
-    movapd %xmm8, 128(%rsp); movapd %xmm9, 144(%rsp); movapd %xmm10,160(%rsp); movapd %xmm11,176(%rsp)
-    movapd %xmm12,192(%rsp); movapd %xmm13,208(%rsp); movapd %xmm14,224(%rsp); movapd %xmm15,240(%rsp)
+    movapd %xmm0,   0(%rsp)
+    movapd %xmm1,  16(%rsp)
+    movapd %xmm2,  32(%rsp)
+    movapd %xmm3,  48(%rsp)
+    movapd %xmm4,  64(%rsp)
+    movapd %xmm5,  80(%rsp)
+    movapd %xmm6,  96(%rsp)
+    movapd %xmm7, 112(%rsp)
+    movapd %xmm8, 128(%rsp)
+    movapd %xmm9, 144(%rsp)
+    movapd %xmm10,160(%rsp)
+    movapd %xmm11,176(%rsp)
+    movapd %xmm12,192(%rsp)
+    movapd %xmm13,208(%rsp)
+    movapd %xmm14,224(%rsp)
+    movapd %xmm15,240(%rsp)
 .endm
 
 .macro RestoreAllRegsX64
-    movapd   0(%rsp), %xmm0;  movapd  16(%rsp), %xmm1;  movapd  32(%rsp), %xmm2;  movapd  48(%rsp), %xmm3
-    movapd  64(%rsp), %xmm4;  movapd  80(%rsp), %xmm5;  movapd  96(%rsp), %xmm6;  movapd 112(%rsp), %xmm7
-    movapd 128(%rsp), %xmm8;  movapd 144(%rsp), %xmm9;  movapd 160(%rsp), %xmm10; movapd 176(%rsp), %xmm11
-    movapd 192(%rsp), %xmm12; movapd 208(%rsp), %xmm13; movapd 224(%rsp), %xmm14; movapd 240(%rsp), %xmm15
+    movapd   0(%rsp), %xmm0
+    movapd  16(%rsp), %xmm1
+    movapd  32(%rsp), %xmm2
+    movapd  48(%rsp), %xmm3
+    movapd  64(%rsp), %xmm4
+    movapd  80(%rsp), %xmm5
+    movapd  96(%rsp), %xmm6
+    movapd 112(%rsp), %xmm7
+    movapd 128(%rsp), %xmm8
+    movapd 144(%rsp), %xmm9
+    movapd 160(%rsp), %xmm10
+    movapd 176(%rsp), %xmm11
+    movapd 192(%rsp), %xmm12
+    movapd 208(%rsp), %xmm13
+    movapd 224(%rsp), %xmm14
+    movapd 240(%rsp), %xmm15
     addq  $264, %rsp
     popq  %rax
     popq  %r14
@@ -1758,3 +1850,4 @@ L_darwin_x64_throw_abort:
 _unwindPCForC2RStubEnd:
 
     .subsections_via_symbols
+"#, options(att_syntax))

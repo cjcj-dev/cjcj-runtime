@@ -5,9 +5,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
 CJC="${SDK_DIR}/bin/cjc"
-CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
 RT_LIB_DIR="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative"
 
 BUILD_DIR="$(mktemp -d /tmp/build_rt_sched.XXXXXX)"
@@ -18,16 +17,12 @@ if [[ -n "$(find "${ROOT_DIR}/packages/rt_sched" -name '*.c' -print -quit)" ]]; 
     exit 1
 fi
 
-echo "[1/5] Assembling L0a rt_asm x86_64.S + aarch64.S..."
-"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
-    "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "${BUILD_DIR}/rt_asm_x86_64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
-    "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "${BUILD_DIR}/rt_asm_aarch64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c \
-    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "${BUILD_DIR}/cpu_gate_x86_64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c \
-    "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S" -o "${BUILD_DIR}/cpu_gate_aarch64.o"
-
+echo "[1/5] Building globalAsm objects"
+asm_build="${ROOT_DIR}/scripts/build_asm.sh"
+for arch in x86_64 aarch64; do
+    CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "$arch" "${BUILD_DIR}/rt_asm_$arch.o" -DLAYOUT=ON
+    CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "cpu_gate_$arch" "${BUILD_DIR}/cpu_gate_$arch.o"
+done
 echo "[2/5] Compiling L0a rt_asm & L0b rt_sys..."
 "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" \
     --output-type=staticlib \

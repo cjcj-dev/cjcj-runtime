@@ -206,8 +206,8 @@ public func CJ_LLVM_BlackHole(p: UInt32): UInt32 { return p }
 @OverflowWrapping
 public func CJ_MCC_AssignGeneric(dst: UInt32, src: UInt32, typeInfo: UInt32): Unit {
     if (dst == 0u32 || src == 0u32 || typeInfo == 0u32) { return }
-    let size = cjwTiSize(typeInfo)
-    if (size > CJW_OBJECT_HEADER_SIZE) { copyBytes(dst + CJW_OBJECT_HEADER_SIZE, src + CJW_OBJECT_HEADER_SIZE, size - CJW_OBJECT_HEADER_SIZE) }
+    // TypeInfo.size is the payload length. Only the boxed addresses include the header.
+    copyBytes(dst + CJW_OBJECT_HEADER_SIZE, src + CJW_OBJECT_HEADER_SIZE, cjwTiSize(typeInfo))
 }
 
 @C

@@ -98,6 +98,12 @@ func testPayloadBounds(): Unit {
         g_lastErrorCode = CJW_ERR_NONE
         CJ_MCC_ReadGenericPayload(dst, array, 1u32)
         check(g_lastErrorCode == CJW_ERR_UNSUPPORTED, 9u32)
+
+        let src = CJ_MCC_NewObject(elemTi, CJW_OBJECT_HEADER_SIZE + 4u32)
+        let copy = CJ_MCC_NewObject(elemTi, CJW_OBJECT_HEADER_SIZE + 4u32)
+        wasmWriteU32(src + CJW_OBJECT_HEADER_SIZE, 42u32)
+        CJ_MCC_AssignGeneric(copy, src, elemTi)
+        check(wasmReadU32(copy + CJW_OBJECT_HEADER_SIZE) == 42u32, 53u32)
     }
 }
 
@@ -365,15 +371,22 @@ public func rt_wasm_run_direct_wasm_mem_test(
     return if (wasmMemorySizePages() != 0u32) { 0i32 } else { 1i32 }
 }
 
-// Standalone WASI crt1-command.o entry point for zero-.c live Wasm execution!
+// Exercise libc's __main_void and the runtime's __main_argc_argv just like a hosted command.
+@When[arch == "wasm32"]
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 @C
-public func __main_void(): Int32 {
-    return unsafe { rt_wasm_run_all_tests() }
+public func `main`(argc: Int32, argv: UInt32): Unit {
+    unsafe {
+        CJ_MRT_CjRuntimeInit()
+        CJ_MRT_SetCommandLineArgs(argc, argv)
+        check(cjw_argc() == 2i32 && wasmReadU8(wasmReadU32(cjw_argv() + 4u32)) == 65u8, 54u32)
+        CJ_MRT_CjRuntimeStart(rt_wasm_run_all_tests)
+    }
 }
 
+@When[arch != "wasm32"]
 main(): Int64 {
     unsafe {
         if (rt_wasm_run_all_tests() != 0i32) { return 1i64 }

@@ -3,6 +3,10 @@
 // in %rdi. Only baseline CPUID/XGETBV instructions and raw Linux syscalls are
 // used before the gate accepts the process.
 
+package rt_asm
+
+@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .section .rodata
 .Lgate_head: .ascii "cjcj: CPU feature check failed; missing:"
 .Lgate_head_end:
@@ -58,13 +62,22 @@
     jnz .Lgate_skip\@
     testl %r14d, %r14d
     jnz .Lgate_have_head\@
-    movl $1, %eax; movl $2, %edi; leaq .Lgate_head(%rip), %rsi
-    movl $(.Lgate_head_end-.Lgate_head), %edx; syscall
+    movl $1, %eax
+    movl $2, %edi
+    leaq .Lgate_head(%rip), %rsi
+    movl $(.Lgate_head_end-.Lgate_head), %edx
+    syscall
 .Lgate_have_head\@:
-    movl $1, %eax; movl $2, %edi; leaq .Lgate_sep(%rip), %rsi
-    movl $(.Lgate_sep_end-.Lgate_sep), %edx; syscall
-    movl $1, %eax; movl $2, %edi; leaq \name(%rip), %rsi
-    movl $(\name_end-\name), %edx; syscall
+    movl $1, %eax
+    movl $2, %edi
+    leaq .Lgate_sep(%rip), %rsi
+    movl $(.Lgate_sep_end-.Lgate_sep), %edx
+    syscall
+    movl $1, %eax
+    movl $2, %edi
+    leaq \name(%rip), %rsi
+    movl $(\name_end-\name), %edx
+    syscall
     movl $1, %r14d
 .Lgate_skip\@:
 .endm
@@ -115,7 +128,7 @@ _CGP_cjcj_cpu_gate:
     cpuid
 .Lgate_no_ext_leaf:
 
-    // Bit 63 is reserved for the surgical negative test; production codegen
+    // Bit 63 is reserved for the surgical negative test, production codegen
     // never emits it. It makes the requested AVX512F appear absent on any host.
     btq $63, %r15
     jnc .Lgate_no_forced_missing
@@ -162,9 +175,14 @@ _CGP_cjcj_cpu_gate:
     CJCJ_GATE_CHECK 18, %r12d, (1 << 22), .Lgate_movbe, .Lgate_movbe_end
     testl %r14d, %r14d
     jz .Lgate_ok
-    movl $1, %eax; movl $2, %edi; leaq .Lgate_nl(%rip), %rsi
-    movl $(.Lgate_nl_end-.Lgate_nl), %edx; syscall
-    movl $231, %eax; movl $1, %edi; syscall
+    movl $1, %eax
+    movl $2, %edi
+    leaq .Lgate_nl(%rip), %rsi
+    movl $(.Lgate_nl_end-.Lgate_nl), %edx
+    syscall
+    movl $231, %eax
+    movl $1, %edi
+    syscall
 .Lgate_ok:
     popq %r15
     popq %r14
@@ -176,3 +194,4 @@ _CGP_cjcj_cpu_gate:
     .size   _CGP_cjcj_cpu_gate, .-_CGP_cjcj_cpu_gate
 
     .section .note.GNU-stack,"",@progbits
+"#, options(att_syntax))

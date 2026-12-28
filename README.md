@@ -4,7 +4,7 @@ The runtime builds 13 freestanding native packages and a separate Wasm32 package
 
 ## Standalone build
 
-Use a Cangjie SDK with `cjc --freestanding` and LLVM tools. Cross-linking also requires the target system libraries. Set `CJCJ_SYSROOT` to the target SDK root when the compiler driver does not already supply it.
+Use a Cangjie SDK with `cjc --freestanding`, a host `std.core`, `cjc-frontend` with `globalAsm` support and matching LLVM tools including `llvm-dis`. Cross-linking also requires the target system libraries. Set `CJCJ_SYSROOT` to the target SDK root when the compiler driver does not already supply it.
 
 ```bash
 export CANGJIE_HOME=/path/to/cangjie-sdk
@@ -18,6 +18,12 @@ cmake -G Ninja -S . -B build -DCANGJIE_HOME="$CANGJIE_HOME"
 cmake --build build --parallel
 cmake --install build --prefix dist
 ```
+
+### Assembly
+
+The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `cmake/GlobalAsm.cmake` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It passes only the LLVM `module asm` block to the target backend. This keeps host package metadata and initialization out of startup objects. Linux LTO links the runtime assembly into the package bitcode before prelink and optimization.
+
+The `// asm:` markers in `packages/rt_sched/sched_live.cj` bind scheduler offsets to the register layouts in `packages/rt_asm/src/asm/00_context.cj`. Run `bash packages/rt_asm/tests/run_tests.sh` to check stub symbols, layouts, and register preservation.
 
 ### Native outputs
 
@@ -34,7 +40,7 @@ Link the runtime for thread and asynchronous I/O support. The thread and aio arc
 
 ### Wasm32
 
-Use `-DCJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `-DCJW_THREADS=ON` for shared memory. CMake pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes `wasm_worker.S` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
+Use `-DCJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `-DCJW_THREADS=ON` for shared memory. CMake pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes the object from `packages/rt_wasm/asm/wasm_worker.cj` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
 
 ## Verification on Linux x86-64
 
@@ -48,7 +54,7 @@ This installs the Linux runtime, checks exported symbols, force-loads all three 
 
 ```text
 packages/
-├── rt_asm/       # Layer 0a: Irreducible CPU context-switch, safepoint, syscall6 & hardware atomics (<300 LOC/arch)
+├── rt_asm/       # Layer 0a: Irreducible CPU context-switch, safepoint, syscall6 & hardware atomics
 ├── rt_sys/       # Layer 0b: Zero-libc Linux OS PAL bindings (mmap, futex, epoll, clock, TLS)
 ├── rt_mem/       # Layer 1a: @NoHeapAlloc raw pointers, atomics, intrusive list, spin/futex locks, mmap slab
 ├── rt_obj/       # Layer 1b: StateWord, BaseObject, MArray, TypeInfo, GCTib, StackMap, EH LSDA

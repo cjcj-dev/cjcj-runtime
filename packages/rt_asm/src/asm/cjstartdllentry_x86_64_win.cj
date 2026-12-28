@@ -2,6 +2,11 @@
 // Licensed under Apache-2.0 with Runtime Library Exception.
 // Paired with the DLL linker's -e __CJ_DllMainCRTStartupV1. The complete CRT
 // entry (including the user's DllMain) must return before attach is finalized.
+
+package rt_asm
+
+@When[asm_arch == "x86_64" && asm_os == "windows"]
+globalAsm(#"
     .text
     .p2align 4, 0x90
     .globl __CJ_DllMainCRTStartupV1
@@ -25,3 +30,4 @@ __CJ_DllMainCRTStartupV1:
     addq $72, %rsp
     retq
     .seh_endproc
+"#, options(att_syntax))

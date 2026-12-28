@@ -7,6 +7,10 @@
 // Standalone Apple AArch64 (macOS / iOS / iOS Simulator) Cangjie module
 // startup/metadata object (`cjstart.o`).
 
+package rt_asm
+
+@When[asm_arch == "aarch64" && asm_os == "darwin"]
+globalAsm(#"
     .text
     .globl __CJ_Init_Start
     .p2align 2
@@ -18,7 +22,7 @@ __CJ_Init_Start:
     adrp    x0, L_CJMetadataHeader@PAGE
     add     x0, x0, L_CJMetadataHeader@PAGEOFF
     mov     w1, #1
-    // GOT-indirect call supports code-model=large; x16 (IP0) is scratch.
+    // GOT-indirect call supports code-model=large, x16 (IP0) is scratch.
     adrp    x16, __CN9rt_loader19loaderLibraryOnLoadHmj@GOTPAGE
     ldr     x16, [x16, __CN9rt_loader19loaderLibraryOnLoadHmj@GOTPAGEOFF]
     blr     x16
@@ -108,3 +112,4 @@ __CJMetadataStart:
     .section __DATA,__mod_term_func,mod_term_funcs
     .p2align 3
     .xword __CJ_Fini_End
+"#, options(att_syntax))

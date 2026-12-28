@@ -2,7 +2,7 @@
 // This source file is part of the Cangjie project, licensed under Apache-2.0
 // with Runtime Library Exception.
 //
-// Freestanding pure-Cangjie live verification driver for `rt_stubs_x86_64.S`.
+// Freestanding pure-Cangjie live verification driver for `rt_stubs_x86_64.cj`.
 // Compiled with `cjc --freestanding -O2`, linked directly with `rt_stubs_x86_64.o`
 // + `x86_64.o` + `rt_stubs_test_harness.o` (zero C/C++, zero libc, zero
 // libcangjie-runtime.so).

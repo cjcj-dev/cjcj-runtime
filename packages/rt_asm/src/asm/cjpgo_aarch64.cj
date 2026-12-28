@@ -6,18 +6,18 @@
 //
 // Standalone Linux AArch64 PGO profile-dump registration object (`cjpgo.o`).
 
-#if !defined(__aarch64__)
-#error "cjpgo_aarch64.S supports only aarch64 ELF targets"
-#endif
+package rt_asm
 
+@When[asm_arch == "aarch64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .text
     .p2align 2
     .type   __CJ_Register_PGO, %function
 __CJ_Register_PGO:
     .cfi_startproc
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     paciasp
-#endif
+    .endif
     str     x30, [sp, #-16]!
     .cfi_def_cfa_offset 16
     .cfi_offset x30, -16
@@ -30,9 +30,9 @@ __CJ_Register_PGO:
 .L_pgo_ret0:
     ldr     x30, [sp], #16
     .cfi_def_cfa_offset 0
-#if defined(ENABLE_BACKWARD_PTRAUTH_CFI)
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     autiasp
-#endif
+    .endif
     ret
     .cfi_endproc
     .size   __CJ_Register_PGO, .-__CJ_Register_PGO
@@ -44,3 +44,4 @@ __CJ_Register_PGO:
     .weak   CJ_MRT_RegisterProfDumpFunc
 
     .section .note.GNU-stack,"",%progbits
+"#, options(att_syntax))

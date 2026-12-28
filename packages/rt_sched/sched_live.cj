@@ -331,29 +331,31 @@ func futexSemWait(semAddr: UInt64): Unit {
 // 6. Exact Layout Offsets for CJThread, Thread, Processor, Schedule, Manager
 // =============================================================================
 
+// GlobalAsm.cmake binds the marked byte offsets to assembler constants.
+// The x64 scheduler record stops before CjContextX64.reserved.
 @When[arch == "x86_64" && os != "Windows"]
-const CJT_CTX_SIZE: UInt64 = 72u64
+const CJT_CTX_SIZE: UInt64 = 72u64 // asm: X64_CTX_SIZE
 @When[arch == "x86_64" && os == "Windows"]
-const CJT_CTX_SIZE: UInt64 = 272u64
+const CJT_CTX_SIZE: UInt64 = 272u64 // asm: WIN64_CTX_SIZE
 @When[arch == "aarch64"]
-const CJT_CTX_SIZE: UInt64 = 192u64
-
-@When[arch == "x86_64"]
-const CJT_CTX_PC_OFF: UInt64 = 24u64 + 0x18u64    // context.rip
-@When[arch == "x86_64"]
-const CJT_CTX_FP_OFF: UInt64 = 24u64 + 0x08u64    // context.rbp
-
-@When[arch == "aarch64"]
-const CJT_CTX_PC_OFF: UInt64 = 24u64 + 0x68u64    // context.pc
-@When[arch == "aarch64"]
-const CJT_CTX_FP_OFF: UInt64 = 24u64 + 0x58u64    // context.x29Fp
+const CJT_CTX_SIZE: UInt64 = 192u64 // asm: A64_CTX_SIZE
 
 // CJThread control block offsets (total allocated = CJT_STRUCT_SIZE + COARGS_SIZE_MAX):
 const CJT_OFF_SCHD_PREV: UInt64 = 0u64
 const CJT_OFF_SCHD_NEXT: UInt64 = 8u64
-const CJT_OFF_THREAD: UInt64 = 16u64              // ABI: 0x10 (assembly CJThreadRebind)
-const CJT_OFF_CONTEXT: UInt64 = 24u64             // ABI: 0x18 (assembly ContextSave/Resume)
-const CJT_BASE: UInt64 = 24u64 + CJT_CTX_SIZE     // 96 on x86_64, 216 on aarch64
+const CJT_OFF_THREAD: UInt64 = 16u64 // asm: CJT_OFF_THREAD
+const CJT_OFF_CONTEXT: UInt64 = 24u64 // asm: CJT_OFF_CONTEXT
+@When[arch == "x86_64"]
+const CJT_CTX_PC_OFF: UInt64 = CJT_OFF_CONTEXT + 0x18u64 // asm: X64_CTX_RIP
+@When[arch == "x86_64"]
+const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x08u64 // asm: X64_CTX_RBP
+
+@When[arch == "aarch64"]
+const CJT_CTX_PC_OFF: UInt64 = CJT_OFF_CONTEXT + 0x68u64 // asm: A64_CTX_PC
+@When[arch == "aarch64"]
+const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x58u64 // asm: A64_CTX_X29_FP
+
+const CJT_BASE: UInt64 = CJT_OFF_CONTEXT + CJT_CTX_SIZE     // 96 on x86_64, 216 on aarch64
 const CJT_OFF_STATE: UInt64 = CJT_BASE + 0u64     // UInt32 atomic
 const CJT_OFF_ARG_SIZE: UInt64 = CJT_BASE + 4u64  // UInt32
 const CJT_OFF_MUTATOR: UInt64 = CJT_BASE + 8u64
@@ -411,12 +413,12 @@ const CJT_FLAG_IS_LUA: UInt32 = 4u32
 // `THREAD_CJTHREAD0_OFFSET = 0x18`, `THREAD_PROCESSOR_OFFSET = 0x38` in ExclusiveScope.S):
 const THR_OFF_LINK_PREV: UInt64 = 0u64
 const THR_OFF_LINK_NEXT: UInt64 = 8u64
-const THR_OFF_CJTHREAD: UInt64 = 16u64            // ABI: 0x10
-const THR_OFF_CJTHREAD0: UInt64 = 24u64           // ABI: 0x18
+const THR_OFF_CJTHREAD: UInt64 = 16u64 // asm: THR_OFF_CJTHREAD
+const THR_OFF_CJTHREAD0: UInt64 = 24u64 // asm: THR_OFF_CJTHREAD0
 const THR_OFF_OLD_PROC: UInt64 = 32u64            // 0x20
 const THR_OFF_NEXT_PROC: UInt64 = 40u64           // 0x28
 const THR_OFF_BOUND_CJT: UInt64 = 48u64           // 0x30
-public const THR_OFF_PROCESSOR: UInt64 = 56u64    // ABI: 0x38 (ExclusiveScope.S THREAD_PROCESSOR_OFFSET)
+public const THR_OFF_PROCESSOR: UInt64 = 56u64 // asm: THR_OFF_PROCESSOR
 const THR_OFF_ALL_PREV: UInt64 = 64u64
 const THR_OFF_ALL_NEXT: UInt64 = 72u64
 const THR_OFF_OS_THREAD: UInt64 = 80u64           // pthread_t

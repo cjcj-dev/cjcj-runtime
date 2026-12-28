@@ -152,6 +152,27 @@ func zExtentRemove(h: UInt64, list: UInt64, map: UInt64, size: UInt64): UInt64 {
 }
 
 // Returns least-recently-used cached memory to the OS and makes it inaccessible.
+@When[os == "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUncommitPages(addr: UInt64, sizeBytes: UInt64): Bool {
+    // On Windows, `vmemDiscardPages` calls `VirtualFree(MEM_DECOMMIT)`, which both
+    // releases physical backing and transitions the range to `MEM_RESERVE` (no access).
+    // Calling `VirtualProtect(PAGE_NOACCESS)` on decommitted pages fails with error 487.
+    return vmemDiscardPages(addr, sizeBytes)
+}
+
+@When[os != "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUncommitPages(addr: UInt64, sizeBytes: UInt64): Bool {
+    return vmemDiscardPages(addr, sizeBytes) && vmemGuardPages(addr, sizeBytes)
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -169,7 +190,7 @@ func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
         let take = if (want < size) { want } else { size }
         let from = start + (size - take)
         let addr = zAddressOf(h, from)
-        if (!vmemDiscardPages(addr, take) || !vmemGuardPages(addr, take)) {
+        if (!zUncommitPages(addr, take)) {
             break
         }
         zExtentUnlink(h, ZH_CACHE_LIST, ZH_CACHE_MAP, d)

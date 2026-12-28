@@ -24,7 +24,7 @@ import rt_mem.*
 // -----------------------------------------------------------------------------
 // Package-local atomics. On x86_64 each one is a single inline instruction, so the
 // hot paths below stay leaf functions; other targets call the rt_mem primitives.
-// asm! without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
+// asm without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
 // load and a plain store is a release store.
 // -----------------------------------------------------------------------------
 @When[arch == "x86_64"]
@@ -35,7 +35,7 @@ import rt_mem.*
 @Frozen
 func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
     var out = 0u64
-    unsafe { asm!("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
     return out
 }
 
@@ -57,7 +57,7 @@ func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
 @Frozen
 func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
     var old = expected
-    unsafe { asm!("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
     return old
 }
 
@@ -95,7 +95,7 @@ func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
 @Frozen
 func zxLoadU32(ptr: CPointer<UInt32>): UInt32 {
     var out = 0u32
-    unsafe { asm!("mov {out:e}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { asm("mov {out:e}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
     return out
 }
 
@@ -116,7 +116,7 @@ func zxLoadU32(ptr: CPointer<UInt32>): UInt32 {
 @NoWriteBarrierRec
 @Frozen
 func zxStoreU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
-    unsafe { asm!("mov [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    unsafe { asm("mov [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
     return value
 }
 
@@ -138,7 +138,7 @@ func zxStoreU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func zxAddU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
-    unsafe { asm!("lock add [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    unsafe { asm("lock add [{ptr}], {value}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
     return value
 }
 
@@ -159,7 +159,7 @@ func zxAddU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func zxAddU32(ptr: CPointer<UInt32>, value: UInt32): UInt32 {
-    unsafe { asm!("lock add [{ptr}], {value:e}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
+    unsafe { asm("lock add [{ptr}], {value:e}", ptr = in("reg") ptr, value = in("reg") value, options(nostack)) }
     return value
 }
 
@@ -1169,7 +1169,7 @@ const Z_MARK_RING_CURSOR_MASK: UInt64 = 31u64
 @NoWriteBarrierRec
 @Frozen
 func zxPrefetch(address: UInt64): UInt64 {
-    unsafe { asm!("prefetcht0 [{ptr}]", ptr = in("reg") address, options(nostack)) }
+    unsafe { asm("prefetcht0 [{ptr}]", ptr = in("reg") address, options(nostack)) }
     return address
 }
 

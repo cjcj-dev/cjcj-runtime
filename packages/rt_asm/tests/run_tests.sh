@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-# Track A1 verification suite for `packages/rt_asm`:
-#   1. Zero `.c`/`.cpp`/`.hpp` files under `packages/rt_asm/`.
-#   2. Assemble ALL Linux x86_64 & Linux aarch64 `.S` units with clang (`-Wall -Werror -fPIC`),
-#      both default C-ABI target mode and `-DCJCJ_USE_PURE_CN_TARGETS`.
-#   3. Verify `llvm-nm --defined-only` exports EVERY required stub & unwind marker on BOTH arches.
-#   4. Verify `-DCJCJ_USE_PURE_CN_TARGETS` resolves all 20 frozen `_CN*` targets against the
-#      real compiled pure-Cangjie `librt_{sync,sched,eh,api}.a` archives.
-#   5. Build & run the freestanding live x86_64 machine-code verification binary (11 live probes).
-#   6. Run surgical Red-to-Green (R2G) checks proving both assembly-time offset guards and
-#      live register-preservation tests fail RED on targeted mutations and pass GREEN on real code.
+# Check the production stubs and their bindings, then link a freestanding
+# harness against the same assembly with mock runtime callees.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -17,7 +9,7 @@ CJC="${SDK_DIR}/bin/cjc"
 CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
 LLVM_NM="${SDK_DIR}/third_party/llvm/bin/llvm-nm"
 LD="${LD:-ld}"
-ASM_DIR="${ROOT_DIR}/packages/rt_asm/src"
+ASM_DIR="${ROOT_DIR}/packages/rt_asm/src/asm"
 TEST_DIR="${ROOT_DIR}/packages/rt_asm/tests"
 
 export CANGJIE_HOME="${SDK_DIR}"
@@ -38,32 +30,23 @@ if [[ "${bad_c_files}" -ne 0 ]]; then
 fi
 echo "[1/6] Zero .c/.cpp/.h/.hpp files under packages/rt_asm/: PASS (count=0)"
 
-# 2. Assemble ALL Linux x86_64 & aarch64 units
-x64_lines=$(wc -l < "${ASM_DIR}/x86_64.S")
-a64_lines=$(wc -l < "${ASM_DIR}/aarch64.S")
-if [[ "${x64_lines}" -ge 300 || "${a64_lines}" -ge 300 ]]; then
-    echo "FAIL: L0 substrate LOC budget exceeded (x86_64.S=${x64_lines}, aarch64.S=${a64_lines})" >&2
-    exit 1
-fi
-
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/x86_64.S" -o "${TMP_DIR}/x86_64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/rt_stubs_x86_64.S" -o "${TMP_DIR}/rt_stubs_x86_64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -DCJCJ_USE_PURE_CN_TARGETS -c "${ASM_DIR}/rt_stubs_x86_64.S" -o "${TMP_DIR}/rt_stubs_x86_64_cn.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cpu_gate_x86_64.S" -o "${TMP_DIR}/cpu_gate_x86_64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cjpgo_x86_64.S" -o "${TMP_DIR}/cjpgo_x86_64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cjnative_bounds.S" -o "${TMP_DIR}/cjnative_bounds_x86_64.o"
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fno-integrated-as -fPIC -c "${ASM_DIR}/cjstart_x86_64.S" -o "${TMP_DIR}/cjstart_x86_64.o"
-
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/aarch64.S" -o "${TMP_DIR}/aarch64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/rt_stubs_aarch64.S" -o "${TMP_DIR}/rt_stubs_aarch64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -DCJCJ_USE_PURE_CN_TARGETS -c "${ASM_DIR}/rt_stubs_aarch64.S" -o "${TMP_DIR}/rt_stubs_aarch64_cn.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cpu_gate_aarch64.S" -o "${TMP_DIR}/cpu_gate_aarch64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cjpgo_aarch64.S" -o "${TMP_DIR}/cjpgo_aarch64.o"
-"${CLANG}" --target=aarch64-unknown-linux-gnu -fPIC -Wall -Werror -c "${ASM_DIR}/cjnative_bounds.S" -o "${TMP_DIR}/cjnative_bounds_aarch64.o"
-if command -v aarch64-linux-gnu-as >/dev/null 2>&1; then
-    "${CLANG}" --target=aarch64-unknown-linux-gnu -fno-integrated-as -fPIC -c "${ASM_DIR}/cjstart_aarch64.S" -o "${TMP_DIR}/cjstart_aarch64.o"
-fi
-echo "[2/6] Assembled ALL Linux x86_64 & AArch64 .S units (-fPIC -Wall -Werror): PASS (x86_64.S=${x64_lines}L, aarch64.S=${a64_lines}L)"
+# 2. Compile both architectures with the production layout and bindings.
+for arch in x86_64 aarch64; do
+    platform="linux-$arch"
+    if [[ $arch == x86_64 ]]; then platform=linux-x64; fi
+    build="$TMP_DIR/$arch"
+    cmake -S "$ROOT_DIR" -B "$build" -DCJCJ_TARGET_PLATFORM="$platform" \
+        -DCJCJ_COMPILE_ONLY=ON -DCANGJIE_HOME="$SDK_DIR" >/dev/null
+    cmake --build "$build" --parallel --target cjcj-runtime-objects >/dev/null
+    cp "$build/target/$arch.o" "$TMP_DIR/"
+    # The harness supplies the public throw stub's callee, while production
+    # binds CJ_MCC_ThrowException directly to cjcj_throw during ld -r.
+    grep -oE '[.]LMCC_[[:alnum:]_]+' "$ASM_DIR/rt_stubs_$arch.cj" | sort -u |
+        sed -E 's/^\.L(.*)$/module asm ".set .L\1, \1"/' > "$build/mock.ll"
+    bash "$ROOT_DIR/scripts/build_asm.sh" "$arch" "rt_stubs_$arch" \
+        "$TMP_DIR/rt_stubs_$arch.o" -DLAYOUT=ON -DBINDINGS="$build/mock.ll"
+done
+echo "[2/6] Compiled Linux x86_64 and AArch64 globalAsm units"
 
 # 3. Verify defined symbols on BOTH x86_64 and aarch64
 REQUIRED_COMMON=(
@@ -120,28 +103,20 @@ x64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/
 a64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64.o" | /usr/bin/grep -c '.')
 echo "[3/6] Symbol parity check: PASS (rt_stubs_x86_64.o=${x64_stub_cnt}, rt_stubs_aarch64.o=${a64_stub_cnt}, common_checked=${#REQUIRED_COMMON[@]})"
 
-# 4. Verify PURE_CN_TARGETS direct _CN* symbols match real compiled pure-Cangjie archives (x86_64 & aarch64)
-PURE_CN_UNDEF=$("${LLVM_NM}" -u --format=just-symbols "${TMP_DIR}/rt_stubs_x86_64_cn.o" | /usr/bin/grep '^_CN' | sort -u)
-PURE_CN_UNDEF_A64=$("${LLVM_NM}" -u --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64_cn.o" | /usr/bin/grep '^_CN' | sort -u)
-if [[ "${PURE_CN_UNDEF}" != "${PURE_CN_UNDEF_A64}" ]]; then
-    echo "FAIL: x86_64 and aarch64 -DCJCJ_USE_PURE_CN_TARGETS _CN* symbol sets differ" >&2
-    exit 1
-fi
-PURE_CN_CNT=$(printf '%s\n' "${PURE_CN_UNDEF}" | /usr/bin/grep -c '^_CN')
-if [[ "${PURE_CN_CNT}" -ne 20 ]]; then
-    echo "FAIL: expected 20 direct _CN* targets in -DCJCJ_USE_PURE_CN_TARGETS, got ${PURE_CN_CNT}" >&2
-    exit 1
-fi
-CANGJIE_HOME="${SDK_DIR}" bash "${ROOT_DIR}/scripts/build_standalone.sh" \
-    --no-wasm --no-verify --build-dir "${TMP_DIR}/standalone_build" >/dev/null
-"${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}"/standalone_build/native/librt_*.a \
-    | /usr/bin/grep -v '^$' | /usr/bin/grep -v '\.o:$' | sort -u > "${TMP_DIR}/standalone_cn.syms"
-for sym in ${PURE_CN_UNDEF}; do
-    /usr/bin/grep -qx "${sym}" "${TMP_DIR}/standalone_cn.syms" || {
-        echo "FAIL: direct _CN* target ${sym} not found in compiled librt_*.a" >&2; exit 1;
-    }
+# 4. Verify every direct Cangjie target against the actual package definitions.
+for arch in x86_64 aarch64; do
+    target="$TMP_DIR/$arch/target"
+    "$LLVM_NM" -uj "$target/rt_stubs_$arch.o" | grep '^_CN' | sort -u > "$target/references"
+    "$LLVM_NM" --defined-only -gj "$target"/librt_*.a | sort -u > "$target/definitions"
+    comm -23 "$target/references" "$target/definitions" > "$target/missing"
+    if [[ ! -s "$target/references" || -s "$target/missing" ]]; then
+        echo "FAIL: unresolved Cangjie targets on $arch" >&2
+        cat "$target/missing" >&2
+        exit 1
+    fi
 done
-echo "[4/6] Direct pure-Cangjie _CN* target mode: PASS (${PURE_CN_CNT}/20 _CN* symbols verified in real librt_*.a)"
+diff -u "$TMP_DIR/x86_64/target/references" "$TMP_DIR/aarch64/target/references"
+echo "[4/6] Direct pure-Cangjie targets verified on both architectures"
 
 # 5. Build & run live freestanding x86_64 verification binary (11 probes)
 "${CJC}" --freestanding -O2 --target=x86_64-unknown-linux-gnu \
@@ -167,8 +142,9 @@ echo "[5/6] Live freestanding x86_64 execution (11/11 stub suites): PASS (rc=0)"
 
 # 6. Surgical Red-to-Green (R2G) verification
 # 6a. Assembly-time layout guard R2G: corrupt rbx offset -16 -> -24
-sed 's/V(rbx, RBX, -16)/V(rbx, RBX, -24)/' "${ASM_DIR}/rt_stubs_x86_64.S" > "${TMP_DIR}/bad_layout.S"
-if "${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -c "${TMP_DIR}/bad_layout.S" -o "${TMP_DIR}/bad_layout.o" 2>"${TMP_DIR}/bad_layout.err"; then
+sed 's/StubPush rbx, -16/StubPush rbx, -24/' "${ASM_DIR}/rt_stubs_x86_64.cj" > "${TMP_DIR}/bad_layout.cj"
+if bash "$ROOT_DIR/scripts/build_asm.sh" x86_64 "$TMP_DIR/bad_layout.cj" "$TMP_DIR/bad_layout.o" \
+    -DLAYOUT=ON -DBINDINGS="$TMP_DIR/x86_64/mock.ll" 2>"${TMP_DIR}/bad_layout.err"; then
     echo "FAIL: R2G layout guard did NOT fail RED on corrupted GPR offset!" >&2
     exit 1
 fi
@@ -177,23 +153,18 @@ fi
 }
 
 # 6b. Live execution R2G: corrupt CalleeSavedRegistersStub %rbx restore (read -32 instead of -40)
-python3 - "${ASM_DIR}/rt_stubs_x86_64.S" "${TMP_DIR}/bad_callee.S" <<'PYEOF'
+python3 - "${ASM_DIR}/rt_stubs_x86_64.cj" "${TMP_DIR}/bad_callee.cj" <<'PYEOF'
 import sys
 src = open(sys.argv[1]).read()
-needle = """    movq    -8(%rbp),  %rax
-    movq    -16(%rbp), %r14
-    movq    -24(%rbp), %r13
-    movq    -32(%rbp), %r12
-    movq    -40(%rbp), %rbx"""
-mut = """    movq    -8(%rbp),  %rax
-    movq    -16(%rbp), %r14
-    movq    -24(%rbp), %r13
-    movq    -32(%rbp), %r12
-    movq    -32(%rbp), %rbx"""
-assert src.count(needle) == 1
-open(sys.argv[2], "w").write(src.replace(needle, mut, 1))
+start = src.index(".macro CalleeSavedRegistersStub")
+end = src.index(".endm", start)
+needle = "movq    -40(%rbp), %rbx"
+assert src.count(needle, start, end) == 1
+mutated = src[start:end].replace(needle, "movq    -32(%rbp), %rbx")
+open(sys.argv[2], "w").write(src[:start] + mutated + src[end:])
 PYEOF
-"${CLANG}" --target=x86_64-unknown-linux-gnu -fPIC -c "${TMP_DIR}/bad_callee.S" -o "${TMP_DIR}/bad_callee.o"
+bash "$ROOT_DIR/scripts/build_asm.sh" x86_64 "$TMP_DIR/bad_callee.cj" "$TMP_DIR/bad_callee.o" \
+    -DLAYOUT=ON -DBINDINGS="$TMP_DIR/x86_64/mock.ll"
 "${LD}" -static -z noexecstack \
     "${TMP_DIR}/rt_stubs_test_harness.o" \
     "${TMP_DIR}/librt_stubs_test.a" \

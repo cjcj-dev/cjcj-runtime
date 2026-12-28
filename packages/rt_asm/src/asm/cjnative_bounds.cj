@@ -6,6 +6,10 @@
 //
 // Standalone Linux ELF runtime section boundary markers (`cjNativeStartAndEnd.o`).
 
+package rt_asm
+
+@When[asm_os == "linux" || asm_os == "ohos" || asm_os == "android"]
+globalAsm(#"
     .section .cjnative.start
     .p2align 4
 
@@ -13,3 +17,4 @@
     .p2align 4
 
     .section .note.GNU-stack,"",%progbits
+"#, options(att_syntax))

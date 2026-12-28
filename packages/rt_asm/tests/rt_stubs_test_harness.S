@@ -2,7 +2,7 @@
 // This source file is part of the Cangjie project, licensed under Apache-2.0
 // with Runtime Library Exception.
 //
-// Bare-metal x86_64 test harness for `rt_stubs_x86_64.S` + `x86_64.S`.
+// Bare-metal x86_64 test harness for `rt_stubs_x86_64.cj` + `x86_64.cj`.
 // Links with zero C/C++ files and zero libcangjie-runtime.so: proves every
 // irreducible assembly stub preserves registers, stack alignment, arguments,
 // return values, TLS (%r15) reload, unwind PC markers, EH transfer, exclusive
@@ -86,7 +86,18 @@ g_mock_exc_closure_obj: .zero 32
 _start:
     xorl    %ebp, %ebp
     andq    $-16, %rsp
+    // No libc startup here. Point the single initial-exec TLS slot used by
+    // Linux C2R stubs at the mock carrier word before making any calls.
+    leaq    g_mock_tld(%rip), %rsi
+    movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %rax
+    subq    %rax, %rsi
+    movl    $0x1002, %edi          // ARCH_SET_FS
+    movl    $158, %eax             // SYS_arch_prctl
+    syscall
+    testq   %rax, %rax
+    jnz     .Ltest_exit
     callq   _CN12rt_asm_tests9test_mainHv
+.Ltest_exit:
     movq    %rax, %rdi
     movl    $231, %eax             // SYS_exit_group
     syscall

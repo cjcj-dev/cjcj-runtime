@@ -11,6 +11,10 @@
 // 0. BSS Root & Hook Tables
 // =============================================================================
 
+package rt_asm
+
+@When[asm_arch == "aarch64" && asm_os == "darwin"]
+globalAsm(#"
     .section __DATA,__bss
     .p2align 3
     .globl _g_cj_safepoint_handler
@@ -67,46 +71,46 @@ Lsys6_enosys:
 // =============================================================================
 
 .macro CjCtxSave c
-    stp x18, x19, [\c, #0x00]
-    stp x20, x21, [\c, #0x10]
-    stp x22, x23, [\c, #0x20]
-    stp x24, x25, [\c, #0x30]
-    stp x26, x27, [\c, #0x40]
-    stp x28, x29, [\c, #0x50]
-    stp x30, x30, [\c, #0x60]
+    stp x18, x19, [\c, #LA64_CTX_X18]
+    stp x20, x21, [\c, #LA64_CTX_X20]
+    stp x22, x23, [\c, #LA64_CTX_X22]
+    stp x24, x25, [\c, #LA64_CTX_X24]
+    stp x26, x27, [\c, #LA64_CTX_X26]
+    stp x28, x29, [\c, #LA64_CTX_X28]
+    stp x30, x30, [\c, #LA64_CTX_X30_LR]
     mov x17, sp
-    str x17, [\c, #0x70]
-    stp d8,  d9,  [\c, #0x78]
-    stp d10, d11, [\c, #0x88]
-    stp d12, d13, [\c, #0x98]
-    stp d14, d15, [\c, #0xa8]
+    str x17, [\c, #LA64_CTX_SP]
+    stp d8,  d9,  [\c, #LA64_CTX_D8]
+    stp d10, d11, [\c, #LA64_CTX_D10]
+    stp d12, d13, [\c, #LA64_CTX_D12]
+    stp d14, d15, [\c, #LA64_CTX_D14]
     mrs x17, fpcr
-    str x17, [\c, #0xb8]
+    str x17, [\c, #LA64_CTX_FPCR]
 .endm
 
 .macro CjCtxResume c
-    ldr x19, [\c, #0x08]
-    ldp x20, x21, [\c, #0x10]
-    ldp x22, x23, [\c, #0x20]
-    ldp x24, x25, [\c, #0x30]
-    ldp x26, x27, [\c, #0x40]
-    ldp x28, x29, [\c, #0x50]
-    ldp x30, x3,  [\c, #0x60]
-    ldr x17, [\c, #0x70]
+    ldr x19, [\c, #LA64_CTX_X19]
+    ldp x20, x21, [\c, #LA64_CTX_X20]
+    ldp x22, x23, [\c, #LA64_CTX_X22]
+    ldp x24, x25, [\c, #LA64_CTX_X24]
+    ldp x26, x27, [\c, #LA64_CTX_X26]
+    ldp x28, x29, [\c, #LA64_CTX_X28]
+    ldp x30, x3,  [\c, #LA64_CTX_X30_LR]
+    ldr x17, [\c, #LA64_CTX_SP]
     mov sp, x17
-    ldr x17, [\c, #0xb8]
+    ldr x17, [\c, #LA64_CTX_FPCR]
     msr fpcr, x17
-    ldp d8,  d9,  [\c, #0x78]
-    ldp d10, d11, [\c, #0x88]
-    ldp d12, d13, [\c, #0x98]
-    ldp d14, d15, [\c, #0xa8]
+    ldp d8,  d9,  [\c, #LA64_CTX_D8]
+    ldp d10, d11, [\c, #LA64_CTX_D10]
+    ldp d12, d13, [\c, #LA64_CTX_D12]
+    ldp d14, d15, [\c, #LA64_CTX_D14]
     br  x3
 .endm
 
 .macro CjRebind cur, dst, thr, gslot
-    str xzr, [\cur, #0x10]
-    str \thr, [\dst, #0x10]
-    str \dst, [\thr, #0x10]
+    str xzr, [\cur, #LCJT_OFF_THREAD]
+    str \thr, [\dst, #LCJT_OFF_THREAD]
+    str \dst, [\thr, #LTHR_OFF_CJTHREAD]
     str \dst, [\gslot]
 .endm
 
@@ -121,18 +125,18 @@ Lcj_ctx_trampoline:
 _cj_ctx_init:
     .cfi_startproc
     and x1, x1, #-16
-    stp xzr, x2,  [x0, #0x00]
-    stp x3,  xzr, [x0, #0x10]
-    stp xzr, xzr, [x0, #0x20]
-    stp xzr, xzr, [x0, #0x30]
-    stp xzr, xzr, [x0, #0x40]
-    stp x28, xzr, [x0, #0x50]
+    stp xzr, x2,  [x0, #LA64_CTX_X18]
+    stp x3,  xzr, [x0, #LA64_CTX_X20]
+    stp xzr, xzr, [x0, #LA64_CTX_X22]
+    stp xzr, xzr, [x0, #LA64_CTX_X24]
+    stp xzr, xzr, [x0, #LA64_CTX_X26]
+    stp x28, xzr, [x0, #LA64_CTX_X28]
     adrp x4, Lcj_ctx_trampoline@PAGE
     add  x4, x4, Lcj_ctx_trampoline@PAGEOFF
-    stp xzr, x4,  [x0, #0x60]
-    str x1,       [x0, #0x70]
+    stp xzr, x4,  [x0, #LA64_CTX_X30_LR]
+    str x1,       [x0, #LA64_CTX_SP]
     mrs x4, fpcr
-    str x4,       [x0, #0xb8]
+    str x4,       [x0, #LA64_CTX_FPCR]
     ret
     .cfi_endproc
 
@@ -148,16 +152,16 @@ _CJThreadMcall:
     .cfi_startproc
     mov x3, x0
     ldr x0, [x1]
-    add x2, x0, #0x18
+    add x2, x0, #LCJT_OFF_CONTEXT
     CjCtxSave x2
-    ldr x4, [x0, #0x10]
-    ldr x5, [x4, #0x18]
+    ldr x4, [x0, #LCJT_OFF_THREAD]
+    ldr x5, [x4, #LTHR_OFF_CJTHREAD0]
     CjRebind x0, x5, x4, x1
-    add x2, x5, #0x18
-    ldr x17, [x2, #0x70]
+    add x2, x5, #LCJT_OFF_CONTEXT
+    ldr x17, [x2, #LA64_CTX_SP]
     mov sp, x17
     mov x30, xzr
-    ldr x17, [x2, #0xb8]
+    ldr x17, [x2, #LA64_CTX_FPCR]
     msr fpcr, x17
     br  x3
     .cfi_endproc
@@ -167,14 +171,14 @@ _CJThreadMcallNosave:
     .cfi_startproc
     mov x3, x0
     ldr x0, [x1]
-    ldr x4, [x0, #0x10]
-    ldr x5, [x4, #0x18]
+    ldr x4, [x0, #LCJT_OFF_THREAD]
+    ldr x5, [x4, #LTHR_OFF_CJTHREAD0]
     CjRebind x0, x5, x4, x1
-    add x2, x5, #0x18
-    ldr x17, [x2, #0x70]
+    add x2, x5, #LCJT_OFF_CONTEXT
+    ldr x17, [x2, #LA64_CTX_SP]
     mov sp, x17
     mov x30, xzr
-    ldr x17, [x2, #0xb8]
+    ldr x17, [x2, #LA64_CTX_FPCR]
     msr fpcr, x17
     br  x3
     .cfi_endproc
@@ -183,20 +187,20 @@ _CJThreadMcallNosave:
 _CJThreadExecute:
     .cfi_startproc
     ldr x5, [x1]
-    ldr x4, [x5, #0x10]
+    ldr x4, [x5, #LCJT_OFF_THREAD]
     CjRebind x5, x0, x4, x1
-    add x2, x0, #0x18
+    add x2, x0, #LCJT_OFF_CONTEXT
     CjCtxResume x2
     .cfi_endproc
 
     .globl _CJThreadContextInit
 _CJThreadContextInit:
     .cfi_startproc
-    str xzr, [x0, #0x58]
-    stp xzr, x1, [x0, #0x60]
-    str x2,  [x0, #0x70]
+    str xzr, [x0, #LA64_CTX_X29_FP]
+    stp xzr, x1, [x0, #LA64_CTX_X30_LR]
+    str x2,  [x0, #LA64_CTX_SP]
     mrs x17, fpcr
-    str x17, [x0, #0xb8]
+    str x17, [x0, #LA64_CTX_FPCR]
     ret
     .cfi_endproc
 
@@ -331,7 +335,7 @@ Lsp_tramp_restore:
     ldp x12, x13, [sp, #0x70]
     ldp x14, x15, [sp, #0x80]
     ldp x16, x17, [sp, #0x90]
-    // Preserve Apple platform register x18; restore x19 only.
+    // Preserve Apple platform register x18, restore x19 only.
     ldr x19,      [sp, #0xa8]
     ldp x20, x21, [sp, #0xb0]
     ldp x22, x23, [sp, #0xc0]
@@ -1481,10 +1485,10 @@ L_unwindPCForExclusiveStubStart:
     bl   _CJ_CJThreadGetHandle
     cbz  x0, L_exc_direct
     str  x0, [x29, #0xe8]
-    ldr  x1, [x0, #0x10]
+    ldr  x1, [x0, #LCJT_OFF_THREAD]
     cbz  x1, L_exc_direct
     str  x1, [x29, #0xf0]
-    ldr  x2, [x1, #0x38]
+    ldr  x2, [x1, #LTHR_OFF_PROCESSOR]
     str  x2, [x29, #0xf8]
     mov  x0, x19
     mov  x1, x20
@@ -1504,23 +1508,23 @@ L_unwindPCForExclusiveStub:
     str  x0, [x29, #0xc8]
     ldr  x22, [x29, #0xe8]
     ldr  x23, [x29, #0xf0]
-    add  x26, x22, #0x18
-    stp  x18, x19, [x26, #0x00]
-    stp  x20, x21, [x26, #0x10]
-    stp  x22, x23, [x26, #0x20]
-    stp  x24, x25, [x26, #0x30]
-    stp  x26, x27, [x26, #0x40]
-    stp  x28, x29, [x26, #0x50]
+    add  x26, x22, #LCJT_OFF_CONTEXT
+    stp  x18, x19, [x26, #LA64_CTX_X18]
+    stp  x20, x21, [x26, #LA64_CTX_X20]
+    stp  x22, x23, [x26, #LA64_CTX_X22]
+    stp  x24, x25, [x26, #LA64_CTX_X24]
+    stp  x26, x27, [x26, #LA64_CTX_X26]
+    stp  x28, x29, [x26, #LA64_CTX_X28]
     adr  x0, L_exc_return_point
-    stp  x30, x0,  [x26, #0x60]
+    stp  x30, x0,  [x26, #LA64_CTX_X30_LR]
     mov  x0, sp
-    str  x0,       [x26, #0x70]
-    stp  d8,  d9,  [x26, #0x78]
-    stp  d10, d11, [x26, #0x88]
-    stp  d12, d13, [x26, #0x98]
-    stp  d14, d15, [x26, #0xa8]
+    str  x0,       [x26, #LA64_CTX_SP]
+    stp  d8,  d9,  [x26, #LA64_CTX_D8]
+    stp  d10, d11, [x26, #LA64_CTX_D10]
+    stp  d12, d13, [x26, #LA64_CTX_D12]
+    stp  d14, d15, [x26, #LA64_CTX_D14]
     mrs  x0, fpcr
-    str  w0,       [x26, #0xb8]
+    str  w0,       [x26, #LA64_CTX_FPCR]
     ldr  x0, [x29, #0xe8]
     bl   _IsExclusiveCJThread
     cbnz w0, L_exc_skip_switch
@@ -1528,14 +1532,14 @@ L_unwindPCForExclusiveStub:
     bl   _ExclusiveGetThreadContext
     cbz  x0, L_exc_skip_switch
     mov  x27, x0
-    ldr  x0, [x27, #0x70]
+    ldr  x0, [x27, #LA64_CTX_SP]
     cbz  x0, L_exc_skip_switch
     tst  x0, x0
     bmi  L_exc_skip_switch
     cmp  x0, #0x1000
     b.lo L_exc_skip_switch
     mov  sp, x0
-    ldr  w0, [x27, #0xb8]
+    ldr  w0, [x27, #LA64_CTX_FPCR]
     msr  fpcr, x0
     sub  sp, sp, #128
     mov  x0, sp
@@ -1876,3 +1880,4 @@ L_darwin_a64_throw_abort:
 _unwindPCForC2RStubEnd:
 
     .subsections_via_symbols
+"#, options(att_syntax))

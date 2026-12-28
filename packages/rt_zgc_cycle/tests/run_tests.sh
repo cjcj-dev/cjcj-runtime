@@ -3,7 +3,7 @@
 # the suite, audits the disassembly, and proves that two intentional breaks are caught.
 set -euo pipefail
 
-SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(dirname "${PKG_DIR}")"
 B="$(mktemp -d "${TMPDIR:-/tmp}/rt_zgc_cycle.XXXXXX")"
@@ -34,8 +34,11 @@ build_engine() {
 }
 
 echo "== dependencies"
-"${SDK_DIR}/third_party/llvm/bin/clang" --target=x86_64-unknown-linux-gnu -c "${ROOT}/rt_asm/src/x86_64.S" -o "${B}/rt_asm_x86_64.o"
-"${SDK_DIR}/third_party/llvm/bin/clang" --target=x86_64-unknown-linux-gnu -c "${ROOT}/rt_asm/src/cpu_gate_x86_64.S" -o "${B}/cpu_gate_x86_64.o"
+asm_build="${ROOT}/../scripts/build_asm.sh"
+for arch in x86_64; do
+    CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "$arch" "${B}/rt_asm_$arch.o" -DLAYOUT=ON
+    CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "cpu_gate_$arch" "${B}/cpu_gate_$arch.o"
+done
 lib rt_asm -p "${ROOT}/rt_asm/src"
 lib rt_sys -p "${ROOT}/rt_sys/src"
 lib rt_mem -p "${ROOT}/rt_mem/src"

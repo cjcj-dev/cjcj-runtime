@@ -767,6 +767,9 @@ public func CJ_MRT_CjRuntimeStart(entry: CFunc<() -> Int32>): Unit {
     unsafe { exit(rc) }
 }
 
+@FastNative
+foreign func cjw_call_main(argc: Int32, argv: UInt32): Unit
+
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -774,6 +777,9 @@ public func CJ_MRT_CjRuntimeStart(entry: CFunc<() -> Int32>): Unit {
 public func __main_argc_argv(argc: Int32, argv: UInt32): Int32 {
     if (g_hasCangjieMainHook != 0u8) {
         unsafe { g_cangjieMainHook(argc, argv) }
+    } else {
+        // WASI crt1 supplies argv. The compiler's main initializes the runtime and starts cj_entry$.
+        unsafe { cjw_call_main(argc, argv) }
     }
     return 0i32
 }

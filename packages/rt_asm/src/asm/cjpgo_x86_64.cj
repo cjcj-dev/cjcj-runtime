@@ -6,10 +6,10 @@
 //
 // Standalone Linux x86_64 PGO profile-dump registration object (`cjpgo.o`).
 
-#if !defined(__x86_64__)
-#error "cjpgo_x86_64.S supports only x86_64 ELF targets"
-#endif
+package rt_asm
 
+@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .text
     .p2align 4, 0x90
     .type   __CJ_Register_PGO, @function
@@ -36,3 +36,4 @@ __CJ_Register_PGO:
     .weak   CJ_MRT_RegisterProfDumpFunc
 
     .section .note.GNU-stack,"",@progbits
+"#, options(att_syntax))

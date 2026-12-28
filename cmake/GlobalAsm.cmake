@@ -1,0 +1,89 @@
+# The SDK's freestanding frontend accepts globalAsm but drops it during
+# package emission. Lower assembly-only files with the host frontend instead.
+# Cross SDKs need no hosted target std.core. Only LLVM module asm crosses the
+# boundary, never host IR, package initializers, metadata or the host triple.
+cmake_minimum_required(VERSION 3.16)
+if (NOT WORK)
+    get_filename_component(WORK "${OUTPUT}.asm" ABSOLUTE)
+endif()
+file(MAKE_DIRECTORY "${WORK}")
+file(REMOVE "${WORK}/input.bc")
+get_filename_component(SOURCE "${SOURCE}" ABSOLUTE)
+set(llvm "$ENV{CANGJIE_HOME}/third_party/llvm/bin")
+if (NOT FRONTEND)
+    set(FRONTEND "$ENV{CANGJIE_HOME}/bin/cjc-frontend")
+endif()
+if (NOT DIS)
+    set(DIS "${llvm}/llvm-dis")
+endif()
+if (NOT CLANG)
+    set(CLANG "${llvm}/clang")
+endif()
+set(packages "${CMAKE_CURRENT_LIST_DIR}/../packages")
+if (LAYOUT)
+    # cjc emits files in lexical order. Register offsets must precede the
+    # instructions that use them, in particular AArch64 address operands.
+    set(context "${packages}/rt_asm/src/asm/00_context.cj")
+endif()
+execute_process(
+    COMMAND "${FRONTEND}" "--cfg=asm_arch=${ARCH},asm_os=${OS}${CFG}"
+        --output-type=staticlib ${context} "${SOURCE}" -o input.bc
+    WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE result)
+if (NOT result EQUAL 0 OR NOT EXISTS "${WORK}/input.bc")
+    message(FATAL_ERROR "Cannot lower ${SOURCE}")
+endif()
+execute_process(COMMAND "${DIS}" "${WORK}/input.bc" -o -
+    OUTPUT_VARIABLE ir RESULT_VARIABLE result)
+string(FIND "${ir}" "\nmodule asm" start)
+if (NOT result EQUAL 0 OR start LESS 0)
+    message(FATAL_ERROR "Missing module asm for ${SOURCE} (${ARCH}, ${OS})")
+endif()
+# llvm-dis prints all assembly as one block of quoted lines. Preserve LLVM's
+# own escaping (including macro backslashes, quotes and literal dollar signs).
+string(SUBSTRING "${ir}" ${start} -1 ir)
+string(FIND "${ir}" "\n\n" end)
+if (end LESS 0)
+    message(FATAL_ERROR "Unterminated assembly block in ${SOURCE}")
+endif()
+string(SUBSTRING "${ir}" 0 ${end} body)
+# Reject output format changes and empty target selections. An offset-only
+# block would otherwise produce a valid object with no runtime entry points.
+string(REGEX REPLACE "\n +\"[^\n]*\"" "" header "${body}")
+if (NOT header STREQUAL "\nmodule asm" OR NOT body MATCHES "[.](globl|global|section) ")
+    message(FATAL_ERROR "Unexpected module asm for ${SOURCE} (${ARCH}, ${OS})")
+endif()
+set(preamble "")
+if (LAYOUT)
+    # This frontend accepts literal const operands but rejects named UInt64
+    # constants. Give the assembler the scheduler's values without duplicating them.
+    file(STRINGS "${packages}/rt_sched/sched_live.cj" offsets REGEX "// asm: ")
+    foreach(offset IN LISTS offsets)
+        if (NOT offset MATCHES "^([a-z ]*)const [A-Z0-9_]+: UInt64 = (CJT_OFF_CONTEXT [+] )?(0x[0-9A-Fa-f]+|[0-9]+)u64 // asm: ([A-Z0-9_]+)$")
+            message(FATAL_ERROR "Invalid context offset: ${offset}")
+        endif()
+        string(APPEND preamble "module asm \".equ L${CMAKE_MATCH_4}, ${CMAKE_MATCH_3}\"\n")
+    endforeach()
+endif()
+if (BINDINGS)
+    file(READ "${BINDINGS}" bindings)
+    string(APPEND preamble "${bindings}")
+endif()
+if (LTO_MODULE)
+    # llvm-link accepts textual IR. Use the freestanding package's exact target
+    # metadata, since clang and cjc spell the AArch64 triple and layout differently.
+    execute_process(COMMAND "${DIS}" "${LTO_MODULE}" -o -
+        OUTPUT_VARIABLE package RESULT_VARIABLE result)
+    string(REGEX MATCH "target datalayout = [^\n]+\ntarget triple = [^\n]+" target "${package}")
+    if (NOT result EQUAL 0 OR NOT target)
+        message(FATAL_ERROR "Cannot read target from ${LTO_MODULE}")
+    endif()
+    file(WRITE "${OUTPUT}" "${target}\n${preamble}${body}\n")
+    return()
+endif()
+file(WRITE "${WORK}/asm.ll" "${preamble}${body}\n")
+execute_process(COMMAND "${CLANG}" "--target=${TRIPLE}" ${FLAGS}
+    -Wno-override-module -fno-addrsig -x ir -c "${WORK}/asm.ll" -o "${OUTPUT}"
+    RESULT_VARIABLE result)
+if (NOT result EQUAL 0)
+    message(FATAL_ERROR "Cannot assemble ${SOURCE} for ${TRIPLE}")
+endif()

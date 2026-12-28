@@ -2,6 +2,10 @@
 // The gate is Linux-freestanding: it reads AT_HWCAP from /proc/self/auxv with
 // openat/read/close syscalls and reports failures with write/exit_group.
 
+package rt_asm
+
+@When[asm_arch == "aarch64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .section .rodata
 .Lgate_auxv_path: .asciz "/proc/self/auxv"
 .Lgate_head: .ascii "cjcj: CPU feature check failed; missing:"
@@ -80,18 +84,36 @@ _CGP_cjcj_cpu_gate:
     tbz x19, #32, .Lgate_return_auxv
     tst x20, #(1 << 8)
     b.ne .Lgate_return_auxv
-    // Bit 63 is reserved for the surgical negative test; production codegen
+    // Bit 63 is reserved for the surgical negative test, production codegen
     // never emits it. A missing LSE feature always takes the diagnostic path.
 .Lgate_report:
-    mov x0, #2; adrp x1, .Lgate_head; add x1, x1, :lo12:.Lgate_head
-    mov x2, #(.Lgate_head_end-.Lgate_head); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_sep; add x1, x1, :lo12:.Lgate_sep
-    mov x2, #(.Lgate_sep_end-.Lgate_sep); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_lse; add x1, x1, :lo12:.Lgate_lse
-    mov x2, #(.Lgate_lse_end-.Lgate_lse); mov x8, #64; svc #0
-    mov x0, #2; adrp x1, .Lgate_nl; add x1, x1, :lo12:.Lgate_nl
-    mov x2, #(.Lgate_nl_end-.Lgate_nl); mov x8, #64; svc #0
-    mov x0, #1; mov x8, #94; svc #0
+    mov x0, #2
+    adrp x1, .Lgate_head
+    add x1, x1, :lo12:.Lgate_head
+    mov x2, #(.Lgate_head_end-.Lgate_head)
+    mov x8, #64
+    svc #0
+    mov x0, #2
+    adrp x1, .Lgate_sep
+    add x1, x1, :lo12:.Lgate_sep
+    mov x2, #(.Lgate_sep_end-.Lgate_sep)
+    mov x8, #64
+    svc #0
+    mov x0, #2
+    adrp x1, .Lgate_lse
+    add x1, x1, :lo12:.Lgate_lse
+    mov x2, #(.Lgate_lse_end-.Lgate_lse)
+    mov x8, #64
+    svc #0
+    mov x0, #2
+    adrp x1, .Lgate_nl
+    add x1, x1, :lo12:.Lgate_nl
+    mov x2, #(.Lgate_nl_end-.Lgate_nl)
+    mov x8, #64
+    svc #0
+    mov x0, #1
+    mov x8, #94
+    svc #0
 .Lgate_return_auxv:
     add sp, sp, #512
     ldp x29, x30, [sp], #16
@@ -101,3 +123,4 @@ _CGP_cjcj_cpu_gate:
     .size   _CGP_cjcj_cpu_gate, .-_CGP_cjcj_cpu_gate
 
     .section .note.GNU-stack,"",@progbits
+"#, options(att_syntax))

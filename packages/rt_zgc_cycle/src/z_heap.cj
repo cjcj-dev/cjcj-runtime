@@ -231,7 +231,7 @@ public func zLdAcq(addr: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @Frozen
 public func zStRel(addr: UInt64, value: UInt64): Unit {
-    unsafe { asm!("mov [{ptr}], {value}", ptr = in("reg") addr, value = in("reg") value, options(nostack)) }
+    unsafe { asm("mov [{ptr}], {value}", ptr = in("reg") addr, value = in("reg") value, options(nostack)) }
 }
 
 @When[arch != "x86_64"]

@@ -6,6 +6,10 @@
 //
 // Standalone Windows x86_64 Cangjie module startup/metadata object (`cjstart.o`).
 
+package rt_asm
+
+@When[asm_arch == "x86_64" && asm_os == "windows"]
+globalAsm(#"
     .text
     .p2align  4, 0x90
 __CJ_Init_Start:
@@ -147,3 +151,4 @@ __CJMetadataStart:
     .globl __CJ_NativeRegistrationV1
 __CJ_NativeRegistrationV1:
     .quad 0
+"#, options(att_syntax))

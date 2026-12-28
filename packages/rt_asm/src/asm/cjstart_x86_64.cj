@@ -7,10 +7,13 @@
 // Standalone Linux x86_64 Cangjie module startup/metadata object (`cjstart.o`).
 // Linked into user executables/DSOs (NOT into libcangjie-runtime.so).
 
-#if !defined(__x86_64__)
-#error "cjstart_x86_64.S supports only x86_64 ELF targets"
-#endif
+package rt_asm
 
+@When[asm_os == "android" || asm_os == "ohos"]
+globalAsm(".equ .Lmobile, 1", options(att_syntax))
+
+@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
     .text
     .p2align 4, 0x90
 __CJ_Init_Start:
@@ -19,19 +22,19 @@ __CJ_Init_Start:
     .cfi_def_cfa_offset 16
     leaq    __CJMetadataStart(%rip), %rdi
     movl    $1, %esi
-#if defined(__ANDROID__) || defined(__OHOS__)
+    .ifdef .Lmobile
     leaq    __CJ_ImageRetainV1(%rip), %rdx
     callq   _CN9rt_loader29loaderLibraryOnLoadRetainedV1Hmjm@PLT
-#else
+    .else
     callq   _CN9rt_loader19loaderLibraryOnLoadHmj@PLT
-#endif
+    .endif
     popq    %rax
     .cfi_def_cfa_offset 8
     retq
     .cfi_endproc
     .size   __CJ_Init_Start, .-__CJ_Init_Start
 
-#if defined(__ANDROID__) || defined(__OHOS__)
+    .ifdef .Lmobile
     .globl  __CJ_ImageRetainV1
     .protected __CJ_ImageRetainV1
     .type   __CJ_ImageRetainV1, @function
@@ -45,7 +48,7 @@ __CJ_ImageRetainV1:
     retq
     .cfi_endproc
     .size   __CJ_ImageRetainV1, .-__CJ_ImageRetainV1
-#endif
+    .endif
 
     .section .init_array.0,"aw",@init_array
     .p2align 3
@@ -115,3 +118,4 @@ __CJMetadataStart:
     CJMETA_RANGE cjmeta_funcmap3, aR
 
     .section .note.GNU-stack,"",@progbits
+"#, options(att_syntax))

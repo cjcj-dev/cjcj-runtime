@@ -22,103 +22,69 @@
 //   - RestoreContextForEH.S (RestoreContextForEH)
 //   - CJThread/src/syscall/src/linux/x86/x86_64/syscall_wrap.S (Syscall3, Syscall6)
 
-#if !defined(__x86_64__)
-#error "rt_stubs_x86_64.S supports only x86_64 ELF targets"
-#endif
+package rt_asm
 
-// Only the GNU LP64 ABI has a qualified producer for the NoFP entry.
-#if defined(__linux__) && !defined(__OHOS__) && !defined(__ANDROID__) && !defined(__ILP32__)
-#define C2N_HAS_NOFP 1
-#endif
+@When[asm_os == "linux"]
+globalAsm(".equ .Llinux, 1", options(att_syntax))
 
-// =============================================================================
-// Callee Target Symbol Binding
-// =============================================================================
-// Default: call canonical internal C-ABI bridge symbols (resolved via `ld -r
-// --defsym` to pure-Cangjie `_CN*` implementations with zero wrapper overhead).
-// When assembled with `-DCJCJ_USE_PURE_CN_TARGETS`, the 20 already-frozen
-// pure-Cangjie symbols in rt_sync/rt_sched/rt_eh/rt_api are targeted directly.
+@When[asm_os == "ohos"]
+globalAsm(".equ .Lohos, 1", options(att_syntax))
 
-#ifdef CJCJ_USE_PURE_CN_TARGETS
-#define RT_SYM_MRT_FutureWait                _CN7rt_sync18syncLiveFutureWaitHml
-#define RT_SYM_MCC_MutexLock                 _CN7rt_sync17syncLiveMutexLockHm
-#define RT_SYM_MCC_MutexLockSlowPath         _CN7rt_sync25syncLiveMutexLockSlowPathHm
-#define RT_SYM_MCC_MonitorWait               _CN7rt_sync19syncLiveMonitorWaitHml
-#define RT_SYM_MCC_MultiConditionMonitorWait _CN7rt_sync24syncLiveMultiMonitorWaitHmml
-#define RT_SYM_MRT_Sleep                     _CN7rt_sync13syncLiveSleepHl
-#define RT_SYM_MRT_ThreadWait                _CN7rt_sync18syncLiveThreadWaitHv
-#define RT_SYM_MRT_ThreadResumeAndWait       _CN7rt_sync27syncLiveThreadResumeAndWaitHm
-#define RT_SYM_MRT_ThreadReady               _CN7rt_sync19syncLiveThreadReadyHm
-#define RT_SYM_CJ_CJThreadStackGuardGet      _CN8rt_sched22schedLiveStackGuardGetHv
-#define RT_SYM_CJ_CJThreadGetHandle          _CN8rt_sched26schedLiveCJThreadGetHandleHv
-#define RT_SYM_IsExclusiveCJThread           _CN8rt_sched28schedLiveIsExclusiveCJThreadHm
-#define RT_SYM_CJ_SyscallEnter               _CN8rt_sched21schedLiveSyscallEnterHv
-#define RT_SYM_CJ_SyscallExit                _CN8rt_sched20schedLiveSyscallExitHv
-#define RT_SYM_MCC_ThrowException            _CN5rt_eh13ehThrowObjectHm
-#define RT_SYM_MCC_ThrowStackOverflowError   _CN5rt_eh20ehThrowStackOverflowHj
-#define RT_SYM_MRT_ThrowPendingException     _CN5rt_eh14ehThrowPendingHm
-#define RT_SYM_MRT_GetTopManagedPC           _CN5rt_eh14ehTopManagedPcHv
-#define RT_SYM_MCC_StartCpuProfiling         _CN6rt_api26rtApiLiveStartCpuProfilingHv
-#define RT_SYM_MCC_StopCpuProfiling          _CN6rt_api25rtApiLiveStopCpuProfilingHi
-#else
-#define RT_SYM_MRT_FutureWait                MRT_FutureWait
-#define RT_SYM_MCC_MutexLock                 MCC_MutexLock
-#define RT_SYM_MCC_MutexLockSlowPath         MCC_MutexLockSlowPath
-#define RT_SYM_MCC_MonitorWait               MCC_MonitorWait
-#define RT_SYM_MCC_MultiConditionMonitorWait MCC_MultiConditionMonitorWait
-#define RT_SYM_MRT_Sleep                     MRT_Sleep
-#define RT_SYM_MRT_ThreadWait                MRT_ThreadWait
-#define RT_SYM_MRT_ThreadResumeAndWait       MRT_ThreadResumeAndWait
-#define RT_SYM_MRT_ThreadReady               MRT_ThreadReady
-#define RT_SYM_CJ_CJThreadStackGuardGet      CJ_CJThreadStackGuardGet
-#define RT_SYM_CJ_CJThreadGetHandle          CJ_CJThreadGetHandle
-#define RT_SYM_IsExclusiveCJThread           IsExclusiveCJThread
-#define RT_SYM_CJ_SyscallEnter               CJ_SyscallEnter
-#define RT_SYM_CJ_SyscallExit                CJ_SyscallExit
-#define RT_SYM_MCC_ThrowException            MCC_ThrowException
-#define RT_SYM_MCC_ThrowStackOverflowError   MCC_ThrowStackOverflowError
-#define RT_SYM_MRT_ThrowPendingException     MRT_ThrowPendingException
-#define RT_SYM_MRT_GetTopManagedPC           MRT_GetTopManagedPC
-#define RT_SYM_MCC_StartCpuProfiling         MCC_StartCpuProfiling
-#define RT_SYM_MCC_StopCpuProfiling          MCC_StopCpuProfiling
-#endif
-
-// =============================================================================
+@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+globalAsm(#"
 // Shared x86_64 All-Register Save Layout (inlined from Common/X86StubLayout.h)
 // =============================================================================
 // Shared by HandleSafepoint, HandleReturnSafepoint, and StackGrow stubs.
-#define MRT_X86_STUB_GPR_BYTES    120
-#define MRT_X86_STUB_VECTOR_BYTES 264
+    .equ .LSTUB_GPR_BYTES, 120
+    .equ .LSTUB_VECTOR_BYTES, 264
 
-#define MRT_X86_STUB_GPRS(V) \
-    V(rax, RAX, -8) V(rbx, RBX, -16) V(rcx, RCX, -24) V(rdx, RDX, -32) \
-    V(rdi, RDI, -40) V(rsi, RSI, -48) V(rsp, RSP, -56) V(r8, R8, -64) \
-    V(r9, R9, -72) V(r10, R10, -80) V(r11, R11, -88) V(r12, R12, -96) \
-    V(r13, R13, -104) V(r14, R14, -112) V(r15, R15, -120)
+// Check each slot as the pushes advance the stack.
+.macro StubPush reg, off
+    pushq %\reg
+    .set mrt_stub_depth, mrt_stub_depth + 8
+    .if -mrt_stub_depth != \off
+        .error "stub GPR offset mismatch"
+    .endif
+    .cfi_rel_offset %\reg, \off
+.endm
 
-#define MRT_X86_STUB_XMMS(V) \
-    V(xmm0, XMM0, 0) V(xmm1, XMM1, 16) V(xmm2, XMM2, 32) V(xmm3, XMM3, 48) \
-    V(xmm4, XMM4, 64) V(xmm5, XMM5, 80) V(xmm6, XMM6, 96) V(xmm7, XMM7, 112) \
-    V(xmm8, XMM8, 128) V(xmm9, XMM9, 144) V(xmm10, XMM10, 160) V(xmm11, XMM11, 176) \
-    V(xmm12, XMM12, 192) V(xmm13, XMM13, 208) V(xmm14, XMM14, 224) V(xmm15, XMM15, 240)
+.macro StubPushGPRs
+    StubPush rax, -8
+    StubPush rbx, -16
+    StubPush rcx, -24
+    StubPush rdx, -32
+    StubPush rdi, -40
+    StubPush rsi, -48
+    StubPush rsp, -56
+    StubPush r8, -64
+    StubPush r9, -72
+    StubPush r10, -80
+    StubPush r11, -88
+    StubPush r12, -96
+    StubPush r13, -104
+    StubPush r14, -112
+    StubPush r15, -120
+.endm
 
-// Assembly-time offset verification: each push must land at its exact slot.
-#define MRT_X86_STUB_PUSH(reg, id, off) \
-    pushq %reg; .set mrt_stub_depth, mrt_stub_depth + 8; \
-    .if -mrt_stub_depth != off; .error "stub GPR offset mismatch"; .endif; \
-    .cfi_rel_offset %reg, off;
-#define MRT_X86_STUB_SAVE_XMM(reg, id, off)    movapd %reg, off(%rsp);
-#define MRT_X86_STUB_RESTORE_XMM(reg, id, off) movapd off(%rsp), %reg;
+.macro StubXMMs save
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        .if \save
+            movapd %xmm\n, 16*\n(%rsp)
+        .else
+            movapd 16*\n(%rsp), %xmm\n
+        .endif
+    .endr
+.endm
 
 // =============================================================================
 // 1. C2NStub (CJ_MCC_C2NStub, CJ_MCC_C2NStubNoFP)
 // =============================================================================
-#define C2N_STUB_FRAME_SIZE (8 * 30)
+    .equ .LC2N_STUB_FRAME_SIZE, (8 * 30)
 
     .text
     .p2align 4
-#ifdef C2N_HAS_NOFP
-    // Separate initial-state FDE; merges into CJ_MCC_C2NStub framed body and
+    .ifdef .Llinux
+    // Separate initial-state FDE, merges into CJ_MCC_C2NStub framed body and
     // shares canonical unwindPCForC2NStub.
     .global CJ_MCC_C2NStubNoFP
     .type   CJ_MCC_C2NStubNoFP, @function
@@ -128,26 +94,26 @@ CJ_MCC_C2NStubNoFP:
     jmp     .L_c2n_common
     .cfi_endproc
     .size   CJ_MCC_C2NStubNoFP, .-CJ_MCC_C2NStubNoFP
-#endif
+    .endif
 
     .p2align 4
     .global CJ_MCC_C2NStub
     .type   CJ_MCC_C2NStub, @function
 CJ_MCC_C2NStub:
     .cfi_startproc
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
     xorl    %r10d, %r10d
 .L_c2n_common:
-#endif
+    .endif
     pushq   %rbp
     .cfi_def_cfa_offset 16
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $C2N_STUB_FRAME_SIZE, %rsp
-#ifdef C2N_HAS_NOFP
+    subq    $.LC2N_STUB_FRAME_SIZE, %rsp
+    .ifdef .Llinux
     movl    %r10d, -228(%rbp)
-#endif
+    .endif
 
     movq    %r15, -8(%rbp)
     movq    %r14, -16(%rbp)
@@ -168,10 +134,10 @@ CJ_MCC_C2NStub:
     movq    %r8,  -80(%rbp)
     movq    %r9,  -88(%rbp)
     movq    %rax, -96(%rbp)
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
     cmpl    $0, -228(%rbp)
     jne     .L_c2n_args_saved
-#endif
+    .endif
     movapd  %xmm0, -112(%rbp)
     movapd  %xmm1, -128(%rbp)
     movapd  %xmm2, -144(%rbp)
@@ -180,13 +146,13 @@ CJ_MCC_C2NStub:
     movapd  %xmm5, -192(%rbp)
     movapd  %xmm6, -208(%rbp)
     movapd  %xmm7, -224(%rbp)
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
 .L_c2n_args_saved:
-#endif
+    .endif
 
     .global unwindPCForC2NStubStart
 unwindPCForC2NStubStart:
-    callq   RT_SYM_CJ_CJThreadStackGuardGet@PLT
+    callq   CJ_CJThreadStackGuardGet@PLT
     // rbx = cpStackSize
     movq    16(%rbp), %rbx
     addq    %rbx, %rax
@@ -202,11 +168,11 @@ unwindPCForC2NStub:
     movq    %r15, %rdx             // threadLocalData
     callq   MRT_C2N_Enter@PLT      // merged: SaveC2NContext + EnterSaferegion
     movb    %al, -232(%rbp)
-#ifdef __OHOS__
+    .ifdef .Lohos
     movl    $0, -228(%rbp)
     movq    %rsp, %rdi
     callq   MRT_UpdateStackTop@PLT
-#endif
+    .endif
 
     // Save rsp before copying stack arguments arg6, arg7, ...
     movq    %rsp, -240(%rbp)
@@ -221,12 +187,12 @@ unwindPCForC2NStub:
     movq    %rbp, %r13
     addq    $32,  %r13
 
-#ifdef __OHOS__
+    .ifdef .Lohos
     testq   %rax, %rax
     jz      .L_c2n_copy
     movq    %rax, %rsp
     movl    $1, -228(%rbp)
-#endif
+    .endif
 .L_c2n_copy:
     cmpq    %r13, %r14
     jle     .L_c2n_copy_end
@@ -244,10 +210,10 @@ unwindPCForC2NStub:
     movq    -80(%rbp), %r8
     movq    -88(%rbp), %r9
     movq    -96(%rbp), %rax
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
     cmpl    $0, -228(%rbp)
     jne     .L_c2n_args_restored
-#endif
+    .endif
     movapd  -112(%rbp), %xmm0
     movapd  -128(%rbp), %xmm1
     movapd  -144(%rbp), %xmm2
@@ -256,46 +222,46 @@ unwindPCForC2NStub:
     movapd  -192(%rbp), %xmm5
     movapd  -208(%rbp), %xmm6
     movapd  -224(%rbp), %xmm7
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
 .L_c2n_args_restored:
-#endif
+    .endif
 
     callq   *%r12
 
     // Save return registers (%rax, %rdx, %xmm0, %xmm1)
     movq    %rdx, -48(%rbp)
     movq    %rax, -56(%rbp)
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
     cmpl    $0, -228(%rbp)
     jne     .L_c2n_result_saved
-#endif
+    .endif
     movapd  %xmm0, -80(%rbp)
     movapd  %xmm1, -96(%rbp)
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
 .L_c2n_result_saved:
-#endif
+    .endif
 
     // Restore rsp prior to arg copy and leave saferegion / C2N context
     movq    -240(%rbp), %rsp
     movzbl  -232(%rbp), %edi
-#ifdef __OHOS__
+    .ifdef .Lohos
     movl    -228(%rbp), %esi
-#endif
+    .endif
     callq   MRT_C2N_Leave@PLT      // returns refreshed ThreadLocalData*
     movq    %rax, -8(%rbp)
 
     // Restore return registers
     movq    -48(%rbp), %rdx
     movq    -56(%rbp), %rax
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
     cmpl    $0, -228(%rbp)
     jne     .L_c2n_result_restored
-#endif
+    .endif
     movapd  -80(%rbp), %xmm0
     movapd  -96(%rbp), %xmm1
-#ifdef C2N_HAS_NOFP
+    .ifdef .Llinux
 .L_c2n_result_restored:
-#endif
+    .endif
 
     .global unwindPCForC2NStubEnd
 unwindPCForC2NStubEnd:
@@ -307,7 +273,7 @@ unwindPCForC2NStubEnd:
     movq    8(%rbp), %r12
     movq    %r12, 24(%rbp)
     addq    $16, %rsp
-    addq    $C2N_STUB_FRAME_SIZE, %rsp
+    addq    $.LC2N_STUB_FRAME_SIZE, %rsp
 
     movq    -8(%rbp),  %r15
     movq    -16(%rbp), %r14
@@ -322,7 +288,7 @@ unwindPCForC2NStubEnd:
     .global unwindPCForC2NFailureStart
 unwindPCForC2NFailureStart:
 .L_c2n_stack_check_fail:
-    callq   RT_SYM_MCC_ThrowStackOverflowError@PLT
+    callq   .LMCC_ThrowStackOverflowError@PLT
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, -8(%rbp)
     jmp     .L_c2n_stack_check
@@ -334,7 +300,7 @@ unwindPCForC2NFailureEnd:
 // =============================================================================
 // 2. N2CStub & Native-to-Managed Entry Stubs
 // =============================================================================
-#define N2C_STUB_FRAME_SIZE (8 * 38)
+    .equ .LN2C_STUB_FRAME_SIZE, (8 * 38)
 
     .p2align 4
     .global CJ_MCC_N2CStub
@@ -346,7 +312,7 @@ CJ_MCC_N2CStub:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $N2C_STUB_FRAME_SIZE, %rsp
+    subq    $.LN2C_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -72(%rbp)
     movq    %r14, -80(%rbp)
@@ -384,7 +350,7 @@ CJ_MCC_N2CStub:
 
     movq    %rbp, %rdi
     callq   MRT_SaveTopManagedContextToN2CStub@PLT
-#ifdef __OHOS__
+    .ifdef .Lohos
     callq   CJ_GetUIThreadStackTop@PLT
     testq   %rax, %rax
     jz      .L_n2c_setstack_end
@@ -393,7 +359,7 @@ CJ_MCC_N2CStub:
     callq   CJ_PushUIThreadStackTop@PLT
     movq    -296(%rbp), %rax
 .L_n2c_setstack_end:
-#endif
+    .endif
 
     movq    %rsp, -296(%rbp)
 
@@ -407,11 +373,11 @@ CJ_MCC_N2CStub:
     movq    %rbp, %r13
     addq    $32,  %r13
 
-#ifdef __OHOS__
+    .ifdef .Lohos
     testq   %rax, %rax
     jz      .L_n2c_copy
     movq    %rax, %rsp
-#endif
+    .endif
 .L_n2c_copy:
     cmpq    %r13, %r14
     jle     .L_n2c_copy_end
@@ -470,14 +436,14 @@ unwindPCForN2CStub:
     callq   MRT_EnterSaferegion@PLT
 .L_n2c_none_enter:
 
-#ifdef __OHOS__
+    .ifdef .Lohos
     callq   CJ_GetUIThreadStackTop@PLT
     testq   %rax, %rax
     jz      .L_n2c_restore_sp
     movq    %rax, %rsp
     callq   CJ_PopUIThreadStackTop@PLT
     jmp     .L_n2c_restore_sp_end
-#endif
+    .endif
 .L_n2c_restore_sp:
     movq    -296(%rbp), %rsp
 .L_n2c_restore_sp_end:
@@ -487,7 +453,7 @@ unwindPCForN2CStub:
     movapd  -144(%rbp), %xmm0
     movapd  -160(%rbp), %xmm1
 
-    addq    $N2C_STUB_FRAME_SIZE, %rsp
+    addq    $.LN2C_STUB_FRAME_SIZE, %rsp
 
     movq    0(%rbp), %r12
     movq    %r12, 16(%rbp)
@@ -564,7 +530,7 @@ ResolveCycleRefStub:
     .cfi_endproc
     .size   ResolveCycleRefStub, .-ResolveCycleRefStub
 
-#ifdef __OHOS__
+    .ifdef .Lohos
     .p2align 4
     .global CJ_MRT_ARKTS_CreateEngineStub
     .type   CJ_MRT_ARKTS_CreateEngineStub, @function
@@ -583,7 +549,7 @@ CJ_MRT_ARKTS_CreateEngineStub:
     retq
     .cfi_endproc
     .size   CJ_MRT_ARKTS_CreateEngineStub, .-CJ_MRT_ARKTS_CreateEngineStub
-#endif
+    .endif
 
     .p2align 4
     .global ApplyCangjieMethodStub
@@ -601,7 +567,7 @@ ApplyCangjieMethodStubFloat64:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $N2C_STUB_FRAME_SIZE, %rsp
+    subq    $.LN2C_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -72(%rbp)
     movq    %r14, -80(%rbp)
@@ -666,7 +632,7 @@ ApplyCangjieMethodStubFloat64:
     movsd   -160(%rbp), %xmm1
 
     addq    %r12, %rsp
-    addq    $N2C_STUB_FRAME_SIZE, %rsp
+    addq    $.LN2C_STUB_FRAME_SIZE, %rsp
 
     movq    -72(%rbp),  %r15
     movq    -80(%rbp),  %r14
@@ -683,7 +649,7 @@ ApplyCangjieMethodStubFloat64:
 // =============================================================================
 // 3. I2NStub (CJ_MCC_I2NStub, CJ_MCC_I2NStubEnd)
 // =============================================================================
-#define I2N_STUB_FRAME_SIZE (8 * 30)
+    .equ .LI2N_STUB_FRAME_SIZE, (8 * 30)
 
     .p2align 4
     .global CJ_MCC_I2NStub
@@ -695,7 +661,7 @@ CJ_MCC_I2NStub:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $I2N_STUB_FRAME_SIZE, %rsp
+    subq    $.LI2N_STUB_FRAME_SIZE, %rsp
 
     movq    %rdi, -8(%rbp)
     movq    %rsi, -16(%rbp)
@@ -753,7 +719,7 @@ CJ_MCC_I2NStub:
     callq   MRT_DeleteC2NContext@PLT
 
     movq    $0, %rdi
-    callq   RT_SYM_MRT_ThrowPendingException@PLT
+    callq   MRT_ThrowPendingException@PLT
 
     movq    -200(%rbp), %rax
     movq    -208(%rbp), %rdx
@@ -778,8 +744,8 @@ CJ_MCC_I2NStubEnd:
 // =============================================================================
 // All C2R stubs MUST stay contiguous between unwindPCForC2RStubStart and
 // unwindPCForC2RStubEnd so rt_eh::ehFrameIsC2R classifies them accurately.
-#define C2R_STUB_FRAME_SIZE     (8 * 8)
-#define APPLYCJ_STUB_FRAME_SIZE (8 * 12)
+    .equ .LC2R_STUB_FRAME_SIZE, (8 * 8)
+    .equ .LAPPLYCJ_STUB_FRAME_SIZE, (8 * 12)
 
     .macro CalleeSavedRegistersStub, funcName, funcNameStub
     .p2align 4
@@ -792,7 +758,7 @@ CJ_MCC_I2NStubEnd:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $C2R_STUB_FRAME_SIZE, %rsp
+    subq    $.LC2R_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -8(%rbp)
     movq    %r14, -16(%rbp)
@@ -806,16 +772,16 @@ CJ_MCC_I2NStubEnd:
     .cfi_rel_offset %r15, -8
 
     callq   \funcName@PLT
-#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+    .ifdef .Llinux
     movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %r15
     movq    %fs:(%r15), %r15
-#else
+    .else
     movq    %rax, -8(%rbp)
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
     movq    -8(%rbp), %rax
-#endif
-    addq    $C2R_STUB_FRAME_SIZE, %rsp
+    .endif
+    addq    $.LC2R_STUB_FRAME_SIZE, %rsp
 
     movq    -16(%rbp), %r14
     movq    -24(%rbp), %r13
@@ -840,7 +806,7 @@ CJ_MCC_I2NStubEnd:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $APPLYCJ_STUB_FRAME_SIZE, %rsp
+    subq    $.LAPPLYCJ_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -8(%rbp)
     movq    %r14, -16(%rbp)
@@ -898,7 +864,7 @@ CJ_MCC_I2NStubEnd:
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
 
-    addq    $APPLYCJ_STUB_FRAME_SIZE, %rsp
+    addq    $.LAPPLYCJ_STUB_FRAME_SIZE, %rsp
 
     movq    -80(%rbp), %rax
     movq    -16(%rbp), %r14
@@ -924,7 +890,7 @@ CJ_MCC_I2NStubEnd:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $C2R_STUB_FRAME_SIZE, %rsp
+    subq    $.LC2R_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -8(%rbp)
     movq    %r14, -16(%rbp)
@@ -943,7 +909,7 @@ CJ_MCC_I2NStubEnd:
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
 
-    addq    $C2R_STUB_FRAME_SIZE, %rsp
+    addq    $.LC2R_STUB_FRAME_SIZE, %rsp
 
     movq    -16(%rbp), %r14
     movq    -24(%rbp), %r13
@@ -959,83 +925,83 @@ CJ_MCC_I2NStubEnd:
 
     .global unwindPCForC2RStubStart
 unwindPCForC2RStubStart:
-    CalleeSavedRegistersStub MCC_PackageInitBegin CJ_MCC_PackageInitBegin
-    CalleeSavedRegistersStub MCC_PackageInitComplete CJ_MCC_PackageInitComplete
-    CalleeSavedRegistersStub MCC_PackageInitFail CJ_MCC_PackageInitFail
-    CalleeSavedRegistersStub MCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub MCC_NewObject CJ_MCC_NewObject
-    CalleeSavedRegistersStub MCC_NewWeakRefObject CJ_MCC_NewWeakRefObject
-    CalleeSavedRegistersStub MCC_NewObjArray CJ_MCC_NewObjArray
-    CalleeSavedRegistersStub MCC_NewArray CJ_MCC_NewArray
-    CalleeSavedRegistersStub MCC_NewArray8 CJ_MCC_NewArray8
-    CalleeSavedRegistersStub MCC_NewArray16 CJ_MCC_NewArray16
-    CalleeSavedRegistersStub MCC_NewArray32 CJ_MCC_NewArray32
-    CalleeSavedRegistersStub MCC_NewArray64 CJ_MCC_NewArray64
-    CalleeSavedRegistersStub MCC_InvokeGCImpl CJ_MCC_InvokeGC
-    CalleeSavedRegistersStub MCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
-    CalleeSavedRegistersStub MCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
-    CalleeSavedRegistersStub MCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
-    CalleeSavedRegistersStub MCC_FillInStackTraceImpl CJ_MCC_FillInStackTrace
+    CalleeSavedRegistersStub .LMCC_PackageInitBegin CJ_MCC_PackageInitBegin
+    CalleeSavedRegistersStub .LMCC_PackageInitComplete CJ_MCC_PackageInitComplete
+    CalleeSavedRegistersStub .LMCC_PackageInitFail CJ_MCC_PackageInitFail
+    CalleeSavedRegistersStub .LMCC_PackageInitAbort CJ_MCC_PackageInitAbort
+    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject
+    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject
+    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray
+    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray
+    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8
+    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16
+    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32
+    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64
+    CalleeSavedRegistersStub .LMCC_InvokeGCImpl CJ_MCC_InvokeGC
+    CalleeSavedRegistersStub .LMCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
+    CalleeSavedRegistersStub .LMCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
+    CalleeSavedRegistersStub .LMCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
+    CalleeSavedRegistersStub .LMCC_FillInStackTraceImpl CJ_MCC_FillInStackTrace
     .global CJ_MCC_FillInStackTraceImpl
     .set    CJ_MCC_FillInStackTraceImpl, CJ_MCC_FillInStackTrace
-    CalleeSavedRegistersStub MCC_StringDedupCanonicalImpl CJ_MCC_StringDedupCanonical
+    CalleeSavedRegistersStub .LMCC_StringDedupCanonicalImpl CJ_MCC_StringDedupCanonical
     .global CJ_MCC_StringDedupCanonicalImpl
     .set    CJ_MCC_StringDedupCanonicalImpl, CJ_MCC_StringDedupCanonical
-    CalleeSavedRegistersStub MCC_DecodeStackTraceImpl CJ_MCC_DecodeStackTrace
-    CalleeSavedRegistersStub MCC_GetAllThreadSnapshotImpl CJ_MCC_GetAllThreadSnapshot
-    CalleeSavedRegistersStub MCC_GetCurrentThreadSnapshotImpl CJ_MCC_GetCurrentThreadSnapshot
-    CalleeSavedRegistersStub MCC_AcquireRawData CJ_MCC_AcquireRawData
-    CalleeSavedRegistersStub RT_SYM_MRT_FutureWait CJ_MCC_FutureWait
-    CalleeSavedRegistersStub RT_SYM_MCC_MutexLock CJ_MCC_MutexLock
-    CalleeSavedRegistersStub RT_SYM_MCC_MutexLockSlowPath CJ_MCC_MutexLockSlowPath
-    CalleeSavedRegistersStub RT_SYM_MCC_MonitorWait CJ_MCC_MonitorWait
-    CalleeSavedRegistersStub RT_SYM_MCC_MultiConditionMonitorWait CJ_MCC_MultiConditionMonitorWait
-    CalleeSavedRegistersStub RT_SYM_MRT_Sleep CJ_MRT_Sleep
-    CalleeSavedRegistersStub RT_SYM_MRT_ThreadWait CJ_MRT_ThreadWait
-    CalleeSavedRegistersStub RT_SYM_MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
-    CalleeSavedRegistersStub RT_SYM_MRT_ThreadReady CJ_MRT_ThreadReady
-    CalleeSavedRegistersStub MCC_NewPinnedObject CJ_MCC_NewPinnedObject
-    CalleeSavedRegistersStub MCC_NewCJThread CJ_MCC_NewCJThread
-    CalleeSavedRegistersStub MCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
-    ApplyCJRegistersStub MCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod 1
-    ApplyCJRegistersStub MCC_ApplyCJStaticMethod CJ_MCC_ApplyCJStaticMethod 0
-    ApplyCJRegistersStub MCC_ApplyCJGenericInstanceMethod CJ_MCC_ApplyCJGenericInstanceMethod 1
-    ApplyCJRegistersStub MCC_ApplyCJGenericStaticMethod CJ_MCC_ApplyCJGenericStaticMethod 0
-    CalleeSavedRegistersStub MCC_GetMethodAnnotations CJ_MCC_GetMethodAnnotations
-    CalleeSavedRegistersStub MCC_GetInstanceFieldAnnotations CJ_MCC_GetInstanceFieldAnnotations
-    CalleeSavedRegistersStub MCC_GetStaticFieldAnnotations CJ_MCC_GetStaticFieldAnnotations
-    CalleeSavedRegistersStub MCC_GetParameterAnnotations CJ_MCC_GetParameterAnnotations
-    CalleeSavedRegistersStub MCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
-    CalleeSavedRegistersStub MCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
-    CalleeSavedRegistersStub MCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
-    CalleeSavedRegistersStub MCC_NewArrayGeneric CJ_MCC_NewArrayGeneric
-    CalleeSavedRegistersStub MCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
-    CalleeSavedRegistersStub MCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
-    CalleeSavedRegistersStub MCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
-    LocalRegionStub MCC_StartLocalRegion CJ_MCC_StartLocalRegion
-    LocalRegionStub MCC_EndLocalRegion CJ_MCC_EndLocalRegion
-    CalleeSavedRegistersStub MCC_NewLocalObject CJ_MCC_NewLocalObject
-    CalleeSavedRegistersStub MCC_NewLocalFinalizer CJ_MCC_NewLocalFinalizer
-    CalleeSavedRegistersStub MCC_NewLocalArray CJ_MCC_NewLocalArray
-    CalleeSavedRegistersStub MCC_NewLocalObjArray CJ_MCC_NewLocalObjArray
-    CalleeSavedRegistersStub MCC_NewLocalArray8 CJ_MCC_NewLocalArray8
-    CalleeSavedRegistersStub MCC_NewLocalArray16 CJ_MCC_NewLocalArray16
-    CalleeSavedRegistersStub MCC_NewLocalArray32 CJ_MCC_NewLocalArray32
-    CalleeSavedRegistersStub MCC_NewLocalArray64 CJ_MCC_NewLocalArray64
-    CalleeSavedRegistersStub MCC_NewLocalGenericObject CJ_MCC_NewLocalGenericObject
-    CalleeSavedRegistersStub MCC_NewLocalGenericArray CJ_MCC_NewLocalGenericArray
-    CalleeSavedRegistersStub MCC_NewLocalWeakRefObject CJ_MCC_NewLocalWeakRefObject
-    CalleeSavedRegistersStub MCC_AddLocalFinalizer CJ_MCC_AddLocalFinalizer
-    CalleeSavedRegistersStub MCC_RemoveLocalFinalizer CJ_MCC_RemoveLocalFinalizer
-#ifndef CJCJ_DIRECT_THROW
-    CalleeSavedRegistersStub RT_SYM_MCC_ThrowException CJ_MCC_ThrowException
-#endif
-    CalleeSavedRegistersStub RT_SYM_MCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
-    CalleeSavedRegistersStub MCC_LoadPackage CJ_MCC_LoadPackage
-    CalleeSavedRegistersStub MCC_GetSubPackages CJ_MCC_GetSubPackages
-    CalleeSavedRegistersStub RT_SYM_MCC_StartCpuProfiling CJ_MCC_StartCpuProfiling
-    CalleeSavedRegistersStub RT_SYM_MCC_StopCpuProfiling CJ_MCC_StopCpuProfiling
-    CalleeSavedRegistersStub MCC_SetReferenceMethods CJ_MCC_SetReferenceMethods
+    CalleeSavedRegistersStub .LMCC_DecodeStackTraceImpl CJ_MCC_DecodeStackTrace
+    CalleeSavedRegistersStub .LMCC_GetAllThreadSnapshotImpl CJ_MCC_GetAllThreadSnapshot
+    CalleeSavedRegistersStub .LMCC_GetCurrentThreadSnapshotImpl CJ_MCC_GetCurrentThreadSnapshot
+    CalleeSavedRegistersStub .LMCC_AcquireRawData CJ_MCC_AcquireRawData
+    CalleeSavedRegistersStub MRT_FutureWait CJ_MCC_FutureWait
+    CalleeSavedRegistersStub .LMCC_MutexLock CJ_MCC_MutexLock
+    CalleeSavedRegistersStub .LMCC_MutexLockSlowPath CJ_MCC_MutexLockSlowPath
+    CalleeSavedRegistersStub .LMCC_MonitorWait CJ_MCC_MonitorWait
+    CalleeSavedRegistersStub .LMCC_MultiConditionMonitorWait CJ_MCC_MultiConditionMonitorWait
+    CalleeSavedRegistersStub MRT_Sleep CJ_MRT_Sleep
+    CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
+    CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
+    CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
+    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject
+    CalleeSavedRegistersStub .LMCC_NewCJThread CJ_MCC_NewCJThread
+    CalleeSavedRegistersStub .LMCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
+    ApplyCJRegistersStub .LMCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod 1
+    ApplyCJRegistersStub .LMCC_ApplyCJStaticMethod CJ_MCC_ApplyCJStaticMethod 0
+    ApplyCJRegistersStub .LMCC_ApplyCJGenericInstanceMethod CJ_MCC_ApplyCJGenericInstanceMethod 1
+    ApplyCJRegistersStub .LMCC_ApplyCJGenericStaticMethod CJ_MCC_ApplyCJGenericStaticMethod 0
+    CalleeSavedRegistersStub .LMCC_GetMethodAnnotations CJ_MCC_GetMethodAnnotations
+    CalleeSavedRegistersStub .LMCC_GetInstanceFieldAnnotations CJ_MCC_GetInstanceFieldAnnotations
+    CalleeSavedRegistersStub .LMCC_GetStaticFieldAnnotations CJ_MCC_GetStaticFieldAnnotations
+    CalleeSavedRegistersStub .LMCC_GetParameterAnnotations CJ_MCC_GetParameterAnnotations
+    CalleeSavedRegistersStub .LMCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
+    CalleeSavedRegistersStub .LMCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
+    CalleeSavedRegistersStub .LMCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
+    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric
+    CalleeSavedRegistersStub .LMCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
+    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
+    CalleeSavedRegistersStub .LMCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
+    LocalRegionStub .LMCC_StartLocalRegion CJ_MCC_StartLocalRegion
+    LocalRegionStub .LMCC_EndLocalRegion CJ_MCC_EndLocalRegion
+    CalleeSavedRegistersStub .LMCC_NewLocalObject CJ_MCC_NewLocalObject
+    CalleeSavedRegistersStub .LMCC_NewLocalFinalizer CJ_MCC_NewLocalFinalizer
+    CalleeSavedRegistersStub .LMCC_NewLocalArray CJ_MCC_NewLocalArray
+    CalleeSavedRegistersStub .LMCC_NewLocalObjArray CJ_MCC_NewLocalObjArray
+    CalleeSavedRegistersStub .LMCC_NewLocalArray8 CJ_MCC_NewLocalArray8
+    CalleeSavedRegistersStub .LMCC_NewLocalArray16 CJ_MCC_NewLocalArray16
+    CalleeSavedRegistersStub .LMCC_NewLocalArray32 CJ_MCC_NewLocalArray32
+    CalleeSavedRegistersStub .LMCC_NewLocalArray64 CJ_MCC_NewLocalArray64
+    CalleeSavedRegistersStub .LMCC_NewLocalGenericObject CJ_MCC_NewLocalGenericObject
+    CalleeSavedRegistersStub .LMCC_NewLocalGenericArray CJ_MCC_NewLocalGenericArray
+    CalleeSavedRegistersStub .LMCC_NewLocalWeakRefObject CJ_MCC_NewLocalWeakRefObject
+    CalleeSavedRegistersStub .LMCC_AddLocalFinalizer CJ_MCC_AddLocalFinalizer
+    CalleeSavedRegistersStub .LMCC_RemoveLocalFinalizer CJ_MCC_RemoveLocalFinalizer
+    .ifndef .Ldirect_throw
+    CalleeSavedRegistersStub .LMCC_ThrowException CJ_MCC_ThrowException
+    .endif
+    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
+    CalleeSavedRegistersStub .LMCC_LoadPackage CJ_MCC_LoadPackage
+    CalleeSavedRegistersStub .LMCC_GetSubPackages CJ_MCC_GetSubPackages
+    CalleeSavedRegistersStub .LMCC_StartCpuProfiling CJ_MCC_StartCpuProfiling
+    CalleeSavedRegistersStub .LMCC_StopCpuProfiling CJ_MCC_StopCpuProfiling
+    CalleeSavedRegistersStub .LMCC_SetReferenceMethods CJ_MCC_SetReferenceMethods
     CalleeSavedRegistersStub MRT_PreInitializePackage CJ_MRT_PreInitializePackage
     .global unwindPCForC2RStubEnd
 unwindPCForC2RStubEnd:
@@ -1055,13 +1021,13 @@ CJ_MCC_HandleSafepoint:
     .cfi_def_cfa_register %rbp
 
     .set mrt_stub_depth, 0
-    MRT_X86_STUB_GPRS(MRT_X86_STUB_PUSH)
-    .if mrt_stub_depth != MRT_X86_STUB_GPR_BYTES
+    StubPushGPRs
+    .if mrt_stub_depth != .LSTUB_GPR_BYTES
     .error "stub GPR area size mismatch"
     .endif
 
-    subq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_SAVE_XMM)
+    subq    $.LSTUB_VECTOR_BYTES, %rsp
+    StubXMMs 1
 
     .global unwindPCForSafepointHandlerStubStart
 unwindPCForSafepointHandlerStubStart:
@@ -1082,8 +1048,8 @@ unwindPCForSafepointHandlerStub:
 
     .global unwindPCForSafepointHandlerStubEnd
 unwindPCForSafepointHandlerStubEnd:
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
-    addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
+    StubXMMs 0
+    addq    $.LSTUB_VECTOR_BYTES, %rsp
 
     // Discard saved %r15 slot (%r15 already refreshed from MRT_GetThreadLocalData)
     popq    %rax
@@ -1140,13 +1106,13 @@ CJ_MCC_HandleReturnSafepoint:
     .cfi_def_cfa_register %rbp
 
     .set mrt_stub_depth, 0
-    MRT_X86_STUB_GPRS(MRT_X86_STUB_PUSH)
-    .if mrt_stub_depth != MRT_X86_STUB_GPR_BYTES
+    StubPushGPRs
+    .if mrt_stub_depth != .LSTUB_GPR_BYTES
     .error "stub GPR area size mismatch"
     .endif
 
-    subq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_SAVE_XMM)
+    subq    $.LSTUB_VECTOR_BYTES, %rsp
+    StubXMMs 1
 
     .global unwindPCForReturnSafepointHandlerStubStart
 unwindPCForReturnSafepointHandlerStubStart:
@@ -1167,8 +1133,8 @@ unwindPCForReturnSafepointHandlerStub:
 
     .global unwindPCForReturnSafepointHandlerStubEnd
 unwindPCForReturnSafepointHandlerStubEnd:
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
-    addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
+    StubXMMs 0
+    addq    $.LSTUB_VECTOR_BYTES, %rsp
 
     popq    %rax
     .cfi_restore %rax
@@ -1223,13 +1189,13 @@ CJ_MCC_StackGrowStub:
     .cfi_def_cfa_register %rbp
 
     .set mrt_stub_depth, 0
-    MRT_X86_STUB_GPRS(MRT_X86_STUB_PUSH)
-    .if mrt_stub_depth != MRT_X86_STUB_GPR_BYTES
+    StubPushGPRs
+    .if mrt_stub_depth != .LSTUB_GPR_BYTES
     .error "stub GPR area size mismatch"
     .endif
 
-    subq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_SAVE_XMM)
+    subq    $.LSTUB_VECTOR_BYTES, %rsp
+    StubXMMs 1
 
     .global unwindPCForStackGrowStubStart
 unwindPCForStackGrowStubStart:
@@ -1261,8 +1227,8 @@ unwindPCForStackGrowStub:
 
     .global unwindPCForStackGrowStubEnd
 unwindPCForStackGrowStubEnd:
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
-    addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
+    StubXMMs 0
+    addq    $.LSTUB_VECTOR_BYTES, %rsp
 
     // Discard saved %r15 (into %rax) and old %rsp (into %rsi before popping %rsi)
     popq    %rax
@@ -1306,8 +1272,8 @@ unwindPCForStackGrowStubEnd:
     callq   MRT_DeleteC2NContext@PLT
     callq   _CN5rt_eh25ehTakeStackOverflowObjectHv@PLT
     movq    %rax, -40(%rbp)
-    MRT_X86_STUB_XMMS(MRT_X86_STUB_RESTORE_XMM)
-    addq    $MRT_X86_STUB_VECTOR_BYTES, %rsp
+    StubXMMs 0
+    addq    $.LSTUB_VECTOR_BYTES, %rsp
     popq    %rax
     popq    %r14
     popq    %r13
@@ -1331,22 +1297,8 @@ unwindPCForStackGrowStubEnd:
 // =============================================================================
 // 8. ExclusiveScope (CJ_MCC_ExclusiveScope, ExecuteExclusiveCangjieStub)
 // =============================================================================
-#define EXC_CJTHREAD_THREAD_OFFSET  0x10
-#define EXC_CJTHREAD_CONTEXT_OFFSET 0x18
-#define EXC_THREAD_PROCESSOR_OFFSET 0x38
 
-#define EXC_CTX_RSP                 0x00
-#define EXC_CTX_RBP                 0x08
-#define EXC_CTX_RBX                 0x10
-#define EXC_CTX_RIP                 0x18
-#define EXC_CTX_R12                 0x20
-#define EXC_CTX_R13                 0x28
-#define EXC_CTX_R14                 0x30
-#define EXC_CTX_R15                 0x38
-#define EXC_CTX_MXCSR               0x40
-#define EXC_CTX_FPU_CW              0x44
-
-#define EXC_STUB_FRAME_SIZE         (8 * 22)
+    .equ .LEXC_STUB_FRAME_SIZE, (8 * 22)
 
     .p2align 4
     .global CJ_MCC_ExclusiveScope
@@ -1358,7 +1310,7 @@ CJ_MCC_ExclusiveScope:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $EXC_STUB_FRAME_SIZE, %rsp
+    subq    $.LEXC_STUB_FRAME_SIZE, %rsp
 
     movq    %r15, -8(%rbp)
     movq    %r14, -16(%rbp)
@@ -1376,23 +1328,23 @@ unwindPCForExclusiveStubStart:
     movq    %rdi, -48(%rbp)        // executeClosure
     movq    %rsi, -56(%rbp)        // closurePtr
 
-    callq   RT_SYM_CJ_CJThreadGetHandle@PLT
+    callq   CJ_CJThreadGetHandle@PLT
     testq   %rax, %rax
     jz      .L_exc_no_cjthread
     movq    %rax, -80(%rbp)        // oldCJThread
 
-    movq    EXC_CJTHREAD_THREAD_OFFSET(%rax), %r12
+    movq    LCJT_OFF_THREAD(%rax), %r12
     testq   %r12, %r12
     jz      .L_exc_no_thread
     movq    %r12, -88(%rbp)        // thread
 
-    movq    EXC_THREAD_PROCESSOR_OFFSET(%r12), %r11
+    movq    LTHR_OFF_PROCESSOR(%r12), %r11
     movq    %r11, -168(%rbp)       // oldProcessor
 
     movq    -48(%rbp), %rdi
     movq    -56(%rbp), %rsi
     movq    $0, %rdx               // futureTi = 0
-    callq   MCC_NewExclusiveCJThread@PLT
+    callq   .LMCC_NewExclusiveCJThread@PLT
     testq   %rax, %rax
     jz      .L_exc_cleanup
     movq    %rax, -160(%rbp)       // newCJThread
@@ -1414,25 +1366,25 @@ unwindPCForExclusiveStub:
 
     // Save oldCJThread context
     movq    -80(%rbp), %rax
-    leaq    EXC_CJTHREAD_CONTEXT_OFFSET(%rax), %r14
+    leaq    LCJT_OFF_CONTEXT(%rax), %r14
     leaq    8(%rsp), %r11
-    movq    %r11, EXC_CTX_RSP(%r14)
-    movq    %rbp, EXC_CTX_RBP(%r14)
-    movq    %rbx, EXC_CTX_RBX(%r14)
+    movq    %r11, LX64_CTX_RSP(%r14)
+    movq    %rbp, LX64_CTX_RBP(%r14)
+    movq    %rbx, LX64_CTX_RBX(%r14)
     movq    (%rsp), %r11
-    movq    %r11, EXC_CTX_RIP(%r14)
-    movq    %r12, EXC_CTX_R12(%r14)
-    movq    %r13, EXC_CTX_R13(%r14)
+    movq    %r11, LX64_CTX_RIP(%r14)
+    movq    %r12, LX64_CTX_R12(%r14)
+    movq    %r13, LX64_CTX_R13(%r14)
     movq    -16(%rbp), %r11
-    movq    %r11, EXC_CTX_R14(%r14)
+    movq    %r11, LX64_CTX_R14(%r14)
     movq    -8(%rbp), %r11
-    movq    %r11, EXC_CTX_R15(%r14)
-    stmxcsr EXC_CTX_MXCSR(%r14)
-    fnstcw  EXC_CTX_FPU_CW(%r14)
+    movq    %r11, LX64_CTX_R15(%r14)
+    stmxcsr LX64_CTX_MXCSR(%r14)
+    fnstcw  LX64_CTX_FPU_CW(%r14)
 
     // Nested exclusive scope is already on OS thread stack
     movq    -80(%rbp), %rdi
-    callq   RT_SYM_IsExclusiveCJThread@PLT
+    callq   IsExclusiveCJThread@PLT
     testl   %eax, %eax
     jnz     .L_exc_skip_stack_switch
 
@@ -1443,15 +1395,15 @@ unwindPCForExclusiveStub:
     jz      .L_exc_skip_stack_switch
     movq    %rax, %r15
 
-    movq    EXC_CTX_RSP(%r15), %r11
+    movq    LX64_CTX_RSP(%r15), %r11
     testq   %r11, %r11
     jz      .L_exc_skip_stack_switch
     js      .L_exc_skip_stack_switch
     cmpq    $0x1000, %r11
     jb      .L_exc_skip_stack_switch
     movq    %r11, %rsp
-    ldmxcsr EXC_CTX_MXCSR(%r15)
-    fldcw   EXC_CTX_FPU_CW(%r15)
+    ldmxcsr LX64_CTX_MXCSR(%r15)
+    fldcw   LX64_CTX_FPU_CW(%r15)
 
     subq    $128, %rsp
     andq    $-16, %rsp
@@ -1526,7 +1478,7 @@ unwindPCForExclusiveStubEnd:
     movq    -32(%rbp), %r12
     movq    -40(%rbp), %rbx
 
-    addq    $EXC_STUB_FRAME_SIZE, %rsp
+    addq    $.LEXC_STUB_FRAME_SIZE, %rsp
     popq    %rbp
     .cfi_def_cfa %rsp, 8
     retq
@@ -1594,7 +1546,7 @@ unwindPCForExclusiveStubFull:
 // =============================================================================
 // 9. RestoreContextForEH (EH Unwind Transfer)
 // =============================================================================
-#define EH_CONTEXT_SIZE (8 * 8)
+    .equ .LEH_CONTEXT_SIZE, (8 * 8)
 
     .p2align 4
     .global RestoreContextForEH
@@ -1605,11 +1557,11 @@ RestoreContextForEH:
     pushq   %rbp
     .cfi_def_cfa_register %rsp
     .cfi_def_cfa_offset 16
-    callq   RT_SYM_MRT_GetTopManagedPC@PLT
+    callq   MRT_GetTopManagedPC@PLT
     movq    0x08(%rsp), %rdi
     movq    %rax, 0x08(%rsp)
 
-    subq    $EH_CONTEXT_SIZE, %rsp
+    subq    $.LEH_CONTEXT_SIZE, %rsp
     .cfi_def_cfa_offset 80
     movq    %rbx, 0x00(%rsp)
     movq    %r12, 0x08(%rsp)
@@ -1660,7 +1612,7 @@ Syscall3:
     subq    $0x08, %rsp
     .cfi_adjust_cfa_offset 8
 
-    callq   RT_SYM_CJ_SyscallEnter@PLT
+    callq   CJ_SyscallEnter@PLT
 
     addq    $0x08, %rsp
     .cfi_adjust_cfa_offset -8
@@ -1677,7 +1629,7 @@ Syscall3:
 
     pushq   %rax
     .cfi_adjust_cfa_offset 8
-    callq   RT_SYM_CJ_SyscallExit@PLT
+    callq   CJ_SyscallExit@PLT
     popq    %rax
     .cfi_adjust_cfa_offset -8
     cmpq    $-4095, %rax
@@ -1718,7 +1670,7 @@ Syscall6:
     pushq   %rax
     .cfi_adjust_cfa_offset 8
 
-    callq   RT_SYM_CJ_SyscallEnter@PLT
+    callq   CJ_SyscallEnter@PLT
 
     popq    %r9
     .cfi_adjust_cfa_offset -8
@@ -1739,7 +1691,7 @@ Syscall6:
 
     pushq   %rax
     .cfi_adjust_cfa_offset 8
-    callq   RT_SYM_CJ_SyscallExit@PLT
+    callq   CJ_SyscallExit@PLT
     popq    %rax
     .cfi_adjust_cfa_offset -8
     cmpq    $-4095, %rax
@@ -1759,3 +1711,4 @@ Syscall6:
     .size   Syscall6, .-Syscall6
 
     .section .note.GNU-stack,"",@progbits
+"#, options(att_syntax))

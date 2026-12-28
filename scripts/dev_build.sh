@@ -3,18 +3,18 @@
 # Usage: dev_build.sh <build-dir> [pkg...]   (pkgs: asm sys mem obj zgc sched api loader eh sync)
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${CJCJ_SDK_DIR:-/tmp/v006_reg_sdk/sdk/cangjie}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
 CJC="${SDK_DIR}/bin/cjc"
-CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
 B="$1"; shift
 mkdir -p "$B"
 for p in "$@"; do
   case "$p" in
     asm)
-      "${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/x86_64.S" -o "$B/rt_asm_x86_64.o"
-      "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/aarch64.S" -o "$B/rt_asm_aarch64.o"
-      "${CLANG}" --target=x86_64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_x86_64.S" -o "$B/cpu_gate_x86_64.o"
-      "${CLANG}" --target=aarch64-unknown-linux-gnu -Wall -Werror -c "${ROOT_DIR}/packages/rt_asm/src/cpu_gate_aarch64.S" -o "$B/cpu_gate_aarch64.o"
+      asm_build="${ROOT_DIR}/scripts/build_asm.sh"
+      for arch in x86_64 aarch64; do
+          CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "$arch" "${B}/rt_asm_$arch.o" -DLAYOUT=ON
+          CANGJIE_HOME="${SDK_DIR}" bash "$asm_build" "$arch" "cpu_gate_$arch" "${B}/cpu_gate_$arch.o"
+      done
       "${CJC}" -p "${ROOT_DIR}/packages/rt_asm/src" --output-type=staticlib -o "$B/librt_asm.a" -O2 ;;
     sys) "${CJC}" -p "${ROOT_DIR}/packages/rt_sys/src" --import-path "$B" --output-type=staticlib -o "$B/librt_sys.a" -O2 ;;
     mem) "${CJC}" -p "${ROOT_DIR}/packages/rt_mem/src" --import-path "$B" --output-type=staticlib -o "$B/librt_mem.a" -O2 ;;
