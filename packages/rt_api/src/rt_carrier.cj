@@ -12,7 +12,7 @@ import rt_mem.{
     FutexMutex, futexMutexLock, futexMutexUnlock, rawMemZero, RawAddr, rawReadU64, rawWriteU64,
     atomicLoadAcquireU64, atomicStoreReleaseU64, atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
 }
-import rt_sys.{TLD_OFFSET_EH_WRAPPER, sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
+import rt_sys.{TLD_OFFSET_EH_WRAPPER, TLD_OFFSET_SCHEDULE, sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
@@ -695,7 +695,9 @@ func rtUninstallCarrier(): Unit {
             rawWriteU64(tls + 8u64, 0u64)
         }
     }
-    schedDetachCarrier()
+    if (tls != 0u64 && rawReadU64(tls + TLD_OFFSET_SCHEDULE) != 0u64) {
+        schedDetachCarrier()
+    }
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
     zRuntimeInstallHooks(0u64, 0u64)
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)
