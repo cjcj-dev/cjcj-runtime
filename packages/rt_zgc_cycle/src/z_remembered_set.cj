@@ -125,7 +125,7 @@ func zxCtz(value: UInt64): UInt64 {
 func zxCtz(value: UInt64): UInt64 {
     var out = 0u64
     unsafe {
-        asm!("rbit {out}, {value}; clz {out}, {out}", out = out("reg") out,
+        asm!("rbit {out}, {value}\nclz {out}, {out}", out = out("reg") out,
             value = in("reg") value, options(nostack, nomem, pure))
     }
     return out

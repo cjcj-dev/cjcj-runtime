@@ -1483,7 +1483,41 @@ _unwindPCForStackGrowStubEnd = L_unwindPCForStackGrowStubEnd
     .globl _CJ_MCC_ExclusiveScope
 _CJ_MCC_ExclusiveScope:
     .cfi_startproc
-    xorl %eax, %eax
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq  %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    subq  $80, %rsp
+    // Reserve -24..-1 for the N2C context.
+    movq  %r15, -32(%rbp)
+    .cfi_rel_offset %r15, -32
+    movq  %rdi, -40(%rbp)          // executeClosure
+    movq  %rsi, -48(%rbp)          // closureObj
+    callq _MRT_GetThreadLocalData
+    testq %rax, %rax
+    jz    L_exc_done
+
+    // Intel Darwin's _ExecuteExclusiveCangjieStub is a no-op. Perform its
+    // SysV managed call here on the carrier's own stack.
+    movq  %rax, %r15
+    movq  %rbp, %rdi
+    callq _MRT_SaveTopManagedContextToN2CStub
+    leaq  -80(%rbp), %rax          // 16-byte Unit scratch
+    movq  %rax, -64(%rbp)
+    leaq  -64(%rbp), %rdi          // sret slot
+    xorl  %esi, %esi
+    movq  -48(%rbp), %rdx
+    movq  -40(%rbp), %rcx
+    callq *8(%rcx)
+    movq  %rbp, %rdi
+    callq _MRT_RestoreTopManagedContextFromN2CStub
+L_exc_done:
+    xorl  %eax, %eax
+    movq  -32(%rbp), %r15
+    movq  %rbp, %rsp
+    popq  %rbp
+    .cfi_def_cfa %rsp, 8
     retq
     .cfi_endproc
 

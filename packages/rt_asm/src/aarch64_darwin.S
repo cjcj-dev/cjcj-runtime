@@ -1479,10 +1479,10 @@ L_unwindPCForExclusiveStubStart:
     mov  x19, x0
     mov  x20, x1
     bl   _CJ_CJThreadGetHandle
-    cbz  x0, L_exc_fail
+    cbz  x0, L_exc_direct
     str  x0, [x29, #0xe8]
     ldr  x1, [x0, #0x10]
-    cbz  x1, L_exc_fail
+    cbz  x1, L_exc_direct
     str  x1, [x29, #0xf0]
     ldr  x2, [x1, #0x38]
     str  x2, [x29, #0xf8]
@@ -1490,7 +1490,7 @@ L_unwindPCForExclusiveStubStart:
     mov  x1, x20
     mov  x2, xzr
     bl   _MCC_NewExclusiveCJThread
-    cbz  x0, L_exc_fail
+    cbz  x0, L_unwindPCForExclusiveStubEnd
     str  x0, [x29, #0xe0]
 L_unwindPCForExclusiveStub:
     adr  x0, L_unwindPCForExclusiveStub
@@ -1566,7 +1566,20 @@ L_exc_skip_leave:
 L_exc_do_delete:
     mov  x0, x19
     bl   _MRT_DeleteC2NContext
-L_exc_fail:
+    b    L_exc_return_zero
+L_exc_direct:
+    // Standalone carrier: AArch64 passes (closureObj, 0, executeClosure, tls, sret).
+    bl   _MRT_GetThreadLocalData
+    cbz  x0, L_unwindPCForExclusiveStubEnd
+    mov  x3, x0
+    mov  x0, x20
+    mov  x1, xzr
+    mov  x2, x19
+    add  x4, x29, #0xc0            // sret slot points to 16-byte Unit scratch
+    add  x9, x29, #0xb0
+    str  x9, [x4]
+    bl   _ExecuteExclusiveCangjieStub
+L_exc_return_zero:
     mov  x0, xzr
 L_unwindPCForExclusiveStubEnd:
     ldp  d8,  d9,  [x29, #0x70]

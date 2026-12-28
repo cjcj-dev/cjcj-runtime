@@ -779,7 +779,7 @@ func zPinRoot(h: UInt64, addr: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zSaveRegisters(dst: UInt64): Unit {
     unsafe {
-        asm!("mov [{p}], rbx; mov [{p}+8], rbp; mov [{p}+16], r12; mov [{p}+24], r13; mov [{p}+32], r14; mov [{p}+40], r15; mov [{p}+48], rdi; mov [{p}+56], rsi",
+        asm!("mov [{p}], rbx\nmov [{p}+8], rbp\nmov [{p}+16], r12\nmov [{p}+24], r13\nmov [{p}+32], r14\nmov [{p}+40], r15\nmov [{p}+48], rdi\nmov [{p}+56], rsi",
             p = in("reg") dst, options(nostack))
     }
 }
@@ -788,7 +788,7 @@ func zSaveRegisters(dst: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zSaveRegisters(dst: UInt64): Unit {
     unsafe {
-        asm!("stp x19, x20, [{p}]; stp x21, x22, [{p}, #16]; stp x23, x24, [{p}, #32]; stp x25, x26, [{p}, #48]; stp x27, x28, [{p}, #64]; stp x29, x30, [{p}, #80]; stp d8, d9, [{p}, #96]; stp d10, d11, [{p}, #112]; stp d12, d13, [{p}, #128]; stp d14, d15, [{p}, #144]",
+        asm!("stp x19, x20, [{p}]\nstp x21, x22, [{p}, #16]\nstp x23, x24, [{p}, #32]\nstp x25, x26, [{p}, #48]\nstp x27, x28, [{p}, #64]\nstp x29, x30, [{p}, #80]\nstp d8, d9, [{p}, #96]\nstp d10, d11, [{p}, #112]\nstp d12, d13, [{p}, #128]\nstp d14, d15, [{p}, #144]",
             p = in("reg") dst, options(nostack))
     }
 }

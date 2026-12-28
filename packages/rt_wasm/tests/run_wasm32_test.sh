@@ -11,20 +11,23 @@ cd "$work"
 
 for mode in off on; do
     args=(--freestanding --target=wasm32-wasi --cfg="cjw_threads=$mode" -O2 -Woff unused)
-    link=(--export=_start -z stack-size=1048576)
+    worker_flags=()
+    # Freestanding tests do not emit the compiler's direct root reference.
+    link=(--export=_start --export=__cj_root_top -z stack-size=1048576)
     run=()
     suffix=""
     if [[ $mode == on ]]; then
         args+=(--wasm-threads)
-        "$llvm/clang" --target=wasm32-wasip1 -matomics -mbulk-memory -c "$root/wasm_worker.S" -o worker.o
-        link+=(--shared-memory --import-memory --export-memory --max-memory=67108864 --export=wasi_thread_start worker.o)
+        worker_flags+=(-DCJW_THREADS -matomics -mbulk-memory)
+        link+=(--shared-memory --import-memory --export-memory --max-memory=67108864 --export=wasi_thread_start)
         run+=(-S threads=y)
         suffix="-threads"
     fi
     lib="$sysroot/lib/wasm32-wasi$suffix"
     if [[ ! -f "$lib/libc.a" ]]; then lib="$sysroot/lib/wasm32-wasip1$suffix"; fi
     echo "wasm32-wasi threads=$mode"
+    "$llvm/clang" --target=wasm32-wasip1 "${worker_flags[@]}" -c "$root/wasm_worker.S" -o worker.o
     "$CANGJIE_HOME/bin/cjc" "${args[@]}" "$root"/*.cj --output-type=staticlib -o tests.a
-    "$llvm/wasm-ld" "${link[@]}" "$lib/crt1-command.o" tests.a "$lib/libc.a" -o tests.wasm
+    "$llvm/wasm-ld" "${link[@]}" "$lib/crt1-command.o" tests.a worker.o "$lib/libc.a" -o tests.wasm
     timeout 60 "${WASMTIME_BIN:-wasmtime}" "${run[@]}" tests.wasm
 done

@@ -197,7 +197,19 @@ public func pkgIsSubPackage(parent: UInt64, child: UInt64): UInt32 {
     return omFlag(rawReadU8(child + i) == XM_CH_DOT)
 }
 
-// Target of a 32-bit reference relative to its own address (extension and static GI tables, ELF).
+// CJMetadataInfo::emitSubExpr stores slot - target on Mach-O and target - slot elsewhere
+// for outer extensions and static GI. Inner extensions are arrays of pointers.
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func extRelativeRef(slot: UInt64): UInt64 {
+    return slot - UInt64(Int64(Int32(rawReadU32(slot))))
+}
+
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

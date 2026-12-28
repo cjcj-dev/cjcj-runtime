@@ -1559,7 +1559,7 @@ unwindPCForExclusiveStubStart:
     mov     x1, x20
     mov     x2, xzr
     bl      MCC_NewExclusiveCJThread
-    cbz     x0, .L_exc_create_failed
+    cbz     x0, .L_exc_cleanup
     str     x0, [x29, #0xe0]       // newCJThread
 
     .global unwindPCForExclusiveStub
@@ -1664,12 +1664,22 @@ unwindPCForExclusiveStub:
 .L_exc_do_delete:
     mov     x0, x19
     bl      MRT_DeleteC2NContext
-    mov     x0, xzr
-    b       .L_exc_cleanup
+    b       .L_exc_return_zero
 
-.L_exc_create_failed:
 .L_exc_no_cjthread:
 .L_exc_no_thread:
+    // Standalone carrier: AArch64 passes (closureObj, 0, executeClosure, tls, sret).
+    bl      MRT_GetThreadLocalData
+    cbz     x0, .L_exc_cleanup
+    mov     x3, x0
+    mov     x0, x20
+    mov     x1, xzr
+    mov     x2, x19
+    add     x4, x29, #0xc0         // sret slot points to 16-byte Unit scratch
+    add     x9, x29, #0xb0
+    str     x9, [x4]
+    bl      ExecuteExclusiveCangjieStub
+.L_exc_return_zero:
     mov     x0, xzr
 
     .global unwindPCForExclusiveStubEnd

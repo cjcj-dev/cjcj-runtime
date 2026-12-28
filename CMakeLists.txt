@@ -847,29 +847,26 @@ if (CJCJ_BUILD_WASM)
     list(FILTER _rt_wasm_srcs EXCLUDE REGEX "_test\\.cj$")
     _cjcj_add_package(rt_wasm SOURCES ${_rt_wasm_srcs})
     set(_wasm_runtime_a "${_lib_out}/libcangjie-runtime.a")
-    set(_wasm_input "${CJCJ_PKG_rt_wasm_A}")
+    set(_worker "${_out}/wasm_worker.o")
+    set(_worker_src "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_worker.S")
+    set(_worker_flags)
     if (CJW_THREADS)
-        set(_worker "${_out}/wasm_worker.o")
-        set(_worker_src "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/wasm_worker.S")
+        list(APPEND _worker_flags -DCJW_THREADS -matomics -mbulk-memory)
         if (_platform STREQUAL "wasm32-js")
-            set(_worker_flags -DCJW_JS)
+            list(APPEND _worker_flags -DCJW_JS)
         endif()
-        add_custom_command(OUTPUT "${_worker}"
-            COMMAND "${_cjcj_clang}" --target=wasm32-wasip1 -matomics -mbulk-memory
-                ${_worker_flags} -c "${_worker_src}" -o "${_worker}"
-            DEPENDS "${_worker_src}" VERBATIM)
-        set(_wasm_input "${_out}/threaded.a")
-        add_custom_command(OUTPUT "${_wasm_input}"
-            COMMAND "${CMAKE_COMMAND}" -E copy "${CJCJ_PKG_rt_wasm_A}" "${_wasm_input}"
-            COMMAND "${_cjcj_ar}" rcs "${_wasm_input}" "${_worker}"
-            DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}" VERBATIM)
     endif()
+    add_custom_command(OUTPUT "${_worker}"
+        COMMAND "${_cjcj_clang}" --target=wasm32-wasip1 ${_worker_flags}
+            -c "${_worker_src}" -o "${_worker}"
+        DEPENDS "${_worker_src}" VERBATIM)
     add_custom_command(
         OUTPUT "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_input}" "${_wasm_runtime_a}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${CJCJ_PKG_rt_wasm_A}" "${_wasm_runtime_a}"
+        COMMAND "${_cjcj_ar}" rcs "${_wasm_runtime_a}" "${_worker}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_input}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        DEPENDS "${_wasm_input}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
+        DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}"
         VERBATIM)
     add_custom_target(cjcj-runtime-wasm ALL DEPENDS "${_wasm_runtime_a}" "${CJCJ_PKG_rt_wasm_MODULE}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a")
     install(FILES "${_wasm_runtime_a}" DESTINATION "lib/${_tuple}")

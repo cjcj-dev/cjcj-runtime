@@ -1868,11 +1868,11 @@ windowsExclusiveBodyStart:
     movq    %r15,  -64(%rbp)
     callq   CJ_CJThreadGetHandle
     testq   %rax, %rax
-    jz      .L_exc_fail
+    jz      .L_exc_direct
     movq    %rax, -80(%rbp)
     movq    CJTHREAD_THREAD_OFFSET(%rax), %r12
     testq   %r12, %r12
-    jz      .L_exc_fail
+    jz      .L_exc_direct
     movq    %r12, -88(%rbp)
     movq    THREAD_PROCESSOR_OFFSET(%r12), %r11
     movq    %r11, -168(%rbp)
@@ -1882,7 +1882,7 @@ windowsExclusiveBodyStart:
     movq    $0, %r8
     callq   MCC_NewExclusiveCJThread
     testq   %rax, %rax
-    jz      .L_exc_fail
+    jz      .L_exc_cleanup
     movq    %rax, -160(%rbp)
 
     movq    %rbp, %rdx
@@ -1985,8 +1985,20 @@ unwindPCForExclusiveStub:
     movapd  -144(%rbp), %xmm1
     jmp     .L_exc_cleanup
 
-.L_exc_fail:
-    xorq    %rax, %rax
+.L_exc_direct:
+    // Standalone carrier: pass TLS after the 32-byte Win64 home area.
+    callq   MRT_GetThreadLocalData
+    testq   %rax, %rax
+    jz      .L_exc_cleanup
+    movq    %rax, 32(%rsp)
+    leaq    -128(%rbp), %rax       // 16-byte Unit scratch
+    movq    %rax, -112(%rbp)
+    leaq    -112(%rbp), %rcx       // sret slot
+    xorl    %edx, %edx
+    movq    -152(%rbp), %r8        // closureObj
+    movq    -72(%rbp), %r9         // executeClosure
+    callq   ExecuteExclusiveCangjieStub
+    xorl    %eax, %eax
 
 .L_exc_cleanup:
     movq    %rax, -112(%rbp)

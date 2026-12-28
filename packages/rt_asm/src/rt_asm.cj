@@ -493,7 +493,7 @@ public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     var next = 0u32
     var status = 0u32
     unsafe {
-        asm!("2: ldaxr {old:w}, [{ptr}]; add {next:w}, {old:w}, {val:w}; stlxr {status:w}, {next:w}, [{ptr}]; cbnz {status:w}, 2b",
+        asm!("2: ldaxr {old:w}, [{ptr}]\nadd {next:w}, {old:w}, {val:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, 2b",
             old = out("reg") old, next = out("reg") next, status = out("reg") status,
             ptr = in("reg") ptr, val = in("reg") val, options(nostack))
     }
@@ -608,7 +608,7 @@ public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
     var next = 0u64
     var status = 0u32
     unsafe {
-        asm!("2: ldaxr {old}, [{ptr}]; add {next}, {old}, {val}; stlxr {status:w}, {next}, [{ptr}]; cbnz {status:w}, 2b",
+        asm!("2: ldaxr {old}, [{ptr}]\nadd {next}, {old}, {val}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, 2b",
             old = out("reg") old, next = out("reg") next, status = out("reg") status,
             ptr = in("reg") ptr, val = in("reg") val, options(nostack))
     }

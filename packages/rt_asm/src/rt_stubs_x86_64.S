@@ -1394,7 +1394,7 @@ unwindPCForExclusiveStubStart:
     movq    $0, %rdx               // futureTi = 0
     callq   MCC_NewExclusiveCJThread@PLT
     testq   %rax, %rax
-    jz      .L_exc_create_failed
+    jz      .L_exc_cleanup
     movq    %rax, -160(%rbp)       // newCJThread
 
     movq    %rbp, %rsi
@@ -1500,10 +1500,22 @@ unwindPCForExclusiveStub:
     movapd  -144(%rbp), %xmm1
     jmp     .L_exc_cleanup
 
-.L_exc_create_failed:
 .L_exc_no_cjthread:
 .L_exc_no_thread:
-    xorq    %rax, %rax
+    // A standalone carrier already owns its OS thread, even before CJThread attachment.
+    callq   MRT_GetThreadLocalData@PLT
+    testq   %rax, %rax
+    jz      .L_exc_cleanup
+    movq    %rax, %r8
+    // executeClosure dereferences the sret slot for AssignGeneric's Unit destination.
+    leaq    -128(%rbp), %rax       // 16-byte scratch
+    movq    %rax, -112(%rbp)
+    leaq    -112(%rbp), %rdi
+    xorl    %esi, %esi
+    movq    -56(%rbp), %rdx        // closureObj
+    movq    -48(%rbp), %rcx        // executeClosure
+    callq   ExecuteExclusiveCangjieStub@PLT
+    xorl    %eax, %eax
 
     .global unwindPCForExclusiveStubEnd
 unwindPCForExclusiveStubEnd:

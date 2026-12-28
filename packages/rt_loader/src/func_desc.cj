@@ -1,8 +1,8 @@
 // Layer 1c (`rt_loader`) — `MFuncDesc` decoder + string-pool ULEB name decoding.
 //
 // Byte-exact mirror of:
-//   - `ObjectModel/MFuncdesc.h:40-57` (ELF layout: stackMap rel32 @0, codeSize @4, name @8,
-//      directory @12, filename @16, dictOffsets @20, ehTable rel32 @24, returnPollFlag @28)
+//   - `ObjectModel/MFuncdesc.h` (stackMap rel32 @0, codeSize @4, name @8, directory @12,
+//      filename @16, dictOffsets @20, ehTable @24: absolute pointer on Mach-O, rel32 elsewhere)
 //   - `ObjectModel/MFuncdesc.inline.h:20-60` (flag bits, `GetStackTraceFormat` = int8 at dict-1)
 //   - `ObjectModel/MFunc.cpp:20-35`  (`GetStrPoolDictSplitSize`)
 //   - `ObjectModel/MFunc.cpp:41-66`  (`ULEBDecodeSingleStr`, 10-group cap, malformed -> 0)
@@ -16,6 +16,8 @@
 package rt_loader
 
 import rt_mem.{rawReadU8, rawReadU32}
+@When[os == "macOS" || os == "iOS"]
+import rt_mem.rawReadU64
 
 public const FUNC_DESC_OFF_STACK_MAP: UInt64 = 0u64
 public const FUNC_DESC_OFF_CODE_SIZE: UInt64 = 4u64
@@ -24,8 +26,17 @@ public const FUNC_DESC_OFF_DIRECTORY: UInt64 = 12u64
 public const FUNC_DESC_OFF_FILENAME: UInt64 = 16u64
 public const FUNC_DESC_OFF_DICT: UInt64 = 20u64
 public const FUNC_DESC_OFF_EH_TABLE: UInt64 = 24u64
-public const FUNC_DESC_OFF_RETURN_POLL: UInt64 = 28u64
 public const FUNC_DESC_SIZE_ELF: UInt64 = 32u64
+
+// Mach-O pads the flags with four bytes to align the next descriptor's EH pointer.
+@When[os == "macOS" || os == "iOS"]
+public const FUNC_DESC_OFF_RETURN_POLL: UInt64 = 32u64
+@When[os == "macOS" || os == "iOS"]
+public const FUNC_DESC_SIZE: UInt64 = 40u64
+@When[os != "macOS" && os != "iOS"]
+public const FUNC_DESC_OFF_RETURN_POLL: UInt64 = 28u64
+@When[os != "macOS" && os != "iOS"]
+public const FUNC_DESC_SIZE: UInt64 = FUNC_DESC_SIZE_ELF
 
 public const FUNC_DESC_FLAG_HAS_RETURN_POLL: UInt32 = 1u32
 public const FUNC_DESC_FLAG_PRECISE_STACK_PTR_MAP: UInt32 = 2u32
@@ -96,6 +107,17 @@ public func funcDescStackMap(desc: UInt64): UInt64 {
     return dataRefOffset32(desc + FUNC_DESC_OFF_STACK_MAP)
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func funcDescEhTable(desc: UInt64): UInt64 {
+    return rawReadU64(desc + FUNC_DESC_OFF_EH_TABLE)
+}
+
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

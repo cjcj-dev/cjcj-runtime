@@ -53,14 +53,14 @@ const WASM_THREADS: Bool = true
 @When[cjw_threads != "on"]
 const WASM_THREADS: Bool = false
 
-@When[cjw_threads == "on"]
+@When[arch == "wasm32"]
 @FastNative
 foreign func cjw_worker_base(): UInt32
 
-@When[cjw_threads != "on"]
+@When[arch != "wasm32"]
 var g_singleWorker = VArray<UInt32, $24>(repeat: 0u32)
 
-@When[cjw_threads != "on"]
+@When[arch != "wasm32"]
 @NoHeapAlloc @NoStackGrow @OverflowWrapping
 func cjw_worker_base(): UInt32 {
     return unsafe { UInt32(CPointer<UInt32>(inout g_singleWorker).toUIntNative()) }
