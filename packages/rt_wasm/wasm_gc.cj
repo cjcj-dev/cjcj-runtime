@@ -1015,7 +1015,14 @@ public func cjw_runtime_gc_count(): UInt32 { return g_stats_collections }
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_runtime_live_bytes(): UInt32 { return UInt32(g_stats_liveBytes) }
+public func cjw_runtime_live_bytes(): UInt32 {
+    // Only single-threaded allocation defers charging cells to the heap.
+    if (!WASM_THREADS) { return unsafe { cjw_arena_bytes() } }
+    unsafe { cjw_heap_lock() }
+    let bytes = UInt32(g_stats_liveBytes)
+    unsafe { cjw_heap_unlock() }
+    return bytes
+}
 
 @NoHeapAlloc
 @NoStackGrow

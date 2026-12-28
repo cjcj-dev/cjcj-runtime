@@ -304,8 +304,13 @@ public func zRuntimeDetach(m: UInt64): Unit {
     if (!zMutatorIsParked(m)) { zMutatorPark(m) }
     futexMutexLock(zRegistryLock(s))
     zMutatorFlush(m)
+    // A stats reader may be sampling the carrier-owned buffer. Once
+    // detached the carrier can immediately unmap its TLS.
+    let h = zLd(m + ZM_HEAP)
+    zLock(h, ZH_ALLOC_LOCK)
     zRetireTLAB(m, false)
     zSt(m + ZM_TLAB, 0u64)
+    zUnlock(h, ZH_ALLOC_LOCK)
     zLocalDetach()
     zSt(m + ZM_THREAD_SLOT, 0u64)
     zSt(m + ZM_STACK_BASE, 0u64)
@@ -1435,7 +1440,22 @@ public func zMccGetAllocatedHeapSize(): UInt64 {
     if (h == 0u64) {
         return 0u64
     }
-    return zLdAcq(h + ZH_USED)
+    // Never take the registry lock from a running mutator: the driver
+    // holds it while waiting for safepoints. The allocator lock protects
+    // buffer lifetime on detach and keeps committed capacity stable.
+    zLock(h, ZH_ALLOC_LOCK)
+    let reclaimed = zLdAcq(h + ZH_RECLAIMED_BYTES)
+    var total = zLdAcq(h + ZH_STAT_ALLOCATED_BYTES) // pinned objects
+    let count = zLdAcq(h + ZH_MUTATOR_COUNT)
+    var i = 0u64
+    while (i < count) {
+        total += zMutatorAllocatedBytes(zLd(h + ZH_MUTATORS + i * 8u64))
+        i += 1u64
+    }
+    let capacity = zLd(h + ZH_CAPACITY)
+    zUnlock(h, ZH_ALLOC_LOCK)
+    let used = if (total > reclaimed) { total - reclaimed } else { 0u64 }
+    return if (used < capacity) { used } else { capacity }
 }
 
 // MCC_GetMaxHeapSize() -> size_t

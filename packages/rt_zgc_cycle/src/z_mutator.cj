@@ -371,8 +371,24 @@ func zCarrierBuffer(m: UInt64): UInt64 {
     let poll = zLd(m + ZM_CARRIER_POLL)
     if (poll == 0u64 || zLd(m + ZM_STACK_BASE) == 0u64) { return 0u64 }
     let buf = zLd(poll - TLD_OFFSET_POLLING_WORD + TLD_OFFSET_BUFFER)
-    zSt(m + ZM_TLAB, buf)
+    zStRel(m + ZM_TLAB, buf)
     return buf
+}
+
+// The caller excludes detach. A refill can still move bytes from the
+// active slice to ZM_ALLOCATED. Discard a mixed sample in that case.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMutatorAllocatedBytes(m: UInt64): UInt64 {
+    let retired = zLdAcq(m + ZM_ALLOCATED)
+    let buf = zLdAcq(m + ZM_TLAB)
+    if (buf == 0u64) { return retired }
+    let start = zLdAcq(buf + 16u64)
+    let top = zLdAcq(buf)
+    let end = zLdAcq(buf + 24u64)
+    let current = zLdAcq(m + ZM_ALLOCATED)
+    if (current != retired || start == 0u64 || top < start || top > end ||
+        end - start > Z_OBJECT_SIZE_LIMIT_SMALL) { return current }
+    return retired + (top - start)
 }
 
 // A slice is always the last reservation on the private page. Return

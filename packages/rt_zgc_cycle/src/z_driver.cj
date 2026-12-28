@@ -487,6 +487,10 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
     zSt(h + ZH_YOUNG_SEQ, zLd(h + ZH_YOUNG_SEQ) + 1u64)
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
     zRetireEdens(h)
+    // All TLABs have been charged. Bytes allocated after this pause
+    // belong to the next cycle and must survive this cycle's subtraction.
+    zSt(h + ZH_MARK_ALLOCATED, zDriverStat(h, ZH_STAT_ALLOCATED_BYTES))
+    if (major) { zSt(h + ZH_OLD_LIVE_BYTES, 0u64) }
     zVisitRoots(h, true)
     zPauseEnd(h, started)
 }

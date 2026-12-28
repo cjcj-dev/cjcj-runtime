@@ -51,6 +51,10 @@ func testObjectAndHeapStats(): Unit {
         check(cjw_heap_is_object(obj) == 1i32, 2u32)
         check(cjw_heap_contains(obj) == 1i32, 3u32)
         check(UInt64(CJ_MCC_GetRealHeapSize()) == g_stats_heapBytes, 4u32)
+        let before = CJ_MCC_GetAllocatedHeapSize()
+        let next = CJ_MCC_NewObject(ti, 16u32)
+        let after = CJ_MCC_GetAllocatedHeapSize()
+        check(next != 0u32 && after > before && after == UIntNative(cjw_arena_bytes()), 55u32)
     }
 }
 
@@ -170,7 +174,9 @@ func testGcShadowRootsAndExportHandles(): Unit {
 
         // Collect: rootedObj and handleObj MUST survive; garbageObj MUST be reclaimed!
         let gcBefore = CJ_MCC_GetGCCount()
+        let bytesBefore = CJ_MCC_GetAllocatedHeapSize()
         let freed1 = cjw_gc_collect()
+        check(CJ_MCC_GetAllocatedHeapSize() + UIntNative(freed1) == bytesBefore, 56u32)
         check(CJ_MCC_GetGCCount() == gcBefore + 1, 15u32)
         check(freed1 > 0u32, 16u32)
         check(cjw_heap_is_object(rootedObj) == 1i32, 17u32)

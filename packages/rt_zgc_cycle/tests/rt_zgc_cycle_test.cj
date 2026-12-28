@@ -1047,11 +1047,13 @@ func testMccAlloc(): Unit {
 
     let obj = zMccNewObject(nodeClass, 32u32)
     check(obj != 0u64 && zGlobalsIsHeapAddress(obj), "NewObject allocates in heap")
+    eq(zMccGetAllocatedHeapSize(), 32u64, "first object excludes unused eden space")
     eq(zTypeInfoOf(obj), nodeClass, "NewObject sets StateWord TypeInfo")
     zSt(obj + 24u64, 0xCAFEu64)
 
     let pinned = zMccNewPinnedObject(nodeClass, 32u32)
     check(pinned != 0u64 && zGlobalsIsHeapAddress(pinned), "NewPinnedObject allocates in heap")
+    eq(zMccGetAllocatedHeapSize(), 64u64, "pinned allocation counts once")
     zSt(pinned + 24u64, 0xBEEFu64)
 
     // Keep both obj & pinned rooted across GC, allocate garbage to force evacuation.
@@ -1065,12 +1067,23 @@ func testMccAlloc(): Unit {
     let _ = zMccInvokeGC(true)
     let objAfter = zMccGetExportedRef(hObj)
     let pinAfter = zMccGetExportedRef(hPin)
+    eq(zMccGetAllocatedHeapSize(), 64u64, "GC counts only the relocated and pinned survivors")
     check(objAfter != 0u64 && objAfter != obj, "normal object relocated during GC")
     eq(zLd(objAfter + 24u64), 0xCAFEu64, "relocated object payload preserved")
     eq(pinAfter, pinned, "pinned object never relocates during GC")
     eq(zLd(pinAfter + 24u64), 0xBEEFu64, "pinned object payload preserved")
     let _ = zMccRemoveExportedRef(hObj)
     let _ = zMccRemoveExportedRef(hPin)
+
+    // Placement alignment is 1 KiB / 2 MiB, but both objects have 16-byte headers.
+    let med = zMccCreateExportHandle(zMccNewArray8(arr8Ti, 1024 * 1024))
+    eq(zMccGetAllocatedHeapSize(), 64u64 + MIB + 16u64, "medium allocation excludes padding")
+    let big = zMccCreateExportHandle(zMccNewArray8(arr8Ti, 5 * 1024 * 1024))
+    eq(zMccGetAllocatedHeapSize(), 64u64 + 6u64 * MIB + 32u64, "large allocation excludes padding")
+    let _ = zMccInvokeGC(true)
+    eq(zMccGetAllocatedHeapSize(), 6u64 * MIB + 32u64, "only rooted array bytes survive")
+    let _ = zMccRemoveExportedRef(med)
+    let _ = zMccRemoveExportedRef(big)
 
     // Typed & generic array allocations
     let a8 = zMccNewArray8(arr8Ti, 13)

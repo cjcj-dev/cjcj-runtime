@@ -109,6 +109,10 @@ const ZH_OLD_USED: UInt64 = 920u64
 const ZH_EDEN_PAGES: UInt64 = 928u64
 const ZH_ALLOC_HEADROOM: UInt64 = 936u64
 public const ZH_STAT_PACED_REFILLS: UInt64 = 944u64
+// Object accounting is separate from the page counts used for GC pacing.
+const ZH_MARK_ALLOCATED: UInt64 = 952u64
+const ZH_OLD_LIVE_BYTES: UInt64 = 960u64
+const ZH_RECLAIMED_BYTES: UInt64 = 968u64
 const ZH_LOAD_BAD: UInt64 = 1080u64
 const ZH_STORE_BAD: UInt64 = 1088u64
 const ZH_STORE_GOOD: UInt64 = 1096u64

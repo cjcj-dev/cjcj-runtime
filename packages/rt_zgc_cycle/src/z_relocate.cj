@@ -25,7 +25,7 @@ import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
     zU64ToPagePtr, zPageAllocObjectAtomic, zPageAgeNext, zBarrierSelfHealLoadGood,
-    Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
+    Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_SMALL, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
 }
 
 // Four private sets of small relocation targets, indexed by worker and age.
@@ -312,6 +312,23 @@ func zClearLive(h: UInt64, d: UInt64): Unit {
     zSt(d + ZP_LIVE_BYTES, 0u64)
 }
 
+// ZP_LIVE_BYTES includes placement padding for medium and large objects.
+// Read their sizes only after marking, while the source objects are stable.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMarkedObjectBytes(h: UInt64, d: UInt64, live: UInt64): UInt64 {
+    if (live == 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_SMALL)) { return live }
+    let map = zLd(h + ZH_LIVE_MAP)
+    let end = zLdAcq(d + ZP_TOP)
+    var off = zBitNext(map, zLd(d + ZP_START), end)
+    var bytes = 0u64
+    while (off < end) {
+        let size = zObjectSize(zAddressOf(h, off))
+        bytes += size
+        off = zBitNext(map, off + zAlign(size, zPageAlign(d)), end)
+    }
+    return bytes
+}
+
 // Frees empty pages, then installs a forwarding for each sparse page. Dense and large
 // young pages are aged in place; dense old pages stay as they are.
 @OverflowWrapping
@@ -327,6 +344,8 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         if (young) { 60u64 } else { 30u64 }
     } else if (young) { Z_YOUNG_COMPACTION_LIMIT } else { Z_FRAGMENTATION_LIMIT }
     var bytes: UInt64 = 0u64
+    var oldLive = zLd(h + ZH_OLD_LIVE_BYTES)
+    var youngLive = 0u64
     var index: UInt64 = 0u64
     while (index < zGranulesInUse(h)) {
         let d = zPageStartingAt(h, index)
@@ -334,13 +353,17 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         if (d == 0u64 || zIsYoungPage(d) != young || zIsAllocatingPage(h, d)) {
             continue
         }
-        if (young && zToAge(h, d) == UInt64(Z_PAGE_AGE_OLD)) {
-            zPreparePromotion(h, d, zColor(h))
+        let live = zLd(d + ZP_LIVE_BYTES)
+        let objects = zMarkedObjectBytes(h, d, live)
+        if (young && zToAge(h, d) != UInt64(Z_PAGE_AGE_OLD)) {
+            youngLive += objects
+        } else {
+            oldLive += objects
+            if (young) { zPreparePromotion(h, d, zColor(h)) }
         }
         let stackPin = zLd(d + ZP_STACK_PIN) != 0u64
         zSt(d + ZP_STACK_PIN, 0u64)
         zAdd(h + ZH_STAT_MARKED, zLd(d + ZP_LIVE_OBJECTS))
-        let live = zLd(d + ZP_LIVE_BYTES)
         let size = zLd(d + ZP_SIZE)
         // A native array borrow can outlive the last managed stack reference.
         let pins = zLdAcq(d + ZP_PINNED)
@@ -358,6 +381,17 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
             zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
             bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)) * 8u64
         }
+    }
+    // Count survivors once, before relocation. Minors carry old bytes
+    // forward. During a major, promotions already belong to the new old
+    // sequence, so the old pass visits only the pre-existing old pages.
+    zSt(h + ZH_OLD_LIVE_BYTES, oldLive)
+    let allocated = zLd(h + ZH_MARK_ALLOCATED)
+    let remaining = if (allocated > youngLive) { allocated - youngLive } else { 0u64 }
+    if (young && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
+        zSt(h + ZH_MARK_ALLOCATED, remaining)
+    } else {
+        zStRel(h + ZH_RECLAIMED_BYTES, if (remaining > oldLive) { remaining - oldLive } else { 0u64 })
     }
     if (bytes == 0u64) {
         return true
