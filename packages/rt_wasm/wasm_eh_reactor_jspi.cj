@@ -158,7 +158,7 @@ public func CJ_MRT_Sleep(ns: Int64): Unit {
     ts.tvSec = ns / 1000000000i64
     ts.tvNsec = Int32(ns % 1000000000i64)
     let depth = unsafe { cjw_park_activity() }
-    while (unsafe { clock_nanosleep(CJW_CLOCK_MONOTONIC, 0i32, inout ts, inout ts) } == CJW_EINTR) {}
+    while (unsafe { clock_nanosleep(cjw_monotonic_clock_id(), 0i32, inout ts, inout ts) } == CJW_EINTR) {}
     unsafe { cjw_restore_activity(depth) }
 }
 
@@ -203,7 +203,7 @@ public func CJ_MCC_ReferenceWaitPending(): UInt32 {
 @OverflowWrapping
 public func CJ_MCC_ReferenceNanoTime(): Int64 {
     var ts = CjwTimespec()
-    if (unsafe { clock_gettime(CJW_CLOCK_MONOTONIC, inout ts) } != 0i32) { return 0i64 }
+    if (unsafe { clock_gettime(cjw_monotonic_clock_id(), inout ts) } != 0i32) { return 0i64 }
     return ts.tvSec * 1000000000i64 + Int64(ts.tvNsec)
 }
 
@@ -219,16 +219,34 @@ public func CJ_MCC_GetGCTimeUs(): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func CJ_MCC_GetGCFreedSize(): UIntNative {
-    return UIntNative(g_stats_freedBytesTotal)
+public func cjw_gc_freed_bytes(): UInt64 {
+    return g_stats_freedBytesTotal
 }
+
+// Keep the original size_t ABI for already compiled clients.
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+public func CJ_MCC_GetGCFreedSize(): UIntNative {
+    return UIntNative(unsafe { cjw_gc_freed_bytes() })
+}
+
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_memory_max_pages(): UInt32
+
+@When[arch != "wasm32"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func cjw_memory_max_pages(): UInt32 { return 65535u32 }
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_GetMaxHeapSize(): UIntNative {
-    return UIntNative(65535u32 * 65536u32)
+    let pages = unsafe { cjw_memory_max_pages() }
+    // A 65536-page limit cannot be represented as a wasm32 size_t.
+    let limit = if (pages < 65535u32) { pages } else { 65535u32 }
+    return UIntNative(limit * CJW_WASM_PAGE)
 }
 
 @C
@@ -256,9 +274,8 @@ public func CJ_MCC_GetBlockingCJThreadNumber(): UIntNative {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_GetNativeThreadNumber(): UIntNative {
-    var total: UInt32 = 1u32
-    unsafe { cjw_thread_counts(UInt32(CPointer<UInt32>(inout total).toUIntNative()), 0u32) }
-    return UIntNative(total)
+    if (!WASM_THREADS) { return 1 }
+    return UIntNative(countWorkers())
 }
 
 @C

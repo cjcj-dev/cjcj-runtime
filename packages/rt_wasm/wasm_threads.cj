@@ -255,6 +255,22 @@ func attachContext(ctxAddr: UInt32, depth: UInt32): Unit {
     unsafe { cjw_safepoint() }
 }
 
+// The pthread dispatcher runs one task per worker. Registered tasks
+// acquire their worker root slot only when the worker actually starts.
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func countWorkers(): UInt32 {
+    var workers = 0u32
+    lockRegistry()
+    var cur = g_contextsHead
+    while (cur != 0u32) {
+        let cv = unsafe { ctxPtr(cur).read(0) }
+        if (cv.rootTop != 0u32 && cv.carrier == 0u8) { workers += 1u32 }
+        cur = cv.next
+    }
+    unlockRegistry()
+    return if (workers == 0u32) { 1u32 } else { workers }
+}
+
 // ---- Public Context, Safepoint, Lock & World-Stop Entry Points ---------------
 @C
 @NoHeapAlloc
@@ -269,7 +285,7 @@ public func cjw_thread_counts(totalOut: UInt32, blockedOut: UInt32): Unit {
         let cv = unsafe { ctxPtr(cur).read(0) }
         if (cv.carrier == 0u8) {
             nTotal += 1u32
-            if (cv.activeDepth == 0u32) { nBlocked += 1u32 }
+            if (threadStateOf(cv) == 3i64) { nBlocked += 1u32 }
         }
         cur = cv.next
     }
@@ -1076,7 +1092,7 @@ func syncNanoTime(): Int64 {
         return Int64(unsafe { cjw_wasip3_monotonic_now() })
     }
     var ts = CjwTimespec()
-    if (unsafe { clock_gettime(CJW_CLOCK_MONOTONIC, inout ts) } != 0i32) {
+    if (unsafe { clock_gettime(cjw_monotonic_clock_id(), inout ts) } != 0i32) {
         return 0i64
     }
     return ts.tvSec * 1000000000i64 + Int64(ts.tvNsec)

@@ -8,7 +8,7 @@ package rt_zgc_cycle
 import rt_asm.{asmReadSp, asmReadFp}
 import rt_sys.{TLD_OFFSET_BUFFER, TLD_OFFSET_POLLING_WORD, vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
-    rawMemSet, atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
+    rawMemSet, atomicStoreReleaseU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
 import rt_obj.{
     initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
@@ -44,6 +44,7 @@ const ZM_THREAD_SLOT: UInt64 = 64u64
 const ZM_CARRIER_POLL: UInt64 = 72u64
 const ZM_ALLOCATED: UInt64 = 80u64   // cumulative, including previous owners
 const ZM_TLAB: UInt64 = 88u64        // carrier-owned ZAllocBuffer*, cleared on detach
+const ZM_TLAB_SEQ: UInt64 = 96u64    // even outside retirement and slice publication
 const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
@@ -375,20 +376,38 @@ func zCarrierBuffer(m: UInt64): UInt64 {
     return buf
 }
 
-// The caller excludes detach. A refill can still move bytes from the
-// active slice to ZM_ALLOCATED. Discard a mixed sample in that case.
+// Single writer (owner or stopped-world driver). Never keep the sequence
+// odd across page reservation: the reader holds ZH_ALLOC_LOCK for detach.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zBeginSliceUpdate(m: UInt64): UInt64 {
+    let seq = zLd(m + ZM_TLAB_SEQ)
+    zStRel(m + ZM_TLAB_SEQ, seq + 1u64)
+    atomicFenceRelease()
+    return seq + 2u64
+}
+
+// Normal bumps only advance top within a stable slice. Retry a mixed
+// sample even if it looks empty or both slices have identical bounds.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zMutatorAllocatedBytes(m: UInt64): UInt64 {
-    let retired = zLdAcq(m + ZM_ALLOCATED)
-    let buf = zLdAcq(m + ZM_TLAB)
-    if (buf == 0u64) { return retired }
-    let start = zLdAcq(buf + 16u64)
-    let top = zLdAcq(buf)
-    let end = zLdAcq(buf + 24u64)
-    let current = zLdAcq(m + ZM_ALLOCATED)
-    if (current != retired || start == 0u64 || top < start || top > end ||
-        end - start > Z_OBJECT_SIZE_LIMIT_SMALL) { return current }
-    return retired + (top - start)
+    while (true) {
+        let seq = zLdAcq(m + ZM_TLAB_SEQ)
+        if ((seq & 1u64) != 0u64) { cpuPause(); continue }
+        let retired = zLdAcq(m + ZM_ALLOCATED)
+        let buf = zLdAcq(m + ZM_TLAB)
+        var active = 0u64
+        if (buf != 0u64) {
+            let start = zLdAcq(buf + 16u64)
+            let top = zLdAcq(buf)
+            let end = zLdAcq(buf + 24u64)
+            if (start != 0u64 && top >= start && top <= end && end - start <= Z_OBJECT_SIZE_LIMIT_SMALL) {
+                active = top - start
+            }
+        }
+        atomicFenceAcquire()
+        if (zLdAcq(m + ZM_TLAB_SEQ) == seq) { return retired + active }
+    }
+    return 0u64
 }
 
 // A slice is always the last reservation on the private page. Return
@@ -404,9 +423,11 @@ func zRetireTLAB(m: UInt64, gc: Bool): Unit {
     let used = b.tlabUsed()
     let ready = zOffsetOf(zLd(m + ZM_HEAP), b.bounds.end)
     let start = b.bounds.start
+    let seq = zBeginSliceUpdate(m)
+    zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + used)
     let waste = b.retire(gc)
     unsafe { ptr.write(b) }
-    zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + used)
+    zStRel(m + ZM_TLAB_SEQ, seq)
     if (zLd8(d + ZP_SHARED_EDEN) != 0u64) {
         // The next reservation can already belong to another carrier. Keep
         // the true end beside this slice's first checkpoint instead of
@@ -470,7 +491,7 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
         }
         let start = zReserveSharedTLAB(h, m, proactive)
         if (start == 0u64) { return 0u64 }
-        return zFillSlice(h, buf, zOffsetOf(h, start), Z_SHARED_SLICE, bytes)
+        return zFillSlice(h, m, buf, zOffsetOf(h, start), Z_SHARED_SLICE, bytes)
     }
     var d = zLd(m + ZM_EDEN)
     if (d == 0u64 || zLd(d + ZP_START) + zLd(d + ZP_SIZE) - zLd(d + ZP_TOP) < bytes) {
@@ -483,17 +504,19 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
     let free = zLd(d + ZP_START) + zLd(d + ZP_SIZE) - top
     let size = if (free < Z_OBJECT_SIZE_LIMIT_SMALL) { free } else { Z_OBJECT_SIZE_LIMIT_SMALL }
     zStRel(d + ZP_TOP, top + size)
-    return zFillSlice(h, buf, top, size, bytes)
+    return zFillSlice(h, m, buf, top, size, bytes)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zFillSlice(h: UInt64, buf: UInt64, top: UInt64, size: UInt64, bytes: UInt64): UInt64 {
+func zFillSlice(h: UInt64, m: UInt64, buf: UInt64, top: UInt64, size: UInt64, bytes: UInt64): UInt64 {
     let ptr = CPointer<ZAllocBuffer>(zU64ToBytePtr(buf))
     var b = unsafe { ptr.read() }
     zRecordCheckpoint(h, top)
     let _ = b.fillProgressive(zAddressOf(h, top), size)
     let addr = b.allocate(bytes)
+    let seq = zBeginSliceUpdate(m)
     unsafe { ptr.write(b) }
+    zStRel(m + ZM_TLAB_SEQ, seq)
     return addr
 }
 

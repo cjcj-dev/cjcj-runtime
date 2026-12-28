@@ -19,7 +19,7 @@ import rt_loader.{loaderVisitStaticRootsAddr, loaderSetRuntimeHook, LOADER_HOOK_
 import rt_obj.{stateWordBitsTypeInfoAddr, rtObjHasWrappedEnv}
 import rt_sched.{
     schedInstallCarrierIO, schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
-    schedAttachCarrier, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
+    schedAttachCarrier, schedDetachCarrier, schedCarrierWait, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
     schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD
 }
 import rt_zgc_cycle.{
@@ -497,6 +497,7 @@ func rtAttachCarrier(tls: UInt64): Bool {
     rawWriteU64(tls + 56u64, tid)
     schedAttachCarrier(tls, tls + CARRIER_THREAD, tid)
     if (rtBindMutator(tls)) { return true }
+    schedDetachCarrier()
     let _ = rtSetCarrier(0u64)
     return false
 }
@@ -507,6 +508,7 @@ func rtDetachCarrier(tls: UInt64): Unit {
     syncReleaseCarrier()
     ehDetachCarrier()
     zRuntimeDetach(rawReadU64(tls + 8u64))
+    schedDetachCarrier()
     rawWriteU64(tls + 8u64, 0u64)
     let _ = rtSetCarrier(0u64)
     let _ = vmemRelease(tls, CARRIER_BYTES)
@@ -528,6 +530,7 @@ func rtUninstallCarrier(): Unit {
             rawWriteU64(tls + 8u64, 0u64)
         }
     }
+    schedDetachCarrier()
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
     zRuntimeInstallHooks(0u64, 0u64)
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)
@@ -562,7 +565,9 @@ func rtDetachForeign(): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtWaitIO(pd: UInt64, event: Int32): Bool {
     let token = syncEnterSaferegion()
+    schedCarrierWait(true)
     let ready = schedLiveSchdpollWait(pd, event)
+    schedCarrierWait(false)
     syncLeaveSaferegion(token)
     return ready
 }

@@ -1,5 +1,22 @@
 package rt_wasm
 
+// wasi-libc clockid_t is a pointer to a descriptor, including on wasm32-js.
+globalAsm(#"
+    .globl cjw_monotonic_clock_id
+cjw_monotonic_clock_id:
+    .functype cjw_monotonic_clock_id () -> (i32)
+    i32.const _CLOCK_MONOTONIC
+    end_function
+
+    // Linear memory has no query for its declared maximum. The final
+    // linker can override this default with the module's page limit.
+    .weak cjw_memory_max_pages
+cjw_memory_max_pages:
+    .functype cjw_memory_max_pages () -> (i32)
+    i32.const 65535
+    end_function
+"#, options(att_syntax))
+
 // wasi-libc initializes __tls_base separately on the main and pthread stacks.
 // The host consumes the wasi-libc startup block passed to wasi_thread_start.
 @When[cjw_threads == "on"]

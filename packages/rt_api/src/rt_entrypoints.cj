@@ -16,7 +16,7 @@
 package rt_api
 
 import rt_zgc_cycle.{
-    zRuntimeHeapInit, ZRT_DEFAULT_TENURING, zMccLoadBarrierOnOopFieldPreloaded, zMccWriteStaticRef
+    zMccLoadBarrierOnOopFieldPreloaded, zMccWriteStaticRef
 }
 
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
@@ -30,6 +30,7 @@ import rt_mem.{
     atomicCasBoolU64,
     rawReadU64,
     rawReadU32,
+    rawReadU8,
     rawWriteU64,
     MEMORY_ORDER_ACQUIRE,
     MEMORY_ORDER_RELEASE,
@@ -102,7 +103,7 @@ public func rtApiIsInitialized(): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiInit(): Bool {
-    return rtApiStateInit()
+    return rtInitConfigured(0u64, 0u64, 0u64) == RT_E_OK
 }
 
 @OverflowWrapping
@@ -800,7 +801,9 @@ func rtApiInitWithConfig(paramPtr: UInt64): Int32 {
     if (paramPtr == 0u64 || !rtApiCheckInitConfig(paramPtr)) {
         return RT_E_ARGS
     }
-    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+    let kb = rawReadU64(paramPtr + RP_OFF_HEAP_SIZE)
+    if (kb == 0u64 && rawReadU8(paramPtr + RP_OFF_HEAP_SIZE_SET) != 0u8) { return RT_E_ARGS }
+    return rtInitConfigured(0u64, 0u64, kb)
 }
 
 // Only the executable entry owns the process exit code. RunCJTask
@@ -875,7 +878,7 @@ public func FiniCJRuntime(): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func CJ_MRT_CjRuntimeInit(): Int32 {
-    return if (rtApiInit()) { RT_E_OK } else { RT_E_FAILED }
+    return rtInitConfigured(0u64, 0u64, 0u64)
 }
 
 @FastNative
@@ -890,6 +893,11 @@ public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64):
     if ((count > 0u64 && entriesPtr == 0u64) || count > RT_API_CMD_ARGS_MAX) {
         return RT_E_ARGS
     }
+    return rtInitConfigured(entriesPtr, count, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtInitConfigured(entriesPtr: UInt64, count: UInt64, apiKB: UInt64): Int32 {
     // RuntimeConfigEntryV1 is a pair of NUL-terminated strings. The
     // environment takes precedence over the executable's embedded value.
     var key: VArray<UInt8, $11> = [99, 106, 72, 101, 97, 112, 83, 105, 122, 101, 0] // cjHeapSize
@@ -904,15 +912,11 @@ public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64):
         }
         i += 1u64
     }
-    let kb = rtApiParseSizeFromEnv(value)
-    if (value != 0u64 && (kb < 2048u64 || kb > (1u64 << 31u64))) { return RT_E_ARGS }
-    if (!rtApiInit()) { return RT_E_FAILED }
-    // Reserve two address ranges' worth of space for relocation. Pages
-    // are committed on demand, as in zRuntimeEnsureHeap.
-    if (kb != 0u64 && zRuntimeHeapInit(kb << 10u64, kb << 11u64, ZRT_DEFAULT_TENURING) == 0u64) {
-        return RT_E_FAILED
+    let kb = if (value != 0u64) { rtApiParseSizeFromEnv(value) } else { apiKB }
+    if ((value != 0u64 || kb != 0u64) && (kb < 2048u64 || kb > (1u64 << 31u64))) {
+        return RT_E_ARGS
     }
-    return RT_E_OK
+    return if (rtInitStateWithHeap(kb << 10u64)) { RT_E_OK } else { RT_E_FAILED }
 }
 
 @C

@@ -3,7 +3,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export CANGJIE_HOME="${CJC_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME or CJC_SDK_DIR}}"
-llvm="$CANGJIE_HOME/third_party/llvm/bin"
+linker="$root/../../scripts/wasm_link.sh"
 sysroot="${WASI_SDK_DIR:-$CANGJIE_HOME}/third_party/wasi-sysroot"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -32,7 +32,7 @@ for mode in off on; do
             -DOUTPUT="$unit.o" -P "$root/../../cmake/GlobalAsm.cmake"
     done
     "$CANGJIE_HOME/bin/cjc" "${args[@]}" "$root"/*.cj --output-type=staticlib -o tests.a
-    "$llvm/wasm-ld" "${link[@]}" "$lib/crt1-command.o" tests.a worker.o start.o "$lib/libc.a" -o tests.wasm
+    "$linker" "${link[@]}" "$lib/crt1-command.o" tests.a worker.o start.o "$lib/libc.a" -o tests.wasm
     timeout 60 "${WASMTIME_BIN:-wasmtime}" "${run[@]}" tests.wasm A | tee stdout
     grep -Eq '^PASS [1-9][0-9]*$' stdout
 done

@@ -42,6 +42,28 @@ Link the runtime for thread and asynchronous I/O support. The thread and aio arc
 
 Use `-DCJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `-DCJW_THREADS=ON` for shared memory. CMake pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes the object from `packages/rt_wasm/asm/wasm_worker.cj` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
 
+For hosted Wasm telemetry, build a matching SDK overlay from the SDK's
+`stdlib/libs/std/runtime` sources and one or more CMake build directories.
+Use a new output directory and keep the original SDK and builds in place.
+
+```bash
+scripts/prepare_wasm_sdk.py build/sdk /path/to/stdlib/libs/std/runtime build/wasi build/js
+export CANGJIE_HOME="$PWD/build/sdk"
+"$CANGJIE_HOME/bin/cjc" --target=wasm32-wasi --link-option=--max-memory=33554432 app.cj -o app.wasm
+```
+
+The overlay rebuilds both the `std.runtime` archive and its inlineable module
+so `getGCFreedSize()` uses the 64-bit `cjw_gc_freed_bytes` entry. The legacy
+`CJ_MCC_GetGCFreedSize` entry retains its 32-bit ABI. Recompile applications
+that inlined the legacy getter.
+
+Wasm exposes current memory size only. The overlay's linker forwards
+`--max-memory=<bytes>` to the runtime for defined and imported memories.
+Direct Wasm links can use `scripts/wasm_link.sh` in place of `wasm-ld`.
+Without a link-time limit the getter reports 65,535 pages, the largest
+whole-page byte count representable by a 32-bit `size_t`. For imported
+memory, pass the host's bound at link time.
+
 ## Verification on Linux x86-64
 
 ```bash

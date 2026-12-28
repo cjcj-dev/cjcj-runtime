@@ -370,7 +370,6 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         if (live == 0u64 && pins < 2u64) {
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
-            zAdd(h + ZH_STAT_GC_FREED_BYTES, size)
         } else if (stackPin || pins != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
@@ -602,7 +601,6 @@ func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState, tar
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
     zUnlock(fwd, Z_FWD_LOCK)
     zFreePage(h, d)
-    zAdd(h + ZH_STAT_GC_FREED_BYTES, f.regionSize)
 }
 
 // Slides the objects not yet copied out to the start of their own page, which then serves

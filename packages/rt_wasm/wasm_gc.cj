@@ -956,7 +956,8 @@ func collectLocked(): UInt64 {
     g_sinceGc = 0u64
     g_growFirst = if (g_stats_liveBytes > g_stats_heapBytes / 2u64) { 1u8 } else { 0u8 }
     updateThreshold()
-    g_gcTimeUs += unsafe { cjw_selfhost_now_us() } - startUs
+    let endUs = unsafe { cjw_selfhost_now_us() }
+    if (startUs != 0u64 && endUs > startUs) { g_gcTimeUs += endUs - startUs }
     unsafe { cjw_selfhost_gc_hook(1i32) }
     g_inGc = 0u8
     unsafe { cjw_world_resume() }

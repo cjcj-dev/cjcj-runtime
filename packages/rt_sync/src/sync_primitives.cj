@@ -11,6 +11,7 @@
 
 package rt_sync
 
+import rt_sched.schedCarrierWait
 import rt_sys.{
     KernelTimespec,
     osAddrWait32,
@@ -117,6 +118,7 @@ func semAcquire(node: UInt64, tid: UInt64): Unit {
     if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 ||
         atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
         let srTok = srEnter(tid)
+        if (g_nativeCarriers) { schedCarrierWait(true) }
         while (true) {
             if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
                 let _ = osAddrWait32(semPtr, 0u32, 0u64)
@@ -124,6 +126,7 @@ func semAcquire(node: UInt64, tid: UInt64): Unit {
             if (atomicCasValU32(semPtr, 1u32, 0u32) == 1u32) { break }
         }
         let _ = atomicFetchSubU32(wPtr, 1u32)
+        if (g_nativeCarriers) { schedCarrierWait(false) }
         syncLeaveSaferegion(srTok)
         return
     }
@@ -150,6 +153,7 @@ func semRelease(node: UInt64): Unit {
 func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: Int64): Bool {
     if (atomicLoadU32(uaddr, MEMORY_ORDER_SEQ_CST) != expected) { return true }
     let srTok = syncEnterSaferegion()
+    if (g_nativeCarriers) { schedCarrierWait(true) }
     var ok = true
     if (timeoutNs <= 0) {
         let _ = osAddrWait32(uaddr, expected, 0u64)
@@ -158,6 +162,7 @@ func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: I
         let rc = unsafe { osAddrWaitTimed32(uaddr, expected, CPointer<KernelTimespec>(inout ts)) }
         ok = rc != -SYS_ETIMEDOUT
     }
+    if (g_nativeCarriers) { schedCarrierWait(false) }
     syncLeaveSaferegion(srTok)
     return ok
 }
@@ -177,7 +182,9 @@ public func syncSleepNanos(nanos: Int64): Unit {
     } else {
         var req = KernelTimespec.fromNanos(UInt64(nanos))
         var rem = KernelTimespec()
+        if (g_nativeCarriers) { schedCarrierWait(true) }
         let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout req), CPointer<KernelTimespec>(inout rem)) }
+        if (g_nativeCarriers) { schedCarrierWait(false) }
     }
     syncLeaveSaferegion(srTok)
 }

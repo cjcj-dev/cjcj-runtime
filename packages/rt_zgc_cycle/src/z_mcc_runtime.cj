@@ -15,6 +15,7 @@
 
 package rt_zgc_cycle
 
+import rt_sched.schedCarrierWait
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite, osAddrWait32, osAddrWakeAll32
@@ -30,14 +31,13 @@ import rt_obj.{
     TI64_SOURCE_GENERIC_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TYPE_KIND_RAWARRAY
 }
 import rt_zgc.{
-    ZAddress, ZPointer, zU64ToBytePtr,
+    ZAddress, ZPointer, zU64ToBytePtr, Z_GRANULE_SIZE,
     zGlobalsPublishMasks, zGlobalsPublishHeapRange, zGlobalsClearHeapRanges,
     zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapStart, g_cjHeapEnd
 }
 
 // Default standalone ZGC heap sizing when lazily initialized on first allocation.
 const ZRT_DEFAULT_MAX_CAPACITY: UInt64 = 256u64 * 1024u64 * 1024u64
-const ZRT_DEFAULT_VIRTUAL_SIZE: UInt64 = 512u64 * 1024u64 * 1024u64
 public const ZRT_DEFAULT_TENURING: UInt64 = 2u64
 
 // Off-heap runtime state slab (16 KiB) holding locks, thread-mutator map,
@@ -88,6 +88,7 @@ const ZRS_EXPORT_CAP: UInt64 = 512u64
 const ZRS_FINALIZER_CAP: UInt64 = 520u64
 const ZRS_WEAKREF_CAP: UInt64 = 528u64
 const ZRS_PENDING_CAP: UInt64 = 536u64
+const ZRS_CONFIGURED_MAX: UInt64 = 544u64
 const ZRT_INITIAL_CAP: UInt64 = 1024u64
 const ZRT_DEDUP_CAP: UInt64 = 4096u64
 const ZRT_DEDUP_MASK: UInt64 = ZRT_DEDUP_CAP - 1u64
@@ -277,6 +278,17 @@ public func zRuntimeHeapInit(maxCapacity: UInt64, virtualSize: UInt64, tenuringT
     return h
 }
 
+// Resolve sizing before publishing runtime initialization. Keep binding
+// lazy so the first mutator belongs to the thread entering managed code.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeConfigureHeap(bytes: UInt64): Bool {
+    let s = zRtState()
+    if (s == 0u64) { return false }
+    let max = if (bytes == 0u64) { ZRT_DEFAULT_MAX_CAPACITY } else { zAlign(bytes, Z_GRANULE_SIZE) }
+    zStRel(s + ZRS_CONFIGURED_MAX, max)
+    return true
+}
+
 // Ensures a live ZGC heap exists, lazily initializing one on first call.
 @OverflowWrapping
 @NoHeapAlloc
@@ -288,7 +300,9 @@ public func zRuntimeEnsureHeap(): UInt64 {
     if (existing != 0u64) {
         return existing
     }
-    return zRuntimeHeapInit(ZRT_DEFAULT_MAX_CAPACITY, ZRT_DEFAULT_VIRTUAL_SIZE, ZRT_DEFAULT_TENURING)
+    let configured = zMccGetMaxHeapSize()
+    let max = if (configured != 0u64) { configured } else { ZRT_DEFAULT_MAX_CAPACITY }
+    return zRuntimeHeapInit(max, max * 2u64, ZRT_DEFAULT_TENURING)
 }
 
 // Retired carriers remain in the heap handshake registry in the safe
@@ -976,7 +990,9 @@ public func zMccReferenceWaitPending(): UInt64 {
         let m = if (tls == 0u64) { 0u64 } else { zLd(tls + TLD_OFFSET_MUTATOR) }
         let park = m != 0u64 && !zMutatorIsParked(m)
         if (park) { zMutatorPark(m) }
+        schedCarrierWait(true)
         let _ = osAddrWait32(futexPtr, epoch, 0u64)
+        schedCarrierWait(false)
         if (park) { zMutatorResume(m) }
     }
     return 0u64
@@ -1465,10 +1481,9 @@ public func zMccGetAllocatedHeapSize(): UInt64 {
 @NoWriteBarrierRec
 public func zMccGetMaxHeapSize(): UInt64 {
     let h = zRuntimeBoundHeap()
-    if (h == 0u64) {
-        return 0u64
-    }
-    return zLdAcq(h + ZH_MAX_CAPACITY)
+    if (h != 0u64) { return zLdAcq(h + ZH_MAX_CAPACITY) }
+    let s = zRtStatePeek()
+    return if (s != 0u64) { zLdAcq(s + ZRS_CONFIGURED_MAX) } else { 0u64 }
 }
 
 // MCC_GetRealHeapSize() -> ssize_t
@@ -1637,6 +1652,29 @@ func zRuntimeCollect(h: UInt64, major: Bool): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeSetGCThreshold(bytes: UInt64): Unit {
+    let h = zRuntimeEnsureHeap()
+    if (h == 0u64) { return }
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    let limit = if (bytes < Z_GRANULE_SIZE) { Z_GRANULE_SIZE } else { bytes }
+    // Serialize with cycle completion, keeping the refill check a single load.
+    zLock(h, ZH_ALLOC_LOCK)
+    zSt(h + ZH_USER_THRESHOLD, if (limit < max) { limit } else { max })
+    zPublishThreshold(h, 0u64)
+    zUnlock(h, ZH_ALLOC_LOCK)
+}
+
+// Keep an explicit setting across adaptive updates. Allow at least one
+// granule of growth after a cycle when survivors exceed the request.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPublishThreshold(h: UInt64, adaptive: UInt64): Unit {
+    let user = zLd(h + ZH_USER_THRESHOLD)
+    let floor = zLd(h + ZH_LIVE_FLOOR)
+    let limit = if (user > floor) { user } else { floor }
+    zStRel(h + ZH_GC_THRESHOLD, if (user == 0u64) { adaptive } else { limit })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectionDue(h: UInt64): Bool {
     let threshold = zLdAcq(h + ZH_GC_THRESHOLD)
     return zLdAcq(h + ZH_USED) >= threshold &&
@@ -1722,7 +1760,11 @@ func zRunCollection(h: UInt64, major: Bool): Unit {
     let growth = if (budget < room) { budget } else { room }
     let minimum = free >> 3u64
     let next = live + (if (growth > minimum) { growth } else { minimum })
-    zStRel(h + ZH_GC_THRESHOLD, next)
+    let floorAfterGC = live + Z_GRANULE_SIZE
+    zLock(h, ZH_ALLOC_LOCK)
+    zSt(h + ZH_LIVE_FLOOR, if (floorAfterGC < max) { floorAfterGC } else { max })
+    zPublishThreshold(h, next)
+    zUnlock(h, ZH_ALLOC_LOCK)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

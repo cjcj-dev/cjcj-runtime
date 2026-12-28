@@ -175,7 +175,13 @@ func testGcShadowRootsAndExportHandles(): Unit {
         // Collect: rootedObj and handleObj MUST survive; garbageObj MUST be reclaimed!
         let gcBefore = CJ_MCC_GetGCCount()
         let bytesBefore = CJ_MCC_GetAllocatedHeapSize()
+        // Cross 4 GiB without allocating 4 GiB in the unit test.
+        let total = g_stats_freedBytesTotal
+        g_stats_freedBytesTotal = 0xffffffffu64
         let freed1 = cjw_gc_collect()
+        check(cjw_gc_freed_bytes() == 0xffffffffu64 + UInt64(freed1), 57u32)
+        g_stats_freedBytesTotal = total + UInt64(freed1)
+        check(CJ_MCC_ReferenceNanoTime() > 0i64, 58u32)
         check(CJ_MCC_GetAllocatedHeapSize() + UIntNative(freed1) == bytesBefore, 56u32)
         check(CJ_MCC_GetGCCount() == gcBefore + 1, 15u32)
         check(freed1 > 0u32, 16u32)
@@ -348,6 +354,7 @@ public func rt_wasm_run_all_tests(): Int32 {
         testPayloadBounds()
         testHandleLimit()
         testMemoryGrowth()
+        if (WASM_THREADS) { check(CJ_MCC_GetMaxHeapSize() == 67108864, 62u32) }
         testGcShadowRootsAndExportHandles()
         testExceptions()
         testTypeInfoSyncAndMath()
@@ -442,6 +449,9 @@ func testTaskDispatch(): Unit {
                 while (ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) != 2u32) {}
             }
         } else {
+            check(CJ_MCC_GetCJThreadNumber() == 2, 59u32)
+            check(CJ_MCC_GetBlockingCJThreadNumber() == 0, 60u32)
+            check(CJ_MCC_GetNativeThreadNumber() == 1, 61u32)
             check(cjw_sched_drain_one(), 49u32)
         }
         check(ptrAtomicLoad<UInt32>(phase, CJW_MEM_ACQUIRE) == 2u32, 50u32)

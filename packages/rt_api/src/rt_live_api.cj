@@ -15,6 +15,7 @@
 
 package rt_api
 
+import rt_zgc_cycle.zRuntimeSetGCThreshold
 import rt_loader.{
     loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
 }
@@ -1304,7 +1305,7 @@ public func rtApiLiveDumpLog(message: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveSetGCThreshold(thresholdKB: UInt64): UInt64 {
-    if (thresholdKB == 0u64) {
+    if (thresholdKB == 0u64 || thresholdKB >= (1u64 << 54u64)) {
         let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ZERO_GC_THRESHOLD, 0u64, 0u64, 0u64)
         return 0u64
     }
@@ -1312,6 +1313,7 @@ public func rtApiLiveSetGCThreshold(thresholdKB: UInt64): UInt64 {
     if (slab != 0u64) {
         atomicStoreReleaseU64(liveU64Ptr(slab + LOFF_GC_THRESHOLD_BYTES), thresholdKB * 1024u64)
     }
+    zRuntimeSetGCThreshold(thresholdKB << 10u64)
     let _ = apiHook(API_HOOK_SET_GC_THRESHOLD, thresholdKB, 0u64, 0u64, 0u64)
     return 0u64
 }

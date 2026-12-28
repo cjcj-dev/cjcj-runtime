@@ -857,7 +857,9 @@ func parseUnsignedDec(ptr: UInt64, len: UInt64): UInt64 {
         if (ch < 48u8 || ch > 57u8) {
             break
         }
-        acc = acc * 10u64 + UInt64(ch - 48u8)
+        let digit = UInt64(ch - 48u8)
+        if (acc > (0xffff_ffff_ffff_ffffu64 - digit) / 10u64) { return 0u64 }
+        acc = acc * 10u64 + digit
         i = i + 1u64
     }
     return acc
@@ -983,9 +985,9 @@ public func rtApiParseSizeFromEnv(cstr: UInt64): UInt64 {
             let u1 = asciiLower(rawReadU8(buf + numLen + 1u64))
             if (u0 == 107u8 && u1 == 98u8) { // "kb"
                 res = val
-            } else if (u0 == 109u8 && u1 == 98u8) { // "mb"
+            } else if (u0 == 109u8 && u1 == 98u8 && val < (1u64 << 54u64)) { // "mb"
                 res = val * 1024u64
-            } else if (u0 == 103u8 && u1 == 98u8) { // "gb"
+            } else if (u0 == 103u8 && u1 == 98u8 && val < (1u64 << 44u64)) { // "gb"
                 res = val * 1024u64 * 1024u64
             }
         }

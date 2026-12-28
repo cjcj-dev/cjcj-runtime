@@ -3956,26 +3956,56 @@ public func schedLiveScheduleAnyCJThreadOrTimer(): Bool {
     return timerAnyExistenceInSchedule(sch)
 }
 
+// `CJTHREAD_PSTATE_*` (`schedule.h`)
+public const CJTHREAD_PSTATE_ALL: Int32 = 0i32
+public const CJTHREAD_PSTATE_BLOCKING: Int32 = 1i32
+
+// Each native carrier owns one managed thread and one OS thread outside
+// the M:N lists. A GC saferegion alone does not imply a blocking wait.
+var g_liveCarriers = 0u64
+var g_blockedCarriers = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedCarrierCount(): UInt64 {
+    return memLdU64(unsafe { CPointer<UInt64>(inout g_liveCarriers) }, MEMORY_ORDER_ACQUIRE)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedCarrierWait(blocked: Bool): Unit {
+    let tls = schedGetTls()
+    if (tls == 0u64 || rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET)) != tls + CARRIER_SCHEDULE) { return }
+    let cjt = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+    let state = u64ToU32Ptr(cjt + CJT_OFF_STATE)
+    let count = unsafe { CPointer<UInt64>(inout g_blockedCarriers) }
+    if (blocked) {
+        memStU32(state, CJTHREAD_STATE_PENDING, MEMORY_ORDER_RELEASE)
+        let _ = memAddU64(count, 1u64)
+    } else {
+        let _ = memSubU64(count, 1u64)
+        memStU32(state, CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedDetachCarrier(): Unit {
+    let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_liveCarriers) }, 1u64)
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleCJThreadCountPublic(countType: Int32): UInt64 {
-    // 0=running, 1=blocking, 2=all
     let mgr = g_schedMgrPtr
-    if (mgr == 0u64) { return 0u64 }
-    var count: UInt64 = 0u64
+    var count = if (countType == CJTHREAD_PSTATE_BLOCKING) {
+        memLdU64(unsafe { CPointer<UInt64>(inout g_blockedCarriers) }, MEMORY_ORDER_ACQUIRE)
+    } else { schedCarrierCount() }
+    if (mgr == 0u64) { return count }
     spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
     let head = mgr + MGR_OFF_ALL_CJT_PREV
     var nd = rawReadU64(head + 8u64)
     while (nd != head) {
         let cjt = nd - CJT_OFF_ALL_PREV
         let st = memLdU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), MEMORY_ORDER_ACQUIRE)
-        if (st != CJTHREAD_STATE_IDLE) {
-            if (countType == 1i32) {
-                if (st == CJTHREAD_STATE_PENDING || st == CJTHREAD_STATE_SYSCALL) {
-                    count = count + 1u64
-                }
-            } else {
-                count = count + 1u64
-            }
+        if (st != CJTHREAD_STATE_IDLE && (countType != CJTHREAD_PSTATE_BLOCKING || st == CJTHREAD_STATE_PENDING)) {
+            count += 1u64
         }
         nd = rawReadU64(nd + 8u64)
     }
@@ -3986,21 +4016,21 @@ public func schedLiveScheduleCJThreadCountPublic(countType: Int32): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleRunningOSThreadCount(): UInt64 {
     let mgr = g_schedMgrPtr
-    if (mgr == 0u64) { return 0u64 }
-    var total: UInt64 = 0u64
+    var total = schedCarrierCount()
+    if (mgr == 0u64) { return total }
     spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
     let head = mgr + MGR_OFF_ALL_SCH_PREV
     var nd = rawReadU64(head + 8u64)
     while (nd != head) {
         let s = nd - SCH_OFF_ALL_PREV
-        spinLockAddr(s + SCH_OFF_ALLTHR_LOCK)
-        let th = s + SCH_OFF_ALLTHR_PREV
-        var tnd = rawReadU64(th + 8u64)
-        while (tnd != th) {
-            total = total + 1u64
-            tnd = rawReadU64(tnd + 8u64)
+        let n = UInt64(rawReadU32(s + SCH_OFF_PROC_NUM))
+        var i = 0u64
+        while (i < n) {
+            if (memLdU32(u64ToU32Ptr(procAt(s, i) + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE) == PROC_STATE_RUNNING) {
+                total += 1u64
+            }
+            i += 1u64
         }
-        spinUnlockAddr(s + SCH_OFF_ALLTHR_LOCK)
         nd = rawReadU64(nd + 8u64)
     }
     spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
@@ -4578,10 +4608,6 @@ public const LWT_DATA_OFF_OBJ: UInt64 = 16u64
 public const LWT_DATA_OFF_THREAD_OBJ: UInt64 = 24u64
 public const LWT_DATA_OFF_FUTURE_TI: UInt64 = 32u64
 public const LWT_DATA_BYTES: UInt64 = 40u64
-
-// `CJTHREAD_PSTATE_*` (`schedule.h`)
-public const CJTHREAD_PSTATE_ALL: Int32 = 0i32
-public const CJTHREAD_PSTATE_BLOCKING: Int32 = 1i32
 
 // Bounded CLI argv copy limits
 const SCHED_CMD_ARGS_MAX: UInt64 = 65536u64
@@ -5454,4 +5480,5 @@ public func schedAttachCarrier(tls: UInt64, cjt: UInt64, tid: UInt64): Unit {
     rawWriteU64(cjt + CJT_OFF_ARG_START, cjt + CJT_OFF_ARG_BUF)
     memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
     rawWriteU64(tls + UInt64(TLD_CJTHREAD_OFFSET), cjt)
+    let _ = memAddU64(unsafe { CPointer<UInt64>(inout g_liveCarriers) }, 1u64)
 }

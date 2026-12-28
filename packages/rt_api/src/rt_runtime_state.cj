@@ -63,6 +63,7 @@ import rt_zgc.{
     zStoreBarrierBufferDestroy,
     zGlobalsPublishHeapRange
 }
+import rt_zgc_cycle.zRuntimeConfigureHeap
 import rt_sync.{syncUseNativeCarriers}
 import rt_sched.{
     schedAttachCarrier,
@@ -339,11 +340,17 @@ func rtApiPhaseSyncHandshakeClosure(
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiStateInit(): Bool {
+    return rtApiInit()
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtInitStateWithHeap(heapBytes: UInt64): Bool {
     if (g_ctrlSlabAddr != 0u64) {
         if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) != 0u64) {
             return false
         }
     }
+    if (!zRuntimeConfigureHeap(heapBytes)) { return false }
     // 1. Allocate 64 KiB off-heap control slab via L0b `rt_sys.vmemCommitAnon`.
     let slab = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
     if (slab == 0u64) {
@@ -428,7 +435,6 @@ public func rtApiStateInit(): Bool {
     rawWriteU64(g_rtBootstrapTlsAddr + 56u64, UInt64(sysGetTid()))
     let mainThread = g_ctrlSlabAddr + OFF_MAIN_THREAD
     syncUseNativeCarriers(true)
-    schedAttachCarrier(g_rtBootstrapTlsAddr, mainThread, UInt64(sysGetTid()))
     if (!rtInstallCarrier(g_rtBootstrapTlsAddr)) { return false }
 
     g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
@@ -518,6 +524,7 @@ public func rtApiStateInit(): Bool {
     atomicStoreU64(rtApiCounterPtr(CNT_STORE_FLUSHES), 0u64, MEMORY_ORDER_RELAXED)
     atomicStoreU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 0u64, MEMORY_ORDER_RELAXED)
     if (!rtInstallLoaderHooks()) { return false }
+    schedAttachCarrier(g_rtBootstrapTlsAddr, mainThread, UInt64(sysGetTid()))
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 1u64, MEMORY_ORDER_RELEASE)
     return true
 }

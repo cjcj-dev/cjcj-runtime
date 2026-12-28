@@ -114,7 +114,14 @@ public struct CjwTimespec {
     public var pad: Int32 = 0i32
 }
 
-public const CJW_CLOCK_MONOTONIC: Int32 = 1i32
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_monotonic_clock_id(): Int32
+
+@When[arch != "wasm32"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func cjw_monotonic_clock_id(): Int32 { return 1i32 }
+
 public const CJW_STDERR_FILENO: Int32 = 2i32
 public const CJW_EINTR: Int32 = 27i32 // WASI errno EINTR
 
@@ -474,7 +481,7 @@ public func cjw_selfhost_env(which: UInt32): UInt32 {
 @OverflowWrapping
 public func cjw_selfhost_now_us(): UInt64 {
     var ts = CjwTimespec()
-    let rc = unsafe { clock_gettime(CJW_CLOCK_MONOTONIC, inout ts) }
+    let rc = unsafe { clock_gettime(cjw_monotonic_clock_id(), inout ts) }
     if (rc != 0i32) { return 0u64 }
     return UInt64(ts.tvSec) * 1000000u64 + UInt64(ts.tvNsec) / 1000u64
 }

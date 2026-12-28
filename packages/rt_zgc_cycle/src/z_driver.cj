@@ -706,14 +706,7 @@ public struct ZDriver {
     @NoStackGrow
     @NoWriteBarrierRec
     public func collectMinor(): Bool {
-        let t0 = UInt64(schedMonotonicNanos())
-        zStRel(h + ZH_STAT_GC_RUNNING, 1u64)
-        let ok = zCollectYoung(h, false)
-        let dt = UInt64(schedMonotonicNanos()) - t0
-        zAdd(h + ZH_STAT_GC_TIME_NS, dt)
-        zStRel(h + ZH_STAT_GC_RUNNING, 0u64)
-        zAdd(h + ZH_STAT_MINOR, 1u64)
-        return ok
+        return zDriverCollectMinor(h)
     }
 
     // Young collection that also starts old marking, then the old collection.
@@ -722,15 +715,7 @@ public struct ZDriver {
     @NoStackGrow
     @NoWriteBarrierRec
     public func collectMajor(): Bool {
-        let t0 = UInt64(schedMonotonicNanos())
-        zStRel(h + ZH_STAT_GC_RUNNING, 1u64)
-        let young = zCollectYoung(h, true)
-        let old = zCollectOld(h)
-        let dt = UInt64(schedMonotonicNanos()) - t0
-        zAdd(h + ZH_STAT_GC_TIME_NS, dt)
-        zStRel(h + ZH_STAT_GC_RUNNING, 0u64)
-        zAdd(h + ZH_STAT_MAJOR, 1u64)
-        return young && old
+        return zDriverCollectMajor(h)
     }
 
     @OverflowWrapping
@@ -742,6 +727,19 @@ public struct ZDriver {
     }
 }
 
+// Match ZGC serviceability: only the net decrease in occupied pages
+// across the entire cycle counts. Evacuation can release a source page
+// and consume an equally large destination, including across generations.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFinishCycle(heap: UInt64, before: UInt64, start: Int64, counter: UInt64): Unit {
+    let after = zLdAcq(heap + ZH_USED)
+    if (before > after) { zAdd(heap + ZH_STAT_GC_FREED_BYTES, before - after) }
+    let end = schedMonotonicNanos()
+    if (start > 0i64 && end > start) { zAdd(heap + ZH_STAT_GC_TIME_NS, UInt64(end - start)) }
+    zAdd(heap + counter, 1u64)
+    zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
+}
+
 // Freestanding-safe pure-Cangjie free-function entrypoints mirroring ZDriver so
 // hosted callers can invoke minor/major ZGC cycles directly via libcangjie-runtime.so
 // without requiring a ZDriver TypeInfo symbol.
@@ -750,13 +748,11 @@ public struct ZDriver {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zDriverCollectMinor(heap: UInt64): Bool {
-    let t0 = UInt64(schedMonotonicNanos())
+    let t0 = schedMonotonicNanos()
+    let before = zLdAcq(heap + ZH_USED)
     zStRel(heap + ZH_STAT_GC_RUNNING, 1u64)
     let ok = zCollectYoung(heap, false)
-    let dt = UInt64(schedMonotonicNanos()) - t0
-    zAdd(heap + ZH_STAT_GC_TIME_NS, dt)
-    zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
-    zAdd(heap + ZH_STAT_MINOR, 1u64)
+    zFinishCycle(heap, before, t0, ZH_STAT_MINOR)
     return ok
 }
 
@@ -765,14 +761,12 @@ public func zDriverCollectMinor(heap: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zDriverCollectMajor(heap: UInt64): Bool {
-    let t0 = UInt64(schedMonotonicNanos())
+    let t0 = schedMonotonicNanos()
+    let before = zLdAcq(heap + ZH_USED)
     zStRel(heap + ZH_STAT_GC_RUNNING, 1u64)
     let young = zCollectYoung(heap, true)
     let old = zCollectOld(heap)
-    let dt = UInt64(schedMonotonicNanos()) - t0
-    zAdd(heap + ZH_STAT_GC_TIME_NS, dt)
-    zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
-    zAdd(heap + ZH_STAT_MAJOR, 1u64)
+    zFinishCycle(heap, before, t0, ZH_STAT_MAJOR)
     return young && old
 }
 
