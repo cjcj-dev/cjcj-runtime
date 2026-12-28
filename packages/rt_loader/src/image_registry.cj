@@ -647,97 +647,23 @@ func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
 }
 
 // Format-agnostic image registration shared by ELF64, Mach-O 64, and PE32+ backends.
-// Returns the slot index (>= 0) or a negative `LOADER_ERR_*` code.
+// All supplemental fields are written before the release publication of HEADER.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func loaderRegisterImageWithFormat(
+func loaderRegisterImagePrepared(
     hdr: UInt64,
     format: UInt32,
     imageBase: UInt64,
     loadBias: UInt64,
     codeBegin: UInt64,
-    codeEnd: UInt64
+    codeEnd: UInt64,
+    metaBegin: UInt64,
+    metaEnd: UInt64,
+    nativeHandle: UInt64,
+    retainerFn: UInt64
 ): Int64 {
-    let idx = loaderRegisterImage(hdr)
-    if (idx < 0) {
-        return idx
-    }
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return idx
-    }
-    let lock = registryLock(reg)
-    futexMutexLock(lock)
-    let slot = loaderSlotAddr(reg, idx)
-    if (rawReadU64(slot + SLOT_OFF_HEADER) == hdr) {
-        if (format != IMAGE_FORMAT_UNKNOWN) {
-            rawWriteU64(slot + SLOT_OFF_FORMAT, UInt64(format))
-        }
-        if (imageBase != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_IMAGE_BASE, imageBase)
-        }
-        if (loadBias != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_LOAD_BIAS, loadBias)
-        }
-        if (codeBegin != 0u64 && codeEnd > codeBegin) {
-            rawWriteU64(slot + SLOT_OFF_CODE_BEGIN, codeBegin)
-            rawWriteU64(slot + SLOT_OFF_CODE_END, codeEnd)
-        }
-    }
-    futexMutexUnlock(lock)
-    return idx
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func loaderRegisterImageDesc(desc: ParsedImageDesc): Int64 {
-    let idx = loaderRegisterImageWithFormat(
-        desc.metadataHeader,
-        desc.format,
-        desc.imageBase,
-        desc.loadBias,
-        desc.codeBegin,
-        desc.codeEnd
-    )
-    if (idx < 0) {
-        return idx
-    }
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return idx
-    }
-    let lock = registryLock(reg)
-    futexMutexLock(lock)
-    let slot = loaderSlotAddr(reg, idx)
-    if (rawReadU64(slot + SLOT_OFF_HEADER) == desc.metadataHeader) {
-        if (desc.metaBegin != 0u64 && desc.metaEnd > desc.metaBegin) {
-            rawWriteU64(slot + SLOT_OFF_META_BEGIN, desc.metaBegin)
-            rawWriteU64(slot + SLOT_OFF_META_END, desc.metaEnd)
-        }
-        if (desc.nativeHandle != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_NATIVE_HANDLE, desc.nativeHandle)
-        }
-        if (desc.retainerFn != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_RETAINER_FN, desc.retainerFn)
-            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
-        }
-    }
-    futexMutexUnlock(lock)
-    return idx
-}
-
-// `MRT_LibraryOnLoad(address, enableGC)`. Returns the slot index (>= 0) or a negative error.
-// Images whose GC flags the C++ loader would reject are still registered (so that stack traces
-// keep working) but carry a non-zero `SLOT_OFF_GCFLAGS_STATUS`.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func loaderRegisterImage(hdr: UInt64): Int64 {
     if (hdr == 0u64) {
         return LOADER_ERR_NULL
     }
@@ -752,6 +678,25 @@ public func loaderRegisterImage(hdr: UInt64): Int64 {
     futexMutexLock(lock)
     let existing = findSlotLocked(reg, hdr)
     if (existing >= 0) {
+        let slot = loaderSlotAddr(reg, existing)
+        if (format != IMAGE_FORMAT_UNKNOWN) {
+            rawWriteU64(slot + SLOT_OFF_FORMAT, UInt64(format))
+        }
+        if (imageBase != 0u64) { rawWriteU64(slot + SLOT_OFF_IMAGE_BASE, imageBase) }
+        if (loadBias != 0u64) { rawWriteU64(slot + SLOT_OFF_LOAD_BIAS, loadBias) }
+        if (codeBegin != 0u64 && codeEnd > codeBegin) {
+            rawWriteU64(slot + SLOT_OFF_CODE_BEGIN, codeBegin)
+            rawWriteU64(slot + SLOT_OFF_CODE_END, codeEnd)
+        }
+        if (metaBegin != 0u64 && metaEnd > metaBegin) {
+            rawWriteU64(slot + SLOT_OFF_META_BEGIN, metaBegin)
+            rawWriteU64(slot + SLOT_OFF_META_END, metaEnd)
+        }
+        if (nativeHandle != 0u64) { rawWriteU64(slot + SLOT_OFF_NATIVE_HANDLE, nativeHandle) }
+        if (retainerFn != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_RETAINER_FN, retainerFn)
+            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
+        }
         futexMutexUnlock(lock)
         return existing
     }
@@ -771,16 +716,63 @@ public func loaderRegisterImage(hdr: UInt64): Int64 {
     rawWriteU64(reg + REG_OFF_GENERATION, gen)
     rawWriteU64(slot + SLOT_OFF_GENERATION, gen)
     rawWriteU64(slot + SLOT_OFF_GCFLAGS_STATUS, UInt64(cjGcFlagsCheck(cjHeaderGcFlags(hdr))))
+    rawWriteU64(slot + SLOT_OFF_FORMAT, UInt64(format))
+    rawWriteU64(slot + SLOT_OFF_IMAGE_BASE, imageBase)
+    rawWriteU64(slot + SLOT_OFF_LOAD_BIAS, loadBias)
+    if (codeBegin != 0u64 && codeEnd > codeBegin) {
+        rawWriteU64(slot + SLOT_OFF_CODE_BEGIN, codeBegin)
+        rawWriteU64(slot + SLOT_OFF_CODE_END, codeEnd)
+    }
+    if (metaBegin != 0u64 && metaEnd > metaBegin) {
+        rawWriteU64(slot + SLOT_OFF_META_BEGIN, metaBegin)
+        rawWriteU64(slot + SLOT_OFF_META_END, metaEnd)
+    }
+    rawWriteU64(slot + SLOT_OFF_NATIVE_HANDLE, nativeHandle)
+    rawWriteU64(slot + SLOT_OFF_RETAINER_FN, retainerFn)
+    if (retainerFn != 0u64) { rawWriteU64(slot + SLOT_OFF_FLAGS, SLOT_FLAG_RETAINED) }
     // CJFileHeaderV2.tables[6] is a range of NativeSlot* (not NativeSlot).
     rawWriteU64(slot + SLOT_OFF_ROOTS, cjHeaderTableBegin(hdr, CJ_TABLE_GC_ROOT))
     rawWriteU64(slot + SLOT_OFF_ROOT_COUNT, cjImageGcRootCount(hdr))
-    // Publish last: lookups key on a non-zero header.
-    rawWriteU64(slot + SLOT_OFF_HEADER, hdr)
+    // Header is the publication word. Every supplemental field above must be
+    // visible before a lock-free reader can observe a non-zero header.
+    atomicStoreReleaseU64(RawAddr.make(slot + SLOT_OFF_HEADER).toU64Ptr(), hdr)
     rawWriteU64(reg + REG_OFF_LIVE, rawReadU64(reg + REG_OFF_LIVE) + 1u64)
     rawWriteU64(reg + REG_OFF_LOADS, rawReadU64(reg + REG_OFF_LOADS) + 1u64)
     publishPcList(reg)
     futexMutexUnlock(lock)
     return free
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRegisterImageWithFormat(
+    hdr: UInt64,
+    format: UInt32,
+    imageBase: UInt64,
+    loadBias: UInt64,
+    codeBegin: UInt64,
+    codeEnd: UInt64
+): Int64 {
+    return loaderRegisterImagePrepared(hdr, format, imageBase, loadBias, codeBegin, codeEnd, 0u64, 0u64, 0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderRegisterImageDesc(desc: ParsedImageDesc): Int64 {
+    return loaderRegisterImagePrepared(
+        desc.metadataHeader, desc.format, desc.imageBase, desc.loadBias,
+        desc.codeBegin, desc.codeEnd, desc.metaBegin, desc.metaEnd,
+        desc.nativeHandle, desc.retainerFn
+    )
+}
+
+// `MRT_LibraryOnLoad(address, enableGC)`. Returns the slot index (>= 0) or a negative error.
+// Images whose GC flags the C++ loader would reject are still registered (so that stack traces
+// keep working) but carry a non-zero `SLOT_OFF_GCFLAGS_STATUS`.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderRegisterImage(hdr: UInt64): Int64 {
+    return loaderRegisterImagePrepared(hdr, IMAGE_FORMAT_UNKNOWN, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
 // Hold the registry lock through the callback so dlclose cannot invalidate
@@ -961,22 +953,23 @@ func publishPcList(reg: UInt64): Unit {
     while (atomicLoadAcquireU64(readers) != 0u64) { cpuPause() }
 }
 
-// Each line holds {sequence, epoch, pc, start, desc}. A racing fill can
+// Each line holds {sequence, epoch, pc, start, desc, imageHeader}. A racing fill can
 // be skipped. Even negative results are useful for native stack frames.
 // No cache hit ever dereferences a potentially retired range mapping.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func cachePc(line: UInt64, epoch: UInt64, pc: UInt64, start: UInt64, desc: UInt64): Unit {
+func cachePc(line: UInt64, epoch: UInt64, pc: UInt64, start: UInt64, desc: UInt64, hdr: UInt64): Unit {
     let seq = atomicLoadAcquireU64(pcWord(line))
     if ((seq & 1u64) != 0u64 || atomicCasValU64(pcWord(line), seq, seq + 1u64) != seq) { return }
     atomicStoreReleaseU64(pcWord(line + 8u64), epoch)
     atomicStoreReleaseU64(pcWord(line + 16u64), pc)
     atomicStoreReleaseU64(pcWord(line + 24u64), start)
     atomicStoreReleaseU64(pcWord(line + 32u64), desc)
+    atomicStoreReleaseU64(pcWord(line + 40u64), hdr)
     atomicStoreReleaseU64(pcWord(line), seq + 2u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func findPcSlow(reg: UInt64, line: UInt64, pc: UInt64): (UInt64, UInt64) {
+func findPcSlow(reg: UInt64, line: UInt64, pc: UInt64): (UInt64, UInt64, UInt64) {
     let version = pcWord(reg + REG_PC_EPOCH)
     while (true) {
         let epoch = atomicLoadAcquireU64(version)
@@ -994,20 +987,23 @@ func findPcSlow(reg: UInt64, line: UInt64, pc: UInt64): (UInt64, UInt64) {
         var i = 0u64
         var start = 0u64
         var desc = 0u64
+        var hdr = 0u64
         while (i < n) {
-            let e = lookupInSlot(rawReadU64(list + 16u64 + i * 8u64), pc)
+            let slot = rawReadU64(list + 16u64 + i * 8u64)
+            let e = lookupInSlot(slot, pc)
             if (e != 0u64) {
                 start = rawReadU64(e)
                 desc = rawReadU64(e + 16u64)
+                hdr = atomicLoadAcquireU64(pcWord(slot + SLOT_OFF_HEADER))
                 break
             }
             i += 1u64
         }
         let _ = atomicFetchSubU64(readers, 1u64)
-        cachePc(line, epoch, pc, start, desc)
-        return (start, desc)
+        cachePc(line, epoch, pc, start, desc, hdr)
+        return (start, desc, hdr)
     }
-    return (0u64, 0u64)
+    return (0u64, 0u64, 0u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1023,7 +1019,8 @@ public func loaderFindFunc(pc: UInt64): (UInt64, UInt64) {
         let desc = atomicLoadAcquireU64(pcWord(line + 32u64))
         if (atomicLoadAcquireU64(pcWord(line)) == seq) { return (start, desc) }
     }
-    return findPcSlow(reg, line, pc)
+    let found = findPcSlow(reg, line, pc)
+    return (found[0], found[1])
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1039,23 +1036,18 @@ public func loaderFindFuncStart(pc: UInt64): UInt64 { return loaderFindFunc(pc)[
 @NoWriteBarrierRec
 public func loaderImageForPC(pc: UInt64): UInt64 {
     let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
+    if (reg == 0u64 || pc == 0u64) {
         return 0u64
     }
-    let lock = registryLock(reg)
-    futexMutexLock(lock)
-    var found = 0u64
-    var i: Int64 = 0
-    while (i < LOADER_MAX_IMAGES && found == 0u64) {
-        let slot = loaderSlotAddr(reg, i)
-        let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
-        if (hdr != 0u64 && lookupInSlot(slot, pc) != 0u64) {
-            found = hdr
-        }
-        i = i + 1
+    let index = (pc ^ (pc >> 7u64) ^ (pc >> 14u64)) & (PC_CACHE_SIZE - 1u64)
+    let line = pcCache(reg) + index * PC_CACHE_STRIDE
+    let seq = atomicLoadAcquireU64(pcWord(line))
+    if ((seq & 1u64) == 0u64 && atomicLoadAcquireU64(pcWord(line + 16u64)) == pc &&
+        atomicLoadAcquireU64(pcWord(line + 8u64)) == atomicLoadAcquireU64(pcWord(reg + REG_PC_EPOCH))) {
+        let hdr = atomicLoadAcquireU64(pcWord(line + 40u64))
+        if (atomicLoadAcquireU64(pcWord(line)) == seq) { return hdr }
     }
-    futexMutexUnlock(lock)
-    return found
+    return findPcSlow(reg, line, pc)[2]
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

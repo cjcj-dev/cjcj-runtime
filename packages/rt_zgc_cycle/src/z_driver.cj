@@ -778,6 +778,9 @@ func zFinishCycle(heap: UInt64, before: UInt64, start: Int64, counter: UInt64): 
     let end = schedMonotonicNanos()
     if (start > 0i64 && end > start) { zAdd(heap + ZH_STAT_GC_TIME_NS, UInt64(end - start)) }
     zAdd(heap + counter, 1u64)
+    // Page capacity is intentionally not used for pacing. Snapshot the real
+    // object bytes after every completed cycle so refills can be coalesced.
+    zStRel(heap + ZH_ALLOCATED_BASELINE, zDriverStat(heap, ZH_STAT_ALLOCATED_BYTES))
     zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
 }
 

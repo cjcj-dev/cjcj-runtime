@@ -115,6 +115,9 @@ const ZH_OLD_LIVE_BYTES: UInt64 = 960u64
 const ZH_RECLAIMED_BYTES: UInt64 = 968u64
 const ZH_USER_THRESHOLD: UInt64 = 976u64
 const ZH_LIVE_FLOOR: UInt64 = 984u64
+// Actual allocation baseline for adaptive GC pacing. This word was reserved
+// between the threshold state and the color state in the heap header.
+const ZH_ALLOCATED_BASELINE: UInt64 = 992u64
 const ZH_LOAD_BAD: UInt64 = 1080u64
 const ZH_STORE_BAD: UInt64 = 1088u64
 const ZH_STORE_GOOD: UInt64 = 1096u64

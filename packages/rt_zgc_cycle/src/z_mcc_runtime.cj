@@ -1684,9 +1684,28 @@ func zPublishThreshold(h: UInt64, adaptive: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zBytesAllocatedSinceCompletedGC(h: UInt64): UInt64 {
+    let now = zDriverStat(h, ZH_STAT_ALLOCATED_BYTES)
+    let baseline = zLdAcq(h + ZH_ALLOCATED_BASELINE)
+    return if (now > baseline) { now - baseline } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zGcAllocationHysteresis(threshold: UInt64): UInt64 {
+    let scaled = threshold >> 4u64
+    return if (scaled < 65536u64) { 65536u64 } else { scaled }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectionDue(h: UInt64): Bool {
     let threshold = zLdAcq(h + ZH_GC_THRESHOLD)
-    return zLdAcq(h + ZH_USED) >= threshold &&
+    let user = zLdAcq(h + ZH_USER_THRESHOLD)
+    let actual = zBytesAllocatedSinceCompletedGC(h)
+    // A caller-provided threshold remains an absolute used-byte threshold.
+    // Adaptive pacing additionally requires real allocation progress, which
+    // filters page-rounded small-page refills after a completed cycle.
+    let enoughAllocation = user != 0u64 || actual >= zGcAllocationHysteresis(threshold)
+    return enoughAllocation && zLdAcq(h + ZH_USED) >= threshold &&
         zLdAcq(h + ZH_ACTIVE) == 0u64 && zLdAcq(h + ZH_STAT_GC_RUNNING) == 0u64
 }
 
@@ -1745,11 +1764,9 @@ func zRunCollection(h: UInt64, major: Bool): Unit {
         zStRel(h + ZH_MAJOR_THRESHOLD, if (old + growth > high) { old + growth } else { high })
     }
     let live = old + survivors
-    let used = zLdAcq(h + ZH_USED)
-    // All edens were retired at mark start. New eden bytes measure the
-    // allocation rate times cycle duration, including page rounding and
-    // refill waste. React to bursts immediately and decay over later GCs.
-    let allocated = if (used > live) { used - live } else { 0u64 }
+    // Use object allocation telemetry rather than page capacity. Small-page
+    // refill rounding otherwise looks like demand and causes back-to-back GCs.
+    let allocated = zBytesAllocatedSinceCompletedGC(h)
     let previous = zLd(h + ZH_ALLOC_HEADROOM)
     let decay = previous - (previous >> 2u64)
     let demand = if (allocated > decay) { allocated } else { decay }
