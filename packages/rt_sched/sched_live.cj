@@ -2994,7 +2994,9 @@ public func schedLiveScheduleStart(): Int32 {
             sch
         )
     }
-    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, SCHD_STATE_RUNNING) != SCHD_STATE_INIT) {
+        return ERRNO_SCHD_IS_RUNNING
+    }
     let _ = rtHook(SCHED_HOOK_NOTIFY_READY, sch, 0u64, 0u64, 0u64)
     g_tryExitFlag = 0u64
     let thr0 = curThread()
@@ -3020,11 +3022,13 @@ public func schedLiveScheduleStartNoWait(timeoutMs: UInt64): Int32 {
     if (!scheduleHasAnyWork(sch) && !timerAnyReadyInSchedule(sch)) {
         return 0i32
     }
-    memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, SCHD_STATE_RUNNING) != SCHD_STATE_INIT) {
+        return ERRNO_SCHD_IS_RUNNING
+    }
     let thr0 = curThread()
     unsafe { CJThreadContextGet(u64ToUnitPtr(thr0 + THR_OFF_CONTEXT)) }
     if (rawReadU32(sch + SCH_OFF_NOWAIT_FLAG) != 0u32) {
-        memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, MEMORY_ORDER_RELEASE)
+        let _ = memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, SCHD_STATE_INIT)
         rawWriteU32(sch + SCH_OFF_NOWAIT_FLAG, 0u32)
         return 0i32
     }
@@ -5178,6 +5182,16 @@ public func schedLiveRuntimeNewSubScheduler(): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveStopSubScheduler(sch: UInt64): Int8 {
     if (sch == 0u64) { return -1i8 }
+    // The foreign owner tears down its own thread and schedule. Never
+    // publish EXITING or post its semaphore from the sub-scheduler API.
+    let kind = Int32(rawReadU32(sch + SCH_OFF_TYPE))
+    if (kind == SCHD_TYPE_FOREIGN) { return 0i8 }
+    if (kind != SCHD_TYPE_UI) { return -1i8 }
+    // Claim the join once, including when stop races startup.
+    let state = u64ToU32Ptr(sch + SCH_OFF_STATE)
+    let before = memLdU32(state, MEMORY_ORDER_ACQUIRE)
+    if (before == SCHD_STATE_EXITING || before == SCHD_STATE_EXITED ||
+        memCasU32(state, before, SCHD_STATE_EXITING) != before) { return -1i8 }
     let rc = schedLiveScheduleStopOutside(sch)
     return if (rc == 0i32) { 0i8 } else { -1i8 }
 }
@@ -5378,16 +5392,18 @@ public func schedLiveCaptureThreadSnapshot(
     if (cjt != 0u64) {
         rawWriteU64(outSnap + TSNAP_OFF_NAME_PTR, schedLiveCJThreadGetName(cjt))
         rawWriteU64(outSnap + TSNAP_OFF_ID, schedLiveCJThreadGetId(cjt))
-        rawWriteU64(outSnap + TSNAP_OFF_STATE, UInt64(schedNormalizeSnapshotState(schedLiveCJThreadGetState(cjt))))
+        let state = schedLiveCJThreadGetState(cjt)
+        rawWriteU64(outSnap + TSNAP_OFF_STATE, UInt64(schedNormalizeSnapshotState(state)))
         rawWriteU64(outSnap + TSNAP_OFF_CJT_HANDLE, cjt)
         if (pcsBuf != 0u64 && maxPcs > 0) {
             let n = if (cjt == tlsGetCJThread()) {
                 schedCaptureStackPcs(asmReadFp(), pcsBuf, maxPcs)
             } else {
-                // Saved context PC/FP for non-running CJThread
-                let ctxBase = cjt + CJT_OFF_CONTEXT
-                let savedPc = rawReadU64(ctxBase + 24u64) // rip on x86_64
-                if (savedPc != 0u64) {
+                // Running threads can have a stale saved PC. Only sample
+                // a complete suspended context, never follow its stack here.
+                let savedPc = rawReadU64(cjt + CJT_CTX_PC_OFF)
+                if ((state == Int32(CJTHREAD_STATE_PENDING) || state == Int32(CJTHREAD_STATE_READY)) &&
+                    savedPc != 0u64 && rawReadU64(cjt + CJT_CTX_FP_OFF) != 0u64) {
                     rawWriteU64(pcsBuf, savedPc)
                     1
                 } else {

@@ -1360,7 +1360,25 @@ func testLifecycleCliArgsThreadObjectSnapshotsAndSignals(): Unit {
         expectTrue("mccNewCJThread.created", h1 != 0u64)
         expectTrue("mccNewCJThreadNoReturn.created", h2 != 0u64)
         expectTrue("mccGetCJThreadNumber >= 2", schedLiveMccGetCJThreadNumber() >= 2u64)
-        let _ = schedLiveStopSubScheduler(subSch)
+        let stateBefore = rawReadU8(subSch)
+        expectTrue("subSched.stop", schedLiveStopSubScheduler(subSch) == 0i8)
+        let stateAfter = rawReadU8(subSch)
+        // Suspended context with a PC but initially no frame pointer.
+        @When[arch == "aarch64"]
+        let (stateOff, pcOff, fpOff) = (216u64, 128u64, 112u64)
+        @When[arch != "aarch64"]
+        let (stateOff, pcOff, fpOff) = (96u64, 48u64, 32u64)
+        let parked = base + 3072u64
+        rawWriteU8(parked + stateOff, UInt8(CJTHREAD_STATE_PENDING))
+        rawWriteU64(parked + pcOff, 0x1234u64)
+        let _ = schedLiveCaptureThreadSnapshot(parked, snapBuf, pcsBuf, 1)
+        let incomplete = rawReadU64(snapBuf + TSNAP_OFF_FRAME_COUNT)
+        rawWriteU64(parked + fpOff, 0x1000u64)
+        let _ = schedLiveCaptureThreadSnapshot(parked, snapBuf, pcsBuf, 1)
+        expectEqU64("snapshot.parkedFrame", rawReadU64(snapBuf + TSNAP_OFF_FRAME_COUNT), 1u64)
+        expectEqU64("snapshot.parkedPc", rawReadU64(pcsBuf), 0x1234u64)
+        expectTrue("foreign stop preserves state (${stateBefore}->${stateAfter}), incomplete frames=${incomplete}",
+            stateAfter == stateBefore && incomplete == 0u64)
 
         // Canonical ExclusiveScope.S ABI alignment (THREAD_PROCESSOR_OFFSET == 0x38,
         // 1-arg ExclusiveGetThreadContext, 2-arg ExclusiveExecutor, 4-arg ExclusiveRestore)

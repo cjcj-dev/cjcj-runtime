@@ -421,18 +421,19 @@ public func zMccNewAndInitEnumTupleObject(ti: UInt64, args: UInt64): UInt64 {
     if (kind != TYPE_KIND_ENUM && kind != TYPE_KIND_TEMP_ENUM && kind != TYPE_KIND_TUPLE) {
         return 0u64
     }
-    let instSize = zLd32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
-    let totalSize = zAlign(instSize + UInt64(OBJECT_HEADER_SIZE), 8u64)
-    let obj = zMccNewObject(ti, UInt32(totalSize & 0xFFFF_FFFFu64))
-    if (obj == 0u64) {
-        return 0u64
-    }
-    let rawArr = zLd(args + 0u64)
+    // Validate the view before allocation or slot arithmetic. The raw
+    // reference itself can be colored when the view is heap-resident.
+    let rawArr = zMccReadRefField(args, args)
     let start = zLd(args + 8u64)
     let len = zLd(args + 16u64)
-    if (rawArr == 0u64 || len == 0u64) {
-        return obj
-    }
+    if (rawArr == 0u64) { return 0u64 }
+    let count = zLd(rawArr + 8u64)
+    if (start > count || len > count - start) { return 0u64 }
+    let instSize = zLd32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
+    let totalSize = zAlign(instSize + UInt64(OBJECT_HEADER_SIZE), 8u64)
+    if (totalSize > 0xFFFF_FFFFu64) { return 0u64 }
+    let obj = zMccNewObject(ti, UInt32(totalSize))
+    if (obj == 0u64 || len == 0u64) { return obj }
     let fieldNum = zLd(ti + UInt64(TI64_FIELD_NUM_OFFSET)) & 0xFFFFu64
     let fieldOffsets = zLd(ti + UInt64(TI64_FIELD_OFFSETS_OFFSET))
     let fieldTypes = zLd(ti + UInt64(TI64_FIELDS_OFFSET))

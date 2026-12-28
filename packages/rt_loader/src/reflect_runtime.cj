@@ -35,7 +35,7 @@ const MI_OFF_RETURN_TYPE: UInt64 = 24u64
 const MI_OFF_ANNOT_METHOD: UInt64 = 32u64
 const PI_OFF_IS_GENERIC: UInt64 = 12u64
 const PI_OFF_ANNOT_METHOD: UInt64 = 24u64
-const TI_MODIFIER_UNKNOWN_SIZE: UInt32 = 0x0080_0000u32
+public const TI_MODIFIER_UNKNOWN_SIZE: UInt32 = 0x0040_0000u32
 
 // `MArray` content offset: 8B StateWord + 8B length (`MArray.h`).
 const MARRAY_CONTENT_OFF: UInt64 = 16u64
@@ -251,15 +251,21 @@ func loaderBoxFieldValue(obj: UInt64, fieldTi: UInt64, fieldAddr: UInt64): UInt6
     }
     let boxSize = UInt64(fiBoxSize(fieldTi))
     let fieldSize = UInt64(rawReadU32(fieldTi + TI_OFF_INSTANCE_SIZE))
+    // Keep the base live on the scanned carrier across allocation. The
+    // counted page pin also keeps the derived address stable. Static and
+    // local storage do not belong to a movable heap page.
+    let pin = obj != 0u64 && fieldSize != 0u64 &&
+        loaderCallHook3(LOADER_HOOK_IS_HEAP_ADDR, obj, 0u64, 0u64) != 0u64
+    if (pin) { let _ = loaderCallHook3(LOADER_HOOK_PIN_ARRAY, obj, 1u64, 0u64) }
     let box = loaderCallHook3(LOADER_HOOK_ALLOC_OBJECT, fieldTi, boxSize, 0u64)
-    if (box == 0u64 || fieldSize == 0u64) {
-        return box
+    if (box != 0u64 && fieldSize != 0u64) {
+        if (kind == FI_KIND_STRUCT_LIKE || (kind == FI_KIND_VARRAY && tlHasRefField(fieldTi))) {
+            refValueCopy(box + 8u64, fieldAddr, fieldTi)
+        } else {
+            timCopyBytes(box + 8u64, fieldAddr, fieldSize)
+        }
     }
-    if (kind == FI_KIND_STRUCT_LIKE || (kind == FI_KIND_VARRAY && tlHasRefField(fieldTi))) {
-        refValueCopy(box + 8u64, fieldAddr, fieldTi)
-    } else {
-        timCopyBytes(box + 8u64, fieldAddr, fieldSize)
-    }
+    if (pin) { let _ = loaderCallHook3(LOADER_HOOK_PIN_ARRAY, obj, 0u64, 0u64) }
     return box
 }
 
@@ -749,12 +755,13 @@ public func loaderCheckMethodActualArgs(mi: UInt64, genericArgs: UInt64, actualA
             let cCnt = rawReadU32(gti + GTI_OFF_CONSTRAINT_NUM)
             let cArr = rawReadU64(gti + GTI_OFF_ARGS_OR_CONSTRAINTS)
             var cIdx = 0u32
-            while (cIdx < cCnt && cArr != 0u64) {
+            if (cCnt != 0u32 && cArr == 0u64) { return false }
+            while (cIdx < cCnt) {
                 var cTi = rawReadU64(cArr + UInt64(cIdx) * 8u64)
                 if (cTi != 0u64 && tiIsGeneric(cTi)) {
                     cTi = methodResolveGenericType(mi, cTi, genericArgs)
                 }
-                if (cTi == 0u64 || !loaderIsSubType(actualG, cTi)) {
+                if (!timSatisfiesConstraint(actualG, cTi)) {
                     return false
                 }
                 cIdx = cIdx + 1u32

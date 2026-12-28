@@ -914,7 +914,7 @@ func timBuildNewTypeInfo(tt: UInt64, argSize: UInt32, args: UInt64, shell: UInt6
         typeArgNum = UInt16(argSize)
     }
     timWriteU16LE(ti + TI_OFF_FIELD_NUM, fieldNum)
-    rawWriteU8(ti + TI_OFF_TYPE_ARGS_NUM, UInt8(typeArgNum & 0xFFu16))
+    rawWriteU8(ti + TI_OFF_TYPE_ARGS_NUM, UInt8(typeArgNum))
 
     if (kindByte == XM_KIND_RAWARRAY || kindByte == XM_KIND_CPOINTER) {
         if (argSize > 0u32) {
@@ -1006,6 +1006,13 @@ public func loaderGetOrCreateTypeInfo(tt: UInt64, argSize: UInt32, typeArgs: UIn
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     if (tt == 0u64 || (argSize > 0u32 && typeArgs == 0u64)) { return 0u64 }
+    // Validate before hashing, allocating a descriptor or narrowing either
+    // count. VArray's argSize describes its length, not its generic arity.
+    let kind = rawReadU8(tt + OM_TT_OFF_TYPE)
+    let variadic = kind == XM_KIND_CFUNC || kind == TL_KIND_TUPLE ||
+        Int8(kind) == META_KIND_FUNC || kind == XM_KIND_RAWARRAY
+    if ((variadic && argSize > 255u32) ||
+        (!variadic && readU16LE(tt + TT_OFF_TYPE_ARGS_NUM) > 255u16)) { return 0u64 }
     let mgr = timManager()
     if (mgr == 0u64) { return 0u64 }
     let epoch = timEpoch()
@@ -1212,50 +1219,42 @@ public func loaderGetOrCreateTypeInfoForReflect(tt: UInt64, args: UInt64): UInt6
     if (tt == 0u64 || args == 0u64) {
         return 0u64
     }
-    let rawPtr = rawReadU64(args)
-    if (rawPtr == 0u64) {
-        return 0u64
-    }
-    let len = rawReadU64(rawPtr + 8u64)
-    if (len == 0u64) {
-        return 0u64
-    }
+    let rawPtr = refReadOop(args, args)
+    let start = rawReadU64(args + 8u64)
+    let len = rawReadU64(args + 16u64)
+    if (rawPtr == 0u64 || len == 0u64 || len > 255u64 ||
+        miArrayViewInBounds(start, len, rawReadU64(rawPtr + 8u64)) == 0u32) { return 0u64 }
     let kind = rawReadU8(tt + OM_TT_OFF_TYPE)
     if (kind == XM_KIND_RAWARRAY || kind == XM_KIND_VARRAY || kind == XM_KIND_CPOINTER) {
-        if (len != 1u64) {
-            return 0u64
-        }
+        if (len != 1u64) { return 0u64 }
     } else if (UInt64(readU16LE(tt + TT_OFF_TYPE_ARGS_NUM)) != len) {
         return 0u64
     }
     let ri = rawReadU64(tt + TT_OFF_REFLECT_INFO)
-    let dataBase = rawPtr + 16u64
-    if (ri != 0u64) {
-        let declGti = rawReadU64(ri + RI_OFF_DECLARING_GTI)
-        if (declGti != 0u64) {
-            let gArgs = rawReadU64(declGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-            var idx = 0u64
-            while (idx < len && gArgs != 0u64) {
-                let actualTi = rawReadU64(dataBase + idx * 8u64)
-                let paramGti = rawReadU64(gArgs + idx * 8u64)
-                if (paramGti != 0u64) {
-                    let cCnt = UInt64(rawReadU32(paramGti + GTI_OFF_CONSTRAINT_NUM))
-                    let cArr = rawReadU64(paramGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-                    var cIdx = 0u64
-                    while (cIdx < cCnt && cArr != 0u64) {
-                        var cTi = rawReadU64(cArr + cIdx * 8u64)
-                        if (cTi != 0u64 && tiIsGeneric(cTi)) {
-                            cTi = timResolveGenericTypeFromArgs(cTi, dataBase, len, declGti)
-                        }
-                        if (actualTi == 0u64 || cTi == 0u64 || !loaderIsSubType(actualTi, cTi)) {
-                            return 0u64
-                        }
-                        cIdx = cIdx + 1u64
-                    }
-                }
-                idx = idx + 1u64
+    if (ri == 0u64) { return 0u64 }
+    let declGti = rawReadU64(ri + RI_OFF_DECLARING_GTI)
+    if (declGti == 0u64 || UInt64(rawReadU8(declGti + GTI_OFF_ARGS_NUM)) < len) { return 0u64 }
+    let gArgs = rawReadU64(declGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+    if (gArgs == 0u64) { return 0u64 }
+    let dataBase = rawPtr + 16u64 + start * 8u64
+    var idx = 0u64
+    while (idx < len) {
+        let actualTi = rawReadU64(dataBase + idx * 8u64)
+        let paramGti = rawReadU64(gArgs + idx * 8u64)
+        if (actualTi == 0u64 || tiIsGeneric(actualTi) || paramGti == 0u64) { return 0u64 }
+        let cCnt = UInt64(rawReadU32(paramGti + GTI_OFF_CONSTRAINT_NUM))
+        let cArr = rawReadU64(paramGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
+        if (cCnt != 0u64 && cArr == 0u64) { return 0u64 }
+        var cIdx = 0u64
+        while (cIdx < cCnt) {
+            var cTi = rawReadU64(cArr + cIdx * 8u64)
+            if (cTi != 0u64 && tiIsGeneric(cTi)) {
+                cTi = timResolveGenericTypeFromArgs(cTi, dataBase, len, declGti)
             }
+            if (!timSatisfiesConstraint(actualTi, cTi)) { return 0u64 }
+            cIdx += 1u64
         }
+        idx += 1u64
     }
     return loaderGetOrCreateTypeInfo(tt, UInt32(len), dataBase)
 }
@@ -1918,6 +1917,19 @@ public func loaderGetTypeTemplate(name: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func timEnumInterfaces(ti: UInt64, wantIdx: UInt32): UInt64 {
+    let mgr = timManager()
+    if (mgr == 0u64) { return 0u64 }
+    // Match dispatch lookup's lifetime protocol. An extension callback
+    // may re-enter the loader, so never hold the writer mutex here.
+    let readers = timU64Ptr(mgr + TIM_OFF_READERS)
+    let _ = atomicFetchAddU64(readers, 1u64)
+    let result = timEnumInterfacesImpl(ti, wantIdx)
+    let _ = atomicFetchSubU64(readers, 1u64)
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timEnumInterfacesImpl(ti: UInt64, wantIdx: UInt32): UInt64 {
     if (ti == 0u64) {
         return 0u64
     }
@@ -1942,89 +1954,125 @@ func timEnumInterfaces(ti: UInt64, wantIdx: UInt32): UInt64 {
         return if (wantIdx == 0xFFFF_FFFFu32) { UInt64(found) } else { 0u64 }
     }
 
-    // Deduplicate up to 256 interfaces using an arena scratch table.
-    let seenCap = 256u64
-    let seen = loaderArenaAlloc(seenCap * 8u64)
-    if (seen == 0u64) {
-        return 0u64
-    }
-    var seenCnt = 0u64
-
+    var seen = TimBoundList()
     var cur = ti
     var hops = 0u64
-    while (cur != 0u64 && hops < 65536u64) {
-        let entries = tiVExtensionDataStart(cur)
-        let count = tiValidInheritNum(cur)
-        var i = 0u64
-        while (entries != 0u64 && i < count && i < 65536u64) {
-            let ed = rawReadU64(entries + i * 8u64)
-            if (ed == 0u64) {
-                break
-            }
-            if (edMatchesWhere(ed, cur)) {
-                let itf = edResolveInterface(ed, cur)
-                if (tiIsInterface(itf)) {
-                    let itfUuid = timTiUuid(itf)
-                    var dup = false
-                    var j = 0u64
-                    while (j < seenCnt) {
-                        let s = rawReadU64(seen + j * 8u64)
-                        if (s == itf || (itfUuid != 0u32 && timTiUuid(s) == itfUuid)) {
-                            dup = true
-                            break
-                        }
-                        j = j + 1u64
-                    }
-                    if (!dup && seenCnt < seenCap) {
-                        if (wantIdx != 0xFFFF_FFFFu32 && UInt32(seenCnt) == wantIdx) {
-                            return itf
-                        }
-                        rawWriteU64(seen + seenCnt * 8u64, itf)
-                        seenCnt = seenCnt + 1u64
-                    }
-                }
-            }
-            i = i + 1u64
-        }
+    while (cur != 0u64 && hops < 65536u64 && !seen.failed) {
+        seen.addInner(cur)
         cur = rawReadU64(cur + TI_OFF_SUPER)
-        hops = hops + 1u64
+        hops += 1u64
+    }
+    seen.addOuter(ti)
+    let result = if (seen.failed) { 0u64 } else if (wantIdx == 0xFFFF_FFFFu32) {
+        seen.count
+    } else if (UInt64(wantIdx) < seen.count) {
+        rawReadU64(seen.data + UInt64(wantIdx) * 8u64)
+    } else { 0u64 }
+    seen.release()
+    return result
+}
+
+// Temporary, deduplicated worklist. A fixed cap could silently discard a
+// bound declaring a static member. Keep this off the permanent loader arena.
+struct TimBoundList {
+    var data = 0u64
+    var count = 0u64
+    var bytes = 0u64
+    var failed = false
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    func release(): Unit {
+        if (data != 0u64) { let _ = sysMunmap(data, bytes) }
     }
 
-    // Also include matching outer extensions registered in the catalog.
-    let mgr = timManagerPeek()
-    if (mgr != 0u64) {
-        let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
-        let cnt = atomicLoadAcquireU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT))
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    mut func add(ti: UInt64): Unit {
+        if (failed || ti == 0u64) { return }
+        if (tiIsGeneric(ti)) { failed = true; return }
+        let uuid = timTiUuid(ti)
         var i = 0u64
-        while (i < cnt) {
-            let ed = atomicLoadAcquireU64(timU64Ptr(list + i * OEXT_BYTES + OEXT_OFF_ED))
-            if (ed != 0u64 && edTargetMatchesTi(ed, ti) && edMatchesWhere(ed, ti)) {
-                let itf = edResolveInterface(ed, ti)
-                if (tiIsInterface(itf)) {
-                    let itfUuid = timTiUuid(itf)
-                    var dup = false
-                    var j = 0u64
-                    while (j < seenCnt) {
-                        let s = rawReadU64(seen + j * 8u64)
-                        if (s == itf || (itfUuid != 0u32 && timTiUuid(s) == itfUuid)) {
-                            dup = true
-                            break
-                        }
-                        j = j + 1u64
-                    }
-                    if (!dup && seenCnt < seenCap) {
-                        if (wantIdx != 0xFFFF_FFFFu32 && UInt32(seenCnt) == wantIdx) {
-                            return itf
-                        }
-                        rawWriteU64(seen + seenCnt * 8u64, itf)
-                        seenCnt = seenCnt + 1u64
-                    }
-                }
+        while (i < count) {
+            let other = rawReadU64(data + i * 8u64)
+            if (other == ti || (uuid != 0u32 && timTiUuid(other) == uuid)) { return }
+            i += 1u64
+        }
+        if (count * 8u64 == bytes) {
+            let size = if (bytes == 0u64) { 4096u64 } else { bytes * 2u64 }
+            let buf = anonMap(size)
+            if (buf == 0u64) { failed = true; return }
+            if (data != 0u64) {
+                timCopyBytes(buf, data, bytes)
+                release()
             }
-            i = i + 1u64
+            data = buf
+            bytes = size
+        }
+        rawWriteU64(data + count * 8u64, ti)
+        count += 1u64
+    }
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    mut func addExtension(ed: UInt64, ti: UInt64): Unit {
+        if (edMatchesWhere(ed, ti)) {
+            let itf = edResolveInterface(ed, ti)
+            if (tiIsInterface(itf)) { add(itf) }
         }
     }
-    return if (wantIdx == 0xFFFF_FFFFu32) { seenCnt } else { 0u64 }
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    mut func addInner(ti: UInt64): Unit {
+        let entries = tiVExtensionDataStart(ti)
+        // validInheritNum covers only the prefix. Like subtype lookup,
+        // stop at the first record belonging to another type.
+        var i = 0u64
+        while (entries != 0u64 && !failed) {
+            let ed = rawReadU64(entries + i * 8u64)
+            if (ed == 0u64 || !edTargetMatchesTi(ed, ti)) { break }
+            addExtension(ed, ti)
+            i += 1u64
+        }
+    }
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    mut func addOuter(ti: UInt64): Unit {
+        let mgr = timManagerPeek()
+        if (mgr == 0u64) { return }
+        let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+        let n = timAcquire(mgr + TIM_OFF_EXT_COUNT)
+        var i = 0u64
+        while (i < n && !failed) {
+            let ed = timAcquire(list + i * OEXT_BYTES + OEXT_OFF_ED)
+            if (ed != 0u64 && edTargetMatchesTi(ed, ti)) { addExtension(ed, ti) }
+            i += 1u64
+        }
+    }
+}
+
+// Nothing is bottom for ordinary subtype checks but has no static members.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timSatisfiesConstraint(actual: UInt64, bound: UInt64): Bool {
+    if (actual == 0u64 || bound == 0u64 || !loaderIsSubType(actual, bound)) { return false }
+    if (tiType(actual) != TI_KIND_NOTHING || (!tiIsClass(bound) && !tiIsInterface(bound))) { return true }
+    let mgr = timManager()
+    if (mgr == 0u64) { return false }
+    let readers = timU64Ptr(mgr + TIM_OFF_READERS)
+    let _ = atomicFetchAddU64(readers, 1u64)
+    var bounds = TimBoundList()
+    bounds.add(bound)
+    var i = 0u64
+    while (i < bounds.count && !bounds.failed) {
+        let ti = rawReadU64(bounds.data + i * 8u64)
+        if (!tiHasReflection(ti) || omTypeGetReflectInfo(ti) == 0u64 || omTypeGetNumOfStaticMethodInfos(ti) != 0u32) {
+            break
+        }
+        bounds.add(rawReadU64(ti + TI_OFF_SUPER))
+        bounds.addInner(ti)
+        bounds.addOuter(ti)
+        i += 1u64
+    }
+    bounds.release()
+    let _ = atomicFetchSubU64(readers, 1u64)
+    return !bounds.failed && i == bounds.count
 }
 
 // `CJ_MCC_GetNumOfInterface(ti) -> U32`

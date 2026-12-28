@@ -1252,6 +1252,20 @@ func testMccAlloc(): Unit {
     eq(zMccReadRefField(tup, tup + 8u64), child, "tuple ref field initialized")
     eq(zLd(tup + 16u64), 0x12345678u64, "tuple primitive field initialized")
 
+    zSt(cjArrBuf + 16u64, 3u64)
+    eq(zMccNewAndInitEnumTupleObject(tupleTi, cjArrBuf), 0u64, "reject view longer than backing array")
+    zSt(cjArrBuf + 8u64, !0u64)
+    zSt(cjArrBuf + 16u64, 2u64)
+    eq(zMccNewAndInitEnumTupleObject(tupleTi, cjArrBuf), 0u64, "reject wrapping argument view")
+    let padded = zMccNewObjArray(refArrTi, 3)
+    let _ = zMccWriteRefFieldStrong(child, padded, padded + 24u64)
+    let _ = zMccWriteRefFieldStrong(boxedVal, padded, padded + 32u64)
+    zSt(cjArrBuf, padded)
+    zSt(cjArrBuf + 8u64, 1u64)
+    let sliced = zMccNewAndInitEnumTupleObject(tupleTi, cjArrBuf)
+    eq(zMccReadRefField(sliced, sliced + 8u64), child, "tuple uses view start")
+    eq(zLd(sliced + 16u64), 0x12345678u64, "tuple uses view length")
+
     // A reused mutator retains its allocation history but no managed
     // roots, local mappings, or poll address from the previous owner.
     let m = zRuntimeCurrentMutator(h)
@@ -1472,6 +1486,9 @@ func testMccLocalRegion(): Unit {
     zSt(tmpPair, heapTarget)
     zSt(tmpPair + 8u64, 555u64)
     let _ = zMccMaybeLocalWriteStruct(localBox, localBox + 8u64, 16u64, tmpPair, 16u64, 0x8000_0000_0000_0001u64)
+    let _ = zMccWriteGenericPayload(localBox2, tmpPair, 16u64)
+    eq(zLd(localBox2 + 8u64), heapTarget, "generic local payload uses plain reference")
+    eq(zLd(localBox2 + 16u64), 555u64, "generic local payload preserves primitive")
     let _ = zMccAssignLocalGeneric(localBox2, localBox, pairStruct)
     eq(zMccReadRefField(localBox2, localBox2 + 8u64), heapTarget, "AssignLocalGeneric copied ref")
     eq(zLd(localBox2 + 16u64), 555u64, "AssignLocalGeneric copied prim")

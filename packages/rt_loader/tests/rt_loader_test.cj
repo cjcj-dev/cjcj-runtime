@@ -1234,8 +1234,14 @@ var g_testDynItfCalls: UInt64 = 0u64
 var g_testDynItfResult: UInt64 = 0u64
 var g_testOuterTiResult: UInt64 = 0u64
 
+var g_moveSource = 0u64
+
 @C
 func testAllocObjectHook(ti: UInt64, size: UInt64, _: UInt64): UInt64 {
+    // Model evacuation during allocation by poisoning an unprotected source.
+    if (g_moveSource != 0u64 && g_testPinEnterCount == g_testPinExitCount) {
+        rawWriteU64(g_moveSource + 8u64, 0u64)
+    }
     let req = (size + 7u64) & !7u64
     let addr = g_testBumpPos
     g_testBumpPos = g_testBumpPos + req
@@ -1341,8 +1347,12 @@ func testSuperFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     return g_testSuperTiToReturn
 }
 
+var g_whereReaders = 0u64
+
 @C
 func testWhereFn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    // REG_OFF_TI_MGR and TIM_OFF_READERS. Purge waits on this count before dlclose.
+    g_whereReaders = rawReadU64(rawReadU64(loaderRegistry() + 64u64) + 152u64)
     return g_testWhereResult
 }
 
@@ -2010,6 +2020,15 @@ func testTypeInfoManagerAndVmt(): Unit {
     checkEqU64("GetOrCreateTypeInfo GCTib bits 0&1", rawReadU64(boxBase1 + TI_OFF_GCTIB), (1u64 << 63u64) | 3u64)
 
     // 2. GetOrCreateTypeInfoForReflect with CJArray<TypeInfo*>
+    let boxRi = page + 0x1800u64
+    let boxDecl = page + 0x1840u64
+    let boxParams = page + 0x1880u64
+    rawWriteU64(boxTt + TT_OFF_REFLECT_INFO, boxRi)
+    rawWriteU64(boxRi + 32u64, boxDecl)
+    rawWriteU8(boxDecl + 9u64, 1u8)
+    rawWriteU64(boxDecl + 16u64, boxParams)
+    rawWriteU64(boxParams, boxParams + 16u64)
+    rawWriteU8(boxParams + 24u64, 255u8)
     let rawArr = page + 0xB00u64
     let cjArr = page + 0xB80u64
     rawWriteU64(rawArr + 8u64, 1u64)
@@ -2087,7 +2106,7 @@ func testTypeInfoManagerAndVmt(): Unit {
     rawWriteU64(outerEd + 32u64, outerFt)
     g_testDynItfResult = itf2Ti
     g_testWhereResult = 1u64
-    let _ = loaderTimRegisterOuterExtension(0u64, outerEd)
+    let _ = loaderTimRegisterOuterExtension(page, outerEd)
 
     // Trigger UpdateVMT via GetMTableAndOuterTI
     let outerOut = page + 0x1100u64
@@ -2099,7 +2118,9 @@ func testTypeInfoManagerAndVmt(): Unit {
     checkEqU64("GetMethodOuterTI slot 0 == Sub", rawReadU64(outerOut), subTi)
     check("Sub <: I2 via outer dynamic extension", loaderIsSubType(subTi, itf2Ti))
     checkEqU64("GetMTable(Sub, I2) == outerFt", loaderGetMTable(subTi, itf2Ti), outerFt)
+    g_whereReaders = 0u64
     check("GetNumOfInterface(Sub) == 2", loaderGetNumOfInterface(subTi) == 2u32)
+    check("interface enumeration holds image reader", g_whereReaders > 0u64)
     checkEqU64("GetInterface(Sub, 0) == I1", loaderGetInterface(subTi, 0u32), itf1Ti)
     checkEqU64("GetInterface(Sub, 1) == I2", loaderGetInterface(subTi, 1u32), itf2Ti)
 
@@ -2120,7 +2141,7 @@ func testTypeInfoManagerAndVmt(): Unit {
     rawWriteU64(genOuterEd + 8u64, boxTt)
     rawWriteU64(genOuterEd + 16u64, itf1Ti)
     rawWriteU64(genOuterEd + 32u64, genOuterFt)
-    let _ = loaderTimRegisterOuterExtension(0u64, genOuterEd)
+    let _ = loaderTimRegisterOuterExtension(page, genOuterEd)
     g_testOuterTiResult = boxBase1
     checkEqU64("GetMethodOuterTI generic outerTiFunc", loaderGetMethodOuterTI(boxBase1, itf1Ti, 0u64), boxBase1)
 
@@ -2177,6 +2198,7 @@ func testTypeInfoManagerAndVmt(): Unit {
     checkEqU64("conditional subclass override not shadowed by concrete super", subTbl, condSubFt)
     checkEqU64("conditional subclass override outerTI", rawReadU64(subOut), boxSub1)
 
+    let _ = loaderPurgeImageMetadata(page)
     let _ = sysMunmap(page, 65536u64)
 }
 
@@ -2266,6 +2288,13 @@ func testReflectRuntimeAndRawData(): Unit {
     rawWriteU64(obj + 16u64, 0xABCDE0u64)
 
     rawWriteU32(ifi + 4u64, 0u32) // fieldIdx 0 = Int64
+    let managed = unsafe { testAllocObjectHook(clsTi, 24u64, 0u64) }
+    rawWriteU64(managed + 8u64, 456u64)
+    g_moveSource = managed
+    let copy = loaderGetInstanceFieldValue(ifi, clsTi, managed)
+    g_moveSource = 0u64
+    checkEqU64("boxing protects receiver across allocation", rawReadU64(copy + 8u64), 456u64)
+    checkEqU64("boxing balances receiver pin", g_testPinEnterCount, g_testPinExitCount)
     let boxedInt = loaderGetInstanceFieldValue(ifi, clsTi, obj)
     checkEqU64("GetInstanceFieldValue(Int64) boxed value", rawReadU64(boxedInt + 8u64), 123456u64)
     rawWriteU64(boxedInt + 8u64, 987654u64)
@@ -2370,6 +2399,103 @@ func testReflectRuntimeAndRawData(): Unit {
     let _ = sysMunmap(page, 65536u64)
 }
 
+func testGenericMetadataBounds(): Unit {
+    let r = sysMmap(0u64, 16384u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    let p = r.valU64()
+    let formal = p + 128u64
+    let bound = p + 256u64
+    let open = p + 384u64
+    let tt = p + 512u64
+    let ed = p + 640u64
+    let table = p + 704u64
+    let constraints = p + 768u64
+    rawWriteU8(formal + TI_OFF_TYPE, 255u8)
+    rawWriteU32(formal + 12u64, 1u32)
+    rawWriteU64(formal + 16u64, constraints)
+    rawWriteU64(constraints, bound)
+    rawWriteU8(bound + TI_OFF_TYPE, 129u8)
+    rawWriteU8(open + TI_OFF_TYPE, 254u8)
+    rawWriteU64(open + 24u64, tt)
+    rawWriteU64(tt + TT_OFF_VEXT, table)
+    rawWriteU64(table, ed)
+    rawWriteU32(ed, 1u32)
+    rawWriteU8(ed + 4u64, 1u8)
+    rawWriteU64(ed + 8u64, tt)
+    rawWriteU64(ed + 16u64, bound)
+    check("formal parameter uses declared constraints", loaderIsSubType(formal, bound))
+    check("open application uses fixed interfaces", loaderIsSubType(open, bound))
+    rawWriteU64(ed + 24u64, 1u64)
+    check("open application skips conditional interface", !loaderIsSubType(open, bound))
+
+    let nothing = p + 896u64
+    let mi = p + 1024u64
+    let params = p + 1152u64
+    let types = p + 1280u64
+    let raw = p + 1408u64
+    let actual = p + 1536u64
+    let ri = p + 1664u64
+    let parent = p + 1792u64
+    rawWriteU8(mi + MI_OFF_GENERIC_PARAM_CNT, 1u8)
+    rawWriteU64(mi + MI_OFF_GENERIC_PARAMS, params - (mi + MI_OFF_GENERIC_PARAMS))
+    rawWriteU64(params, formal)
+    rawWriteU64(types, raw)
+    rawWriteU64(types + 16u64, 1u64)
+    rawWriteU64(raw + 8u64, 1u64)
+    rawWriteU64(raw + 16u64, nothing)
+    rawWriteU64(actual, actual + 32u64)
+    check("Nothing remains a subtype", loaderIsSubType(nothing, bound))
+    check("Nothing requires reflection", !loaderCheckMethodActualArgs(mi, types, actual))
+    rawWriteU8(bound + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(bound + TI_OFF_REFLECT, ri)
+    check("Nothing accepts instance-only bound", loaderCheckMethodActualArgs(mi, types, actual))
+    rawWriteU64(bound + TI_OFF_SUPER, parent)
+    rawWriteU8(parent + TI_OFF_TYPE, 128u8)
+    rawWriteU8(parent + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(parent + TI_OFF_REFLECT, ri + 64u64)
+    rawWriteU32(ri + 64u64 + RI_OFF_STAT_METHOD_CNT, 1u32)
+    check("Nothing rejects inherited static method", !loaderCheckMethodActualArgs(mi, types, actual))
+    rawWriteU64(bound + TI_OFF_SUPER, 0u64)
+    rawWriteU64(bound + TI_OFF_VEXT, table)
+    rawWriteU32(ed, 0u32)
+    rawWriteU64(ed + 8u64, bound)
+    rawWriteU64(ed + 16u64, parent)
+    rawWriteU64(ed + 24u64, 0u64)
+    rawWriteU8(parent + TI_OFF_TYPE, 129u8)
+    check("Nothing rejects extended interface static method", !loaderCheckMethodActualArgs(mi, types, actual))
+
+    let box = p + 2048u64
+    let boxRi = p + 2176u64
+    rawWriteU64(box, p + 2304u64)
+    writeCStr(p + 2304u64, "demo:Constraint")
+    rawWriteU8(box + TI_OFF_TYPE, 128u8)
+    rawWriteU8(box + 12u64, 1u8)
+    rawWriteU64(nothing, p + 2368u64)
+    writeCStr(p + 2368u64, "Nothing")
+    checkEqU64("reflect rejects missing table", loaderGetOrCreateTypeInfoForReflect(box, types), 0u64)
+    rawWriteU64(box + TT_OFF_REFLECT_INFO, boxRi)
+    checkEqU64("reflect rejects missing declaration", loaderGetOrCreateTypeInfoForReflect(box, types), 0u64)
+    rawWriteU64(boxRi + 32u64, open)
+    rawWriteU8(open + 9u64, 1u8)
+    rawWriteU64(open + 16u64, params)
+    checkEqU64("reflect rejects unsatisfied bound", loaderGetOrCreateTypeInfoForReflect(box, types), 0u64)
+    rawWriteU64(types + 8u64, !0u64)
+    checkEqU64("reflect rejects wrapping slice", loaderGetOrCreateTypeInfoForReflect(box, types), 0u64)
+    rawWriteU32(ri + 64u64 + RI_OFF_STAT_METHOD_CNT, 0u32)
+    rawWriteU64(raw + 8u64, 2u64)
+    rawWriteU64(raw + 24u64, nothing)
+    rawWriteU64(types + 8u64, 1u64)
+    check("reflect accepts valid slice", loaderGetOrCreateTypeInfoForReflect(box, types) != 0u64)
+
+    let fn = p + 2560u64
+    let args = p + 4096u64
+    rawWriteU8(fn + TI_OFF_TYPE, 19u8)
+    for (i in 0..256) { rawWriteU64(args + UInt64(i) * 8u64, nothing) }
+    let large = loaderGetOrCreateTypeInfo(fn, 255u32, args)
+    check("255 arguments fit", large != 0u64 && rawReadU8(large + TI_OFF_TYPE_ARGS_NUM) == 255u8)
+    checkEqU64("reject 256 before narrowing", loaderGetOrCreateTypeInfo(fn, 256u32, args), 0u64)
+    let _ = sysMunmap(p, 16384u64)
+}
+
 main(): Int64 {
     testHeaderValidationAndGcFlags()
     testReflectMetadataDecoders()
@@ -2389,6 +2515,7 @@ main(): Int64 {
     testMacroLookupCache()
     testTypeInfoManagerAndVmt()
     testReflectRuntimeAndRawData()
+    testGenericMetadataBounds()
     println("[rt_loader_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

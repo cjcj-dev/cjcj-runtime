@@ -380,11 +380,11 @@ func timSubtypeSlow(ti: UInt64, target: UInt64, unstable: CPointer<UInt64>): UIn
         if (!tiIsGeneric(ti)) {
             return 0u32
         }
-        if (tiType(ti) == TI_KIND_GENERIC_CUSTOM) {
+        if (tiType(ti) == TI_KIND_GENERIC_TI) {
             let constraints = rawReadU64(ti + GTI_OFF_ARGS_OR_CONSTRAINTS)
             let count = rawReadU32(ti + GTI_OFF_CONSTRAINT_NUM)
             var i = 0u64
-            while (i < UInt64(count) && i < 65536u64) {
+            while (constraints != 0u64 && i < UInt64(count) && i < 65536u64) {
                 let constraint = rawReadU64(constraints + i * 8u64)
                 if (constraint != 0u64 && loaderTypeInfoIsSubType(constraint, target) == 1u32) {
                     return 1u32
@@ -393,6 +393,7 @@ func timSubtypeSlow(ti: UInt64, target: UInt64, unstable: CPointer<UInt64>): UIn
             }
             return 0u32
         }
+        if (!tiIsInterface(target)) { return 0u32 }
         let sourceGeneric = rawReadU64(ti + GTI_OFF_SOURCE_GENERIC)
         let entries = if (sourceGeneric == 0u64) { 0u64 } else { rawReadU64(sourceGeneric + TT_OFF_VEXT) }
         var i = 0u64
