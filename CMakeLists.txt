@@ -322,10 +322,9 @@ function(_global_asm output source)
         list(APPEND ASM_FLAGS ${_target_flags})
     endif()
     add_custom_command(OUTPUT "${output}"
-        COMMAND "${CMAKE_COMMAND}" -E env ${_compiler_env}
-            "${CMAKE_COMMAND}" "-DSOURCE=${source}" "-DOUTPUT=${output}" "-DWORK=${_out}/asm/${_unit}"
+        COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${source}" "-DOUTPUT=${output}" "-DWORK=${_out}/asm/${_unit}"
             "-DARCH=${_target_arch}" "-DOS=${_os}" "-DTRIPLE=${_target_triple}"
-            "-DFRONTEND=${_cjcj_frontend}" "-DDIS=${_cjcj_dis}"
+            "-DFRONTEND=${_cjcj_frontend}" "-DDIS=${_cjcj_dis}" "-DSDK_ENV=${_compiler_env}"
             "-DCLANG=${_cjcj_clang}" "-DFLAGS=${ASM_FLAGS}" "-DCFG=${ASM_CFG}"
             "-DLAYOUT=${ASM_LAYOUT}" "-DBINDINGS=${ASM_BINDINGS}" "-DLTO_MODULE=${ASM_LTO_MODULE}" -P "${_script}"
         DEPENDS "${source}" ${_deps} ${ASM_BINDINGS} ${ASM_LTO_MODULE}

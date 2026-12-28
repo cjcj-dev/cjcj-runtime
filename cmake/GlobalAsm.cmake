@@ -25,14 +25,19 @@ if (LAYOUT)
     # instructions that use them, in particular AArch64 address operands.
     set(context "${packages}/rt_asm/src/asm/00_context.cj")
 endif()
+if (SDK_ENV)
+    set(_run_sdk "${CMAKE_COMMAND}" -E env ${SDK_ENV})
+else()
+    set(_run_sdk "")
+endif()
 execute_process(
-    COMMAND "${FRONTEND}" "--cfg=asm_arch=${ARCH},asm_os=${OS}${CFG}"
+    COMMAND ${_run_sdk} "${FRONTEND}" "--cfg=asm_arch=${ARCH},asm_os=${OS}${CFG}"
         --output-type=staticlib ${context} "${SOURCE}" -o input.bc
     WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE result)
 if (NOT result EQUAL 0 OR NOT EXISTS "${WORK}/input.bc")
     message(FATAL_ERROR "Cannot lower ${SOURCE}")
 endif()
-execute_process(COMMAND "${DIS}" "${WORK}/input.bc" -o -
+execute_process(COMMAND ${_run_sdk} "${DIS}" "${WORK}/input.bc" -o -
     OUTPUT_VARIABLE ir RESULT_VARIABLE result)
 string(FIND "${ir}" "\nmodule asm" start)
 if (NOT result EQUAL 0 OR start LESS 0)
@@ -75,7 +80,7 @@ endif()
 if (LTO_MODULE)
     # llvm-link accepts textual IR. Use the freestanding package's exact target
     # metadata, since clang and cjc spell the AArch64 triple and layout differently.
-    execute_process(COMMAND "${DIS}" "${LTO_MODULE}" -o -
+    execute_process(COMMAND ${_run_sdk} "${DIS}" "${LTO_MODULE}" -o -
         OUTPUT_VARIABLE package RESULT_VARIABLE result)
     string(REGEX MATCH "target datalayout = [^\n]+\ntarget triple = [^\n]+" target "${package}")
     if (NOT result EQUAL 0 OR NOT target)
