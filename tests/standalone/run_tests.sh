@@ -11,6 +11,16 @@ trap 'rm -rf "$build"' EXIT
 "$CANGJIE_HOME/bin/cjc" "${1:--O0}" --output-type=dylib "$tests/fixtures/broken.cj" -o "$build/libbroken.so"
 export LD_LIBRARY_PATH="$build:$LD_LIBRARY_PATH"
 
+echo "== startup heap bounds"
+"$CANGJIE_HOME/bin/cjc" "${1:--O0}" "$tests/fixtures/heap_size.cj" -o "$build/heap_size"
+for size in 2MB 4MB 64MB; do
+    expected=6291456
+    if [[ "$size" == 64MB ]]; then expected=67108864; fi
+    actual="$(cjHeapSize="$size" timeout 10 "$build/heap_size")"
+    echo "$size -> $actual"
+    [[ "$actual" == "$expected" ]]
+done
+
 for source in "$tests"/*.cj; do
     name="$(basename "$source" .cj)"
     echo "== $name"

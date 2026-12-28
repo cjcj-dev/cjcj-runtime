@@ -507,7 +507,7 @@ public func zBarrierSelfHealLoadGood(
     }
     var cur = observed
     while (true) {
-        let prevRaw = atomicCasValU64(slot, cur.raw, healPtr.raw)
+        let prevRaw = zxCasU64(slot, cur.raw, healPtr.raw)
         if (prevRaw == cur.raw) {
             return true
         }
@@ -535,7 +535,7 @@ public func zBarrierSelfHealStoreGood(
     }
     var cur = observed
     while (true) {
-        let prevRaw = atomicCasValU64(slot, cur.raw, healPtr.raw)
+        let prevRaw = zxCasU64(slot, cur.raw, healPtr.raw)
         if (prevRaw == cur.raw) {
             return true
         }

@@ -410,8 +410,14 @@ func testLiveSelfImageAndOracle(): Unit {
     let _ = loaderUnregisterImage(symHdr)
     checkEqU64("live image count == 0 after unload", loaderLiveImageCount(), 0u64)
     checkEqU64("FindFuncDesc after unload == 0", loaderFindFuncDesc(firstPC), 0u64)
+    checkEqU64("FindFuncStart after unload == 0", loaderFindFuncStart(firstPC), 0u64)
     check("IsStaticTypeInfo after unload == false", !loaderIsStaticTypeInfo(foundTi))
     check("double unload returns false", !loaderUnregisterImage(symHdr))
+    check("reload after cached miss", loaderRegisterImage(symHdr) >= 0)
+    let (start, desc) = loaderFindFunc(firstPC)
+    checkEqU64("reloaded start", start, firstPC)
+    checkEqU64("reloaded descriptor", desc, firstDesc)
+    check("unload reloaded image", loaderUnregisterImage(symHdr))
 }
 
 // Writes `text` plus a terminating NUL at `addr`.

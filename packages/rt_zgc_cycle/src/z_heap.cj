@@ -542,6 +542,7 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_REQUEST_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_EXPLICIT_GC_LOCK)))
     zSetColor(h, ZColorState.create(bits, false))
     zHandshakeInit(h)
     if (!zHeapIsComplete(h)) {

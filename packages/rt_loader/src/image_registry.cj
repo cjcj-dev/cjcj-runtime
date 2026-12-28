@@ -10,10 +10,8 @@
 //   - `Loader/ElfUnloadQuiescence.cpp:1222-1224` (re-registering a live image returns the existing one)
 //
 // Storage: one anonymous mapping for the slot table plus one anonymous mapping per image for its
-// function-range array. No managed heap, no libc. A `FutexMutex` serializes register / unregister /
-// lookup. First-time creation of the slot table is not itself locked: the C++ loader relies on
-// the same property (`LoaderManager.cpp:142`, on-load runs from `.init_array` under the dynamic
-// linker's load lock, which serializes every image constructor in the process).
+// function-range array. Writers hold the registry mutex. Unwinders read a published
+// list of slots with immutable ranges, or a cached copy of a previous result.
 
 package rt_loader
 
@@ -27,6 +25,7 @@ import rt_mem.{
     atomicLoadAcquireU64,
     atomicStoreReleaseU64,
     atomicCasValU64,
+    atomicFetchAddU64, atomicFetchSubU64, atomicFenceSeqCst, cpuPause, RawAddr,
     rawReadU32,
     rawReadU64,
     rawWriteU64,
@@ -109,6 +108,12 @@ let REG_OFF_DYN_LIB: UInt64 = 80u64
 let REG_OFF_FORMAT_BACKENDS: UInt64 = 96u64
 // 17 runtime bridge hooks: offsets 128..263.
 let REG_OFF_HOOKS: UInt64 = 128u64
+
+// Two fixed snapshots after the ABI slot table. Each has a reader count,
+// a length and a dense vector of slot addresses in registration slot order.
+const REG_PC_EPOCH = 320u64
+const PC_CACHE_SIZE = 128u64
+const PC_CACHE_STRIDE = 64u64
 
 const LOADER_ARENA_CHUNK_BYTES: UInt64 = 1048576u64 // 1 MiB
 
@@ -213,7 +218,7 @@ public func loaderRegistry(): UInt64 {
     if (cur != 0u64) {
         return cur
     }
-    let bytes = pageRound(LOADER_TABLE_HDR_BYTES + UInt64(LOADER_MAX_IMAGES) * LOADER_SLOT_BYTES)
+    let bytes = pageRound(pcCache(0u64) + PC_CACHE_SIZE * PC_CACHE_STRIDE)
     let base = anonMap(bytes)
     if (base == 0u64) {
         return 0u64
@@ -773,6 +778,7 @@ public func loaderRegisterImage(hdr: UInt64): Int64 {
     rawWriteU64(slot + SLOT_OFF_HEADER, hdr)
     rawWriteU64(reg + REG_OFF_LIVE, rawReadU64(reg + REG_OFF_LIVE) + 1u64)
     rawWriteU64(reg + REG_OFF_LOADS, rawReadU64(reg + REG_OFF_LOADS) + 1u64)
+    publishPcList(reg)
     futexMutexUnlock(lock)
     return free
 }
@@ -828,6 +834,7 @@ public func loaderUnregisterImage(hdr: UInt64): Bool {
     let _ = loaderCallHook3(LOADER_HOOK_UNREGISTER_ROOTS, rawReadU64(slot + SLOT_OFF_ROOTS),
         rawReadU64(slot + SLOT_OFF_ROOT_COUNT), 0u64)
     rawWriteU64(slot + SLOT_OFF_HEADER, 0u64)
+    publishPcList(reg)
     if (arr != 0u64 && bytes != 0u64) {
         let _ = sysMunmap(arr, bytes)
     }
@@ -879,7 +886,8 @@ public func loaderSlotField(slot: UInt64, off: UInt64): UInt64 {
     return rawReadU64(slot + off)
 }
 
-// Binary search in one image's sorted ranges: last start <= pc, then pc < end.
+// Returns the range record, valid only under the registry lock or a pinned
+// snapshot. Binary search for last start <= pc, then check pc < end.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -908,72 +916,121 @@ func lookupInSlot(slot: UInt64, pc: UInt64): UInt64 {
     }
     let e = arr + (lo - 1u64) * LOADER_FUNC_RANGE_BYTES
     if (pc < rawReadU64(e + 8u64)) {
-        return rawReadU64(e + 16u64)
+        return e
     }
     return 0u64
 }
 
-// `ElfUnloadQuiescence::FindFunctionDescriptor(pc)`: the `MFuncDesc` covering `pc`, or 0.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func loaderFindFuncDesc(pc: UInt64): UInt64 {
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return 0u64
-    }
-    let lock = registryLock(reg)
-    futexMutexLock(lock)
-    var found = 0u64
-    var i: Int64 = 0
-    while (i < LOADER_MAX_IMAGES && found == 0u64) {
-        let slot = loaderSlotAddr(reg, i)
-        if (rawReadU64(slot + SLOT_OFF_HEADER) != 0u64) {
-            found = lookupInSlot(slot, pc)
-        }
-        i = i + 1
-    }
-    futexMutexUnlock(lock)
-    return found
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func pcWord(addr: UInt64): CPointer<UInt64> { return RawAddr.make(addr).toU64Ptr() }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pcList(reg: UInt64, index: UInt64): UInt64 {
+    let start = loaderSlotAddr(reg, LOADER_MAX_IMAGES)
+    return start + index * (64u64 + UInt64(LOADER_MAX_IMAGES) * 8u64)
 }
 
-// Start PC of the function covering `pc` (0 if none). Useful for frame-type classification.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func loaderFindFuncStart(pc: UInt64): UInt64 {
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return 0u64
-    }
-    let lock = registryLock(reg)
-    futexMutexLock(lock)
-    var found = 0u64
-    var i: Int64 = 0
-    while (i < LOADER_MAX_IMAGES && found == 0u64) {
-        let slot = loaderSlotAddr(reg, i)
-        if (rawReadU64(slot + SLOT_OFF_HEADER) != 0u64 && lookupInSlot(slot, pc) != 0u64) {
-            let n = rawReadU64(slot + SLOT_OFF_RANGE_COUNT)
-            let arr = rawReadU64(slot + SLOT_OFF_RANGES)
-            var lo = 0u64
-            var hi = n
-            while (lo < hi) {
-                let mid = lo + (hi - lo) / 2u64
-                if (frStart(arr, mid) <= pc) {
-                    lo = mid + 1u64
-                } else {
-                    hi = mid
-                }
-            }
-            found = frStart(arr, lo - 1u64)
-        }
-        i = i + 1
-    }
-    futexMutexUnlock(lock)
-    return found
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pcCache(reg: UInt64): UInt64 {
+    // Cache storage follows both snapshots.
+    return pcList(reg, 2u64)
 }
+
+// Publish before draining the previous list. New readers can always make
+// progress, including while an unload is waiting to unmap its ranges.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func publishPcList(reg: UInt64): Unit {
+    let version = pcWord(reg + REG_PC_EPOCH)
+    let old = atomicLoadAcquireU64(version)
+    let list = pcList(reg, (old + 1u64) & 1u64)
+    var n = 0u64
+    var i = 0i64
+    while (i < LOADER_MAX_IMAGES) {
+        let slot = loaderSlotAddr(reg, i)
+        if (rawReadU64(slot + SLOT_OFF_HEADER) != 0u64 && rawReadU64(slot + SLOT_OFF_RANGE_COUNT) != 0u64) {
+            rawWriteU64(list + 16u64 + n * 8u64, slot)
+            n += 1u64
+        }
+        i += 1
+    }
+    rawWriteU64(list + 8u64, n)
+    atomicStoreReleaseU64(version, old + 1u64)
+    atomicFenceSeqCst()
+    let readers = pcWord(pcList(reg, old & 1u64))
+    while (atomicLoadAcquireU64(readers) != 0u64) { cpuPause() }
+}
+
+// Each line holds {sequence, epoch, pc, start, desc}. A racing fill can
+// be skipped. Even negative results are useful for native stack frames.
+// No cache hit ever dereferences a potentially retired range mapping.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cachePc(line: UInt64, epoch: UInt64, pc: UInt64, start: UInt64, desc: UInt64): Unit {
+    let seq = atomicLoadAcquireU64(pcWord(line))
+    if ((seq & 1u64) != 0u64 || atomicCasValU64(pcWord(line), seq, seq + 1u64) != seq) { return }
+    atomicStoreReleaseU64(pcWord(line + 8u64), epoch)
+    atomicStoreReleaseU64(pcWord(line + 16u64), pc)
+    atomicStoreReleaseU64(pcWord(line + 24u64), start)
+    atomicStoreReleaseU64(pcWord(line + 32u64), desc)
+    atomicStoreReleaseU64(pcWord(line), seq + 2u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func findPcSlow(reg: UInt64, line: UInt64, pc: UInt64): (UInt64, UInt64) {
+    let version = pcWord(reg + REG_PC_EPOCH)
+    while (true) {
+        let epoch = atomicLoadAcquireU64(version)
+        let list = pcList(reg, epoch & 1u64)
+        let readers = pcWord(list)
+        let _ = atomicFetchAddU64(readers, 1u64)
+        // Paired store/load fences prevent both sides missing the other's
+        // publication. Validate the full epoch before touching the list.
+        atomicFenceSeqCst()
+        if (atomicLoadAcquireU64(version) != epoch) {
+            let _ = atomicFetchSubU64(readers, 1u64)
+            continue
+        }
+        let n = rawReadU64(list + 8u64)
+        var i = 0u64
+        var start = 0u64
+        var desc = 0u64
+        while (i < n) {
+            let e = lookupInSlot(rawReadU64(list + 16u64 + i * 8u64), pc)
+            if (e != 0u64) {
+                start = rawReadU64(e)
+                desc = rawReadU64(e + 16u64)
+                break
+            }
+            i += 1u64
+        }
+        let _ = atomicFetchSubU64(readers, 1u64)
+        cachePc(line, epoch, pc, start, desc)
+        return (start, desc)
+    }
+    return (0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderFindFunc(pc: UInt64): (UInt64, UInt64) {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64 || pc == 0u64) { return (0u64, 0u64) }
+    let index = (pc ^ (pc >> 7u64) ^ (pc >> 14u64)) & (PC_CACHE_SIZE - 1u64)
+    let line = pcCache(reg) + index * PC_CACHE_STRIDE
+    let seq = atomicLoadAcquireU64(pcWord(line))
+    if ((seq & 1u64) == 0u64 && atomicLoadAcquireU64(pcWord(line + 16u64)) == pc &&
+        atomicLoadAcquireU64(pcWord(line + 8u64)) == atomicLoadAcquireU64(pcWord(reg + REG_PC_EPOCH))) {
+        let start = atomicLoadAcquireU64(pcWord(line + 24u64))
+        let desc = atomicLoadAcquireU64(pcWord(line + 32u64))
+        if (atomicLoadAcquireU64(pcWord(line)) == seq) { return (start, desc) }
+    }
+    return findPcSlow(reg, line, pc)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderFindFuncDesc(pc: UInt64): UInt64 { return loaderFindFunc(pc)[1] }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderFindFuncStart(pc: UInt64): UInt64 { return loaderFindFunc(pc)[0] }
 
 // Header of the live image whose metadata/function ranges cover `pc` (0 if none).
 @OverflowWrapping

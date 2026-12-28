@@ -21,7 +21,7 @@ package rt_eh
 import rt_sys.sysCarrierTls
 import rt_obj.{rtStackMapDecodeFrameSize, rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
 import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
-import rt_loader.{loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
+import rt_loader.{loaderFindFunc, loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
     atomicLoadAcquireU64,
     atomicStoreReleaseU64,
@@ -178,8 +178,7 @@ public func ehMccFillInStackTraceRaw(outTriplesAddr: UInt64, maxFrames: Int64): 
     var i: Int64 = 0
     while (i < n) {
         let ip = rawReadU64(pcsAddr + UInt64(i) * 8u64)
-        let funcStart = loaderFindFuncStart(ip)
-        let funcDesc = loaderFindFuncDesc(ip)
+        let (funcStart, funcDesc) = loaderFindFunc(ip)
         let dst = outTriplesAddr + UInt64(i) * 24u64
         rawWriteU64(dst, ip)
         rawWriteU64(dst + 8u64, funcStart)

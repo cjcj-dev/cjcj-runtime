@@ -438,7 +438,7 @@ func zRetireTLAB(m: UInt64, gc: Bool): Unit {
         zSt(m + ZM_EDEN, 0u64)
         return
     }
-    zSt(d + ZP_ZERO_END, ready)
+    if (ready > zLd(d + ZP_ZERO_END)) { zSt(d + ZP_ZERO_END, ready) }
     zStRel(d + ZP_TOP, zLd(d + ZP_TOP) - waste)
 }
 
@@ -509,15 +509,31 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zFillSlice(h: UInt64, m: UInt64, buf: UInt64, top: UInt64, size: UInt64, bytes: UInt64): UInt64 {
+    zRecordCheckpoint(h, top)
+    let start = zAddressOf(h, top)
+    // Use the guaranteed-zero prefix of a virgin page or retired private
+    // slice. On recycled pages clear enough for the first request in one
+    // pass, including requests larger than a progressive step.
+    let frontier = zLd(zLd(m + ZM_EDEN) + ZP_ZERO_END)
+    let cleared = if (frontier > top) { frontier - top } else { 0u64 }
+    var ready = if (cleared > size) { size } else { cleared }
+    var zeroed = 0u64
+    if (ready < bytes) {
+        let end = zAlign(bytes, Z_TLAB_ZEROING_STEP)
+        ready = if (end < size) { end } else { size }
+        zeroed = ready - cleared
+        rawMemSet(start + cleared, 0u8, zeroed)
+    }
+    // The reservation already checked the aligned request fits.
     let ptr = CPointer<ZAllocBuffer>(zU64ToBytePtr(buf))
     var b = unsafe { ptr.read() }
-    zRecordCheckpoint(h, top)
-    let _ = b.fillProgressive(zAddressOf(h, top), size)
-    let addr = b.allocate(bytes)
+    let _ = b.fill(start, size, ready, true)
+    b.zeroedBytesTotal += zeroed
+    b.bounds.top = start + bytes
     let seq = zBeginSliceUpdate(m)
     unsafe { ptr.write(b) }
     zStRel(m + ZM_TLAB_SEQ, seq)
-    return addr
+    return start
 }
 
 @OverflowWrapping
@@ -527,6 +543,11 @@ func zFillSlice(h: UInt64, m: UInt64, buf: UInt64, top: UInt64, size: UInt64, by
 func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     let addr = zTryAllocRaw(m, bytes, proactive)
     if (addr != 0u64 || !proactive) { return addr }
+    return zRetryAfterCollection(m, bytes)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRetryAfterCollection(m: UInt64, bytes: UInt64): UInt64 {
     let h = zLd(m + ZM_HEAP)
     if (zLdAcq(h + ZH_DRIVER) == 0u64 || bytes > zLd(h + ZH_MAX_CAPACITY)) { return 0u64 }
     // Other stalled carriers can consume all reclaimed memory before this
@@ -550,6 +571,21 @@ func zAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zTryAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
+    // A TLAB is at most Z_OBJECT_SIZE_LIMIT_SMALL. A successful bump
+    // needs no heap descriptor, page classification or refill state.
+    let buf = zLd(m + ZM_TLAB)
+    if (buf != 0u64) {
+        let top = zLd(buf)
+        if (bytes <= zLd(buf + 8u64) - top) {
+            zSt(buf, top + bytes)
+            return top
+        }
+    }
+    return zAllocRawSlow(m, bytes, proactive)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zAllocRawSlow(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     let h = zLd(m + ZM_HEAP)
     let base = zLd(h + ZH_HEAP_BASE)
     let kind = zPageTypeFor(bytes)
@@ -558,10 +594,6 @@ func zTryAllocRaw(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
         if (buf == 0u64) { buf = zCarrierBuffer(m) }
         if (buf != 0u64) {
             let top = zLd(buf)
-            if (top + bytes <= zLd(buf + 8u64)) {
-                zSt(buf, top + bytes)
-                return top
-            }
             if (top + bytes <= zLd(buf + 24u64)) {
                 let ptr = CPointer<ZAllocBuffer>(zU64ToBytePtr(buf))
                 var b = unsafe { ptr.read() }

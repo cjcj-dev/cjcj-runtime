@@ -16,10 +16,10 @@
 package rt_sync
 
 import rt_asm.{asmCallFn3}
+import rt_sched.schedCarrierId
 import rt_sys.{
     osAddrWait32,
     osAddrWakeAll32,
-    sysCarrierTid,
     sysMmap,
     sysMunmap,
     VMEM_PROT_RW,
@@ -237,7 +237,7 @@ func srGetOrClaimThreadSlot(ctrl: UInt64, tid: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 public func syncCurrentTid(): UInt64 {
-    return UInt64(Int64(sysCarrierTid()))
+    return schedCarrierId()
 }
 
 // Enters GC saferegion for the current OS thread (`Mutator.inline.h:31-42`).

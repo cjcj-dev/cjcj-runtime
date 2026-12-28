@@ -20,7 +20,6 @@ import rt_sys.{
     osAddrWakeAll32,
     sysClockMonotonicNanos,
     sysNanosleep,
-    sysCarrierTid,
     sysSchedYield,
     SYS_ETIMEDOUT
 }
@@ -99,7 +98,7 @@ public const CJ_MCM_BYTES: UInt64 = 16u64
 @NoWriteBarrierRec
 @Frozen
 func currentTidU64(): UInt64 {
-    return UInt64(Int64(sysCarrierTid()))
+    return syncCurrentTid()
 }
 
 // The mutex state machine has at most one outstanding permit. A waiter

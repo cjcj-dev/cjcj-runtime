@@ -285,7 +285,11 @@ public func zRuntimeConfigureHeap(bytes: UInt64): Bool {
     let s = zRtState()
     if (s == 0u64) { return false }
     let max = if (bytes == 0u64) { ZRT_DEFAULT_MAX_CAPACITY } else { zAlign(bytes, Z_GRANULE_SIZE) }
-    zStRel(s + ZRS_CONFIGURED_MAX, max)
+    // Image initialization needs separate pinned and eden pages. A
+    // collection can retire eden while initializers still need a fresh
+    // page, before they can handle allocation failure.
+    let minimum = 3u64 * Z_GRANULE_SIZE
+    zStRel(s + ZRS_CONFIGURED_MAX, if (max < minimum) { minimum } else { max })
     return true
 }
 
@@ -1439,7 +1443,12 @@ public func zMccInvokeGC(_: Bool): UInt64 {
     if (m != 0u64) {
         zMutatorPark(m)
     }
+    // Each explicit gc() must complete a distinct collection. Otherwise
+    // overlapping calls can merge in the driver's single request word.
+    // Serialize only parked callers, leaving allocation stalls coalescible.
+    zLock(h, ZH_EXPLICIT_GC_LOCK)
     zRuntimeCollect(h, true)
+    zUnlock(h, ZH_EXPLICIT_GC_LOCK)
     if (m != 0u64) {
         zMutatorResume(m)
     }

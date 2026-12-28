@@ -14,7 +14,7 @@ import rt_mem.{rawReadU64, rawWriteU64}
 import rt_obj.{EhScanResult, TypeInfoRaw, scanEhTable, rtStackMapDecodeLineNum}
 import rt_loader.{
     loaderFindFuncDesc,
-    loaderFindFuncStart,
+    loaderFindFunc,
     funcDescEhTable,
     funcDescDecodeString,
     FuncDescDecodeResult,
@@ -117,7 +117,7 @@ public func unwindDecodePc(
 }
 
 // Queries the LSDA (`ehTable`) for a managed `returnPc` (`callSitePc + 1`) to find a landingpad.
-// Bridges `rt_loader` (`loaderFindFuncDesc`, `loaderFindFuncStart`, `funcDescEhTable`) directly
+// Bridges `rt_loader` (`loaderFindFunc`, `funcDescEhTable`) directly
 // into `rt_obj`'s `scanEhTable`.
 @OverflowWrapping
 @NoHeapAlloc
@@ -125,7 +125,7 @@ public func unwindDecodePc(
 @NoWriteBarrierRec
 public func ehLookupLandingPad(callSitePc: UInt64, thrownTiAddr: UInt64): EhScanResult {
     var empty = EhScanResult()
-    let desc = loaderFindFuncDesc(callSitePc)
+    let (startPc, desc) = loaderFindFunc(callSitePc)
     if (desc == 0u64) {
         return empty
     }
@@ -133,7 +133,6 @@ public func ehLookupLandingPad(callSitePc: UInt64, thrownTiAddr: UInt64): EhScan
     if (ehTblAddr == 0u64) {
         return empty
     }
-    let startPc = loaderFindFuncStart(callSitePc)
     if (startPc == 0u64 || callSitePc < startPc) {
         return empty
     }

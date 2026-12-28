@@ -1,5 +1,5 @@
-// Standalone runtime: one native carrier per task when no M:N scheduler
-// was supplied. No managed allocation or pinned register is available on
+// Standalone runtime: one native carrier per active task when no M:N
+// scheduler was supplied. No managed allocation or pinned register is available on
 // entry from pthread_create.
 package rt_api
 
@@ -8,7 +8,10 @@ import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadC
 @When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sys.{sysNativeCarrierTls}
 import rt_asm.{asmReadFp, asmCallFn3}
-import rt_mem.{atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, rawReadU64, rawWriteU64, cpuPause}
+import rt_mem.{
+    FutexMutex, futexMutexLock, futexMutexUnlock, rawMemZero, RawAddr, rawReadU64, rawWriteU64,
+    atomicLoadAcquireU64, atomicStoreReleaseU64, atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
+}
 import rt_sys.{sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
@@ -108,6 +111,11 @@ func pthread_getspecific(key: UInt32): UInt64 { return sysTlsGet(key) }
 var g_cleanerKeyState = 0u32
 var g_cleanerKey: CarrierKey = 0
 var g_carrierInstalled = 0u32
+var g_poolLock = FutexMutex()
+var g_poolClosed = false
+var g_poolHead = 0u64
+var g_poolIdle = 0u64
+var g_poolActive = 0u64
 
 var g_carrierKey: CarrierKey = 0
 
@@ -163,6 +171,7 @@ func rtInstallCarrier(tls: UInt64): Bool {
     zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), loaderVisitStaticRootsAddr())
     let finStarter: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtEnsureFinalizerCarrier
     zRuntimeSetFinalizerStarter(UInt64(CPointer<Unit>(finStarter).toUIntNative()))
+    g_poolClosed = false
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 1u32)
     return true
 }
@@ -186,31 +195,108 @@ const CARRIER_STACK_GUARD: UInt64 = 464u64
 const CARRIER_THREAD: UInt64 = 512u64
 const CARRIER_BYTES: UInt64 = 4096u64
 
-// Wake before publishing the final result. The parent can discard this
-// stack word as soon as it observes success or failure.
+// One sender and one receiver per handoff. If the receiver committed
+// to sleeping, finish the wake before publishing the final result. The
+// receiver may then immediately retire or reuse the word.
+const CARRIER_WAITING = 4u32
 const CARRIER_WAKING: UInt32 = 1u32
 const CARRIER_STARTED: UInt32 = 2u32
 const CARRIER_FAILED: UInt32 = 3u32
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtSignalStart(ready: CPointer<UInt32>, result: UInt32): Unit {
+    if (atomicCasValU32(ready, 0u32, result) == 0u32) { return }
     atomicStoreReleaseU32(ready, CARRIER_WAKING)
     let _ = osAddrWakeOne32(ready)
     atomicStoreReleaseU32(ready, result)
 }
 
-@C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtCarrierStart(tls: UInt64): UInt64 {
-    let ready = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(rawReadU64(tls + CARRIER_READY))) }
-    if (!rtAttachCarrier(tls)) {
-        let _ = zMccRemoveExportedRef(rawReadU64(tls + CARRIER_OBJ))
+func rtAwaitSignal(word: CPointer<UInt32>): UInt32 {
+    // A short handoff can complete before the other carrier blocks.
+    var spins = 128u32
+    while (atomicLoadAcquireU32(word) == 0u32 && spins != 0u32) {
+        cpuPause()
+        spins -= 1u32
+    }
+    if (atomicCasValU32(word, 0u32, CARRIER_WAITING) == 0u32) {
+        while (atomicLoadAcquireU32(word) == CARRIER_WAITING) {
+            let _ = osAddrWait32(word, CARRIER_WAITING, 0u64)
+        }
+        while (atomicLoadAcquireU32(word) == CARRIER_WAKING) { cpuPause() }
+    }
+    return atomicLoadAcquireU32(word)
+}
+
+// Pool bookkeeping lives beyond the ThreadLocalData and CJThread. Only
+// detached, rootless carriers enter the idle list. Never queue work behind
+// another task (it might be waiting for the new task to run).
+const CARRIER_COMMAND = 4032u64
+const CARRIER_NATIVE = 4040u64
+const CARRIER_NEXT = 4048u64
+const CARRIER_RUN = 2u32
+const CARRIER_STOP = 3u32
+const MAX_IDLE_CARRIERS = 16u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtPoolLock(): CPointer<FutexMutex> {
+    return unsafe { CPointer<FutexMutex>(inout g_poolLock) }
+}
+
+// A failed launch or an excess worker returns its reservation without
+// publishing a TLS address. The command word is reset before publication.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtReturnCarrier(tls: UInt64): Bool {
+    let lock = rtPoolLock()
+    futexMutexLock(lock)
+    g_poolActive -= 1u64
+    let keep = tls != 0u64 && !g_poolClosed && g_poolIdle < MAX_IDLE_CARRIERS
+    if (keep) {
+        atomicStoreReleaseU32(RawAddr.make(tls + CARRIER_COMMAND).toU32Ptr(), 0u32)
+        rawWriteU64(tls + CARRIER_NEXT, g_poolHead)
+        g_poolHead = tls
+        g_poolIdle += 1u64
+    }
+    futexMutexUnlock(lock)
+    return keep
+}
+
+// Explicit runtime shutdown cannot tear down hooks underneath an active
+// task. Process exit drains idle threads without waiting on user code.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtStopCarrierPool(exiting: Bool): Bool {
+    let lock = rtPoolLock()
+    futexMutexLock(lock)
+    if (!exiting && g_poolActive != 0u64) {
+        futexMutexUnlock(lock)
+        return false
+    }
+    g_poolClosed = true
+    var tls = g_poolHead
+    g_poolHead = 0u64
+    g_poolIdle = 0u64
+    futexMutexUnlock(lock)
+    while (tls != 0u64) {
+        let next = rawReadU64(tls + CARRIER_NEXT)
+        let id = rawReadU64(tls + CARRIER_NATIVE)
+        rtSignalStart(RawAddr.make(tls + CARRIER_COMMAND).toU32Ptr(), CARRIER_STOP)
+        let _ = unsafe { pthread_join(id, 0u64) }
         let _ = vmemRelease(tls, CARRIER_BYTES)
+        tls = next
+    }
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRunCarrierTask(tls: UInt64): Bool {
+    let ready = RawAddr.make(rawReadU64(tls + CARRIER_READY)).toU32Ptr()
+    let handle = rawReadU64(tls + CARRIER_OBJ)
+    if (!rtAttachCarrier(tls)) {
+        let _ = zMccRemoveExportedRef(handle)
         rtSignalStart(ready, CARRIER_FAILED)
-        return 0u64
+        return false
     }
     let m = rawReadU64(tls + 8u64)
-    let handle = rawReadU64(tls + CARRIER_OBJ)
     let obj = zMccGetExportedRef(handle)
     let ti = rawReadU64(tls + CARRIER_TI)
     zRootSet(m, 0u64, obj)
@@ -221,21 +307,60 @@ func rtCarrierStart(tls: UInt64): UInt64 {
     let out = UInt64(unsafe { CPointer<UInt64>(inout result).toUIntNative() })
     rtExecuteTask(rawReadU64(tls + CARRIER_FN), out, obj, ti, tls)
     zRootSet(m, 0u64, 0u64)
-    rtDetachCarrier(tls)
+    rtUnbindCarrier(tls)
+    return true
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCarrierStart(tls: UInt64): UInt64 {
+    // pthread_create can start us before it returns the join handle.
+    let native = RawAddr.make(tls + CARRIER_NATIVE).toU64Ptr()
+    while (atomicLoadAcquireU64(native) == 0u64) { cpuPause() }
+    let command = RawAddr.make(tls + CARRIER_COMMAND).toU32Ptr()
+    while (true) {
+        let ok = rtRunCarrierTask(tls)
+        // zRuntimeDetach parks and retires the mutator before we reset
+        // the buffer, thread object, stack guard and per-task state.
+        rawMemZero(tls, CARRIER_COMMAND)
+        if (!rtReturnCarrier(if (ok) { tls } else { 0u64 })) {
+            let _ = unsafe { pthread_detach(rawReadU64(tls + CARRIER_NATIVE)) }
+            let _ = vmemRelease(tls, CARRIER_BYTES)
+            return 0u64
+        }
+        if (rtAwaitSignal(command) == CARRIER_STOP) { return 0u64 }
+    }
     return 0u64
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtSpawnCarrier(fn: UInt64, obj: UInt64, ti: UInt64): UInt64 {
     if (fn == 0u64 || obj == 0u64) { return 0u64 }
-    let tls = vmemCommitAnon(CARRIER_BYTES)
-    if (tls == 0u64) { return 0u64 }
-    // pthread_create does not guarantee the new carrier runs before the
-    // parent reaches its next safepoint. Keep the task visible during handoff.
+    // Keep the task visible until the child has installed a mutator root.
     let handle = zMccCreateExportHandle(obj)
-    if (handle == Z_INVALID_EXPORT_HANDLE) {
-        let _ = vmemRelease(tls, CARRIER_BYTES)
+    if (handle == Z_INVALID_EXPORT_HANDLE) { return 0u64 }
+    let lock = rtPoolLock()
+    futexMutexLock(lock)
+    if (g_poolClosed) {
+        futexMutexUnlock(lock)
+        let _ = zMccRemoveExportedRef(handle)
         return 0u64
+    }
+    g_poolActive += 1u64
+    var tls = g_poolHead
+    let reuse = tls != 0u64
+    if (reuse) {
+        g_poolHead = rawReadU64(tls + CARRIER_NEXT)
+        g_poolIdle -= 1u64
+    }
+    futexMutexUnlock(lock)
+    if (!reuse) {
+        tls = vmemCommitAnon(CARRIER_BYTES)
+        if (tls == 0u64) {
+            let _ = zMccRemoveExportedRef(handle)
+            let _ = rtReturnCarrier(0u64)
+            return 0u64
+        }
     }
     rawWriteU64(tls + CARRIER_FN, fn)
     rawWriteU64(tls + CARRIER_OBJ, handle)
@@ -245,20 +370,24 @@ func rtSpawnCarrier(fn: UInt64, obj: UInt64, ti: UInt64): UInt64 {
     var started = 0u32
     let ready = unsafe { CPointer<UInt32>(inout started) }
     rawWriteU64(tls + CARRIER_READY, UInt64(ready.toUIntNative()))
-    var id = 0u64
-    if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, rtCarrierStart, tls) } != 0i32) {
-        let _ = zMccRemoveExportedRef(handle)
-        let _ = vmemRelease(tls, CARRIER_BYTES)
-        return 0u64
+    if (reuse) {
+        rtSignalStart(RawAddr.make(tls + CARRIER_COMMAND).toU32Ptr(), CARRIER_RUN)
+    } else {
+        var id = 0u64
+        if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, rtCarrierStart, tls) } != 0i32) {
+            let _ = zMccRemoveExportedRef(handle)
+            let _ = vmemRelease(tls, CARRIER_BYTES)
+            let _ = rtReturnCarrier(0u64)
+            return 0u64
+        }
+        atomicStoreReleaseU64(RawAddr.make(tls + CARRIER_NATIVE).toU64Ptr(), id)
     }
-    let _ = unsafe { pthread_detach(id) }
     let token = syncEnterSaferegion()
-    while (atomicLoadAcquireU32(ready) == 0u32) { let _ = osAddrWait32(ready, 0u32, 0u64) }
-    while (atomicLoadAcquireU32(ready) == CARRIER_WAKING) { cpuPause() }
+    let status = rtAwaitSignal(ready)
     syncLeaveSaferegion(token)
     // Thread.setRuntimeCJThreadHandle reads the CJThread layout from
     // this handle. Future.execute waits for the parent to publish its id.
-    return if (atomicLoadAcquireU32(ready) == CARRIER_STARTED) { tls + CARRIER_THREAD } else { 0u64 }
+    return if (status == CARRIER_STARTED) { tls + CARRIER_THREAD } else { 0u64 }
 }
 
 var g_finalizerStarted: UInt32 = 0u32
@@ -307,10 +436,9 @@ func rtEnsureFinalizerCarrier(_: UInt64, _: UInt64, _: UInt64): UInt64 {
         return 0u64
     }
     let token = syncEnterSaferegion()
-    while (atomicLoadAcquireU32(ready) == 0u32) { let _ = osAddrWait32(ready, 0u32, 0u64) }
-    while (atomicLoadAcquireU32(ready) == CARRIER_WAKING) { cpuPause() }
+    let status = rtAwaitSignal(ready)
     syncLeaveSaferegion(token)
-    if (atomicLoadAcquireU32(ready) == CARRIER_STARTED) {
+    if (status == CARRIER_STARTED) {
         g_finalizerThread = id
     } else {
         let _ = unsafe { pthread_join(id, 0u64) }
@@ -495,7 +623,8 @@ func rtAttachCarrier(tls: UInt64): Bool {
     let tid = UInt64(sysGetTid())
     rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
     rawWriteU64(tls + 56u64, tid)
-    schedAttachCarrier(tls, tls + CARRIER_THREAD, tid)
+    let task = rawReadU64(tls + CARRIER_FN) != 0u64
+    schedAttachCarrier(tls, tls + CARRIER_THREAD, if (task) { 0u64 } else { tid })
     if (rtBindMutator(tls)) { return true }
     schedDetachCarrier()
     let _ = rtSetCarrier(0u64)
@@ -504,6 +633,12 @@ func rtAttachCarrier(tls: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtDetachCarrier(tls: UInt64): Unit {
+    rtUnbindCarrier(tls)
+    let _ = vmemRelease(tls, CARRIER_BYTES)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtUnbindCarrier(tls: UInt64): Unit {
     // Drop per-thread tokens while this carrier still owns its mutator.
     syncReleaseCarrier()
     ehDetachCarrier()
@@ -511,7 +646,6 @@ func rtDetachCarrier(tls: UInt64): Unit {
     schedDetachCarrier()
     rawWriteU64(tls + 8u64, 0u64)
     let _ = rtSetCarrier(0u64)
-    let _ = vmemRelease(tls, CARRIER_BYTES)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

@@ -540,6 +540,7 @@ public func rtApiStateShutdown(): Bool {
     if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) == 0u64) {
         return false
     }
+    if (!rtStopCarrierPool(false)) { return false }
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
     zRuntimeCallbacksReset(rtApiCallbacksPtr())

@@ -913,7 +913,8 @@ func rtInitConfigured(entriesPtr: UInt64, count: UInt64, apiKB: UInt64): Int32 {
         i += 1u64
     }
     let kb = if (value != 0u64) { rtApiParseSizeFromEnv(value) } else { apiKB }
-    if ((value != 0u64 || kb != 0u64) && (kb < 2048u64 || kb > (1u64 << 31u64))) {
+    let minKB = Z_PAGE_SIZE_SMALL >> 10u64
+    if ((value != 0u64 || kb != 0u64) && (kb < minKB || kb > (1u64 << 31u64))) {
         return RT_E_ARGS
     }
     return if (rtInitStateWithHeap(kb << 10u64)) { RT_E_OK } else { RT_E_FAILED }
@@ -933,6 +934,7 @@ public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
     }
     if (!rtPrepareMain()) { return RT_E_FAILED }
     let result = Int32(asmCallFn3WithTls(executePtr, 0u64, 0u64, 0u64, g_rtBootstrapTlsAddr))
+    let _ = rtStopCarrierPool(true)
     // CjScheduler::WrapperOfMain accepts only process statuses in [0,255].
     unsafe { exit(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 }) }
     return RT_E_FAILED

@@ -38,6 +38,7 @@ import rt_sys.{
     sysMprotect,
     sysMadvise,
     sysGetTid,
+    sysCarrierTls,
     sysSchedYield,
     sysFutexWaitRelNanos,
     sysFutexWakeAddr
@@ -5464,8 +5465,20 @@ public func schedLiveMccGetAllThreadSnapshot(
     return count
 }
 
-// Native carriers use their OS TID for both the compiler's inline mutex
-// acquire and the futex slow path. Keep the same CJThread layout as M:N.
+// A reused OS thread must present a fresh CJThread identity to Future
+// and the inline mutex acquire. Keep these IDs outside the OS TID range.
+var g_carrierTaskId = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedCarrierId(): UInt64 {
+    let tls = sysCarrierTls()
+    if (tls != 0u64 && rawReadU64(tls + UInt64(TLD_SCHEDULE_OFFSET)) == tls + CARRIER_SCHEDULE) {
+        let cjt = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+        if (cjt != 0u64) { return rawReadU64(cjt + CJT_OFF_ID) }
+    }
+    return UInt64(Int64(sysGetTid()))
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedAttachCarrier(tls: UInt64, cjt: UInt64, tid: UInt64): Unit {
     // schedule_impl.h: native socket operations consult processorNum and
@@ -5476,7 +5489,10 @@ public func schedAttachCarrier(tls: UInt64, cjt: UInt64, tid: UInt64): Unit {
     rawWriteU32(schedule + 28u64, 0u32)
     rawWriteU32(schedule + 40u64, UInt32(SCHD_TYPE_FOREIGN))
     rawWriteU64(tls + UInt64(TLD_SCHEDULE_OFFSET), schedule)
-    rawWriteU64(cjt + CJT_OFF_ID, tid)
+    let id = if (tid == 0u64) {
+        (1u64 << 32u64) + memAddU64(unsafe { CPointer<UInt64>(inout g_carrierTaskId) }, 1u64)
+    } else { tid }
+    rawWriteU64(cjt + CJT_OFF_ID, id)
     rawWriteU64(cjt + CJT_OFF_ARG_START, cjt + CJT_OFF_ARG_BUF)
     memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
     rawWriteU64(tls + UInt64(TLD_CJTHREAD_OFFSET), cjt)

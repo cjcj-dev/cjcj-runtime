@@ -111,6 +111,7 @@ func zCpuCount(): UInt64 {
 // all cross-generation mark work. The next job cannot start until every reply arrives.
 const Z_STRIPES = 4u64
 const ZH_REQUEST_LOCK = 1152u64
+const ZH_EXPLICIT_GC_LOCK = 1160u64
 const ZH_DRIVER = 1216u64
 const ZH_REQUEST = 1224u64
 const ZH_COMPLETE = 1232u64
@@ -293,12 +294,34 @@ func zFlushMarkStacks(h: UInt64, pair: UInt64): Unit {
     let _ = zMarkTlsFlush(zTlsOf(pair, 1u64), zMarkSetOf(h, 1u64))
 }
 
+// Accumulate consecutive marks on the same page locally. Selection reads
+// the totals only after all follow workers have returned. Other callers
+// (roots, barriers) account immediately.
+@C
+struct ZMarkStats {
+    var page = 0u64
+    var objects = 0u64
+    var bytes = 0u64
+
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    func flush(): Unit {
+        if (page == 0u64) { return }
+        zAdd(page + ZP_LIVE_OBJECTS, objects)
+        zAdd(page + ZP_LIVE_BYTES, bytes)
+    }
+}
+
 // Marks an object if its generation is marking. `pair` holds the caller's mark stacks.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
+    zMarkObject(h, addr, pair, CPointer<ZMarkStats>())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
     let d = zPageOf(h, addr)
     if (d == 0u64) {
         zAdd(h + ZH_STAT_BAD_REFS, 1u64)
@@ -313,8 +336,22 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64): Unit {
         return
     }
     let ti = zTypeInfoOf(addr)
-    zAdd(d + ZP_LIVE_OBJECTS, 1u64)
-    zAdd(d + ZP_LIVE_BYTES, zAlign(zObjectSizeForType(addr, ti), zPageAlign(d)))
+    let bytes = zAlign(zObjectSizeForType(addr, ti), zPageAlign(d))
+    if (stats.isNull()) {
+        zAdd(d + ZP_LIVE_OBJECTS, 1u64)
+        zAdd(d + ZP_LIVE_BYTES, bytes)
+    } else {
+        var local = unsafe { stats.read() }
+        if (local.page != d) {
+            local.flush()
+            local.page = d
+            local.objects = 0u64
+            local.bytes = 0u64
+        }
+        local.objects += 1u64
+        local.bytes += bytes
+        unsafe { stats.write(local) }
+    }
     // Account for leaves, but do not queue an empty slot walk. Arrays
     // derive their reference layout from the component, not the array flag.
     if (zTypeKind(ti) == TYPE_KIND_RAWARRAY) {
@@ -348,6 +385,8 @@ func zMarkFollow(h: UInt64, old: UInt64): Unit {
 func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
     let tls = zTlsOf(pair, old)
     let stripes = zMarkSetOf(h, old)
+    var stats = ZMarkStats()
+    let counts = unsafe { CPointer<ZMarkStats>(inout stats) }
     var stripe = id
     var missed = 0u64
     while (missed < Z_STRIPES) {
@@ -366,11 +405,13 @@ func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
         var slot = it.next()
         while (slot != 0u64) {
             if (!isWeakRef || slot != referentSlot) {
-                let _ = zMarkField(h, slot, pair)
+                let addr = zLoadBarrier(h, slot)
+                if (addr != 0u64) { zMarkObject(h, addr, pair, counts) }
             }
             slot = it.next()
         }
     }
+    stats.flush()
 }
 
 // Roots are stopped, so they are healed or marked with plain loads and CAS alike.
