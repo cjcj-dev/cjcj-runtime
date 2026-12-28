@@ -52,6 +52,10 @@ string(REGEX REPLACE "\n +\"[^\n]*\"" "" header "${body}")
 if (NOT header STREQUAL "\nmodule asm" OR NOT body MATCHES "[.](globl|global|section) ")
     message(FATAL_ERROR "Unexpected module asm for ${SOURCE} (${ARCH}, ${OS})")
 endif()
+# Convert LLVM 20+ multi-line `module asm\n  "..."` blocks to classic per-line
+# `module asm "..."` syntax accepted by older cross-target clangs (e.g. clang-19, NDK).
+string(REGEX REPLACE "^\nmodule asm\n" "" body "${body}")
+string(REGEX REPLACE "(^|\n) +\"" "\\1module asm \"" body "${body}")
 set(preamble "")
 if (LAYOUT)
     # This frontend accepts literal const operands but rejects named UInt64
