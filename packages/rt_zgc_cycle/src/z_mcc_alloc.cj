@@ -137,7 +137,14 @@ func zAllocPinnedBytes(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     let base = zLd(h + ZH_HEAP_BASE)
     let kind = zPageTypeFor(bytes)
     if (kind == Z_PAGE_TYPE_LARGE) {
-        let d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+        let size = zPageSizeFor(kind, bytes)
+        var d = zAllocPage(h, kind, size, 0u8)
+        if (d == 0u64 && m != 0u64 && size <= zLd(h + ZH_MAX_CAPACITY)) {
+            zMutatorPark(m)
+            zRuntimeCollect(h, true)
+            zMutatorResume(m)
+            d = zAllocPage(h, kind, size, 0u8)
+        }
         if (d == 0u64) {
             return 0u64
         }

@@ -313,6 +313,72 @@ func testStaticRoots(): Unit {
     let _ = vmemRelease(slots, 65536u64)
 }
 
+// Use the mark-start root hook to allocate after eden retirement, before
+// the completion snapshot. This makes the interval deterministic.
+var duringMarkType = 0u64
+
+@C
+func allocateDuringMark(_: UInt64, h: UInt64, mark: UInt64): UInt64 {
+    if (mark != 0u64 && zLd(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK) {
+        return zMccNewObject(duringMarkType, 32u32)
+    }
+    return 0u64
+}
+
+func testGCHeadroom(): Unit {
+    let h = zRuntimeHeapInit(32u64 * MIB, 128u64 * MIB, 2u64)
+    bindTestCarrier(h)
+    duringMarkType = Types().node
+    let getter: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = testCarrierTls
+    let roots: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = allocateDuringMark
+    zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), UInt64(CPointer<Unit>(roots).toUIntNative()))
+    eq(zLd(h + ZH_ALLOC_HEADROOM), 0u64, "initial headroom")
+    let _ = zMccInvokeGC(true)
+    eq(zDriverStat(h, ZH_STAT_ALLOCATED_BYTES), 32u64, "one object allocated during marking")
+    eq(zLd(h + ZH_USED), 2u64 * MIB, "one new eden page")
+    eq(zLd(h + ZH_ALLOC_HEADROOM), 2u64 * MIB, "reserve covers the entire new page")
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+}
+
+func testGCTight(): Unit {
+    let h = zRuntimeHeapInit(64u64 * MIB, 128u64 * MIB, 2u64)
+    bindTestCarrier(h)
+    let t = Types()
+    let root = vmemCommitAnon(4096u64)
+    let large = zMccNewArray8(t.bytes, 60 * 1024 * 1024 - 16)
+    check(large != 0u64, "allocate live array")
+    let _ = zMccWriteStaticRef(large, root)
+    let _ = zMccInvokeGC(true)
+    eq(zLd(h + ZH_USED), 60u64 * MIB, "93.75% live after collection")
+    let before = zMccGetGCCount()
+    // Fill one eden page. Its 2 MiB exceeds half the room above the
+    // threshold, but is less than the unclamped threshold / 16.
+    for (_ in 0..8) {
+        check(zMccNewArray8(t.bytes, 256 * 1024 - 16) != 0u64, "fill eden")
+    }
+    eq(zLd(h + ZH_USED), 62u64 * MIB, "one page still free")
+    eq(zMccGetGCCount(), before, "no premature collection")
+    check(zMccNewObject(t.node, 32u32) != 0u64, "refill succeeds")
+    eq(zMccGetGCCount(), before + 1u64, "proactive collection on refill")
+    eq(zLd(h + ZH_STAT_ALLOC_FAILED), 0u64, "no allocation stall")
+    eq(zMccReadStaticRef(root), large, "live large page retained")
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(root, 4096u64)
+}
+
+func testPinnedRetry(): Unit {
+    let h = zRuntimeHeapInit(8u64 * MIB, 64u64 * MIB, 2u64)
+    bindTestCarrier(h)
+    let t = Types()
+    check(zMccNewArray8(t.bytes, 6 * 1024 * 1024) != 0u64, "fill heap with garbage")
+    check(zMccNewPinnedObject(t.node, 6u32 * 1024u32 * 1024u32) != 0u64, "retry large pinned allocation")
+    eq(zLd(h + ZH_STAT_MAJOR), 1u64, "one major collection on pinned stall")
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+}
+
 func testRemsetCopyAndClear(): Unit {
     let block = vmemCommitAnon(4096u64)
     let current = zU64ToU64Ptr(block)
@@ -1516,6 +1582,9 @@ main(args: Array<String>): Int64 {
         case "minor" => testMinor()
         case "remset" => testRemset()
         case "static-roots" => testStaticRoots()
+        case "gc-headroom" => testGCHeadroom()
+        case "gc-tight" => testGCTight()
+        case "pinned-retry" => testPinnedRetry()
         case "remset-copy-clear" => testRemsetCopyAndClear()
         case "major" => testMajor()
         case "inplace" => testInPlace()
@@ -1533,7 +1602,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")

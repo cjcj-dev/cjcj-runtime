@@ -10,7 +10,7 @@
 package rt_eh
 
 import rt_asm.{asmReadFp, asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
-import rt_sys.{sysMmap, sysMunmap, sysCarrierTid, sysCarrierTls, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
+import rt_sys.{sysMmap, sysMunmap, sysCarrierTid, sysCarrierTls, TLD_OFFSET_EH_WRAPPER, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
@@ -45,9 +45,6 @@ public const EH_SLOT_BYTES: UInt64 = 896u64
 
 const EH_TABLE_HDR_BYTES: UInt64 = 64u64
 const EH_TABLE_OFF_LOCK: UInt64 = 0u64
-// ThreadLocalData reserves the word at 80 bytes between interpData and gcData.
-// Keep the cached wrapper in carrier TLS so throws avoid the global table scan.
-const EH_CARRIER_WRAPPER_OFF: UInt64 = 80u64
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -93,7 +90,7 @@ func ehTableGet(): UInt64 {
 public func ehGetThreadWrapper(): UInt64 {
     let carrier = sysCarrierTls()
     if (carrier != 0u64) {
-        let cached = rawReadU64(carrier + EH_CARRIER_WRAPPER_OFF)
+        let cached = rawReadU64(carrier + TLD_OFFSET_EH_WRAPPER)
         if (cached != 0u64) {
             return cached
         }
@@ -112,7 +109,7 @@ public func ehGetThreadWrapper(): UInt64 {
         let slotTid = rawReadU64(slot + EH_SLOT_OFF_TID)
         if (slotTid == tid) {
             if (carrier != 0u64) {
-                rawWriteU64(carrier + EH_CARRIER_WRAPPER_OFF, slot)
+                rawWriteU64(carrier + TLD_OFFSET_EH_WRAPPER, slot)
             }
             futexMutexUnlock(lock)
             return slot
@@ -130,7 +127,7 @@ public func ehGetThreadWrapper(): UInt64 {
     rawMemZero(slot, EH_SLOT_BYTES)
     rawWriteU64(slot + EH_SLOT_OFF_TID, tid)
     if (carrier != 0u64) {
-        rawWriteU64(carrier + EH_CARRIER_WRAPPER_OFF, slot)
+        rawWriteU64(carrier + TLD_OFFSET_EH_WRAPPER, slot)
     }
     futexMutexUnlock(lock)
     return slot
@@ -220,7 +217,7 @@ public func ehPersonalityV0(): Int32 {
 public func ehDetachCarrier(): Unit {
     let carrier = sysCarrierTls()
     if (carrier != 0u64) {
-        rawWriteU64(carrier + EH_CARRIER_WRAPPER_OFF, 0u64)
+        rawWriteU64(carrier + TLD_OFFSET_EH_WRAPPER, 0u64)
     }
     let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
     if (tbl == 0u64) { return }

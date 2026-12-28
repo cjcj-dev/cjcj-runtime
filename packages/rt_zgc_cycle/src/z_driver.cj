@@ -28,7 +28,7 @@ import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
 import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_SUPER_OFFSET, isRefTypeKind}
 import rt_zgc.{
-    ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
+    Z_PAGE_TYPE_SMALL, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
     zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty,
     zU64ToBytePtr
 }
@@ -309,7 +309,9 @@ struct ZMarkStats {
         if (page == 0u64) { return }
         zAdd(page + ZP_LIVE_OBJECTS, objects)
         zAdd(page + ZP_LIVE_BYTES, bytes)
-        zAdd(page + ZP_MARK_OBJECT_BYTES, objectBytes)
+        if (zLd8(page + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
+            zAdd(page + ZP_MARK_OBJECT_BYTES, objectBytes)
+        }
     }
 }
 
@@ -343,7 +345,9 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
     if (stats.isNull()) {
         zAdd(d + ZP_LIVE_OBJECTS, 1u64)
         zAdd(d + ZP_LIVE_BYTES, bytes)
-        zAdd(d + ZP_MARK_OBJECT_BYTES, objectBytes)
+        if (zLd8(d + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
+            zAdd(d + ZP_MARK_OBJECT_BYTES, objectBytes)
+        }
     } else {
         var local = unsafe { stats.read() }
         if (local.page != d) {
@@ -784,8 +788,8 @@ func zFinishCycle(heap: UInt64, before: UInt64, start: Int64, counter: UInt64): 
     let end = schedMonotonicNanos()
     if (start > 0i64 && end > start) { zAdd(heap + ZH_STAT_GC_TIME_NS, UInt64(end - start)) }
     zAdd(heap + counter, 1u64)
-    // Page capacity is intentionally not used for pacing. Snapshot the real
-    // object bytes after every completed cycle so refills can be coalesced.
+    // Only proactive trigger hysteresis uses this object-byte baseline.
+    // The next cycle's reserve is based on occupied page capacity.
     zStRel(heap + ZH_ALLOCATED_BASELINE, zDriverStat(heap, ZH_STAT_ALLOCATED_BYTES))
     zStRel(heap + ZH_STAT_GC_RUNNING, 0u64)
 }

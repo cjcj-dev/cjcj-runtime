@@ -384,7 +384,6 @@ func rtInitStateWithHeap(heapBytes: UInt64): Bool {
     //    64 KiB progressive-zero TLAB, and StoreBarrierBuffer.
     g_colorState = ZColorState.create(g_heapOffsetBits, false)
     let _ = g_colorState.addHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
-    zGlobalsPublishHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
     g_colorState.publishToThreadMasks(rtApiThreadMasksPtr())
     let ptBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_PAGE_TABLE_BUF)) }
     let yFwdBuf = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_YOUNG_FWD_BUF)) }
@@ -435,10 +434,16 @@ func rtInitStateWithHeap(heapBytes: UInt64): Bool {
     rawWriteU64(g_rtBootstrapTlsAddr + 56u64, UInt64(sysGetTid()))
     let mainThread = g_ctrlSlabAddr + OFF_MAIN_THREAD
     syncUseNativeCarriers(true)
-    if (!rtInstallCarrier(g_rtBootstrapTlsAddr)) { return false }
-
-    g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
-    if (g_storeBarrierBuf.isNull()) {
+    let installed = rtInstallCarrier(g_rtBootstrapTlsAddr)
+    if (installed) {
+        g_storeBarrierBuf = zStoreBarrierBufferCreate(g_colorState.storeGoodMask)
+    }
+    if (!installed || g_storeBarrierBuf.isNull()) {
+        // Uninstall while the key still points to valid bootstrap TLS.
+        if (installed) { rtUninstallCarrier() }
+        syncUseNativeCarriers(false)
+        g_rtBootstrapTlsAddr = 0u64
+        safepointPageDestroy()
         let _ = vmemRelease(g_heapBaseAddr, g_heapBytes)
         let _ = vmemRelease(slab, RT_CTRL_SLAB_BYTES)
         g_heapBaseAddr = 0u64
@@ -446,6 +451,8 @@ func rtInitStateWithHeap(heapBytes: UInt64): Bool {
         g_ctrlSlabAddr = 0u64
         return false
     }
+    // Publish the arena only once initialization can no longer roll it back.
+    zGlobalsPublishHeapRange(g_heapBaseAddr, g_heapBaseAddr + g_heapBytes)
     // Complete the compiler-visible bootstrap TLD after the GC masks and
     // store-barrier buffer have been published.  Generated managed code reads
     // `gcData` directly from the pinned register during allocation/barriers.

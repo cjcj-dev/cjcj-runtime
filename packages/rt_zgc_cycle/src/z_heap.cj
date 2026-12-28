@@ -107,7 +107,7 @@ const ZH_MIN_THRESHOLD: UInt64 = 904u64
 const ZH_MAJOR_THRESHOLD: UInt64 = 912u64
 const ZH_OLD_USED: UInt64 = 920u64
 const ZH_EDEN_PAGES: UInt64 = 928u64
-const ZH_ALLOC_HEADROOM: UInt64 = 936u64
+public const ZH_ALLOC_HEADROOM: UInt64 = 936u64
 public const ZH_STAT_PACED_REFILLS: UInt64 = 944u64
 // Object accounting is separate from the page counts used for GC pacing.
 const ZH_MARK_ALLOCATED: UInt64 = 952u64
@@ -160,8 +160,9 @@ public const ZP_SIZE: UInt64 = 32u64
 public const ZP_TOP: UInt64 = 40u64
 public const ZP_LIVE_OBJECTS: UInt64 = 48u64
 public const ZP_LIVE_BYTES: UInt64 = 56u64
-// Exact object bytes for the current mark cycle. Selection reads this before
-// reusing the descriptor word for its flip state.
+// Per generation, selection consumes the mark byte total before replacing
+// it with a tag. Young selection overlaps old marking, so tag readers must
+// check the page generation before reading this shared word.
 public const ZP_MARK_OBJECT_BYTES: UInt64 = 80u64
 public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (no copy)
 public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan

@@ -12,7 +12,7 @@ import rt_mem.{
     FutexMutex, futexMutexLock, futexMutexUnlock, rawMemZero, RawAddr, rawReadU64, rawWriteU64,
     atomicLoadAcquireU64, atomicStoreReleaseU64, atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
 }
-import rt_sys.{sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
+import rt_sys.{TLD_OFFSET_EH_WRAPPER, sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
@@ -155,23 +155,14 @@ func rtSetCarrier(tls: UInt64): Bool {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtRollbackCarrierInstall(keyCreated: Bool, refHook: Bool, tlsHook: Bool, carrierSet: Bool, safeHook: Bool, loaderHook: Bool, runtimeHooks: Bool): Unit {
-    // Undo global state in the opposite order from installation. The key is
-    // deleted last so every cleanup operation still has a valid TLS key.
-    if (runtimeHooks) {
-        zRuntimeSetFinalizerStarter(0u64)
-        zRuntimeInstallHooks(0u64, 0u64)
-    }
-    if (loaderHook) { let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64) }
-    if (safeHook) { syncClearSaferegionHooks() }
+func rtRollbackCarrierInstall(refHook: Bool, tlsHook: Bool, carrierSet: Bool): Unit {
+    // Only steps after key creation and through saferegion registration can fail.
     if (carrierSet) { let _ = rtSetCarrier(0u64) }
     if (tlsHook) { let _ = schedLiveGetTlsHookRegister(0u64) }
     if (refHook) { syncClearRefResolveHook() }
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
-    if (keyCreated) {
-        let _ = unsafe { pthread_key_delete(g_carrierKey) }
-        g_carrierKey = 0
-    }
+    let _ = unsafe { pthread_key_delete(g_carrierKey) }
+    g_carrierKey = 0
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -182,38 +173,32 @@ func rtInstallCarrier(tls: UInt64): Bool {
     var refHook = false
     var tlsHook = false
     var carrierSet = false
-    var safeHook = false
-    var loaderHook = false
-    var runtimeHooks = false
     if (!schedInstallCarrierIO()) {
-        rtRollbackCarrierInstall(true, refHook, tlsHook, carrierSet, safeHook, loaderHook, runtimeHooks)
+        rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
     if (!syncSetRefResolveHook(rtResolveField, 0u64)) {
-        rtRollbackCarrierInstall(true, refHook, tlsHook, carrierSet, safeHook, loaderHook, runtimeHooks)
+        rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
     refHook = true
     let getter: CFunc<() -> UInt64> = rtCarrierTls
     if (schedLiveGetTlsHookRegister(UInt64(CPointer<Unit>(getter).toUIntNative())) != 0i32) {
-        rtRollbackCarrierInstall(true, refHook, tlsHook, carrierSet, safeHook, loaderHook, runtimeHooks)
+        rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
     tlsHook = true
     if (!rtSetCarrier(tls)) {
-        rtRollbackCarrierInstall(true, refHook, tlsHook, carrierSet, safeHook, loaderHook, runtimeHooks)
+        rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
     carrierSet = true
     if (!syncSetSaferegionHooks(rtPark, rtResume, 0u64)) {
-        rtRollbackCarrierInstall(true, refHook, tlsHook, carrierSet, safeHook, loaderHook, runtimeHooks)
+        rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
-    safeHook = true
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, zVisitStaticTableAddr())
-    loaderHook = true
     zRuntimeInstallHooks(UInt64(CPointer<Unit>(getter).toUIntNative()), loaderVisitStaticRootsAddr())
-    runtimeHooks = true
     let finStarter: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtEnsureFinalizerCarrier
     zRuntimeSetFinalizerStarter(UInt64(CPointer<Unit>(finStarter).toUIntNative()))
     g_poolClosed = false
@@ -668,6 +653,7 @@ func rtAttachCarrier(tls: UInt64): Bool {
     let tid = UInt64(sysGetTid())
     rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
     rawWriteU64(tls + 56u64, tid)
+    rawWriteU64(tls + TLD_OFFSET_EH_WRAPPER, 0u64)
     let task = rawReadU64(tls + CARRIER_FN) != 0u64
     schedAttachCarrier(tls, tls + CARRIER_THREAD, if (task) { 0u64 } else { tid })
     if (rtBindMutator(tls)) { return true }

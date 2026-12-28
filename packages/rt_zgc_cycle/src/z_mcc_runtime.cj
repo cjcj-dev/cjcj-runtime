@@ -1666,7 +1666,7 @@ public func zRuntimeSetGCThreshold(bytes: UInt64): Unit {
     if (h == 0u64) { return }
     let max = zLd(h + ZH_MAX_CAPACITY)
     let limit = if (bytes < Z_GRANULE_SIZE) { Z_GRANULE_SIZE } else { bytes }
-    // Serialize with cycle completion, keeping the refill check a single load.
+    // Publish one effective threshold for the common refill check.
     zLock(h, ZH_ALLOC_LOCK)
     zSt(h + ZH_USER_THRESHOLD, if (limit < max) { limit } else { max })
     zPublishThreshold(h, 0u64)
@@ -1691,22 +1691,23 @@ func zBytesAllocatedSinceCompletedGC(h: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zGcAllocationHysteresis(threshold: UInt64): UInt64 {
+func zGcAllocationHysteresis(threshold: UInt64, max: UInt64): UInt64 {
     let scaled = threshold >> 4u64
-    return if (scaled < 65536u64) { 65536u64 } else { scaled }
+    let hysteresis = if (scaled < 65536u64) { 65536u64 } else { scaled }
+    let room = if (max > threshold) { (max - threshold) >> 1u64 } else { 0u64 }
+    return if (hysteresis < room) { hysteresis } else { room }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectionDue(h: UInt64): Bool {
     let threshold = zLdAcq(h + ZH_GC_THRESHOLD)
-    let user = zLdAcq(h + ZH_USER_THRESHOLD)
-    let actual = zBytesAllocatedSinceCompletedGC(h)
-    // A caller-provided threshold remains an absolute used-byte threshold.
-    // Adaptive pacing additionally requires real allocation progress, which
-    // filters page-rounded small-page refills after a completed cycle.
-    let enoughAllocation = user != 0u64 || actual >= zGcAllocationHysteresis(threshold)
-    return enoughAllocation && zLdAcq(h + ZH_USED) >= threshold &&
-        zLdAcq(h + ZH_ACTIVE) == 0u64 && zLdAcq(h + ZH_STAT_GC_RUNNING) == 0u64
+    if (zLdAcq(h + ZH_USED) < threshold || zLdAcq(h + ZH_ACTIVE) != 0u64 ||
+        zLdAcq(h + ZH_STAT_GC_RUNNING) != 0u64) { return false }
+    // Explicit thresholds are absolute. Only adaptive refills need to sum
+    // mutator counters to filter out page rounding after a completed cycle.
+    if (zLdAcq(h + ZH_USER_THRESHOLD) != 0u64) { return true }
+    let hysteresis = zGcAllocationHysteresis(threshold, zLd(h + ZH_MAX_CAPACITY))
+    return zBytesAllocatedSinceCompletedGC(h) >= hysteresis
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1764,9 +1765,10 @@ func zRunCollection(h: UInt64, major: Bool): Unit {
         zStRel(h + ZH_MAJOR_THRESHOLD, if (old + growth > high) { old + growth } else { high })
     }
     let live = old + survivors
-    // Use object allocation telemetry rather than page capacity. Small-page
-    // refill rounding otherwise looks like demand and causes back-to-back GCs.
-    let allocated = zBytesAllocatedSinceCompletedGC(h)
+    // Eden pages allocated during collection consume capacity beyond the
+    // retained pages. Reserve that much space for the next cycle.
+    let used = zLdAcq(h + ZH_USED)
+    let allocated = if (used > live) { used - live } else { 0u64 }
     let previous = zLd(h + ZH_ALLOC_HEADROOM)
     let decay = previous - (previous >> 2u64)
     let demand = if (allocated > decay) { allocated } else { decay }

@@ -403,7 +403,7 @@ func zInstallForwardings(h: UInt64, young: Bool, block: UInt64): Unit {
     while (index < zGranulesInUse(h)) {
         let d = zPageStartingAt(h, index)
         index = index + 1u64
-        if (d == 0u64 || zLd(d + ZP_FLIP_PENDING) != Z_SELECT_RELOCATE) {
+        if (d == 0u64 || zIsYoungPage(d) != young || zLd(d + ZP_FLIP_PENDING) != Z_SELECT_RELOCATE) {
             continue
         }
         if (block == 0u64) {
@@ -486,7 +486,7 @@ func zFlipAgePages(h: UInt64): Unit {
     while (index < zGranulesInUse(h)) {
         let d = zPageStartingAt(h, index)
         index = index + 1u64
-        if (d != 0u64 && zLd(d + ZP_FLIP_PENDING) == Z_SELECT_FLIP) {
+        if (d != 0u64 && zIsYoungPage(d) && zLd(d + ZP_FLIP_PENDING) == Z_SELECT_FLIP) {
             zSt(d + ZP_FLIP_PENDING, Z_SELECT_NONE)
             zSetPageAge(h, d, zToAge(h, d))
             zSt(d + ZP_FLIP_PROMOTED, 1u64) // livemap cleanup and, if now old, field scan

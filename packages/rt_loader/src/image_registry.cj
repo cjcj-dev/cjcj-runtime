@@ -647,7 +647,7 @@ func buildFunctionRanges(slot: UInt64, hdr: UInt64): Bool {
 }
 
 // Format-agnostic image registration shared by ELF64, Mach-O 64, and PE32+ backends.
-// All supplemental fields are written before the release publication of HEADER.
+// The registry lock protects the slot until publishPcList publishes the new epoch.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -733,8 +733,8 @@ func loaderRegisterImagePrepared(
     // CJFileHeaderV2.tables[6] is a range of NativeSlot* (not NativeSlot).
     rawWriteU64(slot + SLOT_OFF_ROOTS, cjHeaderTableBegin(hdr, CJ_TABLE_GC_ROOT))
     rawWriteU64(slot + SLOT_OFF_ROOT_COUNT, cjImageGcRootCount(hdr))
-    // Header is the publication word. Every supplemental field above must be
-    // visible before a lock-free reader can observe a non-zero header.
+    // Lock-free readers synchronize on the PC-list epoch. They also load
+    // the header atomically because unregister can clear it during a lookup.
     atomicStoreReleaseU64(RawAddr.make(slot + SLOT_OFF_HEADER).toU64Ptr(), hdr)
     rawWriteU64(reg + REG_OFF_LIVE, rawReadU64(reg + REG_OFF_LIVE) + 1u64)
     rawWriteU64(reg + REG_OFF_LOADS, rawReadU64(reg + REG_OFF_LOADS) + 1u64)
@@ -775,38 +775,27 @@ public func loaderRegisterImage(hdr: UInt64): Int64 {
     return loaderRegisterImagePrepared(hdr, IMAGE_FORMAT_UNKNOWN, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
-// Snapshot immutable root ranges under the registry lock, then release it
-// before invoking callbacks. Visitors may reenter the loader during GC.
+// Hold the registry lock through the callback so dlclose cannot invalidate
+// the table or its slots during a mark or remap. The visitor must not reenter
+// the loader. This includes images registered before the heap was bound.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func loaderVisitStaticRoots(visitor: UInt64, heap: UInt64, mark: UInt64): UInt64 {
     let reg = loaderRegistryPeek()
     if (reg == 0u64 || visitor == 0u64) { return 0u64 }
-    var rootRanges = VArray<UInt64, $512>(repeat: 0u64)
-    let snapshot = UInt64(unsafe { CPointer<UInt8>(inout rootRanges).toUIntNative() })
-    var count = 0u64
     let lock = registryLock(reg)
     futexMutexLock(lock)
     var i = 0
     while (i < LOADER_MAX_IMAGES) {
         let slot = loaderSlotAddr(reg, i)
         let roots = rawReadU64(slot + SLOT_OFF_ROOTS)
-        let rootsCount = rawReadU64(slot + SLOT_OFF_ROOT_COUNT)
-        if (roots != 0u64 && rootsCount != 0u64) {
-            rawWriteU64(snapshot + count * 16u64, roots)
-            rawWriteU64(snapshot + count * 16u64 + 8u64, rootsCount)
-            count += 1u64
+        let count = rawReadU64(slot + SLOT_OFF_ROOT_COUNT)
+        if (roots != 0u64 && count != 0u64) {
+            let _ = asmCallFn3(visitor, roots, count, heap | mark)
         }
         i += 1
     }
     futexMutexUnlock(lock)
-    var j = 0u64
-    while (j < count) {
-        let roots = rawReadU64(snapshot + j * 16u64)
-        let rootsCount = rawReadU64(snapshot + j * 16u64 + 8u64)
-        let _ = asmCallFn3(visitor, roots, rootsCount, heap | mark)
-        j += 1u64
-    }
     return 0u64
 }
 
@@ -836,7 +825,7 @@ public func loaderUnregisterImage(hdr: UInt64): Bool {
     // Drop any duplicate barrier registrations before the slots are unmapped.
     let _ = loaderCallHook3(LOADER_HOOK_UNREGISTER_ROOTS, rawReadU64(slot + SLOT_OFF_ROOTS),
         rawReadU64(slot + SLOT_OFF_ROOT_COUNT), 0u64)
-    rawWriteU64(slot + SLOT_OFF_HEADER, 0u64)
+    atomicStoreReleaseU64(RawAddr.make(slot + SLOT_OFF_HEADER).toU64Ptr(), 0u64)
     publishPcList(reg)
     if (arr != 0u64 && bytes != 0u64) {
         let _ = sysMunmap(arr, bytes)

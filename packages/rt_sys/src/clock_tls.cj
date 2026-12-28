@@ -23,6 +23,7 @@ public const TLD_OFFSET_PROTECT_ADDR: UInt64 = 40u64    // UInt8*
 public const TLD_OFFSET_POLLING_WORD: UInt64 = 48u64    // UInt64 (PollBit=1, Disarmed=~1)
 public const TLD_OFFSET_TID: UInt64 = 56u64             // UInt64
 public const TLD_OFFSET_FOREIGN_CJTHREAD: UInt64 = 64u64 // void*
+public const TLD_OFFSET_EH_WRAPPER: UInt64 = 80u64     // reserved0 caches the carrier's ExceptionWrapper*
 public const TLD_OFFSET_GC_DATA: UInt64 = 96u64         // ThreadGCData*
 
 // Canonical `ThreadGCData` byte offsets (`#371`, `Heap/z/zThreadLocalData.hpp:20-88`)

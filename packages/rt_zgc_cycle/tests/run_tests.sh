@@ -9,7 +9,9 @@ ROOT="$(dirname "${PKG_DIR}")"
 B="$(mktemp -d "${TMPDIR:-/tmp}/rt_zgc_cycle.XXXXXX")"
 trap 'rm -rf "${B}"' EXIT
 
-export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${SDK_DIR}/tools/lib:${LD_LIBRARY_PATH:-}"
+# A bootstrap SDK may need the newly built runtime to host the test executable.
+runtime_dir="${CJCJ_TEST_RUNTIME_DIR:-${SDK_DIR}/runtime/lib/linux_x86_64_cjnative}"
+export LD_LIBRARY_PATH="${runtime_dir}:${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${SDK_DIR}/tools/lib:${LD_LIBRARY_PATH:-}"
 CJC="${SDK_DIR}/bin/cjc"
 OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
 [ -x "${OBJDUMP}" ] || OBJDUMP=objdump
@@ -21,12 +23,16 @@ lib() { # name, then sources
 
 # build_engine <source dir> <output dir>: engine library plus test executable.
 build_engine() {
-    mkdir -p "$2"
+    # Compiler-generated barriers must call the host GC. Hiding archive
+    # symbols alone still binds calls inside the executable to the test GC.
+    mkdir -p "$2/engine"
+    local src
+    for src in "$1"/*.cj; do
+        sed 's/^package rt_zgc_cycle$/package test_zgc_cycle/' "$src" > "$2/engine/${src##*/}"
+    done
     (cd "$2"
-     "${CJC}" -p "$1" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
-     # Keep the simulated heap and TLS hooks private to the test executable.
-     # A pure-CJ host runtime exports the same symbols as these test archives.
-     "${CJC}" "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" --import-path "$2" --import-path "${B}" \
+     "${CJC}" -p "$2/engine" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
+     "${CJC}" "${B}/rt_zgc_cycle_test.cj" -L "${runtime_dir}" --import-path "$2" --import-path "${B}" \
          "$2/librt_zgc_cycle.a" "${B}/librt_sched.a" "${B}/librt_zgc.a" "${B}/librt_obj.a" \
          "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" "${B}/cpu_gate_x86_64.o" \
          --link-option=--exclude-libs=librt_zgc_cycle.a:librt_zgc.a:librt_sys.a:librt_obj.a:librt_mem.a:librt_asm.a:librt_sched.a \
@@ -44,11 +50,12 @@ lib rt_sys -p "${ROOT}/rt_sys/src"
 lib rt_mem -p "${ROOT}/rt_mem/src"
 lib rt_obj "${ROOT}"/rt_obj/{object_header,stackmap,eh_lsda}.cj
 lib rt_zgc "${ROOT}"/rt_zgc/src/z_*.cj
-lib rt_sched "${ROOT}"/rt_sched/{atomic_prim,work_deque,handshake,cjthread}.cj
+lib rt_sched -p "${ROOT}/rt_sched"
 
 echo "== engine and suite"
+sed 's/^import rt_zgc_cycle\./import test_zgc_cycle./' "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" > "${B}/rt_zgc_cycle_test.cj"
 build_engine "${PKG_DIR}/src" "${B}/green"
-for t in pages live minor remset static-roots remset-copy-clear major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
+for t in pages live minor remset static-roots gc-headroom gc-tight pinned-retry remset-copy-clear major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
     timeout 120 "${B}/green/rt_zgc_cycle_test" "${t}"
 done
 
