@@ -194,10 +194,13 @@ func zDispatch(h: UInt64, job: UInt32): Unit {
     }
     // A small page walk costs less than waking every helper. The driver
     // can drain all four mark stripes even with no helpers.
+    // A single mutator can retain a large graph. During a major mark,
+    // use the full pool for tracing and the overlapping young collection.
     let available = zLd(h + ZH_HELPERS)
     let helpers = if (zLd(h + ZH_LIMIT) < 32u64) {
         0u64
-    } else if (available > 1u64 && zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64) {
+    } else if (available > 1u64 && zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64 &&
+        zLdAcq(h + ZH_OLD_PHASE) != Z_PHASE_MARK) {
         1u64
     } else { available }
     let end = h + ZH_WORKERS + helpers * ZW_SIZE
@@ -302,16 +305,12 @@ struct ZMarkStats {
     var page = 0u64
     var objects = 0u64
     var bytes = 0u64
-    var objectBytes = 0u64
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
     func flush(): Unit {
         if (page == 0u64) { return }
         zAdd(page + ZP_LIVE_OBJECTS, objects)
         zAdd(page + ZP_LIVE_BYTES, bytes)
-        if (zLd8(page + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
-            zAdd(page + ZP_MARK_OBJECT_BYTES, objectBytes)
-        }
     }
 }
 
@@ -341,13 +340,17 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
     }
     let ti = zTypeInfoOf(addr)
     let objectBytes = zObjectSizeForType(addr, ti)
-    let bytes = zAlign(objectBytes, zPageAlign(d))
-    if (stats.isNull()) {
+    // zObjectSizeForType already includes 8-byte alignment. Small
+    // pages use that same alignment and never need a second byte total.
+    // Charge the rarer padded pages directly, keeping the worker's
+    // consecutive-page counters independent of placement padding.
+    if (zLd8(d + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
         zAdd(d + ZP_LIVE_OBJECTS, 1u64)
-        zAdd(d + ZP_LIVE_BYTES, bytes)
-        if (zLd8(d + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
-            zAdd(d + ZP_MARK_OBJECT_BYTES, objectBytes)
-        }
+        zAdd(d + ZP_LIVE_BYTES, zAlign(objectBytes, zPageAlign(d)))
+        zAdd(d + ZP_MARK_OBJECT_BYTES, objectBytes)
+    } else if (stats.isNull()) {
+        zAdd(d + ZP_LIVE_OBJECTS, 1u64)
+        zAdd(d + ZP_LIVE_BYTES, objectBytes)
     } else {
         var local = unsafe { stats.read() }
         if (local.page != d) {
@@ -355,11 +358,9 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
             local.page = d
             local.objects = 0u64
             local.bytes = 0u64
-            local.objectBytes = 0u64
         }
         local.objects += 1u64
-        local.bytes += bytes
-        local.objectBytes += objectBytes
+        local.bytes += objectBytes
         unsafe { stats.write(local) }
     }
     // Account for leaves, but do not queue an empty slot walk. Arrays

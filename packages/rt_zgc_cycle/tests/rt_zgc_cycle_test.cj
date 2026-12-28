@@ -449,6 +449,68 @@ func dropAllBut(m: UInt64, count: UInt64, stride: UInt64): Unit {
     }
 }
 
+// Reach padded objects through fields, so their sizes are charged by
+// the follow worker. Duplicate edges must not charge either object twice.
+func testMarkBytes(): Unit {
+    let h = zRuntimeHeapInit(128u64 * MIB, 512u64 * MIB, 1u64)
+    bindTestCarrier(h)
+    let t = Types()
+    let root = vmemCommitAnon(4096u64)
+    let table = zMccNewObjArray(t.nodes, 4)
+    let medium = zMccNewArray8(t.bytes, 1024 * 1024 + 1)
+    let large = zMccNewArray8(t.bytes, 5 * 1024 * 1024 + 3)
+    let child = zMccNewObject(t.node, 32u32)
+    let _ = zMccWriteStaticRef(table, root)
+    let _ = zMccWriteRefFieldStrong(medium, table, table + 16u64)
+    let _ = zMccWriteRefFieldStrong(child, table, table + 24u64)
+    let _ = zMccWriteRefFieldStrong(large, table, table + 32u64)
+    let _ = zMccWriteRefFieldStrong(child, table, table + 40u64)
+    let _ = zMccWriteRefFieldStrong(large, child, child + 8u64)
+    let _ = zMccWriteRefFieldStrong(medium, child, child + 16u64)
+    let _ = zMccNewArray8(t.bytes, 1024 * 1024)
+    // 48-byte table, 32-byte node and two arrays with a 16-byte header
+    // and an 8-byte rounded tail. Placement padding is not object data.
+    for (_ in 0..3) {
+        let before = zLd(h + ZH_STAT_MARKED)
+        let _ = zMccInvokeGC(true)
+        eq(zLd(h + ZH_STAT_MARKED) - before, 4u64, "unique marks across page types")
+        eq(zMccGetAllocatedHeapSize(), 6u64 * MIB + 128u64, "exact bytes across promotion")
+    }
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(root, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
+func testMarkWorkers(): Unit {
+    let h = zHeapCreate(192u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 8u64)
+    let d = ZDriver(h)
+    // Start the heap's worker pool with a parked carrier, then use
+    // explicit roots only. A single mutator can fill all four stripes.
+    let carrier = vmemCommitAnon(4096u64)
+    zBindCarrierStack(m, carrier + 4096u64, 0u64, carrier)
+    zBindCarrierStack(m, 0u64, 0u64, 0u64)
+    zMutatorResume(m)
+    // A medium table and sixteen small pages cross the dispatch threshold.
+    let count = 500001u64
+    check(fillTable(m, t, count), "multi-page table fits")
+    for (_ in 0..3) {
+        let before = d.stat(ZH_STAT_MARKED)
+        major(d, m)
+        eq(d.stat(ZH_STAT_MARKED) - before, count * 2u64 + 1u64, "all worker totals published")
+    }
+    dropAllBut(m, count, 8u64)
+    let before = d.stat(ZH_STAT_MARKED)
+    major(d, m)
+    eq(d.stat(ZH_STAT_MARKED) - before, (count / 8u64 + 1u64) * 2u64 + 1u64, "only retained chains are marked")
+    verifyTable(h, m, count, 8u64, "after parallel marking and relocation")
+    finish(h, m)
+    let _ = vmemRelease(carrier, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 func testMajor(): Unit {
     let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
     let t = Types()
@@ -1586,6 +1648,8 @@ main(args: Array<String>): Int64 {
         case "gc-tight" => testGCTight()
         case "pinned-retry" => testPinnedRetry()
         case "remset-copy-clear" => testRemsetCopyAndClear()
+        case "mark-bytes" => testMarkBytes()
+        case "mark-workers" => testMarkWorkers()
         case "major" => testMajor()
         case "inplace" => testInPlace()
         case "inplace-old" => testInPlaceOld()
@@ -1602,7 +1666,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|mark-bytes|mark-workers|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
