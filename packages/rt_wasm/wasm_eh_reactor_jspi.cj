@@ -566,6 +566,21 @@ public func cjw_set_default_metadata(addr: UInt32): Unit {
     g_defaultMetadataAddr = addr
 }
 
+@When[os == "JS"]
+@FastNative
+foreign func cjw_linked_metadata(): UInt32
+
+@When[os == "JS"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultMetadataAddr(): UInt32 {
+    if (g_defaultMetadataAddr != 0u32) { return g_defaultMetadataAddr }
+    return unsafe { cjw_linked_metadata() }
+}
+
+@When[os != "JS"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultMetadataAddr(): UInt32 { return g_defaultMetadataAddr }
+
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -692,7 +707,7 @@ func initializeImageThunk(data: CPointer<Unit>): Unit {
         unsafe { fnPtr() }
         p += 4u32
     }
-    if (hdr == g_defaultMetadataAddr) {
+    if (hdr == defaultMetadataAddr()) {
         unsafe { cjw_gc_enable() }
     }
 }
@@ -716,7 +731,7 @@ func finishImageThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_initialize_image(address: UInt32): Unit {
-    let hdr = if (address != 0u32) { address } else { g_defaultMetadataAddr }
+    let hdr = if (address != 0u32) { address } else { defaultMetadataAddr() }
     if (hdr == 0u32) {
         // Standalone module without a registered metadata header: prepare heap & enable GC.
         unsafe {

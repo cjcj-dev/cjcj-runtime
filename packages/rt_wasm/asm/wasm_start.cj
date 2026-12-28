@@ -18,10 +18,17 @@ cjw_call_main:
     end_function
 "#, options(att_syntax))
 
-// JS package initializers pass this CFileTable to CJ_MRT_PreInitializePackage.
-// wasm-ld supplies the bounds for linked sections. Absent sections use (0, 0).
+// The JS reactor starts with address zero. Resolve it to the same CFileTable
+// that compiler-generated package initializers pass explicitly.
 @When[asm_os == "js"]
 globalAsm(#"
+    .globl cjw_linked_metadata
+cjw_linked_metadata:
+    .functype cjw_linked_metadata () -> (i32)
+    i32.const __CJMetadataStart
+    end_function
+
+    // wasm-ld supplies the bounds for linked sections. Absent sections use (0, 0).
     .section .rodata.__CJMetadataStart,"",@
     .p2align 2
     .globl __CJMetadataStart

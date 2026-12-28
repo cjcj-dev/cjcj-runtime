@@ -202,12 +202,6 @@ func testMemoryMappedPe32Plus(): Unit {
     checkEqU64(".cjsm size == 0x40", secCjsm.size, 0x40u64)
     checkEqU64(".cjsm sentinel == 0xCAFEBABE", UInt64(rawReadU32(secCjsm.addr)), 0xCAFEBABEu64)
 
-    // COFF string-table long section lookup (`.cjmetadata`)
-    writeAscii(scratch, [46u8, 99u8, 106u8, 109u8, 101u8, 116u8, 97u8, 100u8, 97u8, 116u8, 97u8]) // ".cjmetadata"
-    let secLong = peFindSection(img, unsafe { CPointer<UInt8>() + Int64(scratch) }, 11)
-    check(".cjmetadata long COFF section found", secLong.found)
-    checkEqU64(".cjmetadata addr == base + 0x4000", secLong.addr, base + 0x4000u64)
-
     // Nonexistent section must fail cleanly
     writeAscii(scratch, [46u8, 110u8, 111u8, 112u8, 101u8]) // ".nope"
     let secMiss = peFindSection(img, unsafe { CPointer<UInt8>() + Int64(scratch) }, 5)
@@ -225,10 +219,10 @@ func testMemoryMappedPe32Plus(): Unit {
     check("peUnregisterImage succeeds", peUnregisterImage(img, scratch))
     checkEqU64("loaderLiveImageCount restored", UInt64(loaderLiveImageCount()), UInt64(beforeCount))
 
-    // Invalidate `.header` magic -> fallback MUST locate `.cjmetadata` at base + 0x4000
-    rawWriteU32(base + 0x3000u64 + CJ_HDR_OFF_MAGIC, 0x0u32)
-    let hdr2 = peLocateMetadataHeader(img, scratch)
-    checkEqU64("peLocateMetadataHeader falls back to .cjmetadata", hdr2, base + 0x4000u64)
+    // PointerToSymbolTable is a file offset. Even plausible bytes at
+    // that RVA in a loaded DLL must not be interpreted as a string table.
+    rawWriteU32(base + 0x3000u64 + CJ_HDR_OFF_MAGIC, 0u32)
+    checkEqU64("mapped image ignores file-only COFF names", peLocateMetadataHeader(img, scratch + 32u64), 0u64)
 
     let _ = sysMunmap(scratch, 4096u64)
     let _ = sysMunmap(base, sz)
@@ -255,6 +249,15 @@ func testRawFileBufferPe32Plus(): Unit {
     // Metadata header discovery resolves to RawPtr 0x0A00!
     let hdr = peLocateMetadataHeader(img, scratch)
     checkEqU64("raw-file peLocateMetadataHeader == base + 0x0A00", hdr, base + 0x0A00u64)
+
+    // COFF string-table long section lookup (`.cjmetadata`)
+    writeAscii(scratch, [46u8, 99u8, 106u8, 109u8, 101u8, 116u8, 97u8, 100u8, 97u8, 116u8, 97u8]) // ".cjmetadata"
+    let secLong = peFindSection(img, unsafe { CPointer<UInt8>() + Int64(scratch) }, 11)
+    check(".cjmetadata long COFF section found", secLong.found)
+    checkEqU64(".cjmetadata addr == base + 0x0C00", secLong.addr, base + 0x0C00u64)
+
+    rawWriteU32(base + 0x0A00u64 + CJ_HDR_OFF_MAGIC, 0u32)
+    checkEqU64("raw-file fallback to .cjmetadata", peLocateMetadataHeader(img, scratch + 32u64), base + 0x0C00u64)
 
     let _ = sysMunmap(scratch, 4096u64)
     let _ = sysMunmap(base, sz)

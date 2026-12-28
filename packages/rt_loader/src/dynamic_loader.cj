@@ -687,6 +687,26 @@ public func loaderRegisterLibrarySymbol(handle: UInt64, symName: UInt64, symAddr
 // Dynamic Library C API (`LoadCJLibrary*`, `InitCJLibrary`, `FindCJSymbol`, `UnloadCJLibrary`)
 // ---------------------------------------------------------------------------
 
+// Windows cjstart registers the .header section from its CRT constructor.
+// __CJMetadataStart is a pointer cell for generated code, not an exported
+// header. Resolve the requested module after LoadLibraryA has returned.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dynMetadataHeader(handle: UInt64): UInt64 {
+    var scratch = VArray<UInt64, $4>(repeat: 0u64)
+    let addr = UInt64(unsafe { CPointer<UInt64>(inout scratch).toUIntNative() })
+    return peLocateMetadataHeader(peImageFromHModule(handle), addr)
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dynMetadataHeader(handle: UInt64): UInt64 {
+    // cjstart exports _CJMetadataStart at the address it registered.
+    var symbol: VArray<UInt8, $17> = [95, 67, 74, 77, 101, 116, 97, 100, 97, 116, 97, 83, 116, 97, 114, 116, 0]
+    let name = UInt64(unsafe { CPointer<UInt8>(inout symbol).toUIntNative() })
+    return loaderCallHook3(LOADER_HOOK_DLSYM, handle, name, 0u64)
+}
+
 // `LoadCJLibrary(libName)` (`CangjieRuntimeApi.cpp:766-778`, `CjFileLoader.cpp:794-836`)
 @OverflowWrapping
 @NoHeapAlloc
@@ -725,11 +745,7 @@ public func loaderLoadCJLibrary(libName: UInt64): Int32 {
     if (handle == 0u64) {
         return LOADER_E_ARGS
     }
-    // cjstart exports _CJMetadataStart at the same address it passed to
-    // MRT_LibraryOnLoad. Look it up on this handle after constructors return.
-    var symbol: VArray<UInt8, $17> = [95, 67, 74, 77, 101, 116, 97, 100, 97, 116, 97, 83, 116, 97, 114, 116, 0]
-    let name = UInt64(unsafe { CPointer<UInt8>(inout symbol).toUIntNative() })
-    let meta = loaderCallHook3(LOADER_HOOK_DLSYM, handle, name, 0u64)
+    let meta = dynMetadataHeader(handle)
     let hdr = if (meta != 0u64 && loaderImageSlot(meta) != 0u64) { meta } else { 0u64 }
     let entry = loaderBindLibraryImage(libName, handle, hdr)
     if (entry == 0u64) {

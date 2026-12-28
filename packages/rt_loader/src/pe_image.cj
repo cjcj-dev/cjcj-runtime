@@ -345,7 +345,7 @@ func peMatchSectionName(img: PeImage, hdr: PeHeaderInfo, shAddr: UInt64,
     }
     // Check COFF string-table long name `"/<decimal>"` when present in raw image.
     let strOff = peParseCoffStrOffset(shAddr)
-    if (strOff != 0u64 && hdr.symbolTableOffset != 0u64 && hdr.numberOfSymbols != 0u32) {
+    if (!img.isMemoryMapped && strOff != 0u64 && hdr.symbolTableOffset != 0u64 && hdr.numberOfSymbols != 0u32) {
         let strTabOff = hdr.symbolTableOffset + UInt64(hdr.numberOfSymbols) * PE_COFF_SYMBOL_SIZE
         if (strTabOff + 4u64 <= img.size) {
             let strTabSize = UInt64(rawReadU32(img.base + strTabOff))
