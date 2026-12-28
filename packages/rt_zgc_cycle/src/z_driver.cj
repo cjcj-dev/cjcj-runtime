@@ -302,12 +302,14 @@ struct ZMarkStats {
     var page = 0u64
     var objects = 0u64
     var bytes = 0u64
+    var objectBytes = 0u64
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
     func flush(): Unit {
         if (page == 0u64) { return }
         zAdd(page + ZP_LIVE_OBJECTS, objects)
         zAdd(page + ZP_LIVE_BYTES, bytes)
+        zAdd(page + ZP_MARK_OBJECT_BYTES, objectBytes)
     }
 }
 
@@ -336,10 +338,12 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
         return
     }
     let ti = zTypeInfoOf(addr)
-    let bytes = zAlign(zObjectSizeForType(addr, ti), zPageAlign(d))
+    let objectBytes = zObjectSizeForType(addr, ti)
+    let bytes = zAlign(objectBytes, zPageAlign(d))
     if (stats.isNull()) {
         zAdd(d + ZP_LIVE_OBJECTS, 1u64)
         zAdd(d + ZP_LIVE_BYTES, bytes)
+        zAdd(d + ZP_MARK_OBJECT_BYTES, objectBytes)
     } else {
         var local = unsafe { stats.read() }
         if (local.page != d) {
@@ -347,9 +351,11 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
             local.page = d
             local.objects = 0u64
             local.bytes = 0u64
+            local.objectBytes = 0u64
         }
         local.objects += 1u64
         local.bytes += bytes
+        local.objectBytes += objectBytes
         unsafe { stats.write(local) }
     }
     // Account for leaves, but do not queue an empty slot walk. Arrays

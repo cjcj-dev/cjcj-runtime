@@ -310,23 +310,7 @@ func zClearLive(h: UInt64, d: UInt64): Unit {
     zZero(live, size)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
-}
-
-// ZP_LIVE_BYTES includes placement padding for medium and large objects.
-// Read their sizes only after marking, while the source objects are stable.
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zMarkedObjectBytes(h: UInt64, d: UInt64, live: UInt64): UInt64 {
-    if (live == 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_SMALL)) { return live }
-    let map = zLd(h + ZH_LIVE_MAP)
-    let end = zLdAcq(d + ZP_TOP)
-    var off = zBitNext(map, zLd(d + ZP_START), end)
-    var bytes = 0u64
-    while (off < end) {
-        let size = zObjectSize(zAddressOf(h, off))
-        bytes += size
-        off = zBitNext(map, off + zAlign(size, zPageAlign(d)), end)
-    }
-    return bytes
+    zSt(d + ZP_MARK_OBJECT_BYTES, 0u64)
 }
 
 // Frees empty pages, then installs a forwarding for each sparse page. Dense and large
@@ -354,7 +338,11 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
             continue
         }
         let live = zLd(d + ZP_LIVE_BYTES)
-        let objects = zMarkedObjectBytes(h, d, live)
+        let objects = if (zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_SMALL)) {
+            live
+        } else {
+            zLd(d + ZP_MARK_OBJECT_BYTES)
+        }
         if (young && zToAge(h, d) != UInt64(Z_PAGE_AGE_OLD)) {
             youngLive += objects
         } else {
@@ -643,6 +631,7 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     zZero(live + (f.startOffset >> 6u64), bitmapBytes)
     zSt(d + ZP_LIVE_OBJECTS, 0u64)
     zSt(d + ZP_LIVE_BYTES, 0u64)
+    zSt(d + ZP_MARK_OBJECT_BYTES, 0u64)
     zStRel(d + ZP_TOP, top)
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
     zLock(h, ZH_RELOC_LOCK)

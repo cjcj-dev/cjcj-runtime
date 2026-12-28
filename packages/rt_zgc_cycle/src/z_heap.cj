@@ -160,6 +160,9 @@ public const ZP_SIZE: UInt64 = 32u64
 public const ZP_TOP: UInt64 = 40u64
 public const ZP_LIVE_OBJECTS: UInt64 = 48u64
 public const ZP_LIVE_BYTES: UInt64 = 56u64
+// Exact object bytes for the current mark cycle. Selection reads this before
+// reusing the descriptor word for its flip state.
+public const ZP_MARK_OBJECT_BYTES: UInt64 = 80u64
 public const ZP_FLIP_PENDING: UInt64 = 80u64    // selected for in-place aging (no copy)
 public const ZP_FLIP_PROMOTED: UInt64 = 88u64   // became old without copy; fields need a scan
 public const ZP_PINNED: UInt64 = 96u64          // non-zero => pinned page, never relocated

@@ -775,27 +775,38 @@ public func loaderRegisterImage(hdr: UInt64): Int64 {
     return loaderRegisterImagePrepared(hdr, IMAGE_FORMAT_UNKNOWN, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
-// Hold the registry lock through the callback so dlclose cannot invalidate
-// the table or its slots during a mark or remap. The visitor must not reenter
-// the loader. This includes images registered before the heap was bound.
+// Snapshot immutable root ranges under the registry lock, then release it
+// before invoking callbacks. Visitors may reenter the loader during GC.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func loaderVisitStaticRoots(visitor: UInt64, heap: UInt64, mark: UInt64): UInt64 {
     let reg = loaderRegistryPeek()
     if (reg == 0u64 || visitor == 0u64) { return 0u64 }
+    var rootRanges = VArray<UInt64, $512>(repeat: 0u64)
+    let snapshot = UInt64(unsafe { CPointer<UInt8>(inout rootRanges).toUIntNative() })
+    var count = 0u64
     let lock = registryLock(reg)
     futexMutexLock(lock)
     var i = 0
     while (i < LOADER_MAX_IMAGES) {
         let slot = loaderSlotAddr(reg, i)
         let roots = rawReadU64(slot + SLOT_OFF_ROOTS)
-        let count = rawReadU64(slot + SLOT_OFF_ROOT_COUNT)
-        if (roots != 0u64 && count != 0u64) {
-            let _ = asmCallFn3(visitor, roots, count, heap | mark)
+        let rootsCount = rawReadU64(slot + SLOT_OFF_ROOT_COUNT)
+        if (roots != 0u64 && rootsCount != 0u64) {
+            rawWriteU64(snapshot + count * 16u64, roots)
+            rawWriteU64(snapshot + count * 16u64 + 8u64, rootsCount)
+            count += 1u64
         }
         i += 1
     }
     futexMutexUnlock(lock)
+    var j = 0u64
+    while (j < count) {
+        let roots = rawReadU64(snapshot + j * 16u64)
+        let rootsCount = rawReadU64(snapshot + j * 16u64 + 8u64)
+        let _ = asmCallFn3(visitor, roots, rootsCount, heap | mark)
+        j += 1u64
+    }
     return 0u64
 }
 
