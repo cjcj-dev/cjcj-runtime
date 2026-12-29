@@ -15,10 +15,11 @@
 
 package rt_zgc_cycle
 
-import rt_sched.schedCarrierWait
+import rt_sched.{schedCarrierWait, schedMonotonicNanos}
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_sys.{
-    vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite, osAddrWait32, osAddrWakeAll32
+    vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite,
+    KernelTimespec, osAddrWait32, osAddrWaitTimed32, osAddrWakeAll32
 }
 import rt_mem.{
     rawMemCopy,
@@ -1606,6 +1607,41 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
 }
 
 
+const Z_CACHE_DELAY_NS = 2000000000u64
+const Z_WARM_CACHE = 32u64 * 1024u64 * 1024u64
+
+// Use the existing driver mailbox for a single delayed trim. A request or
+// shutdown interrupts the wait. A busy nursery keeps its pages even when
+// the time between collections happens to exceed the delay.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zWaitForRequest(h: UInt64): Unit {
+    let word = h + ZH_REQUEST
+    var used = zLdAcq(h + ZH_USED)
+    while (zLdAcq(h + ZH_CACHED) >= Z_WARM_CACHE + Z_GRANULE_SIZE) {
+        let start = UInt64(schedMonotonicNanos())
+        var elapsed = 0u64
+        while (elapsed < Z_CACHE_DELAY_NS) {
+            if (atomicLoadAcquireU32(zU32Ptr(word)) != 0u32) { return }
+            var ts = KernelTimespec.fromNanos(Z_CACHE_DELAY_NS - elapsed)
+            let _ = unsafe { osAddrWaitTimed32(zU32Ptr(word), 0u32, CPointer<KernelTimespec>(inout ts)) }
+            elapsed = UInt64(schedMonotonicNanos()) - start
+        }
+        if (atomicLoadAcquireU32(zU32Ptr(word)) != 0u32) { return }
+        let now = zLdAcq(h + ZH_USED)
+        if (now == used) {
+            // Drop the allocator lock between batches and give new
+            // requests priority over draining a multi-gigabyte burst.
+            while (atomicLoadAcquireU32(zU32Ptr(word)) == 0u32 && zLdAcq(h + ZH_USED) == used) {
+                if (zTrimCache(h, Z_WARM_CACHE, Z_WARM_CACHE) < Z_WARM_CACHE) { break }
+            }
+            zSt(h + ZH_CACHE_EXCESS_SINCE, 0u64)
+            break
+        }
+        used = now
+    }
+    let _ = zAwaitChange(word, 0u32)
+}
+
 // Request, active cycle and completion number are serialized independently of
 // registration. A forced collection targets a cycle that starts after its request.
 // Allocation stalls can share an already active cycle before retrying allocation.
@@ -1613,7 +1649,7 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zDriverMain(h: UInt64): UInt64 {
     while (true) {
-        let _ = zAwaitChange(h + ZH_REQUEST, 0u32)
+        zWaitForRequest(h)
         zLock(h, ZH_REQUEST_LOCK)
         let request = atomicLoadAcquireU32(zU32Ptr(h + ZH_REQUEST))
         if (request == Z_STOP) {
@@ -1731,8 +1767,33 @@ func zCollectIfDue(h: UInt64): Unit {
     if (zCollectionDue(h) && !zPostProactive(h)) { zRuntimeCollect(h, zNeedsMajor(h)) }
 }
 
+// On large heaps allow another 64 MiB per roughly 512 MB/s allocated,
+// capped at 128 MiB. Decay gradually to avoid alternating short and long
+// cycles near a rate boundary. Explicit collections with little allocation
+// cannot inflate this budget merely by arriving close together.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRateAllowance(h: UInt64, before: UInt64): UInt64 {
+    let now = UInt64(schedMonotonicNanos())
+    let last = zLd(h + ZH_LAST_GC_NS)
+    zSt(h + ZH_LAST_GC_NS, now)
+    if (last == 0u64 || now <= last) { return 0u64 }
+    let elapsed = now - last
+    let after = zLdAcq(h + ZH_ALLOCATED_BASELINE)
+    let delta = if (after > before) { after - before } else { 0u64 }
+    let step = 64u64 * 1024u64 * 1024u64
+    let rate = if (delta >= elapsed) { step * 2u64 } else if (delta >= (elapsed >> 1u64)) {
+        step
+    } else { 0u64 }
+    let previous = zLd(h + ZH_RATE_ALLOWANCE)
+    let decay = previous - (previous >> 2u64)
+    let extra = if (rate > decay) { rate } else { decay }
+    zSt(h + ZH_RATE_ALLOWANCE, extra)
+    return extra
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRunCollection(h: UInt64, major: Bool): Unit {
+    let before = zLdAcq(h + ZH_ALLOCATED_BASELINE)
     if (major) {
         let _ = zDriverCollectMajor(h)
     } else {
@@ -1758,7 +1819,8 @@ func zRunCollection(h: UInt64, major: Bool): Unit {
         // Do not keep collecting a stable old generation. Leave room
         // for promotion, even when the old live set is large.
         let room = (max - old) >> 1u64
-        let growth = if (room < floor) { room } else { floor }
+        let slack = if ((old >> 2u64) > floor) { old >> 2u64 } else { floor }
+        let growth = if (room < slack) { room } else { slack }
         let high = zMajorLimit(max)
         zStRel(h + ZH_MAJOR_THRESHOLD, if (old + growth > high) { old + growth } else { high })
     }
@@ -1778,19 +1840,36 @@ func zRunCollection(h: UInt64, major: Bool): Unit {
     let free = max - live
     let reserve = demand + (max >> 3u64)
     let room = if (reserve < free) { free - reserve } else { 0u64 }
-    // With at most two registered carriers the nursery can usually
-    // recycle its existing pages without adding a full cycle of slack.
-    let budget = if (zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64 && max >= 1073741824u64) {
-        floor
-    } else { floor + demand }
+    // Pace from the retained set and the recent peak of allocations
+    // during concurrent GC. The reservation size is only a ceiling.
+    let extra = if (max >= 1073741824u64) { zRateAllowance(h, before) } else { 0u64 }
+    let budget = floor + (live >> 1u64) + demand + extra
     let growth = if (budget < room) { budget } else { room }
-    let minimum = free >> 3u64
-    let next = live + (if (growth > minimum) { growth } else { minimum })
+    // Preserve a little progress near exhaustion, even when the
+    // evacuation reserve exceeds the remaining space.
+    let progress = if (free < 1048576u64) { free >> 1u64 } else { 524288u64 }
+    let next = live + (if (growth > progress) { growth } else { progress })
     let floorAfterGC = live + Z_GRANULE_SIZE
     zLock(h, ZH_ALLOC_LOCK)
     zSt(h + ZH_LIVE_FLOOR, if (floorAfterGC < max) { floorAfterGC } else { max })
     zPublishThreshold(h, next)
+    let threshold = zLd(h + ZH_GC_THRESHOLD)
     zUnlock(h, ZH_ALLOC_LOCK)
+
+    // A whole nursery plus concurrent refills can be reused immediately.
+    // Trim only sustained surplus, with a 32 MiB dead band after a burst.
+    let keep = (if (threshold > live) { threshold - live } else { 0u64 }) + demand + Z_WARM_CACHE
+    if (zLdAcq(h + ZH_CACHED) <= keep + Z_WARM_CACHE) {
+        zSt(h + ZH_CACHE_EXCESS_SINCE, 0u64)
+    } else {
+        let now = UInt64(schedMonotonicNanos())
+        let since = zLd(h + ZH_CACHE_EXCESS_SINCE)
+        if (since == 0u64) {
+            zSt(h + ZH_CACHE_EXCESS_SINCE, now)
+        } else if (now - since >= Z_CACHE_DELAY_NS) {
+            let _ = zTrimCache(h, keep, Z_WARM_CACHE)
+        }
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

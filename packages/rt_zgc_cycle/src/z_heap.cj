@@ -118,10 +118,16 @@ const ZH_LIVE_FLOOR: UInt64 = 984u64
 // Actual allocation baseline for adaptive GC pacing. This word was reserved
 // between the threshold state and the color state in the heap header.
 const ZH_ALLOCATED_BASELINE: UInt64 = 992u64
+// Driver-private storage. Detached forwardings are never visible to barriers.
+const ZH_SPARE_FWD = 1000u64
+const ZH_SPARE_FWD_BYTES = 1008u64
+const ZH_CACHE_EXCESS_SINCE = 1016u64
 const ZH_LOAD_BAD: UInt64 = 1080u64
 const ZH_STORE_BAD: UInt64 = 1088u64
 const ZH_STORE_GOOD: UInt64 = 1096u64
 const ZH_COLOR_NULL: UInt64 = 1104u64
+const ZH_LAST_GC_NS = 1112u64
+const ZH_RATE_ALLOWANCE = 1120u64
 
 public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
 public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
@@ -536,10 +542,7 @@ func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThres
     }
     // Start with a modest nursery. Concurrent allocation during the
     // first cycle determines how much more space to budget for refills.
-    let initial = (capacity >> 3u64) + (capacity >> 5u64)
-    let baseline = if (initial < 67108864u64) { 67108864u64 } else if (initial > 134217728u64) {
-        134217728u64
-    } else { initial }
+    let baseline = 64u64 * 1024u64 * 1024u64
     let ceiling = capacity - (capacity >> 2u64)
     let threshold = if (baseline < ceiling) { baseline } else { ceiling }
     zSt(h + ZH_MIN_THRESHOLD, threshold)
@@ -591,7 +594,10 @@ func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThres
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zMajorLimit(capacity: UInt64): UInt64 {
-    return (capacity >> 1u64) + (capacity >> 4u64)
+    // Sparse promoted pages also count against the working set. Do not
+    // wait for gigabytes of promotion before the first old collection.
+    let limit = (capacity >> 1u64) + (capacity >> 4u64)
+    return if (limit < 134217728u64) { limit } else { 134217728u64 }
 }
 
 @OverflowWrapping
@@ -638,6 +644,7 @@ public func zHeapDestroy(h: UInt64): Unit {
     }
     zReleaseForwardings(h, true)
     zReleaseForwardings(h, false)
+    zDropSpareForwarding(h)
     zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS))))
     zMarkTlsDestroy(CPointer<ZMarkThreadLocalStacks>(zU64ToBytePtr(zLd(h + ZH_DRIVER_TLS + 8u64))))
     zMarkStripeSetDestroy(CPointer<ZMarkStripeSet>(zU64ToBytePtr(zLd(h + ZH_YOUNG_MARK_SET))))

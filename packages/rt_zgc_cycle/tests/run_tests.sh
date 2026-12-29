@@ -55,7 +55,7 @@ lib rt_sched -p "${ROOT}/rt_sched"
 echo "== engine and suite"
 sed 's/^import rt_zgc_cycle\./import test_zgc_cycle./' "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" > "${B}/rt_zgc_cycle_test.cj"
 build_engine "${PKG_DIR}/src" "${B}/green"
-for t in pages live minor remset static-roots gc-headroom gc-tight pinned-retry remset-copy-clear mark-bytes mark-workers major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
+for t in pages live minor remset static-roots gc-headroom gc-large gc-tight pinned-retry remset-copy-clear mark-bytes mark-workers major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
     timeout 120 "${B}/green/rt_zgc_cycle_test" "${t}"
 done
 

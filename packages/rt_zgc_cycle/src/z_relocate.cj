@@ -324,7 +324,7 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
     let spacious = zLd(h + ZH_MAX_CAPACITY) >= 1024u64 * 1024u64 * 1024u64 &&
         zLdAcq(h + ZH_USED) < zLd(h + ZH_MAX_CAPACITY) - (zLd(h + ZH_MAX_CAPACITY) >> 2u64)
     let limit = if (spacious) {
-        if (young) { 60u64 } else { 30u64 }
+        if (young) { 25u64 } else { 30u64 }
     } else if (young) { Z_YOUNG_COMPACTION_LIMIT } else { Z_FRAGMENTATION_LIMIT }
     var bytes: UInt64 = 0u64
     var oldLive = zLd(h + ZH_OLD_LIVE_BYTES)
@@ -382,8 +382,18 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
     if (bytes == 0u64) {
         return true
     }
-    let total = zAlign(bytes, 4096u64)
-    let block = vmemCommitAnon(total)
+    var total = zAlign(bytes, 65536u64)
+    var block = zLd(h + ZH_SPARE_FWD)
+    if (block != 0u64 && zLd(h + ZH_SPARE_FWD_BYTES) >= total) {
+        total = zLd(h + ZH_SPARE_FWD_BYTES)
+        zSt(h + ZH_SPARE_FWD, 0u64)
+        zSt(h + ZH_SPARE_FWD_BYTES, 0u64)
+        // Entries, locks and header padding must start clear. Leave the
+        // unused tail cold even if the previous relocation set was larger.
+        zZero(block, bytes)
+    } else {
+        block = vmemCommitAnon(total)
+    }
     zSt(h + (if (young) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }), block)
     zSt(h + (if (young) { ZH_YOUNG_FWD_BYTES } else { ZH_OLD_FWD_BYTES }), if (block == 0u64) { 0u64 } else { total })
     zInstallForwardings(h, young, block)
@@ -470,9 +480,28 @@ func zReleaseForwardings(h: UInt64, young: Bool): Unit {
     if (block == 0u64) {
         return
     }
-    let _ = vmemRelease(block, zLd(bytesWord))
+    let bytes = zLd(bytesWord)
     zSt(blockWord, 0u64)
     zSt(bytesWord, 0u64)
+    // The driver has detached the table in the preceding pause. Keep
+    // one bounded spare across generations, never an active block.
+    if (bytes <= 4194304u64 && bytes > zLd(h + ZH_SPARE_FWD_BYTES)) {
+        zDropSpareForwarding(h)
+        zSt(h + ZH_SPARE_FWD, block)
+        zSt(h + ZH_SPARE_FWD_BYTES, bytes)
+    } else {
+        let _ = vmemRelease(block, bytes)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zDropSpareForwarding(h: UInt64): Unit {
+    let block = zLd(h + ZH_SPARE_FWD)
+    if (block != 0u64) {
+        let _ = vmemRelease(block, zLd(h + ZH_SPARE_FWD_BYTES))
+        zSt(h + ZH_SPARE_FWD, 0u64)
+        zSt(h + ZH_SPARE_FWD_BYTES, 0u64)
+    }
 }
 
 // Ages dense young pages without copying. Relocate Start pause only.

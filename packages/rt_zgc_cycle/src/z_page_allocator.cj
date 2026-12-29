@@ -359,8 +359,12 @@ public func zFreePage(h: UInt64, d: UInt64): Unit {
     let _ = zPageTableOf(h).remove(zU64ToPagePtr(d))
     zZero(zLd(h + ZH_PAGE_INDEX) + (start >> 6u64), bitmapBytes)
     zZero(zLd(h + ZH_LIVE_MAP) + (start >> 6u64), bitmapBytes)
-    zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), bitmapBytes)
-    zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), bitmapBytes)
+    // Only old slots are remembered. Promotion changes the page generation
+    // before recording any slots, and a page is never demoted in place.
+    if (zIsOldPage(d)) {
+        zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), bitmapBytes)
+        zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), bitmapBytes)
+    }
     zLock(h, ZH_ALLOC_LOCK)
     zSub(h + ZH_USED, size)
     zAdd(h + ZH_CACHED, size)
@@ -376,6 +380,18 @@ public func zFreePage(h: UInt64, d: UInt64): Unit {
 public func zUncommit(h: UInt64, bytes: UInt64): UInt64 {
     zLock(h, ZH_ALLOC_LOCK)
     let done = zUncommitLocked(h, bytes)
+    zUnlock(h, ZH_ALLOC_LOCK)
+    return done
+}
+
+// Recheck under the allocator lock so a racing refill cannot eat into the
+// warm reserve. Limit work per pass while mutators are allocating.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zTrimCache(h: UInt64, keep: UInt64, limit: UInt64): UInt64 {
+    zLock(h, ZH_ALLOC_LOCK)
+    let cached = zLd(h + ZH_CACHED)
+    let extra = if (cached > keep) { (cached - keep) & !(Z_GRANULE_SIZE - 1u64) } else { 0u64 }
+    let done = zUncommitLocked(h, if (extra < limit) { extra } else { limit })
     zUnlock(h, ZH_ALLOC_LOCK)
     return done
 }

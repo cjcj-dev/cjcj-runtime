@@ -13,7 +13,7 @@
 
 package rt_net
 
-import rt_sys.{SYS_EINTR, SYS_EAGAIN, vmemCommitAnon, vmemRelease}
+import rt_sys.{sysCarrierTid, SYS_EINTR, SYS_EAGAIN, vmemCommitAnon, vmemRelease}
 import rt_mem.{
     rawReadU32,
     rawWriteU32,
@@ -342,12 +342,38 @@ public func netSetOptionInt(sock: Int64, level: Int32, optname: Int32, optval: I
     )
 }
 
+// A bounded array of independent ownership slots avoids a freelist ABA
+// race. Each carrier starts on its own cache line. Destruction can occur
+// on any carrier. Excess pages go straight back to the OS.
+var g_rawAddressPool = VArray<UInt64, $64>(repeat: 0u64)
+
+@Frozen @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rawAddressSlots(): UInt64 {
+    let base = unsafe { UInt64(CPointer<UInt64>(inout g_rawAddressPool).toUIntNative()) }
+    return base + (UInt64(sysCarrierTid()) & 7u64) * 64u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rawAddressPage(): UInt64 {
+    let base = rawAddressSlots()
+    var pos = base
+    while (pos < base + 64u64) {
+        let slot = netU64Ptr(pos)
+        if (atomicLoadAcquireU64(slot) != 0u64) {
+            let page = atomicExchangeU64(slot, 0u64)
+            if (page != 0u64) { return page }
+        }
+        pos += 8u64
+    }
+    return vmemCommitAnon(4096u64)
+}
+
 // `CJ_RawAddressCreate` (`utils.c:112-127`): single off-heap 4 KiB page storing
 // `NetSockAddr` at +0 (`sockaddr` pointing to +32, `addrLen` = size) and payload at +32.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netRawAddressCreate(arrPtr: UInt64, size: UInt32): UInt64 {
     if (arrPtr == 0u64 || size == 0u32 || size > 3968u32) { return 0u64 }
-    let page = vmemCommitAnon(4096u64)
+    let page = rawAddressPage()
     if (page == 0u64) { return 0u64 }
     let payload = page + 32u64
     rawWriteU64(page, payload)
@@ -367,6 +393,17 @@ public func netRawAddressLenGet(addrPtr: UInt64): UInt32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netRawAddressDestroy(addrPtr: UInt64): UInt64 {
     if (addrPtr != 0u64) {
+        // Preserve the zero-filled mapping contract, including padding.
+        rawMemZero(addrPtr, 4096u64)
+        let base = rawAddressSlots()
+        var pos = base
+        while (pos < base + 64u64) {
+            let slot = netU64Ptr(pos)
+            if (atomicLoadAcquireU64(slot) == 0u64 && atomicCasValU64(slot, 0u64, addrPtr) == 0u64) {
+                return 0u64
+            }
+            pos += 8u64
+        }
         let _ = vmemRelease(addrPtr, 4096u64)
     }
     return 0u64
