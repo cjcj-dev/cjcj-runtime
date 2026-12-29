@@ -86,7 +86,6 @@ import rt_sched.{
     schedLiveCJThreadNew,
     schedLiveSetPoisonSlab
 }
-import rt_loader.{loaderRunPendingInitializersAbi}
 
 // =============================================================================
 // 1. Lifecycle & Boot Telemetry
@@ -818,11 +817,10 @@ foreign func exit(status: Int32): Unit
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtPrepareMain(): Bool {
-    // Initializers can publish native roots before the first managed allocation.
-    if (!rtEnsureMutator(g_rtBootstrapTlsAddr)) { return false }
-    let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
-    let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
-    return asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) != 0u64
+    // Bind the bootstrap mutator before rtStartMn detaches the bootstrap
+    // carrier. Pending package initializers run inside rtManagedMain once
+    // the M:N scheduler is live so top-level initializers can spawn/use timers.
+    return rtEnsureMutator(g_rtBootstrapTlsAddr)
 }
 
 @C
