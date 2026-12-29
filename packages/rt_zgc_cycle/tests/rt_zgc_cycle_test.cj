@@ -2464,10 +2464,319 @@ func testExactStackMap(): Unit {
     let _ = vmemRelease(t.node, 4096u64)
 }
 
+// Fragmented page-cache stress test for O(1) segregated size-class freelists:
+// exercises exact bins (1..8 granules), power-of-2 bins (>=9 granules),
+// non-power-of-2 fallback scanning, splits, coalescing, LRU eviction/recommit,
+// and dynamic medium page sizing via zCycleLiveHeurMediumPageSize.
+func testPagesFragmented(): Unit {
+    // 1. Dynamic medium page size scaling (zCycleLiveHeurMediumPageSize)
+    let hSmall = zHeapCreate(64u64 * MIB, 128u64 * MIB, 2u64)
+    eq(zCycleMediumPageSize(hSmall, 512u64 * KIB), 2u64 * MIB, "64M/2M-granule medium page = 2M")
+    eq(zCycleMediumPageSize(hSmall, 3u64 * MIB), 4u64 * MIB, "oversized medium object rounds to granule")
+    zHeapDestroy(hSmall)
+
+    let hMed = zHeapCreate(256u64 * MIB, 512u64 * MIB, 2u64)
+    eq(zCycleMediumPageSize(hMed, 512u64 * KIB), 8u64 * MIB, "256M/2M-granule medium page = 8M")
+    zHeapDestroy(hMed)
+
+    let hBig = zHeapCreate(2048u64 * MIB, 4096u64 * MIB, 2u64)
+    eq(zCycleMediumPageSize(hBig, 512u64 * KIB), 32u64 * MIB, "2G/2M-granule medium page caps at 32M")
+    zHeapDestroy(hBig)
+
+    // 2. Fragmented 64 KiB-granule heap: 256 MiB => 4096 granules
+    let h = zRuntimeHeapInit(256u64 * MIB, 512u64 * MIB, 2u64)
+    check(h != 0u64, "fragmented runtime heap created")
+    eq(zCycleMediumPageSize(h, 512u64 * KIB), 1u64 * MIB, "256M/64K-granule medium page = 1M")
+    let a = ZPageAllocator(h)
+    let g = 64u64 * KIB
+
+    // Allocate 1200 single-granule pages, free every odd one -> 600 disjoint 1-granule extents.
+    let n = 1200u64
+    let pages = vmemCommitAnon(n * 8u64)
+    var i = 0u64
+    while (i < n) {
+        let d = zAllocPage(h, 0u8, g, 0u8)
+        check(d != 0u64, "alloc fragmented small page")
+        zSt(pages + i * 8u64, d)
+        i += 1u64
+    }
+    i = 1u64
+    while (i < n) {
+        zFreePage(h, zLd(pages + i * 8u64))
+        zSt(pages + i * 8u64, 0u64)
+        i += 2u64
+    }
+    eq(a.cache.extents(), n / 2u64, "600 disjoint 1-granule cached extents")
+    eq(a.cache.bytes(), (n / 2u64) * g, "cached bytes match 600 granules")
+
+    // Re-allocate 200 single-granule pages from bin 0 (O(1) exact hits, 0 splits).
+    let hitsBefore = a.cache.hits()
+    let splitsBefore = zLd(h + ZH_STAT_SPLITS)
+    i = 1u64
+    var got = 0u64
+    while (got < 200u64) {
+        let d = zAllocPage(h, 0u8, g, 0u8)
+        check(d != 0u64, "reuse bin-0 page")
+        zSt(pages + i * 8u64, d)
+        i += 2u64
+        got += 1u64
+    }
+    eq(a.cache.hits() - hitsBefore, 200u64, "all 200 small allocations hit bin 0")
+    eq(zLd(h + ZH_STAT_SPLITS), splitsBefore, "exact bin-0 hits cause zero splits")
+
+    // Allocate mixed multi-granule sizes spanning exact bins 1..7, bin 8 ([9,15]),
+    // bin 9 ([16,31]), and non-power-of-2 sizes (10, 12, 20, 24).
+    let mixCount = 14u64
+    let mix = vmemCommitAnon(mixCount * 8u64)
+    let sizes = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 12u64, 16u64, 20u64, 24u64, 32u64]
+    var k = 0
+    while (k < 14) {
+        let d = zAllocPage(h, 2u8, sizes[k] * g, 0u8)
+        check(d != 0u64, "alloc multi-granule extent")
+        zSt(mix + UInt64(k) * 8u64, d)
+        k += 1
+    }
+    // Free alternating mixed extents so they stay uncoalesced across multiple bins,
+    // including a 12-granule and 24-granule extent.
+    k = 0
+    while (k < 14) {
+        if (k % 2 == 1) {
+            zFreePage(h, zLd(mix + UInt64(k) * 8u64))
+            zSt(mix + UInt64(k) * 8u64, 0u64)
+        }
+        k += 1
+    }
+    // Request a 12-granule extent (non-power-of-2 in bin 8) and 24-granule (bin 9)
+    // when bin 10 (32-granule) is also present, then when no larger bin is present.
+    let m12 = zAllocPage(h, 2u8, 12u64 * g, 0u8)
+    let m24 = zAllocPage(h, 2u8, 24u64 * g, 0u8)
+    let m32 = zAllocPage(h, 2u8, 32u64 * g, 0u8)
+    check(m12 != 0u64 && m24 != 0u64 && m32 != 0u64, "non-pow2 and pow2 bin hits succeed")
+    // Now free 10-granule (bin 8) and 14-granule (bin 8) separated by a live 1-granule page,
+    // with NO larger extents in cache; request 13 granules (must scan bin 8 and find 14).
+    let d10 = zAllocPage(h, 2u8, 10u64 * g, 0u8)
+    let sep = zAllocPage(h, 0u8, g, 0u8)
+    let d14 = zAllocPage(h, 2u8, 14u64 * g, 0u8)
+    let sep2 = zAllocPage(h, 0u8, g, 0u8)
+    zFreePage(h, d14)
+    zFreePage(h, d10) // d10 is now bin-8 head (< 13), d14 is second in bin 8 (>= 13)
+    let hitsBin8 = a.cache.hits()
+    let d13 = zAllocPage(h, 2u8, 13u64 * g, 0u8)
+    check(d13 != 0u64, "bin-8 fallback finds larger extent behind smaller head")
+    eq(a.cache.hits() - hitsBin8, 1u64, "bin-8 fallback hit cache without miss")
+    zFreePage(h, d13)
+    zFreePage(h, sep)
+    zFreePage(h, sep2)
+    zFreePage(h, m12)
+    zFreePage(h, m24)
+    zFreePage(h, m32)
+
+    // Free all remaining pages; everything must coalesce back into a single extent.
+    k = 0
+    while (k < 14) {
+        let d = zLd(mix + UInt64(k) * 8u64)
+        if (d != 0u64) { zFreePage(h, d) }
+        k += 1
+    }
+    i = 0u64
+    while (i < n) {
+        let d = zLd(pages + i * 8u64)
+        if (d != 0u64) { zFreePage(h, d) }
+        i += 1u64
+    }
+    eq(a.used(), 0u64, "all fragmented pages freed")
+    eq(a.cache.extents(), 1u64, "all freed fragmented extents coalesce to 1")
+    eq(a.cache.bytes(), a.capacity(), "all capacity accounted in single coalesced extent")
+
+    // Evict half to ZH_VMEM_BINS, then re-allocate to exercise VMEM bin lookup.
+    let capBefore = a.capacity()
+    let half = (capBefore >> 1u64) & !(2u64 * MIB - 1u64)
+    if (half > 0u64) {
+        eq(a.cache.evict(half), half, "evict half to vmem bins")
+        let recommit = zAllocPage(h, 2u8, 4u64 * MIB, 0u8)
+        check(recommit != 0u64, "recommit from vmem segregated bins")
+        zFreePage(h, recommit)
+    }
+
+    let _ = vmemRelease(pages, n * 8u64)
+    let _ = vmemRelease(mix, mixCount * 8u64)
+    let _ = zRuntimeHeapShutdown()
+}
+
+// Relocation-set selection (zCycleLiveSelect) and dynamic tenuring
+// (zCycleLiveHeurTenuringLimit) end-to-end test.
+func testRelocSelectAndTenuring(): Unit {
+    let t = Types()
+
+    // Part A: Young semi-sort + fragmentation-ratio prefix selection.
+    // Build 6 young small pages (2 MiB each): 3 sparse (~15% live) and 3 dense (~68% live).
+    // Under Z_YOUNG_COMPACTION_LIMIT=25%, all 6 pass per-page pre-filter (garbage > 25%),
+    // but zCycleLiveSelect rejects the 3 dense pages (aging them in place via flip-age)
+    // and only evacuates the 3 sparse pages into 1 target page!
+    let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 4u64)
+    let m = zMutatorCreate(h, 16u64)
+    let d = ZDriver(h)
+    zMutatorResume(m)
+
+    // Each page holds 128 arrays of 16 KiB (header 16B + payload 16368B = 16384B = 16 KiB).
+    let objsPerPage = 128u64
+    let denseKeep = 93u64   // 93 / 128 = 72.6% live (27.4% garbage > 25%, but 3 sparse + 3 dense > 3*1792 KiB)
+    let sparseKeep = 20u64  // 20 / 128 = 15.6% live (84.4% garbage > 25%)
+    let holder = zMutatorAlloc(m, t.nodes, 6u64 * objsPerPage)
+    zRootSet(m, 0u64, holder)
+    // Retire holder's page by running one minor so our 6 test pages are clean small eden pages.
+    minor(d, m)
+
+    let denseAnchors = vmemCommitAnon(64u64)
+    let sparseAnchors = vmemCommitAnon(64u64)
+    var slot = 0u64
+    // Allocate 3 dense pages then 3 sparse pages (reverse order proves semi-sort works!).
+    var p = 0u64
+    while (p < 6u64) {
+        let keepCount = if (p < 3u64) { denseKeep } else { sparseKeep }
+        var j = 0u64
+        while (j < objsPerPage) {
+            let arr = zMutatorAlloc(m, t.bytes, 16368u64)
+            if (j < keepCount) {
+                zSt(arr + 16u64, p * 1000u64 + j)
+                let tbl = zRootGet(m, 0u64)
+                zFieldStore(m, tbl + 16u64 + slot * 8u64, arr)
+                if (j == 0u64) {
+                    if (p < 3u64) {
+                        zSt(denseAnchors + p * 8u64, arr)
+                        zRootSet(m, 1u64 + p, arr)
+                    } else {
+                        zSt(sparseAnchors + (p - 3u64) * 8u64, arr)
+                        zRootSet(m, 1u64 + p, arr)
+                    }
+                }
+                slot += 1u64
+            }
+            j += 1u64
+        }
+        p += 1u64
+    }
+
+    let flipBefore = d.stat(ZH_STAT_FLIP_AGED)
+    let relocBefore = d.stat(ZH_STAT_RELOCATED)
+    minor(d, m)
+    let flipDelta = d.stat(ZH_STAT_FLIP_AGED) - flipBefore
+    let relocDelta = d.stat(ZH_STAT_RELOCATED) - relocBefore
+
+    check(flipDelta >= 2u64, "dense ~68%-live young pages flip-aged without copying")
+    check(relocDelta < 3u64 * denseKeep, "zCycleLiveSelect skipped dense tail copies")
+    var movedSparse = 0u64
+    var stayedDense = 0u64
+    p = 0u64
+    while (p < 3u64) {
+        if (zRootGet(m, 1u64 + p) == zLd(denseAnchors + p * 8u64)) { stayedDense += 1u64 }
+        if (zRootGet(m, 4u64 + p) != zLd(sparseAnchors + p * 8u64)) { movedSparse += 1u64 }
+        p += 1u64
+    }
+    check(stayedDense >= 2u64, "dense young page objects kept original address (flip-aged)")
+    check(movedSparse >= 2u64, "sparse young page objects were evacuated")
+
+    // Part B: Old-gen fragmentation-ratio prefix rejection (80%-live old pages).
+    // Promote everything to old, then run a major: 80%-live old pages (20% garbage > 5%)
+    // cannot reclaim any page under usable=87.5%, so zCycleLiveSelect selects 0 of them!
+    let hOld = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
+    let mOld = zMutatorCreate(hOld, 16u64)
+    let dOld = ZDriver(hOld)
+    zMutatorResume(mOld)
+    let oldTbl = zMutatorAlloc(mOld, t.nodes, 4u64 * objsPerPage)
+    zRootSet(mOld, 0u64, oldTbl)
+    minor(dOld, mOld)
+    var oldSlot = 0u64
+    let oldKeep = 104u64 // 104 / 128 = 81.25% live (18.75% garbage > 5% limit, but > 87.5% packing => 0 pages reclaimed)
+    p = 0u64
+    while (p < 4u64) {
+        var j = 0u64
+        while (j < objsPerPage) {
+            let arr = zMutatorAlloc(mOld, t.bytes, 16368u64)
+            if (j < oldKeep) {
+                zSt(arr + 16u64, 7000u64 + p * 1000u64 + j)
+                let tbl = zRootGet(mOld, 0u64)
+                zFieldStore(mOld, tbl + 16u64 + oldSlot * 8u64, arr)
+                if (j == 0u64) { zRootSet(mOld, 1u64 + p, arr) }
+                oldSlot += 1u64
+            }
+            j += 1u64
+        }
+        p += 1u64
+    }
+    minor(dOld, mOld)
+    minor(dOld, mOld)
+    let oldAnchors = vmemCommitAnon(64u64)
+    p = 0u64
+    while (p < 4u64) {
+        let obj = zRootGet(mOld, 1u64 + p)
+        eq(ageOf(hOld, obj), 15u64, "dense page promoted to old")
+        zSt(oldAnchors + p * 8u64, obj)
+        p += 1u64
+    }
+    let oldRelocBefore = dOld.stat(ZH_STAT_RELOCATED)
+    major(dOld, mOld)
+    let oldRelocDelta = dOld.stat(ZH_STAT_RELOCATED) - oldRelocBefore
+    // oldTbl (4 KiB) + 1 dense page (1664 KiB) can pack into 1 target page (<= 1792 KiB),
+    // while the remaining 3 dense old pages cannot reclaim any page and stay untouched.
+    check(oldRelocDelta < 2u64 * oldKeep, "zCycleLiveSelect avoided copying 81%-live old pages")
+    var oldStayed = 0u64
+    p = 0u64
+    while (p < 4u64) {
+        if (zRootGet(mOld, 1u64 + p) == zLd(oldAnchors + p * 8u64)) { oldStayed += 1u64 }
+        p += 1u64
+    }
+    check(oldStayed >= 3u64, "dense old pages stayed in place without wasted copy")
+    finish(hOld, mOld)
+    let _ = vmemRelease(oldAnchors, 64u64)
+
+    // Part C: Dynamic tenuring via zCycleLiveHeurTenuringLimit prevents premature promotion.
+    let hTight = zHeapCreate(8u64 * MIB, 32u64 * MIB, 2u64)
+    eq(zCycleTenuringLimit(hTight), 1u64, "tight 8M heap caps tenuring limit at 1")
+    zHeapDestroy(hTight)
+
+    let hDyn = zHeapCreate(256u64 * MIB, 512u64 * MIB, 2u64)
+    check(zCycleTenuringLimit(hDyn) >= 6u64, "256M heap allows higher dynamic tenuring limit")
+    zSetDynamicTenuring(hDyn, true)
+    let mDyn = zMutatorCreate(hDyn, 8u64)
+    let dDyn = ZDriver(hDyn)
+    zMutatorResume(mDyn)
+    // Wave 0 stays alive for 4 minor cycles while each cycle allocates fresh short-lived
+    // and decaying objects; under hardcoded tenuring=2 wave 0 would be prematurely promoted
+    // on cycle 3, whereas dynamic tenuring keeps it in young gen until it dies!
+    let wave0 = newNode(mDyn, t, 555u64)
+    zRootSet(mDyn, 0u64, wave0)
+    var cyc = 0u64
+    while (cyc < 4u64) {
+        // Allocate short-lived garbage + 1 decaying wave per cycle
+        var g2 = 0u64
+        while (g2 < 2000u64) {
+            let _ = newNode(mDyn, t, g2)
+            g2 += 1u64
+        }
+        zRootSet(mDyn, 1u64 + (cyc & 3u64), newNode(mDyn, t, 800u64 + cyc))
+        minor(dDyn, mDyn)
+        cyc += 1u64
+    }
+    check(zLd(hDyn + ZH_TENURING) > 2u64, "dynamic tenuring climbed above hardcoded 2")
+    check(zLd(hDyn + ZH_TENURING) <= zCycleTenuringLimit(hDyn), "dynamic tenuring respects zCycleTenuringLimit")
+    let wave0After = zRootGet(mDyn, 0u64)
+    check(ageOf(hDyn, wave0After) < 15u64, "medium-lived wave stayed in young without premature promotion")
+    eq(dDyn.stat(ZH_STAT_PROMOTED), 0u64, "zero premature promotions during 4-cycle generational run")
+    finish(hDyn, mDyn)
+
+    finish(h, m)
+    let _ = vmemRelease(denseAnchors, 64u64)
+    let _ = vmemRelease(sparseAnchors, 64u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
         case "pages" => testPages()
+        case "pages-frag" => testPagesFragmented()
+        case "reloc-select" => testRelocSelectAndTenuring()
         case "live" => testLive()
         case "minor" => testMinor()
         case "remset" => testRemset()

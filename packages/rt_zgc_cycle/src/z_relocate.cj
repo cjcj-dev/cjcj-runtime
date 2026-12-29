@@ -40,6 +40,16 @@ const Z_FWD_WAITERS: UInt64 = 84u64         // UInt32 waiter count (avoids wake 
 const Z_SELECT_NONE: UInt64 = 0u64
 const Z_SELECT_FLIP: UInt64 = 1u64
 const Z_SELECT_RELOCATE: UInt64 = 2u64
+const Z_SELECT_CANDIDATE_SMALL: UInt64 = 3u64
+const Z_SELECT_CANDIDATE_MED: UInt64 = 4u64
+
+// Driver-private relocation-set selector scratch and dynamic tenuring control
+// (live in the unused heap-header range 1440..1464, before ZH_CACHE_BINS@1472).
+const ZH_SEL_BUF: UInt64 = 1440u64
+const ZH_SEL_BUF_BYTES: UInt64 = 1448u64
+const ZH_TENURING_AUTO: UInt64 = 1456u64   // 0=default (auto on runtime heap), 1=force auto, 2=force fixed
+const ZSEL_CTX_BYTES: UInt64 = 512u64
+const ZSEL_PART_BYTES: UInt64 = ZSEL_PARTITIONS * 8u64
 
 // --- forwarding reference counting (HotSpot zForwarding.cpp:85-183) -----------
 // refCount > 0: active retainers (starts at 1 for the owning relocation worker).
@@ -454,8 +464,195 @@ func zClearLive(h: UInt64, d: UInt64): Unit {
     zSt(d + ZP_MARK_OBJECT_BYTES, 0u64)
 }
 
-// Frees empty pages, then installs a forwarding for each sparse page. Dense and large
-// young pages are aged in place; dense old pages stay as they are.
+// --- dynamic tenuring (HotSpot zArguments.cpp:162-170, zGeneration.cpp:719-821) ---
+
+// Upper bound on survivor ages whose per-age relocation headroom fits within the
+// 25% young overhead budget, computed via zCycleLiveHeurTenuringLimit.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zCycleTenuringLimit(h: UInt64): UInt64 {
+    let maxCap = zLd(h + ZH_MAX_CAPACITY)
+    let granule = zGranuleSize(h)
+    let helpers = zLd(h + ZH_HELPERS)
+    let smallWorkers = if (maxCap >= 1073741824u64 && helpers != 0u64) { 1u64 + helpers } else { 1u64 }
+    let medSize = zCycleLiveHeurMediumPageSize(maxCap, granule)
+    let perAge = smallWorkers * granule + medSize
+    let budget = maxCap >> 2u64
+    let limit = zCycleLiveHeurTenuringLimit(perAge, budget, 14u64)
+    return if (limit == 0u64) { 1u64 } else { limit }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zSetDynamicTenuring(h: UInt64, enabled: Bool): Unit {
+    zSt(h + ZH_TENURING_AUTO, if (enabled) { 1u64 } else { 2u64 })
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zIsDynamicTenuring(h: UInt64): Bool {
+    let mode = zLd(h + ZH_TENURING_AUTO)
+    if (mode == 1u64) { return true }
+    if (mode == 2u64) { return false }
+    return h == zRuntimeBoundHeap()
+}
+
+// Updates ZH_TENURING from per-age survival decay and young residency (integer
+// division-free port of ZGenerationYoung::compute_tenuring_threshold, capped by
+// zCycleLiveHeurTenuringLimit).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUpdateDynamicTenuring(h: UInt64, liveByAge: VArray<UInt64, $16>,
+    totalYoungLive: UInt64, lastPopulatedAge: UInt64): Unit {
+    if (!zIsDynamicTenuring(h)) {
+        return
+    }
+    let maxAges = zCycleTenuringLimit(h)
+    if (totalYoungLive == 0u64) {
+        let cur = zLd(h + ZH_TENURING)
+        if (cur > maxAges) { zSt(h + ZH_TENURING, maxAges) }
+        return
+    }
+    let maxCap = zLd(h + ZH_MAX_CAPACITY)
+    // floor(log2(maxCap / totalYoungLive)), clamped to [1, 8].
+    var logRes = 0u64
+    var probe = totalYoungLive
+    let halfCap = maxCap >> 1u64
+    while (logRes < 8u64 && probe <= halfCap) {
+        probe = probe + probe
+        logRes += 1u64
+    }
+    if (logRes == 0u64) { logRes = 1u64 }
+    var prevSum = 0u64
+    var currSum = 0u64
+    var samples = 0u64
+    var a: Int64 = 1
+    while (a < 15) {
+        let prev = liveByAge[a - 1]
+        let curr = liveByAge[a]
+        if (prev != 0u64 && curr != 0u64) {
+            prevSum += prev
+            currSum += curr
+            samples += 1u64
+        }
+        a += 1
+    }
+    var raw = logRes
+    if (samples != 0u64) {
+        if (prevSum >= (currSum << 2u64)) {
+            raw = logRes + 3u64
+        } else if (prevSum >= (currSum << 1u64)) {
+            raw = logRes + 2u64
+        } else if (prevSum > currSum) {
+            raw = logRes + 1u64
+        } else if (currSum >= (prevSum << 1u64)) {
+            raw = if (logRes > 2u64) { logRes - 2u64 } else { 1u64 }
+        } else {
+            raw = if (logRes > 1u64) { logRes - 1u64 } else { 1u64 }
+        }
+    }
+    let upper = zCycleMin(lastPopulatedAge + 1u64, maxAges)
+    let lower = zCycleMin(1u64, upper)
+    let chosen = zCycleMax(lower, zCycleMin(raw, upper))
+    zSt(h + ZH_TENURING, chosen)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zEnsureSelBuf(h: UInt64, maxPages: UInt64): UInt64 {
+    let needed = ZSEL_CTX_BYTES + ZSEL_PART_BYTES + maxPages * ZSEL_ROW_BYTES * 2u64
+    let cur = zLd(h + ZH_SEL_BUF)
+    if (cur != 0u64 && zLd(h + ZH_SEL_BUF_BYTES) >= needed) {
+        return cur
+    }
+    let total = zAlign(needed, 65536u64)
+    let next = vmemCommitAnon(total)
+    if (next == 0u64) {
+        return 0u64
+    }
+    if (cur != 0u64) {
+        let _ = vmemRelease(cur, zLd(h + ZH_SEL_BUF_BYTES))
+    }
+    zSt(h + ZH_SEL_BUF, next)
+    zSt(h + ZH_SEL_BUF_BYTES, total)
+    return next
+}
+
+// Runs HotSpot's ZRelocationSetSelectorGroup::select_inner via zCycleLiveSelect on
+// all candidate pages carrying `tag`, marking selected pages Z_SELECT_RELOCATE and
+// flipping/clearing rejected dense tail pages. Returns total forwarding bytes added.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zRunSelectGroup(h: UInt64, young: Bool, buf: UInt64, tag: UInt64,
+    count: UInt64, usable: UInt64, keep: UInt64): UInt64 {
+    let ctx = buf
+    let partitions = buf + ZSEL_CTX_BYTES
+    let rows = partitions + ZSEL_PART_BYTES
+    let sorted = rows + count * ZSEL_ROW_BYTES
+    zZero(ctx, 320u64)
+    zZero(partitions, ZSEL_PART_BYTES)
+    var filled = 0u64
+    var index = 0u64
+    let limit = zGranulesInUse(h)
+    while (index < limit && filled < count) {
+        let d = zPageStartingAt(h, index)
+        index += 1u64
+        if (d == 0u64 || zIsYoungPage(d) != young || zLd(d + ZP_FLIP_PENDING) != tag) {
+            continue
+        }
+        let row = rows + filled * ZSEL_ROW_BYTES
+        zSt(row, d)
+        zSt(row + ZSEL_ROW_LIVE, zLd(d + ZP_LIVE_BYTES))
+        zSt(row + ZSEL_ROW_ENTRIES, zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)))
+        zSt(row + ZSEL_ROW_AGE, zLd8(d + ZP_AGE))
+        zSt(row + ZSEL_ROW_SIZE, zLd(d + ZP_SIZE))
+        filled += 1u64
+    }
+    zSt(ctx + ZSEL_CTX_ROWS, rows)
+    zSt(ctx + ZSEL_CTX_SORTED, sorted)
+    zSt(ctx + ZSEL_CTX_PARTITIONS, partitions)
+    zSt(ctx + ZSEL_CTX_NPAGES, filled)
+    zSt(ctx + ZSEL_CTX_USABLE, usable)
+    zSt(ctx + ZSEL_CTX_KEEP, keep)
+    let selected = zCycleLiveSelect(ctx)
+    var bytes = 0u64
+    var i = 0u64
+    while (i < selected) {
+        let row = sorted + i * ZSEL_ROW_BYTES
+        let d = zLd(row)
+        zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+        bytes = bytes + Z_FWD_HEADER_BYTES + zLd(row + ZSEL_ROW_ENTRIES) * 8u64
+        i += 1u64
+    }
+    while (i < filled) {
+        let d = zLd(sorted + i * ZSEL_ROW_BYTES)
+        if (young) {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
+        } else {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_NONE)
+            zClearLive(h, d)
+        }
+        i += 1u64
+    }
+    return bytes
+}
+
+// Frees empty pages, semi-sorts relocatable candidates per page-size group via
+// zCycleLiveSelect (HotSpot zRelocationSetSelector.cpp:77,114), updates dynamic
+// tenuring for young collections, and installs forwardings for the selected prefix.
+// Dense and large young pages are aged in place; dense old pages stay as they are.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -468,27 +665,33 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
     let limit = if (spacious) {
         if (young) { 25u64 } else { 30u64 }
     } else if (young) { Z_YOUNG_COMPACTION_LIMIT } else { Z_FRAGMENTATION_LIMIT }
+    let granule = zGranuleSize(h)
     var bytes: UInt64 = 0u64
     var oldLive = zLd(h + ZH_OLD_LIVE_BYTES)
     var youngLive = 0u64
+    var liveByAge = VArray<UInt64, $16>(repeat: 0u64)
+    var objectsByAge = VArray<UInt64, $16>(repeat: 0u64)
+    var totalYoungLive = 0u64
+    var lastPopulatedAge = 0u64
+    var nSmall = 0u64
+    var singleSmall = 0u64
+    var nMed = 0u64
+    var singleMed = 0u64
+    var maxMedSize = 0u64
     var index: UInt64 = 0u64
-    while (index < zGranulesInUse(h)) {
+    let granules = zGranulesInUse(h)
+    while (index < granules) {
         let d = zPageStartingAt(h, index)
         index = index + 1u64
         if (d == 0u64 || zIsYoungPage(d) != young || zIsAllocatingPage(h, d)) {
             continue
         }
         let live = zLd(d + ZP_LIVE_BYTES)
-        let objects = if (zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_SMALL)) {
+        let pageType = zLd8(d + ZP_TYPE)
+        let objects = if (pageType == UInt64(Z_PAGE_TYPE_SMALL)) {
             live
         } else {
             zLd(d + ZP_MARK_OBJECT_BYTES)
-        }
-        if (young && zToAge(h, d) != UInt64(Z_PAGE_AGE_OLD)) {
-            youngLive += objects
-        } else {
-            oldLive += objects
-            if (young) { zPreparePromotion(h, d, zColor(h)) }
         }
         let stackPin = zLd(d + ZP_STACK_PIN) != 0u64
         zSt(d + ZP_STACK_PIN, 0u64)
@@ -499,17 +702,120 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         if (live == 0u64 && pins < 2u64) {
             zFreePage(h, d)
             zAdd(h + ZH_STAT_FREED_PAGES, 1u64)
-        } else if (stackPin || pins != 0u64 || zLd8(d + ZP_TYPE) == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
+            continue
+        }
+        if (young) {
+            let age = zLd8(d + ZP_AGE)
+            let ageIdx = Int64(age & 15u64)
+            liveByAge[ageIdx] = liveByAge[ageIdx] + live
+            objectsByAge[ageIdx] = objectsByAge[ageIdx] + objects
+            totalYoungLive += live
+            if (age > lastPopulatedAge) { lastPopulatedAge = age }
+        } else {
+            oldLive += objects
+        }
+        // HotSpot ZRelocationSetSelectorGroup::pre_filter_page (zRelocationSetSelector.inline.hpp:75)
+        if (stackPin || pins != 0u64 || pageType == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
             } else {
                 zClearLive(h, d)
             }
+        } else if (pageType == UInt64(Z_PAGE_TYPE_SMALL) && size == granule) {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_CANDIDATE_SMALL)
+            nSmall += 1u64
+            singleSmall = d
+        } else if (pageType == UInt64(Z_PAGE_TYPE_MEDIUM)) {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_CANDIDATE_MED)
+            nMed += 1u64
+            singleMed = d
+            if (size > maxMedSize) { maxMedSize = size }
         } else {
             zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
             bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)) * 8u64
         }
     }
+
+    // Run semi-sort + fragmentation-ratio prefix selector per page group.
+    let keep = (100u64 - limit) * 1000u64
+    let maxGroup = zCycleMax(nSmall, nMed)
+    let selBuf = if (maxGroup >= 2u64) { zEnsureSelBuf(h, maxGroup) } else { 0u64 }
+
+    if (nSmall == 1u64) {
+        zSt(singleSmall + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+        bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(singleSmall + ZP_LIVE_OBJECTS)) * 8u64
+    } else if (nSmall >= 2u64) {
+        if (selBuf != 0u64) {
+            let usableSmall = granule - (granule >> 3u64)
+            bytes = bytes + zRunSelectGroup(h, young, selBuf, Z_SELECT_CANDIDATE_SMALL, nSmall, usableSmall, keep)
+        } else {
+            // OOM fallback: promote all pre-filtered candidates directly.
+            var k = 0u64
+            while (k < granules) {
+                let d = zPageStartingAt(h, k)
+                k += 1u64
+                if (d != 0u64 && zIsYoungPage(d) == young && zLd(d + ZP_FLIP_PENDING) == Z_SELECT_CANDIDATE_SMALL) {
+                    zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+                    bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)) * 8u64
+                }
+            }
+        }
+    }
+
+    if (nMed == 1u64) {
+        zSt(singleMed + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+        bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(singleMed + ZP_LIVE_OBJECTS)) * 8u64
+    } else if (nMed >= 2u64) {
+        if (selBuf != 0u64) {
+            let usableMed = maxMedSize - (maxMedSize >> 3u64)
+            bytes = bytes + zRunSelectGroup(h, young, selBuf, Z_SELECT_CANDIDATE_MED, nMed, usableMed, keep)
+        } else {
+            var k = 0u64
+            while (k < granules) {
+                let d = zPageStartingAt(h, k)
+                k += 1u64
+                if (d != 0u64 && zIsYoungPage(d) == young && zLd(d + ZP_FLIP_PENDING) == Z_SELECT_CANDIDATE_MED) {
+                    zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+                    bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)) * 8u64
+                }
+            }
+        }
+    }
+
+    // Update dynamic tenuring after liveness & selection, before promotion prep and install.
+    if (young) {
+        zUpdateDynamicTenuring(h, liveByAge, totalYoungLive, lastPopulatedAge)
+        let tenuring = zLd(h + ZH_TENURING) & 0xFFu64
+        var promotedLive = 0u64
+        var a: Int64 = 0
+        while (a < 15) {
+            let objs = objectsByAge[a]
+            if (objs != 0u64) {
+                if (UInt64(a) >= tenuring) {
+                    oldLive += objs
+                    promotedLive += liveByAge[a]
+                } else {
+                    youngLive += objs
+                }
+            }
+            a += 1
+        }
+        if (promotedLive != 0u64) {
+            let cfg = zColor(h)
+            var k = 0u64
+            while (k < granules) {
+                let d = zPageStartingAt(h, k)
+                k += 1u64
+                if (d == 0u64 || !zIsYoungPage(d) || zIsAllocatingPage(h, d)) {
+                    continue
+                }
+                if (zToAge(h, d) == UInt64(Z_PAGE_AGE_OLD)) {
+                    zPreparePromotion(h, d, cfg)
+                }
+            }
+        }
+    }
+
     // Count survivors once, before relocation. Minors carry old bytes
     // forward. During a major, promotions already belong to the new old
     // sequence, so the old pass visits only the pre-existing old pages.
@@ -643,6 +949,12 @@ func zDropSpareForwarding(h: UInt64): Unit {
         let _ = vmemRelease(block, zLd(h + ZH_SPARE_FWD_BYTES))
         zSt(h + ZH_SPARE_FWD, 0u64)
         zSt(h + ZH_SPARE_FWD_BYTES, 0u64)
+    }
+    let sel = zLd(h + ZH_SEL_BUF)
+    if (sel != 0u64) {
+        let _ = vmemRelease(sel, zLd(h + ZH_SEL_BUF_BYTES))
+        zSt(h + ZH_SEL_BUF, 0u64)
+        zSt(h + ZH_SEL_BUF_BYTES, 0u64)
     }
 }
 

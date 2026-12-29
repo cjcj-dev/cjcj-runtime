@@ -59,6 +59,134 @@ func zDescFree(h: UInt64, d: UInt64): Unit {
     zSt(h + ZH_DESC_FREE, d)
 }
 
+// --- segregated size-class extent freelists (caller holds ZH_ALLOC_LOCK) -----
+//
+// HotSpot anchor: ZMappedCache::remove_contiguous (zMappedCache.cpp:621) uses
+// segregated size-class lists for O(1) fit lookup instead of a linear list scan.
+//
+// Each free extent descriptor (128B, disjoint from live ZPages) stays linked in:
+//   1. ZH_CACHE_LIST / ZH_VMEM_LIST via ZPage.listNode (@64..80) for exact LRU
+//      uncommit order and extent count.
+//   2. One of 32 segregated size-class doubly-linked lists via ZP_EXT_BIN_*
+//      (@80..104), indexed by a 64-bit non-empty bitmask in h (@1472..2048).
+// Bins 0..7 are exact granule counts 1..8; bins 8..31 are power-of-2 ranges
+// [9,15], [16,31], [32,63], ... up to >= 2^26 granules.
+
+const ZP_EXT_BIN_NEXT: UInt64 = 80u64
+const ZP_EXT_BIN_PREV: UInt64 = 88u64
+const ZP_EXT_BIN_CLASS: UInt64 = 96u64
+
+const ZH_CACHE_BINS: UInt64 = 1472u64   // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
+const ZH_VMEM_BINS: UInt64 = 1760u64    // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
+
+@When[arch == "x86_64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLog2Floor(value: UInt64): UInt64 {
+    var out = 0u64
+    unsafe { asm("bsr {out}, {value}", out = out("reg") out, value = in("reg") value, options(nostack, nomem, pure)) }
+    return out
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLog2Floor(value: UInt64): UInt64 {
+    var out = 0u64
+    unsafe { asm("clz {out}, {value}", out = out("reg") out, value = in("reg") value, options(nostack, nomem, pure)) }
+    return 63u64 - out
+}
+
+@When[arch != "x86_64" && arch != "aarch64"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxLog2Floor(value: UInt64): UInt64 {
+    var v = value
+    var r = 0u64
+    if ((v >> 32u64) != 0u64) { v = v >> 32u64; r += 32u64 }
+    if ((v >> 16u64) != 0u64) { v = v >> 16u64; r += 16u64 }
+    if ((v >> 8u64) != 0u64) { v = v >> 8u64; r += 8u64 }
+    if ((v >> 4u64) != 0u64) { v = v >> 4u64; r += 4u64 }
+    if ((v >> 2u64) != 0u64) { v = v >> 2u64; r += 2u64 }
+    if ((v >> 1u64) != 0u64) { r += 1u64 }
+    return r
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zExtentBinFor(granules: UInt64): UInt64 {
+    if (granules <= 8u64) {
+        return if (granules == 0u64) { 0u64 } else { granules - 1u64 }
+    }
+    let b = zxLog2Floor(granules) + 5u64
+    return if (b < 31u64) { b } else { 31u64 }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zExtentBinsFor(list: UInt64): UInt64 {
+    return if (list == ZH_CACHE_LIST) { ZH_CACHE_BINS } else { ZH_VMEM_BINS }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentBinPush(h: UInt64, list: UInt64, d: UInt64): Unit {
+    let bins = h + zExtentBinsFor(list)
+    let granules = zLd(d + ZP_SIZE) >> (zGranuleShift(h) & 63u64)
+    let b = zExtentBinFor(granules)
+    let headSlot = bins + 8u64 + (b << 3u64)
+    let oldHead = zLd(headSlot)
+    zSt(d + ZP_EXT_BIN_CLASS, b)
+    zSt(d + ZP_EXT_BIN_PREV, 0u64)
+    zSt(d + ZP_EXT_BIN_NEXT, oldHead)
+    if (oldHead != 0u64) {
+        zSt(oldHead + ZP_EXT_BIN_PREV, d)
+    }
+    zSt(headSlot, d)
+    zSt(bins, zLd(bins) | (1u64 << (b & 63u64)))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zExtentBinRemove(h: UInt64, list: UInt64, d: UInt64): Unit {
+    let bins = h + zExtentBinsFor(list)
+    let b = zLd(d + ZP_EXT_BIN_CLASS)
+    let prev = zLd(d + ZP_EXT_BIN_PREV)
+    let next = zLd(d + ZP_EXT_BIN_NEXT)
+    if (prev != 0u64) {
+        zSt(prev + ZP_EXT_BIN_NEXT, next)
+    } else {
+        zSt(bins + 8u64 + (b << 3u64), next)
+        if (next == 0u64) {
+            zSt(bins, zLd(bins) & !(1u64 << (b & 63u64)))
+        }
+    }
+    if (next != 0u64) {
+        zSt(next + ZP_EXT_BIN_PREV, prev)
+    }
+    zSt(d + ZP_EXT_BIN_PREV, 0u64)
+    zSt(d + ZP_EXT_BIN_NEXT, 0u64)
+}
+
 // --- extent sets (caller holds ZH_ALLOC_LOCK) ---------------------------------
 
 @OverflowWrapping
@@ -79,6 +207,7 @@ func zExtentMapSet(h: UInt64, map: UInt64, d: UInt64, value: UInt64): Unit {
 @NoWriteBarrierRec
 func zExtentUnlink(h: UInt64, list: UInt64, map: UInt64, d: UInt64): Unit {
     zExtentMapSet(h, map, d, 0u64)
+    zExtentBinRemove(h, list, d)
     let _ = zPageListRemove(zListAt(h, list), zU64ToPagePtr(d))
     zDescFree(h, d)
 }
@@ -118,31 +247,75 @@ func zExtentInsert(h: UInt64, list: UInt64, map: UInt64, start: UInt64, size: UI
     zSt(d + ZP_SIZE, sz)
     zPageInitListNode(zU64ToPagePtr(d))
     zExtentMapSet(h, map, d, d)
+    zExtentBinPush(h, list, d)
     let _ = zPageListInsertFirst(zListAt(h, list), zU64ToPagePtr(d))
 }
 
-// Best fit: an exact match, otherwise the smallest larger extent, which is split.
+// O(1) segregated best-class fit via bitmask + ctz, splitting larger extents.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zExtentRemove(h: UInt64, list: UInt64, map: UInt64, size: UInt64): UInt64 {
-    let l = zListAt(h, list)
+    if (size == 0u64) {
+        return Z_NO_OFFSET
+    }
+    let bins = h + zExtentBinsFor(list)
+    let mask = zLd(bins)
+    if (mask == 0u64) {
+        return Z_NO_OFFSET
+    }
+    let req = size >> (zGranuleShift(h) & 63u64)
+    let b = zExtentBinFor(req)
     var best: UInt64 = 0u64
-    var bestSize: UInt64 = Z_NO_OFFSET
-    var d = intrusiveListFirst(l)
-    while (d != 0u64 && bestSize != size) {
-        let sz = zLd(d + ZP_SIZE)
-        if (sz >= size && sz < bestSize) {
-            best = d
-            bestSize = sz
+    // Exact bins (1..8 granules), bin 8 lower bound (9), and power-of-2 requests
+    // (< 2^26 granules) are guaranteed to fit every extent in bin `b` and above.
+    let exactFloor = req <= 9u64 || (b < 31u64 && (req & (req - 1u64)) == 0u64)
+    if (exactFloor) {
+        let candidates = mask & (0xFFFF_FFFF_FFFF_FFFFu64 << (b & 63u64))
+        if (candidates == 0u64) {
+            return Z_NO_OFFSET
         }
-        d = intrusiveListNext(l, d)
+        let pick = zxCtz(candidates)
+        best = zLd(bins + 8u64 + (pick << 3u64))
+    } else {
+        // Non-power-of-2 large request: check a bounded prefix (up to 4) of bin `b`,
+        // then jump in O(1) to the smallest strictly larger non-empty bin via ctz.
+        if ((mask & (1u64 << (b & 63u64))) != 0u64) {
+            var cur = zLd(bins + 8u64 + (b << 3u64))
+            var steps = 0u64
+            while (cur != 0u64 && steps < 4u64) {
+                if (zLd(cur + ZP_SIZE) >= size) {
+                    best = cur
+                    break
+                }
+                cur = zLd(cur + ZP_EXT_BIN_NEXT)
+                steps += 1u64
+            }
+        }
+        if (best == 0u64) {
+            let higher = mask & (0xFFFF_FFFF_FFFF_FFFFu64 << ((b + 1u64) & 63u64))
+            if (higher != 0u64) {
+                let pick = zxCtz(higher)
+                best = zLd(bins + 8u64 + (pick << 3u64))
+            } else if ((mask & (1u64 << (b & 63u64))) != 0u64) {
+                // No larger bin exists: finish scanning bin `b` so we never false-OOM.
+                var cur = zLd(bins + 8u64 + (b << 3u64))
+                while (cur != 0u64) {
+                    if (zLd(cur + ZP_SIZE) >= size) {
+                        best = cur
+                        break
+                    }
+                    cur = zLd(cur + ZP_EXT_BIN_NEXT)
+                }
+            }
+        }
     }
     if (best == 0u64) {
         return Z_NO_OFFSET
     }
     let start = zLd(best + ZP_START)
+    let bestSize = zLd(best + ZP_SIZE)
     zExtentUnlink(h, list, map, best)
     if (bestSize > size) {
         zExtentInsert(h, list, map, start + size, bestSize - size)
@@ -607,10 +780,27 @@ public func zPageAllocatorLivePartitionIndex(next: UInt64, visited: UInt64, coun
 }
 
 
+// Dynamic medium page size via HotSpot ZHeuristics::set_medium_page_size (zHeuristics.cpp:36):
+// 1/32 of max heap clamped to 1..16 granules, rounded down to a power of two, but always large
+// enough to fit `bytes` (aligned to medium object alignment and granule size).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zCycleMediumPageSize(h: UInt64, bytes: UInt64): UInt64 {
+    let granule = zGranuleSize(h)
+    let heur = zCycleLiveHeurMediumPageSize(zLd(h + ZH_MAX_CAPACITY), granule)
+    let align = 1u64 << (UInt64(Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT) & 63u64)
+    let need = zAlign(zAlign(bytes, align), granule)
+    return if (need > heur) { need } else { heur }
+}
+
 // Keep larger small objects in their original size class and use as
 // many contiguous granules as necessary to hold the complete object.
+// Medium pages scale dynamically with heap capacity via zCycleLiveHeurMediumPageSize.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCyclePageSize(h: UInt64, kind: UInt8, bytes: UInt64): UInt64 {
+    if (kind == Z_PAGE_TYPE_MEDIUM) { return zCycleMediumPageSize(h, bytes) }
     if (kind != Z_PAGE_TYPE_SMALL) { return zPageSizeFor(kind, bytes) }
     let granule = zGranuleSize(h)
     return if (bytes <= granule) { granule } else { zAlign(bytes, granule) }

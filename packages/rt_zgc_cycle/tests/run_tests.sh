@@ -55,7 +55,7 @@ lib rt_sched -p "${ROOT}/rt_sched"
 echo "== engine and suite"
 sed 's/^import rt_zgc_cycle\./import test_zgc_cycle./' "${PKG_DIR}/tests/rt_zgc_cycle_test.cj" > "${B}/rt_zgc_cycle_test.cj"
 build_engine "${PKG_DIR}/src" "${B}/green"
-for t in pages live minor remset static-roots gc-headroom gc-large gc-tight pinned-retry remset-copy-clear mark-bytes mark-workers mark-cache partial-array parallel-weak root-workers exact-stackmap major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
+for t in pages pages-frag reloc-select live minor remset static-roots gc-headroom gc-large gc-tight pinned-retry remset-copy-clear mark-bytes mark-workers mark-cache partial-array parallel-weak root-workers exact-stackmap major inplace inplace-old big live-relocate live-pagealloc live-select live-control live-roots mcc-alloc mcc-barriers mcc-local mcc-gc-refs stress stress-tight; do
     timeout 120 "${B}/green/rt_zgc_cycle_test" "${t}"
 done
 
@@ -102,5 +102,8 @@ expect_red no-forwarding-install z_relocate.cj \
 expect_red no-prologue-saves z_mutator.cj \
     "                    zVisitPrologueSaves(h, entry.prologue, caller, low, high, pair, stats)" \
     exact-stackmap "prologue callee-saved root survived" minor
+expect_red no-live-select z_relocate.cj \
+    "            bytes = bytes + zRunSelectGroup(h, young, selBuf, Z_SELECT_CANDIDATE_SMALL, nSmall, usableSmall, keep)" \
+    reloc-select "sparse young page objects were evacuated" pages-frag
 
 echo "ALL rt_zgc_cycle TESTS PASSED"
