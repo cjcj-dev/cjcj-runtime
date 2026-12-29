@@ -60,23 +60,3 @@ globalAsm(#"
         .error "AArch64 scheduler context size mismatch"
     .endif
 "#, options(att_syntax))
-
-// Like FreestandingStructTiStub in the ELF bridge, supply private storage
-// for unused trailing thisTypeInfo pointers on cross-package value calls.
-@When[asm_os == "darwin"]
-globalAsm(#"
-    .const
-    .p2align 3
-    .private_extern "_rt_loader:TimBoundList.ti"
-"_rt_loader:TimBoundList.ti":
-    .space 96
-    .private_extern "_rt_obj:PrologueRegStream.ti"
-"_rt_obj:PrologueRegStream.ti":
-    .space 96
-    .private_extern "_rt_obj:StackSlotStream.ti"
-"_rt_obj:StackSlotStream.ti":
-    .space 96
-    .private_extern "_rt_zgc_cycle:ZMarkStats.ti"
-"_rt_zgc_cycle:ZMarkStats.ti":
-    .space 96
-"#, options(att_syntax))

@@ -842,9 +842,10 @@ if (CJCJ_BUILD_NATIVE)
         "g_cjHeapRangeEnd=_CN6rt_zgc16g_cjHeapRangeEndE"
         "g_cjHeapRangeStart=_CN6rt_zgc18g_cjHeapRangeStartE")
 
-    # Additional freestanding value-type descriptors defined in Windows COFF
-    # assembly (`rt_mn.cj`) that must be normalized out of global `.ti` scope.
-    set(_win_extra_ti_symbols
+    # Additional freestanding value-type descriptors referenced on COFF/Mach-O
+    # (defined in `rt_mn.cj` on Windows and `native-aliases.S` on Darwin/iOS)
+    # that must be normalized out of global `.ti` scope.
+    set(_extra_ti_symbols
         "rt_obj:StackSlotStream.ti"
         "rt_obj:PrologueRegStream.ti"
         "rt_zgc_cycle:ZMarkStats.ti"
