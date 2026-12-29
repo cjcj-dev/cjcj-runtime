@@ -7,6 +7,10 @@ import rt_zgc.{
     g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, zGlobalsPublishHeapRange,
     g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
 }
+import rt_sched.{schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew, SCHD_TYPE_DEFAULT,
+    schedLiveTestStackCJThreadNew, schedLiveStackBaseAddrGetByCJThrd, schedLiveCJThreadSetState,
+    CJTHREAD_STATE_PENDING, schedLiveScheduleSetToCurrentThread, schedLiveSetSchedulerState,
+    SCHD_STATE_RUNNING, schedLiveScheduleExitMode}
 import rt_zgc_cycle.*
 
 const KIB: UInt64 = 1024u64
@@ -2024,6 +2028,110 @@ func testFrameLookup(pc: UInt64, out: UInt64, _: UInt64): UInt64 {
     return 0u64
 }
 
+// Real x86-64 scheduler descriptor with a synthetic Mcall frame. The lookup
+// observes the scanner from inside its claim. Introduce a new raw pointer
+// in the already-visited prefix so only the relocation scan can veto it.
+var watermarkHeap = 0u64
+var watermarkSp = 0u64
+var watermarkSlot = 0u64
+var watermarkLate = 0u64
+var watermarkWalks = 0u64
+var watermarkInvalid = 0u64
+var watermarkOwner = 0u64
+var watermarkPeer = 0u64
+var watermarkWorkerPoll = 0u64
+
+@C
+func watermarkLookup(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let epoch = zLdAcq(watermarkHeap + ZH_STACK_WATERMARK_EPOCH)
+    if (zLdAcq(watermarkHeap + ZH_PAUSE_ARMED) != 0u64 || zLdAcq(watermarkSlot) != (epoch | 1u64)) {
+        watermarkInvalid++
+    }
+    if (watermarkWalks == 0u64) { zSt(watermarkSp + 8u64, watermarkLate) }
+    // The driver is the only worker in this test. Dispatch the next
+    // descriptor before it reaches the sweep cursor, then park it again.
+    let top = schedLiveStackBaseAddrGetByCJThrd(watermarkPeer)
+    zMutatorResume(watermarkOwner)
+    zSwitchStack(watermarkOwner, top, watermarkPeer + 504u64 + TLD_OFFSET_POLLING_WORD)
+    zSwitchStack(watermarkOwner, 0u64, watermarkWorkerPoll)
+    zMutatorPark(watermarkOwner)
+    watermarkWalks++
+    return 0u64
+}
+
+func testStackWatermark(): Unit {
+    let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 4u64)
+    let m = zMutatorCreate(h, 1u64)
+    let t = Types()
+    let d = ZDriver(h)
+    let _ = zRuntimeHeapBind(h, m)
+    let attr = vmemCommitAnon(4096u64)
+    let _ = schedLiveScheduleAttrInitWithParams(attr, 128u64, 64u64, 1u32, false, true)
+    let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, attr)
+    let cjt = schedLiveTestStackCJThreadNew(sch)
+    let high = schedLiveStackBaseAddrGetByCJThrd(cjt)
+    let sp = high - 256u64
+    let task = cjt + 96u64 + 408u64
+    watermarkHeap = h
+    watermarkSp = sp
+    watermarkSlot = task + 504u64
+    watermarkOwner = m
+    watermarkPeer = schedLiveTestStackCJThreadNew(sch)
+    watermarkWorkerPoll = attr + 64u64
+    let peerSp = schedLiveStackBaseAddrGetByCJThrd(watermarkPeer) - 128u64
+    zSt(watermarkPeer + 24u64, peerSp)
+    let _ = schedLiveCJThreadSetState(watermarkPeer, Int32(CJTHREAD_STATE_PENDING))
+    let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = watermarkLookup
+    zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
+    zMutatorResume(m)
+    let witness = newNode(m, t, 101u64)
+    zSt(sp, witness)
+    zSt(peerSp, newNode(m, t, 105u64))
+    zSt(cjt + 24u64, sp)
+    zSt(cjt + 32u64, sp + 64u64)
+    zSt(sp + 64u64, sp + 160u64)
+    zSt(sp + 72u64, TEST_NATIVE_PC)
+    zSt(cjt + 40u64, newNode(m, t, 102u64)) // saved register
+    zSt(task + 520u64, newNode(m, t, 103u64)) // pending exception
+    let _ = schedLiveCJThreadSetState(cjt, Int32(CJTHREAD_STATE_PENDING))
+    zMutatorPark(m)
+    let other = zMutatorCreate(h, 1u64)
+    zMutatorResume(other)
+    watermarkLate = newNode(other, t, 104u64)
+    zRootSet(other, 0u64, watermarkLate)
+    zMutatorPark(other)
+    check(d.collectMinor(), "watermark minor completes")
+    eq(watermarkWalks, 2u64, "parked image scanned once per epoch")
+    eq(watermarkInvalid, 0u64, "stack claimed outside pause")
+    eq(d.stat(ZH_STAT_MARKED), 5u64, "both stacks, register and exception marked")
+    eq(d.stat(ZH_STAT_STACK_MARK_RESUMES), 1u64, "owner won mark claim")
+    eq(d.stat(ZH_STAT_STACK_REPIN_RESUMES), 1u64, "owner won repin claim")
+    eq(d.stat(ZH_STACK_WATERMARK_EPOCH), 4u64, "mark and relocate epochs")
+    eq(zLdAcq(watermarkSlot), 4u64, "parked image released")
+    check(zPageOf(h, witness) != 0u64 && zLd(witness + 24u64) == 101u64, "stack-only root survives")
+    zMutatorResume(other)
+    eq(zRootGet(other, 0u64), watermarkLate, "late raw reference vetoes evacuation")
+    zMutatorPark(other)
+
+    // A completed image can dispatch immediately.
+    zMutatorResume(m)
+    zSwitchStack(m, high, task + TLD_OFFSET_POLLING_WORD)
+    zSwitchStack(m, 0u64, watermarkWorkerPoll)
+    eq(watermarkWalks, 2u64, "completed dispatch skips scan")
+    zMutatorPark(m)
+    check(d.collectMajor(), "watermark major completes")
+    eq(zLdAcq(watermarkSlot), 10u64, "major joins both relocation epochs")
+    eq(d.stat(ZH_STAT_BAD_REFS), 0u64, "no stale roots after sweep")
+    zInstallFrameLookup(0u64)
+    let _ = schedLiveScheduleSetToCurrentThread(sch)
+    let _ = schedLiveSetSchedulerState(Int32(SCHD_STATE_RUNNING))
+    let _ = schedLiveScheduleExitMode(sch)
+    let _ = zRuntimeHeapShutdown()
+    zHeapDestroy(h)
+    let _ = vmemRelease(attr, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 func testRootWorkers(): Unit {
     let h = zHeapCreate(192u64 * MIB, 512u64 * MIB, 4u64)
     let t = Types()
@@ -2214,6 +2322,7 @@ main(args: Array<String>): Int64 {
         case "remset-copy-clear" => testRemsetCopyAndClear()
         case "mark-bytes" => testMarkBytes()
         case "mark-workers" => testMarkWorkers()
+        case "stack-watermark" => testStackWatermark()
         case "root-workers" => testRootWorkers()
         case "exact-stackmap" => testExactStackMap()
         case "major" => testMajor()
@@ -2232,7 +2341,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|mark-bytes|mark-workers|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|mark-bytes|mark-workers|root-workers|stack-watermark|exact-stackmap|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")

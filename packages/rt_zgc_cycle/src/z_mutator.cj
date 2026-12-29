@@ -24,7 +24,7 @@ import rt_zgc.{
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
     handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
-    handshakeObservedSafe, handshakeLeaveSafe, schedVisitStoppedStacks, schedVisitStoppedChunk,
+    handshakeObservedSafe, handshakeLeaveSafe,
     TLS_DISARMED_POLL_WORD
 }
 
@@ -49,6 +49,8 @@ const ZM_TLAB: UInt64 = 88u64        // carrier-owned ZAllocBuffer*, cleared on 
 const ZM_TLAB_SEQ: UInt64 = 96u64    // even outside retirement and slice publication
 const ZM_DISPATCH_LOCK = 104u64
 const ZM_STACK_FP = 112u64
+const ZM_TASK = 120u64           // dispatched CJThread TLS, zero on scheduler/native stacks
+const ZM_STACK_WATERMARK = 192u64
 const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
@@ -131,6 +133,7 @@ public func zMutatorCreate(h: UInt64, roots: UInt64): UInt64 {
         return 0u64
     }
     zSt(m + ZM_HEAP, h)
+    zSt(m + ZM_STACK_WATERMARK, zLdAcq(h + ZH_STACK_WATERMARK_EPOCH))
     zSt(m + ZM_ROOT_COUNT, roots)
     zSt(m + ZM_TLS, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
     zSt(m + ZM_TLS + 8u64, UInt64(zMarkTlsCreate(Z_STRIPES).toUIntNative()))
@@ -198,6 +201,9 @@ public func zMutatorResume(m: UInt64): Unit {
         let _ = handshakeLeaveSafe(zMutatorState(m))
         atomicFenceSeqCst()
         if (zLdAcq(h + ZH_PAUSE_ARMED) == 0u64 && zLdAcq(h + ZH_CARRIER_PAUSE) == 0u64) {
+            if (zLdAcq(m + ZM_STACK_WATERMARK) != zLdAcq(h + ZH_STACK_WATERMARK_EPOCH)) {
+                zProcessCarrier(h, m, m + ZM_TLS, CPointer<ZMarkStats>())
+            }
             return
         }
         let _ = handshakeEnterSafe(zMutatorState(m))
@@ -847,7 +853,7 @@ func zRecordCheckpoint(h: UInt64, off: UInt64): Unit {
     }
 }
 
-// Parallel STW root workers read and lazily populate checkpoints via CAS.
+// Parallel root workers read and lazily populate checkpoints via CAS.
 // Native synchronization objects have an explicit allocation size, so their
 // permanent pinned pages use exact bits even before the first mark.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -890,16 +896,16 @@ func zPinRoot(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>
     let off = zOffsetOf(h, addr)
     if (off >= zLd(h + ZH_VIRTUAL_SIZE) || (off & 7u64) != 0u64) { return }
     let d = zPageOf(h, addr)
-    if (d == 0u64 || off >= zLdAcq(d + ZP_TOP)) { return }
+    if (d == 0u64 || zIsAllocatingPage(h, d) || off >= zLdAcq(d + ZP_TOP)) { return }
     // An old page is stationary during a minor cycle. Revisit it at
     // the next major instead of carrying a stale pin into that cycle.
     if (zIsOldPage(d) && zLd(h + ZH_OLD_PHASE) != Z_PHASE_MARK) { return }
     if (zBitTest(zLd(h + ZH_LIVE_MAP), off)) {
-        if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+        if (zLdAcq(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
         return
     }
     if (zVerifiedRoot(h, d, off)) {
-        if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+        if (zLdAcq(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
         zMarkObject(h, addr, pair, stats)
     }
 }
@@ -911,9 +917,9 @@ func zPinExactRoot(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkS
     let off = zOffsetOf(h, addr)
     if (off >= zLd(h + ZH_VIRTUAL_SIZE) || (off & 7u64) != 0u64) { return }
     let d = zPageOf(h, addr)
-    if (d == 0u64 || off >= zLdAcq(d + ZP_TOP)) { return }
+    if (d == 0u64 || zIsAllocatingPage(h, d) || off >= zLdAcq(d + ZP_TOP)) { return }
     if (zIsOldPage(d) && zLd(h + ZH_OLD_PHASE) != Z_PHASE_MARK) { return }
-    if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+    if (zLdAcq(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
     if (zBitTest(zLd(h + ZH_LIVE_MAP), off)) { return }
     zMarkObject(h, addr, pair, stats)
 }
@@ -978,7 +984,7 @@ func zRepinWords(h: UInt64, low: UInt64, high: UInt64, old: UInt64): Unit {
         let addr = if (word - base < size) { word } else { word >> 16u64 }
         if (addr - base < size) {
             let d = zPageOf(h, addr)
-            if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLd(d + ZP_STACK_PIN) == 0u64) {
+            if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLdAcq(d + ZP_STACK_PIN) == 0u64) {
                 zStRel(d + ZP_STACK_PIN, 1u64)
             }
         }
@@ -998,11 +1004,22 @@ func zPinOneCarrierStack(h: UInt64, m: UInt64, old: UInt64): Unit {
 }
 
 // Synchronize the driver's poll write with handoff and descriptor reuse.
-// The scheduler stack contains no managed roots. While it owns the worker,
-// every suspended task is covered by schedVisitStoppedStacks.
+// MN_RETURN runs on the scheduler stack after Mcall has saved the image,
+// before READY/PENDING publication or descriptor retirement. A new image
+// may contain raw pointers loaded since the concurrent repin began.
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zSwitchStack(m: UInt64, base: UInt64, poll: UInt64): Unit {
+    let h = zLd(m + ZM_HEAP)
+    let prev = zLd(m + ZM_TASK)
+    if (prev != 0u64) {
+        let action = zLdAcq(h + ZH_STACK_ACTION)
+        if (action >= Z_STACK_REPIN) {
+            zRepinTaskHead(h, prev, action - Z_STACK_REPIN)
+            zProcessSavedStack(h, prev, action, 0u64, CPointer<ZMarkStats>())
+        }
+        zSt(m + ZM_TASK, 0u64)
+    }
     zSt(m + ZM_THREAD_SLOT, 0u64)
     zSt(m + ZM_STACK_LOW, 0u64)
     zSt(m + ZM_STACK_BASE, 0u64)
@@ -1014,69 +1031,14 @@ public func zSwitchStack(m: UInt64, base: UInt64, poll: UInt64): Unit {
         // If arming targeted the previous word, observe that pause before
         // making the ready stack active. No safepoints until Execute.
         zMutatorPoll(m)
+        let task = poll - TLD_OFFSET_POLLING_WORD
+        let epoch = zLdAcq(h + ZH_STACK_WATERMARK_EPOCH)
+        if (zLdAcq(task + Z_TASK_WATERMARK) != epoch) {
+            zProcessTask(h, task, epoch, m + ZM_TLS, CPointer<ZMarkStats>())
+        }
+        zSt(m + ZM_TASK, task)
         zSt(m + ZM_STACK_BASE, base)
     }
-}
-
-@C
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zScanSuspendedMark(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
-    let h = zLd(ctx)
-    let pair = zLd(ctx + 8u64)
-    let stats = CPointer<ZMarkStats>(zU64ToBytePtr(zLd(ctx + 16u64)))
-    if (fp != 0u64) {
-        zScanStack(h, low, high, fp, pair, stats)
-    } else {
-        zScanWords(h, low, high, pair, stats)
-    }
-    return 0u64
-}
-
-@C
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zScanSuspendedRepin(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
-    let h = zLd(ctx)
-    let old = zLd(ctx + 8u64)
-    if (fp != 0u64) {
-        zRepinStack(h, low, high, fp, old)
-    } else {
-        zRepinWords(h, low, high, old)
-    }
-    return 0u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitSuspendedChunkMark(h: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
-    var ctx = VArray<UInt64, $3>(repeat: 0u64)
-    ctx[0] = h
-    ctx[1] = pair
-    ctx[2] = UInt64(stats.toUIntNative())
-    schedVisitStoppedChunk(zScanSuspendedMark, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitSuspendedChunkRepin(h: UInt64, old: UInt64): Unit {
-    var ctx = VArray<UInt64, $2>(repeat: 0u64)
-    ctx[0] = h
-    ctx[1] = old
-    schedVisitStoppedChunk(zScanSuspendedRepin, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitSuspendedFallbackMark(h: UInt64, pair: UInt64): Unit {
-    var ctx = VArray<UInt64, $3>(repeat: 0u64)
-    ctx[0] = h
-    ctx[1] = pair
-    ctx[2] = 0u64
-    schedVisitStoppedStacks(zScanSuspendedMark, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitSuspendedFallbackRepin(h: UInt64, old: UInt64): Unit {
-    var ctx = VArray<UInt64, $2>(repeat: 0u64)
-    ctx[0] = h
-    ctx[1] = old
-    schedVisitStoppedStacks(zScanSuspendedRepin, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
 }
 
 var g_frameLookup = 0u64
@@ -1084,6 +1046,7 @@ var g_frameLookup = 0u64
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zInstallFrameLookup(lookup: UInt64): Unit {
     g_frameLookup = lookup
+    if (zRuntimeBoundHeap() != 0u64) { zInstallTaskWatermarks(lookup != 0u64) }
 }
 
 @When[(arch == "x86_64" || arch == "aarch64") && os != "Windows"]
@@ -1157,7 +1120,7 @@ func zRepinExactSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, 
             let addr = if (word - base < size) { word } else { word >> 16u64 }
             if (addr - base < size) {
                 let d = zPageOf(h, addr)
-                if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLd(d + ZP_STACK_PIN) == 0u64) {
+                if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLdAcq(d + ZP_STACK_PIN) == 0u64) {
                     zStRel(d + ZP_STACK_PIN, 1u64)
                 }
             }

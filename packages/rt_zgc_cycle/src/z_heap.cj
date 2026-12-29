@@ -132,6 +132,15 @@ const ZH_RATE_ALLOWANCE = 1120u64
 public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
 public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
 public const ZH_COLOR: UInt64 = 1024u64         // 7 words of ZColorState, written only inside pauses
+// Stack snapshot. The driver changes the action only at a safepoint,
+// before publishing the next epoch. No heap-sized snapshot allocation.
+public const ZH_STACK_WATERMARK_EPOCH = 1344u64
+const ZH_STACK_ACTION = 1352u64
+const ZH_STACK_HEAD = 1360u64
+const ZH_STACK_CURSOR = 1408u64
+public const ZH_STAT_STACK_MARK_RESUMES = 1472u64
+public const ZH_STAT_STACK_REPIN_RESUMES = 1480u64
+
 public const ZH_CACHE_LIST: UInt64 = 2048u64
 public const ZH_VMEM_LIST: UInt64 = 2112u64
 public const ZH_ALLOC_LOCK: UInt64 = 2176u64

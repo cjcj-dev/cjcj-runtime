@@ -329,6 +329,7 @@ public func zRuntimeDetach(m: UInt64): Unit {
     zSt(m + ZM_TLAB, 0u64)
     zUnlock(h, ZH_ALLOC_LOCK)
     zLocalDetach()
+    zSt(m + ZM_TASK, 0u64)
     zSt(m + ZM_THREAD_SLOT, 0u64)
     zSt(m + ZM_STACK_BASE, 0u64)
     zSt(m + ZM_STACK_LOW, 0u64)
@@ -371,7 +372,10 @@ public func zRuntimeSignalReferenceStop(): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zRuntimeInstallHooks(tlsGetter: UInt64, imageRoots: UInt64): Unit {
-    if (tlsGetter == 0u64) { zStopDriver(zRuntimeBoundHeap()) }
+    if (tlsGetter == 0u64) {
+        zStopDriver(zRuntimeBoundHeap())
+        if (g_frameLookup != 0u64) { zInstallFrameLookup(0u64) }
+    }
     sysInstallCarrierTlsGetter(tlsGetter)
     g_zImageRoots = imageRoots
 }
@@ -1174,7 +1178,7 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
 // GC Driver Hooks: Root Visiting + WeakRef / Finalizer / Dedup Processing
 // =============================================================================
 
-// Called from `zVisitRoots(h, mark)` in `z_driver.cj`.
+// Visited during mark start and the old-generation remap pause.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

@@ -34,8 +34,7 @@ import rt_zgc.{
 }
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeOperation, HandshakePollRegistry,
-    executeHandshakeAll, handshakeObservedSafe, schedMonotonicNanos,
-    schedStoppedStacksBegin, schedStoppedStacksEnd
+    executeHandshakeAll, handshakeObservedSafe, schedMonotonicNanos
 }
 
 @When[os == "Windows"]
@@ -120,7 +119,6 @@ const ZH_HELPERS = 1248u64
 const ZH_LOCAL_REMAP = 1256u64
 const ZH_CURSOR = 1280u64
 const ZH_LIMIT = 1288u64
-const ZH_ROOT_HAS_STOPPED = 1312u64
 const ZW_HEAP = 0u64
 const ZW_ID = 8u64
 const ZW_THREAD = 16u64
@@ -132,9 +130,10 @@ const Z_JOB_MARK_OLD = 3u32
 const Z_JOB_RELOCATE_YOUNG = 4u32
 const Z_JOB_RELOCATE_OLD = 5u32
 const Z_JOB_REMAP = 6u32
-const Z_JOB_ROOT_MARK = 7u32
+const Z_JOB_CARRIERS = 7u32
 const Z_JOB_ROOT_REPIN_YOUNG = 8u32
 const Z_JOB_ROOT_REPIN_OLD = 9u32
+const Z_JOB_STACKS = 10u32
 const Z_STOP = 0xffffffffu32
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -167,8 +166,10 @@ func zRunJob(h: UInt64, pair: UInt64, id: UInt64, job: UInt32): Unit {
         zFollowWorker(h, UInt64(job - Z_JOB_MARK_YOUNG), pair, id)
     } else if (job == Z_JOB_REMAP) {
         zRemapYoungReferences(h)
-    } else if (job == Z_JOB_ROOT_MARK) {
-        zRootMarkWorker(h, pair)
+    } else if (job == Z_JOB_STACKS) {
+        zStackWorker(h, pair)
+    } else if (job == Z_JOB_CARRIERS) {
+        zCarrierWorker(h, pair)
     } else if (job == Z_JOB_ROOT_REPIN_YOUNG || job == Z_JOB_ROOT_REPIN_OLD) {
         zRootRepinWorker(h, UInt64(job - Z_JOB_ROOT_REPIN_YOUNG))
     } else {
@@ -179,7 +180,9 @@ func zRunJob(h: UInt64, pair: UInt64, id: UInt64, job: UInt32): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zDispatchRoots(h: UInt64, job: UInt32, workUnits: UInt64): Unit {
     let available = zLd(h + ZH_HELPERS)
-    let helpers = if (available == 0u64 || workUnits < 16u64) {
+    let helpers = if (job == Z_JOB_STACKS) {
+        available
+    } else if (available == 0u64 || workUnits < 16u64) {
         0u64
     } else {
         let want = workUnits >> 4u64
@@ -465,10 +468,10 @@ func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
     stats.flush()
 }
 
-// Roots are stopped, so they are healed or marked with plain loads and CAS alike.
-// Parallel STW root workers claim mutators and stopped CJThread chunks atomically.
+// Only the bounded carrier set and its explicit slots are visited here.
+// Runnable and pending CJThreads are claimed separately after disarming.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zRootMarkWorker(h: UInt64, pair: UInt64): Unit {
+func zCarrierWorker(h: UInt64, pair: UInt64): Unit {
     var stats = ZMarkStats()
     let counts = unsafe { CPointer<ZMarkStats>(inout stats) }
     let limit = zLd(h + ZH_LIMIT)
@@ -476,15 +479,7 @@ func zRootMarkWorker(h: UInt64, pair: UInt64): Unit {
         let i = zClaimPage(h)
         if (i >= limit) { break }
         let m = zLd(h + ZH_MUTATORS + i * 8u64)
-        zMarkCarrierStack(h, m, pair, counts)
-        var r: UInt64 = 0u64
-        while (r < zLd(m + ZM_ROOT_COUNT)) {
-            let _ = zMarkField(h, zRootSlot(m, r), pair, counts)
-            r = r + 1u64
-        }
-    }
-    if (zLd(h + ZH_ROOT_HAS_STOPPED) != 0u64) {
-        zVisitSuspendedChunkMark(h, pair, counts)
+        zProcessCarrier(h, m, pair, counts)
     }
     stats.flush()
 }
@@ -495,56 +490,33 @@ func zRootRepinWorker(h: UInt64, old: UInt64): Unit {
     while (true) {
         let i = zClaimPage(h)
         if (i >= limit) { break }
-        zPinOneCarrierStack(h, zLd(h + ZH_MUTATORS + i * 8u64), old)
-    }
-    if (zLd(h + ZH_ROOT_HAS_STOPPED) != 0u64) {
-        zVisitSuspendedChunkRepin(h, old)
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        zPinOneCarrierStack(h, m, old)
+        zRepinTaskHead(h, zLd(m + ZM_TASK), old)
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zRepinAllStacks(h: UInt64, old: UInt64): Unit {
-    let mCount = zLd(h + ZH_MUTATOR_COUNT)
-    let sCount = if (h == zRuntimeBoundHeap()) { schedStoppedStacksBegin() } else { 0u64 }
-    let fallback = sCount == 0xFFFF_FFFF_FFFF_FFFFu64
-    let stopped = if (fallback) { 0u64 } else { sCount }
+func zVisitCarriers(h: UInt64, job: UInt32): Unit {
+    let count = zLd(h + ZH_MUTATOR_COUNT)
     zSt(h + ZH_CURSOR, 0u64)
-    zSt(h + ZH_LIMIT, mCount)
-    zSt(h + ZH_ROOT_HAS_STOPPED, if (stopped > 0u64) { 1u64 } else { 0u64 })
-    zDispatchRoots(h, if (old == 0u64) { Z_JOB_ROOT_REPIN_YOUNG } else { Z_JOB_ROOT_REPIN_OLD }, mCount + stopped)
-    if (stopped > 0u64) { schedStoppedStacksEnd() }
-    if (fallback) { zVisitSuspendedFallbackRepin(h, old) }
+    zSt(h + ZH_LIMIT, count)
+    zDispatchRoots(h, job, count)
 }
 
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func zVisitRoots(h: UInt64, mark: Bool): Unit {
-    if (mark) {
-        let mCount = zLd(h + ZH_MUTATOR_COUNT)
-        let sCount = if (h == zRuntimeBoundHeap()) { schedStoppedStacksBegin() } else { 0u64 }
-        let fallback = sCount == 0xFFFF_FFFF_FFFF_FFFFu64
-        let stopped = if (fallback) { 0u64 } else { sCount }
-        zSt(h + ZH_CURSOR, 0u64)
-        zSt(h + ZH_LIMIT, mCount)
-        zSt(h + ZH_ROOT_HAS_STOPPED, if (stopped > 0u64) { 1u64 } else { 0u64 })
-        zDispatchRoots(h, Z_JOB_ROOT_MARK, mCount + stopped)
-        if (stopped > 0u64) { schedStoppedStacksEnd() }
-        if (fallback) { zVisitSuspendedFallbackMark(h, h + ZH_DRIVER_TLS) }
-    } else {
-        var i: UInt64 = 0u64
-        while (i < zLd(h + ZH_MUTATOR_COUNT)) {
-            let m = zLd(h + ZH_MUTATORS + i * 8u64)
-            var r: UInt64 = 0u64
-            while (r < zLd(m + ZM_ROOT_COUNT)) {
-                let _ = zLoadBarrier(h, zRootSlot(m, r))
-                r = r + 1u64
-            }
-            i = i + 1u64
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRemapRoots(h: UInt64): Unit {
+    var i = 0u64
+    while (i < zLd(h + ZH_MUTATOR_COUNT)) {
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        var r = 0u64
+        while (r < zLd(m + ZM_ROOT_COUNT)) {
+            let _ = zLoadBarrier(h, zRootSlot(m, r))
+            r += 1u64
         }
+        i += 1u64
     }
-    zVisitRuntimeRoots(h, mark)
+    zVisitRuntimeRoots(h, false)
 }
 
 // --- pauses -----------------------------------------------------------------------
@@ -641,8 +613,10 @@ func zPauseMarkStart(h: UInt64, major: Bool): Unit {
     // belong to the next cycle and must survive this cycle's subtraction.
     zSt(h + ZH_MARK_ALLOCATED, zDriverStat(h, ZH_STAT_ALLOCATED_BYTES))
     if (major) { zSt(h + ZH_OLD_LIVE_BYTES, 0u64) }
-    zVisitRoots(h, true)
+    zStartStackEpoch(h, Z_STACK_MARK)
+    zVisitRuntimeRoots(h, true)
     zPauseEnd(h, started)
+    zSweepStacks(h)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -687,6 +661,7 @@ func zPauseMarkEnd(h: UInt64, old: UInt64, processed: Bool): Bool {
         zMarkFollow(h, old)
         return zPauseMarkEnd(h, old, true)
     }
+    zSt(h + ZH_STACK_ACTION, Z_STACK_NONE)
     zStRel(h + ZH_YOUNG_PHASE + (old << 3u64), Z_PHASE_MARK_COMPLETE)
     // Detach the old table while readers are stopped. The backing storage
     // is private to the driver from here on, including the OS unmap.
@@ -701,18 +676,35 @@ func zPauseMarkEnd(h: UInt64, old: UInt64, processed: Bool): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
-    let started = zPauseBegin(h)
+    var started = zPauseBegin(h)
+    let block = if (old == 0u64) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }
+    let selected = zLd(h + block) != 0u64
+    let action = if (selected) { Z_STACK_REPIN + old } else { Z_STACK_NONE }
+    zStartStackEpoch(h, action)
+    let concurrent = selected && zHasTaskStacks(h)
+    if (concurrent) {
+        // A bad-colored load can copy an object immediately, even before
+        // zRelocateAll. Keep the old colors until every veto is visible.
+        // During this interval switch-out repins the new saved image and
+        // construction pins newly published arguments. At commit only the
+        // still-running carriers can have acquired additional raw roots.
+        zPauseEnd(h, started)
+        zSweepStacks(h)
+        started = zPauseBegin(h)
+    }
+    zSt(h + ZH_STACK_ACTION, Z_STACK_NONE)
     if (old == 1u64) {
-        zVisitRoots(h, false)
+        zRemapRoots(h)
     } else if (zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
         // Close pre-flip allocation pages before the concurrent remap walk.
         zRetireEdens(h)
     }
     // With no forwarding block no stack word can veto a move. A
     // major still has to tag closed young pages for its remap walk.
-    let block = if (old == 0u64) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }
-    if (zLd(h + block) != 0u64) {
-        zRepinAllStacks(h, old)
+    if (selected) {
+        if (concurrent) {
+            zVisitCarriers(h, if (old == 0u64) { Z_JOB_ROOT_REPIN_YOUNG } else { Z_JOB_ROOT_REPIN_OLD })
+        }
         zPruneForwardings(h, old == 0u64)
     } else if (old == 0u64 && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
         zPruneForwardings(h, true)
@@ -736,6 +728,9 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
         zStRel(h + ZH_LOCAL_REMAP, 0u64)
     }
     zPauseEnd(h, started)
+    // With no forwarding, complete the empty epoch concurrently without
+    // a second rendezvous or a walk through any saved frames.
+    if (!selected) { zSweepStacks(h) }
 }
 
 // Heals every field that old marking did not visit and that may still need the young
