@@ -19,6 +19,12 @@ import rt_sys.{
     sysSyscall5,
     sysSyscall6
 }
+@When[os == "Windows"]
+import rt_sys.{WinPollFd, sysWsaPoll, sysSchedYield, SYS_EAGAIN, SYS_ETIMEDOUT, SYS_EIO}
+@When[os == "Windows"]
+import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU32}
+@When[os == "Windows"]
+import rt_sched.schedOnWorker
 import rt_mem.rawReadU32
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 @When[os == "Linux" || env == "ohos"]
@@ -31,6 +37,9 @@ import rt_sys.{sysPoll1, POLLIN, POLLOUT, POLLRDHUP, POLLERR, POLLHUP}
 public const NET_AF_UNSPEC: Int32 = 0i32
 public const NET_AF_UNIX: Int32 = 1i32
 public const NET_AF_INET: Int32 = 2i32
+@When[os == "Windows"]
+public const NET_AF_INET6: Int32 = 23i32
+@When[os != "Windows"]
 public const NET_AF_INET6: Int32 = 10i32
 
 public const NET_SOCK_STREAM: Int32 = 1i32
@@ -40,11 +49,26 @@ public const NET_SOCK_RAW: Int32 = 3i32
 public const NET_SOCK_NONBLOCK: Int32 = 0x800i32
 public const NET_SOCK_CLOEXEC: Int32 = 0x80000i32
 
+@When[os == "Windows"]
+public const NET_SOL_SOCKET: Int32 = 65535i32
+@When[os != "Windows"]
 public const NET_SOL_SOCKET: Int32 = 1i32
 public const NET_SOL_TCP: Int32 = 6i32
+@When[os == "Windows"]
+public const NET_SO_REUSEADDR: Int32 = 4i32
+@When[os != "Windows"]
 public const NET_SO_REUSEADDR: Int32 = 2i32
+@When[os == "Windows"]
+public const NET_SO_TYPE: Int32 = 4104i32
+@When[os != "Windows"]
 public const NET_SO_TYPE: Int32 = 3i32
+@When[os == "Windows"]
+public const NET_SO_ERROR: Int32 = 4103i32
+@When[os != "Windows"]
 public const NET_SO_ERROR: Int32 = 4i32
+@When[os == "Windows"]
+public const NET_SO_KEEPALIVE: Int32 = 8i32
+@When[os != "Windows"]
 public const NET_SO_KEEPALIVE: Int32 = 9i32
 
 public const NET_TCP_NODELAY: Int32 = 1i32
@@ -447,107 +471,200 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
 // =============================================================================
 
 @When[os == "Windows"]
+foreign {
+    func WSAStartup(version: UInt16, data: UInt64): Int32
+    func WSAGetLastError(): Int32
+    func WSASocketW(domain: Int32, kind: Int32, protocol: Int32, info: UInt64, group: UInt32, flags: UInt32): UInt64
+    func ioctlsocket(fd: UInt64, cmd: UInt32, arg: CPointer<UInt32>): Int32
+    func closesocket(fd: UInt64): Int32
+    func bind(fd: UInt64, addr: UInt64, len: UInt32): Int32
+    func listen(fd: UInt64, backlog: Int32): Int32
+    func accept(fd: UInt64, addr: UInt64, len: UInt64): UInt64
+    func connect(fd: UInt64, addr: UInt64, len: UInt32): Int32
+    func shutdown(fd: UInt64, how: Int32): Int32
+    func getsockname(fd: UInt64, addr: UInt64, len: UInt64): Int32
+    func getpeername(fd: UInt64, addr: UInt64, len: UInt64): Int32
+    func setsockopt(fd: UInt64, level: Int32, opt: Int32, val: UInt64, len: UInt32): Int32
+    func getsockopt(fd: UInt64, level: Int32, opt: Int32, val: UInt64, len: UInt64): Int32
+    func WSASend(fd: UInt64, vec: UInt64, count: UInt32, bytes: UInt64, flags: Int32, ov: UInt64, cb: UInt64): Int32
+    func WSARecv(fd: UInt64, vec: UInt64, count: UInt32, bytes: UInt64, flags: UInt64, ov: UInt64, cb: UInt64): Int32
+    func WSASendTo(fd: UInt64, vec: UInt64, count: UInt32, bytes: UInt64, flags: Int32,
+        addr: UInt64, len: UInt32, ov: UInt64, cb: UInt64): Int32
+    func WSARecvFrom(fd: UInt64, vec: UInt64, count: UInt32, bytes: UInt64, flags: UInt64,
+        addr: UInt64, len: UInt64, ov: UInt64, cb: UInt64): Int32
+    func WSAIoctl(fd: UInt64, code: UInt32, input: UInt64, n: UInt32, output: UInt64, size: UInt32,
+        bytes: CPointer<UInt32>, ov: UInt64, cb: UInt64): Int32
+    func WSAGetOverlappedResult(fd: UInt64, ov: UInt64, bytes: CPointer<UInt32>, wait: Int32,
+        flags: CPointer<UInt32>): Int32
+}
+
+@When[os == "Windows"]
+var g_wsaStarted = 0u32
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWinInit(): UInt64 {
+    let state = unsafe { CPointer<UInt32>(inout g_wsaStarted) }
+    while (atomicLoadAcquireU32(state) != 2u32) {
+        if (atomicCasValU32(state, 0u32, 1u32) == 0u32) {
+            var data = VArray<UInt64, $64>(repeat: 0u64)
+            let rc = unsafe { WSAStartup(0x202u16, UInt64(CPointer<UInt64>(inout data).toUIntNative())) }
+            atomicStoreReleaseU32(state, if (rc == 0i32) { 2u32 } else { 0u32 })
+            return UInt64(rc)
+        }
+        sysSchedYield()
+    }
+    return 0u64
+}
+
+// SysResult reserves only -4095..-1 for errors. Normalize WSA values
+// before constructing one, including the nonblocking retry sentinel.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winError(e: Int32): SysResult {
+    if (e == 10035i32) { return SysResult.make(-Int64(SYS_EAGAIN)) }
+    if (e == 10060i32) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
+    if (e == 10061i32) { return SysResult.make(-Int64(NET_ECONNREFUSED)) }
+    if (e == 10054i32 || e == 64i32) { return SysResult.make(-104) }
+    if (e == 10053i32 || e == 995i32) { return SysResult.make(-103) }
+    if (e == 10048i32) { return SysResult.make(-98) }
+    if (e == 10049i32) { return SysResult.make(-99) }
+    if (e == 10040i32) { return SysResult.make(-90) }
+    if (e == 10038i32) { return SysResult.make(-88) }
+    if (e > 10000i32 && e < 11000i32) { return SysResult.make(-Int64(e - 10000i32)) }
+    return SysResult.make(-Int64(SYS_EIO))
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winResult(rc: Int32): SysResult {
+    return if (rc < 0i32) { winError(unsafe { WSAGetLastError() }) } else { SysResult.make(Int64(rc)) }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winNonblock(fd: UInt64): SysResult {
+    if (fd == !0u64) { return winError(unsafe { WSAGetLastError() }) }
+    var yes = 1u32
+    let rc = winResult(unsafe { ioctlsocket(fd, 0x8004667eu32, CPointer<UInt32>(inout yes)) })
+    if (rc.isErr() || fd > UInt64(SCHDFD_MAX_FD)) {
+        let _ = unsafe { closesocket(fd) }
+        return if (rc.isErr()) { rc } else { SysResult.make(-24) }
+    }
+    return SysResult.make(Int64(fd))
+}
+
+@When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalCreateSocket(domain: Int32, sockType: Int32, protocol: Int32): SysResult {
-    let _ = domain; let _ = sockType; let _ = protocol
-    return SysResult.make(-Int64(SYS_EINVAL))
+    if (netSockWinInit() != 0u64) { return SysResult.make(-Int64(SYS_EIO)) }
+    return winNonblock(unsafe { WSASocketW(domain, sockType, protocol, 0u64, 0u32, 1u32) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalBind(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLen
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { bind(UInt64(fd), addrPtr, addrLen) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalListen(fd: Int32, backlog: Int32): SysResult {
-    let _ = fd; let _ = backlog
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { listen(UInt64(fd), backlog) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalAccept4(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winNonblock(unsafe { accept(UInt64(fd), addrPtr, addrLenPtr) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalConnect(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLen
-    return SysResult.make(-Int64(SYS_EINVAL))
+    let r = winResult(unsafe { connect(UInt64(fd), addrPtr, addrLen) })
+    return if (r.raw == -Int64(SYS_EAGAIN)) { SysResult.make(-Int64(NET_EINPROGRESS)) } else { r }
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalSendto(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, destAddr: UInt64, destLen: UInt32): SysResult {
-    let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = destAddr; let _ = destLen
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winNonblockingIO(fd, IO_WRITE, buf, len, flags, destAddr, UInt64(destLen))
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalRecvfrom(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, srcAddr: UInt64, srcLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = srcAddr; let _ = srcLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winNonblockingIO(fd, IO_READ, buf, len, flags, srcAddr, srcLenPtr)
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalShutdown(fd: Int32, how: Int32): SysResult {
-    let _ = fd; let _ = how
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { shutdown(UInt64(fd), how) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalClose(fd: Int32): SysResult {
-    return sysClose(fd)
+    return winResult(unsafe { closesocket(UInt64(fd)) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalSetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlen: UInt32): SysResult {
-    let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlen
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { setsockopt(UInt64(fd), level, optname, optval, optlen) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlenPtr: UInt64): SysResult {
-    let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { getsockopt(UInt64(fd), level, optname, optval, optlenPtr) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetSockName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { getsockname(UInt64(fd), addrPtr, addrLenPtr) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalGetPeerName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
+    return winResult(unsafe { getpeername(UInt64(fd), addrPtr, addrLenPtr) })
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
-    let _ = fd; let _ = cfgPtr
-    return SYS_EINVAL
+    let on = netPalSetSockOpt(fd, NET_SOL_SOCKET, NET_SO_KEEPALIVE, cfgPtr, 4u32)
+    if (on.isErr() || rawReadU32(cfgPtr) == 0u32) { return on.errno() }
+    let idle = netPalSetSockOpt(fd, NET_SOL_TCP, 3i32, cfgPtr + 4u64, 4u32)
+    if (idle.isErr()) { return idle.errno() }
+    let interval = netPalSetSockOpt(fd, NET_SOL_TCP, 17i32, cfgPtr + 8u64, 4u32)
+    if (interval.isErr()) { return interval.errno() }
+    return netPalSetSockOpt(fd, NET_SOL_TCP, 16i32, cfgPtr + 12u64, 4u32).errno()
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
-    let _ = fd; let _ = isWrite; let _ = timeoutNs
-    return -SYS_EINVAL
+    var p = WinPollFd()
+    p.fd = IntNative(fd)
+    p.events = if (isWrite) { 0x10i16 } else { 0x100i16 }
+    let ms = if (timeoutNs == !0u64) { -1i32 } else { Int32((timeoutNs + 999999u64) / 1000000u64) }
+    let r = sysWsaPoll(unsafe { CPointer<WinPollFd>(inout p) }, 1u32, ms)
+    return r.valI32()
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netPalWritev(fd: Int32, p1: UInt64, n1: UInt32, p2: UInt64, n2: UInt32): SysResult {
+    var vec: VArray<UInt64, $4> = [UInt64(n1), p1, UInt64(n2), p2]
+    var bytes = 0u32
+    let rc = unsafe { WSASend(UInt64(fd), UInt64(CPointer<UInt64>(inout vec).toUIntNative()), 2u32,
+        UInt64(CPointer<UInt32>(inout bytes).toUIntNative()), 0i32, 0u64, 0u64) }
+    return if (rc == 0i32) { SysResult.make(Int64(bytes)) } else { winResult(rc) }
 }
 
 // sendmsg gives writev semantics with per-call DONTWAIT and NOSIGNAL.
@@ -567,8 +684,127 @@ func netPalWritev(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: UInt64, len2: UIn
     return sysSyscall3(NET_NR_SENDMSG, Int64(fd), addr, Int64(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL))
 }
 
-@When[os != "Linux" && env != "ohos"]
+@When[os != "Linux" && env != "ohos" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func netPalWritev(_: Int32, _: UInt64, _: UInt32, _: UInt64, _: UInt32): SysResult {
     return SysResult.make(-Int64(ERRNO_SOCK_NOT_SUPPORTED))
+}
+
+// A racing close must not recycle the socket number inside a borrowed
+// nonblocking call. The split API needs a reference but must never park.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winNonblockingIO(fd: Int32, ev: Int32, buf: UInt64, len: UInt64, flags: Int32,
+    addr: UInt64, addrLen: UInt64): SysResult {
+    let entry = getSchdfdEntry(fd, false)
+    if (schdfdPin(entry) != 0i32) { return SysResult.make(-9) }
+    let result = winTransfer(fd, ev, buf, len, flags, addr, addrLen, 0u64)
+    schdfdDropRef(entry)
+    return result
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winCloseRegistered(fd: Int32): SysResult {
+    if (netSchdfdDeregister(fd) != 0i32) { return SysResult.make(-9) }
+    return netPalClose(fd)
+}
+
+// ns == 0 is the split nonblocking API. Never submit an OVERLAPPED
+// referencing borrowed managed spans. SocketBuffer supplies stable storage.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winTransfer(fd: Int32, ev: Int32, buf: UInt64, len: UInt64, flags: Int32,
+    addr: UInt64, addrLen: UInt64, ns: UInt64): SysResult {
+    let ov = winBegin(fd, ev, ns)
+    var vec: VArray<UInt64, $2> = [len, buf]
+    var bytes = 0u32
+    var mode = flags & !(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)
+    let v = UInt64(unsafe { CPointer<UInt64>(inout vec).toUIntNative() })
+    let n = UInt64(unsafe { CPointer<UInt32>(inout bytes).toUIntNative() })
+    let f = UInt64(unsafe { CPointer<Int32>(inout mode).toUIntNative() })
+    let s = UInt64(fd)
+    let rc = unsafe {
+        if (ev == IO_READ) {
+            if (addr == 0u64) { WSARecv(s, v, 1u32, n, f, ov, 0u64) }
+            else { WSARecvFrom(s, v, 1u32, n, f, addr, addrLen, ov, 0u64) }
+        } else {
+            if (addr == 0u64) { WSASend(s, v, 1u32, n, mode, ov, 0u64) }
+            else { WSASendTo(s, v, 1u32, n, mode, addr, UInt32(addrLen), ov, 0u64) }
+        }
+    }
+    return winComplete(fd, ev, ov, rc, bytes, ns)
+}
+
+// Extension addresses are provider-specific. Ask the owning socket.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winExtension(fd: Int32, accepting: Bool): UInt64 {
+    var guid: VArray<UInt64, $2> = [0x4660ddf325a207b9u64, 0x3e06748ce576e98eu64] // WSAID_CONNECTEX
+    if (accepting) {
+        guid[0] = 0x11cfcbacb5367df1u64
+        guid[1] = 0x92a1485f8000ca95u64 // WSAID_ACCEPTEX
+    }
+    var fn = 0u64
+    var n = 0u32
+    let rc = unsafe { WSAIoctl(UInt64(fd), 0xc8000006u32, UInt64(CPointer<UInt64>(inout guid).toUIntNative()),
+        16u32, UInt64(CPointer<UInt64>(inout fn).toUIntNative()), 8u32, CPointer<UInt32>(inout n), 0u64, 0u64) }
+    return if (rc == 0i32) { fn } else { 0u64 }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winAccept(fd: Int32, sa: UInt64, length: UInt64, ns: UInt64): Int32 {
+    let ov = winBegin(fd, IO_READ, ns)
+    if (ov == 0u64) { return IO_FALLBACK }
+    let fn = winExtension(fd, true)
+    if (fn == 0u64) { return -SYS_EIO }
+    let acceptEx = CFunc<(UInt64, UInt64, UInt64, UInt32, UInt32, UInt32, UInt64, UInt64) -> Int32>(
+        unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(fn)) })
+    var addresses = VArray<UInt64, $36>(repeat: 0u64)
+    let data = UInt64(unsafe { CPointer<UInt64>(inout addresses).toUIntNative() })
+    var size = 128u32
+    let name = netPalGetSockName(fd, data, UInt64(unsafe { CPointer<UInt32>(inout size).toUIntNative() }))
+    if (name.isErr()) { return -name.errno() }
+    let client = netPalCreateSocket(Int32(rawReadU32(data) & 0xffffu32), NET_SOCK_STREAM, 0i32)
+    if (client.isErr()) { return -client.errno() }
+    var bytes = 0u32
+    var listener = UInt64(fd)
+    let ok = unsafe { acceptEx(listener, client.valU64(), data, 0u32, 144u32, 144u32,
+        UInt64(CPointer<UInt32>(inout bytes).toUIntNative()), ov) }
+    var result = winComplete(fd, IO_READ, ov, if (ok == 0i32) { -1i32 } else { 0i32 }, bytes, ns)
+    if (!result.isErr()) {
+        result = netPalSetSockOpt(client.valI32(), NET_SOL_SOCKET, 0x700bi32,
+            UInt64(unsafe { CPointer<UInt64>(inout listener).toUIntNative() }), 8u32)
+    }
+    if (!result.isErr() && sa != 0u64) { result = netPalGetPeerName(client.valI32(), sa, length) }
+    if (!result.isErr()) { return client.valI32() }
+    let _ = netPalClose(client.valI32())
+    return if (result.errno() == SYS_ETIMEDOUT) { -ERRNO_SCHDFD_TIMEOUT } else { -result.errno() }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winConnect(fd: Int32, bound: Bool, sa: UInt64, length: UInt32, ns: UInt64): SysResult {
+    if (!schedOnWorker()) { return netPalConnect(fd, sa, length) }
+    if (ns == 0u64) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
+    if (netSchdfdNetpollAdd(fd) != 0i32) { return SysResult.make(-Int64(SYS_EIO)) }
+    let ov = winBegin(fd, IO_WRITE, ns)
+    let fn = winExtension(fd, false)
+    if (fn == 0u64 || ov == 0u64) { return SysResult.make(-Int64(SYS_EIO)) }
+    let connectEx = CFunc<(UInt64, UInt64, UInt32, UInt64, UInt32, UInt64, UInt64) -> Int32>(
+        unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(fn)) })
+    if (!bound) {
+        var local = VArray<UInt64, $16>(repeat: 0u64)
+        local[0] = UInt64(rawReadU32(sa) & 0xffffu32)
+        let br = netPalBind(fd, UInt64(unsafe { CPointer<UInt64>(inout local).toUIntNative() }),
+            if (local[0] == 2u64) { 16u32 } else { 28u32 })
+        if (br.isErr()) { return br }
+    }
+    var bytes = 0u32
+    let ok = unsafe { connectEx(UInt64(fd), sa, length, 0u64, 0u32,
+        UInt64(CPointer<UInt32>(inout bytes).toUIntNative()), ov) }
+    let result = winComplete(fd, IO_WRITE, ov, if (ok == 0i32) { -1i32 } else { 0i32 }, bytes, ns)
+    if (result.isErr()) { return result }
+    return netPalSetSockOpt(fd, NET_SOL_SOCKET, 0x7010i32, 0u64, 0u32)
 }

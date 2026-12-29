@@ -17,6 +17,8 @@
 
 package rt_net
 
+@When[os == "Windows"]
+import rt_sys.SYS_ETIMEDOUT
 import rt_sys.{SYS_EINTR, SYS_EAGAIN}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_mem.{
@@ -78,7 +80,11 @@ public var g_netProtoInitMask: UInt32 = 0xFu32
 // `CJ_SockErrnoSet`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSockErrnoSet(err: Int32): UInt64 {
-    return schedLiveCJThreadErrnoSet(err)
+    @When[os == "Windows"]
+    let code = if (err == SYS_ETIMEDOUT) { ERRNO_SOCK_TIMEOUT } else { err }
+    @When[os != "Windows"]
+    let code = err
+    return schedLiveCJThreadErrnoSet(code)
 }
 
 // `CJ_SockErrnoGet`
@@ -201,6 +207,7 @@ public func netDomainsockInit(): Int32 {
     return 0i32
 }
 
+@When[os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSockWinInit(): UInt64 {
     return 0u64
@@ -428,6 +435,9 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
             let _ = netSockErrnoSet(e)
             return -1
         }
+        @When[os == "Windows"]
+        let result = winAccept(inFd, saPtr, saLenPtr, timeoutNs)
+        @When[os != "Windows"]
         let result = socketCompletion(inFd, IO_ACCEPT, saPtr, saLenPtr, 0i32, timeoutNs)
         if (result != IO_FALLBACK) {
             if (result >= 0i32) { outFd = result; break }
@@ -508,6 +518,9 @@ public func netSockConnectTimeout(
         }
     }
 
+    @When[os == "Windows"]
+    let cr = winConnect(connFd, localAddrPtr != 0u64 && rawReadU64(localAddrPtr) != 0u64, peerSa, peerLen, timeoutNs)
+    @When[os != "Windows"]
     let cr = netPalConnect(connFd, peerSa, peerLen)
     if (cr.isOk()) {
         let np = netSchdfdNetpollAdd(connFd)
@@ -591,8 +604,12 @@ public func netSockClose(sock: Int64): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    @When[os == "Windows"]
+    let cr = winCloseRegistered(rawFd)
+    @When[os != "Windows"]
     let _ = netSchdfdDeregister(rawFd)
     if (netType == NET_TYPE_TCP) { resetStreamHints(rawFd) }
+    @When[os != "Windows"]
     let cr = netPalClose(rawFd)
     if (cr.isErr()) {
         let _ = netSockErrnoSet(cr.errno())
@@ -647,6 +664,9 @@ public func netSockSendTimeout(
     let lk = netSchdfdLock(rawFd, SCHDFD_EV_WRITE)
     if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
     while (true) {
+        @When[os == "Windows"]
+        let r = winTransfer(rawFd, IO_WRITE, buf, UInt64(len), flags, 0u64, 0u64, timeoutNs)
+        @When[os != "Windows"]
         let r = netPalSendto(rawFd, buf, UInt64(len), flags, 0u64, 0u32)
         if (r.isOk()) {
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
@@ -790,6 +810,9 @@ public func netSockRecvTimeout(
                 return -1i32
             }
         }
+        @When[os == "Windows"]
+        let r = winTransfer(rawFd, IO_READ, buf, UInt64(len), flags, 0u64, 0u64, timeoutNs)
+        @When[os != "Windows"]
         let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, 0u64, 0u64)
         if (r.isOk()) {
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
@@ -940,6 +963,9 @@ public func netSockSendtoTimeout(
     let lk = netSchdfdLock(rawFd, SCHDFD_EV_WRITE)
     if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
     while (true) {
+        @When[os == "Windows"]
+        let r = winTransfer(rawFd, IO_WRITE, buf, UInt64(len), flags, saPtr, UInt64(saLen), timeoutNs)
+        @When[os != "Windows"]
         let r = netPalSendto(rawFd, buf, UInt64(len), flags, saPtr, saLen)
         if (r.isOk()) {
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
@@ -1048,6 +1074,9 @@ public func netSockRecvfromTimeout(
     let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
     if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
     while (true) {
+        @When[os == "Windows"]
+        let r = winTransfer(rawFd, IO_READ, buf, UInt64(len), flags, saPtr, saLenPtr, timeoutNs)
+        @When[os != "Windows"]
         let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, saPtr, saLenPtr)
         if (r.isOk()) {
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)

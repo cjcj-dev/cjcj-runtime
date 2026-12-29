@@ -69,6 +69,7 @@ const PD_SOCKET_TAG = 2u64
 public const SCHDFD_POLL_OFF = 160u64
 public const SCHDFD_READ_TIMER = SCHDFD_POLL_OFF + 32u64
 public const SCHDFD_WRITE_TIMER = SCHDFD_READ_TIMER + TN_SIZE
+@When[os != "Windows"]
 public const SCHDFD_ENTRY_BYTES = SCHDFD_WRITE_TIMER + TN_SIZE
 public const SCHDFD_L2_BITS = 10u64
 
@@ -166,7 +167,7 @@ func pollDecode(addr: UInt64): (UInt32, UInt64) {
 // 2. Direct Linux Kernel `epoll` Netpoll (`NetpollCreate/Add/Del/Wait/Exit`)
 // =============================================================================
 
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollCreate(): UInt64 {
     let meta = schedCalloc(NP_META_SIZE)
@@ -185,6 +186,7 @@ public func schedLiveNetpollCreate(): UInt64 {
     return meta
 }
 
+@When[os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollExit(npfd: UInt64): UInt64 {
     if (npfd == 0u64) { return 0u64 }
@@ -198,7 +200,7 @@ public func schedLiveNetpollExit(npfd: UInt64): UInt64 {
     return 0u64
 }
 
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: UInt32): Int32 {
     if (npfd == 0u64) { return ERRNO_NETPOLL_UNINIT }
@@ -211,7 +213,7 @@ public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: U
     return 0i32
 }
 
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollDel(npfd: UInt64, fd: Int32): Int32 {
     if (npfd == 0u64) { return ERRNO_NETPOLL_UNINIT }
@@ -223,7 +225,7 @@ public func schedLiveNetpollDel(npfd: UInt64, fd: Int32): Int32 {
     return 0i32
 }
 
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollWait(npfd: UInt64, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): Int32 {
     if (npfd == 0u64) { return -1i32 }
@@ -319,6 +321,8 @@ public func schedSocketPollAdd(fd: Int32, pd: UInt64, gen: UInt32, directory: UI
         pollAddFailed(sch, fd, pd, true, 0u64)
         return 0u64
     }
+    @When[os == "Windows"]
+    let _ = winSetCompletionModes(fd, pd)
     return pd
 }
 
@@ -515,6 +519,7 @@ public func schedLiveSchdpollAcquire(sch: UInt64, outBuf: UInt64, bufLen: UInt32
     return count
 }
 
+@When[os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func pollOwned(sch: UInt64, npfd: UInt64, outBuf: UInt64, bufLen: UInt32, timeoutMs: Int32): Int32 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_SUSPENDING) {
@@ -731,7 +736,7 @@ func installBreakFd(meta: UInt64): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func installBreakFd(_: UInt64): Bool { return true }
 
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func transferBreak(np: UInt64, write: Bool): Unit {
     var one = 1u64

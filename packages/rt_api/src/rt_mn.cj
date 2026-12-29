@@ -3,6 +3,8 @@ package rt_api
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
+@When[os == "Windows"]
+import rt_sys.winInstallSchedulerPal
 import rt_obj.stateWordBitsTypeInfoAddr
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSuspendSafe, syncReleaseCarrier}
 import rt_sched.{
@@ -100,9 +102,10 @@ func rtManagedMain(args: UInt64, _: UInt64, _: UInt64): UInt64 {
     return 0u64
 }
 
-@When[os == "Linux" || os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUseMn(): Bool {
+    @When[os == "Windows"]
+    let _ = winInstallSchedulerPal()
     // CJCJ_SCHED_MODE=carrier
     var key: VArray<UInt8, $16> = [67,74,67,74,95,83,67,72,69,68,95,77,79,68,69,0]
     var carrier: VArray<UInt8, $8> = [99,97,114,114,105,101,114,0]
@@ -110,10 +113,6 @@ func rtUseMn(): Bool {
     let name = UInt64(unsafe { CPointer<UInt8>(inout carrier).toUIntNative() })
     return val == 0u64 || rtApiCStrLen(val) != 7u64 || rtApiCStrFindSubstr(val, 7u64, name, 0u64) != 0
 }
-
-@When[os != "Linux" && os != "macOS" && os != "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtUseMn(): Bool { return false }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartMn(execute: UInt64): Int32 {
@@ -173,3 +172,23 @@ func rtLookupFrame(pc: UInt64, start: UInt64, _: UInt64): UInt64 {
     rawWriteU64(start + 8u64, UInt64(cjHeaderGcFlags(hdr).hasStackPointerMap))
     return map
 }
+
+// Win64 COFF references these freestanding value-type descriptors from
+// the stack walker and loader even though there is no managed type table.
+// Match WinFreestandingStructTiStub (96 bytes, 8-byte alignment).
+@When[os == "Windows"]
+globalAsm(#"
+    .section .rdata,"dr"
+    .p2align 3
+    .globl "rt_obj:StackSlotStream.ti"
+"rt_obj:StackSlotStream.ti": .zero 96
+    .globl "rt_obj:PrologueRegStream.ti"
+"rt_obj:PrologueRegStream.ti": .zero 96
+    .globl "rt_zgc_cycle:ZMarkStats.ti"
+"rt_zgc_cycle:ZMarkStats.ti": .zero 96
+    .globl "rt_loader:TimBoundList.ti"
+"rt_loader:TimBoundList.ti": .zero 96
+    .globl "rt_loader:CjTableRange.ti"
+"rt_loader:CjTableRange.ti": .zero 96
+    .text
+"#)

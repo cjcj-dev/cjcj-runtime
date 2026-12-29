@@ -92,8 +92,8 @@ public struct WinVehFaultInfo {
 foreign {
     // Virtual memory & ZGC paging-file section multi-mapping (Kernel32)
     func VirtualAlloc(address: UInt64, size: UIntNative, allocationType: UInt32, protect: UInt32): UInt64
-    func VirtualFree(address: UInt64, size: UIntNative, freeType: UInt32): Bool
-    func VirtualProtect(address: UInt64, size: UIntNative, newProtect: UInt32, oldProtect: CPointer<UInt32>): Bool
+    func VirtualFree(address: UInt64, size: UIntNative, freeType: UInt32): Int32
+    func VirtualProtect(address: UInt64, size: UIntNative, newProtect: UInt32, oldProtect: CPointer<UInt32>): Int32
     func CreateFileMappingW(hFile: UInt64, lpAttributes: UInt64, flProtect: UInt32,
         dwMaximumSizeHigh: UInt32, dwMaximumSizeLow: UInt32, lpName: UInt64): UInt64
     func MapViewOfFileEx(hFileMappingObject: UInt64, dwDesiredAccess: UInt32,
@@ -123,7 +123,7 @@ foreign {
 
     // Address-based futex (`api-ms-win-core-synch-l1-2-0.dll` / `synchronization.lib`)
     func WaitOnAddress(address: UInt64, compareAddress: UInt64, addressSize: UIntNative,
-        milliseconds: UInt32): Bool
+        milliseconds: UInt32): Int32
     func WakeByAddressSingle(address: UInt64): Unit
     func WakeByAddressAll(address: UInt64): Unit
 
@@ -131,16 +131,16 @@ foreign {
     func TlsAlloc(): UInt32
     func TlsFree(index: UInt32): Bool
     func TlsGetValue(index: UInt32): UInt64
-    func TlsSetValue(index: UInt32, value: UInt64): Bool
+    func TlsSetValue(index: UInt32, value: UInt64): Int32
 
     // Netpoll: IOCP (Kernel32) + WSAPoll (WS2_32)
     func CreateIoCompletionPort(file: UInt64, existing: UInt64, completionKey: UInt64,
         concurrency: UInt32): UInt64
     func GetQueuedCompletionStatusEx(completionPort: UInt64, lpCompletionPortEntries: CPointer<WinOverlappedEntry>,
         ulCount: UInt32, ulNumEntriesRemoved: CPointer<UInt32>, dwMilliseconds: UInt32,
-        fAlertable: Bool): Bool
+        fAlertable: Int32): Int32
     func PostQueuedCompletionStatus(completionPort: UInt64, dwNumberOfBytesTransferred: UInt32,
-        dwCompletionKey: UInt64, lpOverlapped: UInt64): Bool
+        dwCompletionKey: UInt64, lpOverlapped: UInt64): Int32
     func WSAPoll(fds: CPointer<WinPollFd>, count: UInt32, timeoutMs: Int32): Int32
 
     // Vectored Exception Handling (Kernel32)
@@ -434,7 +434,7 @@ public func sysMmap(addrHint: UInt64, length: UInt64, prot: Int32, flags: Int32,
 @NoWriteBarrierRec
 public func sysMunmap(addr: UInt64, length: UInt64): SysResult {
     let _ = length
-    return if (unsafe { VirtualFree(addr, 0, WIN_MEM_RELEASE) }) { SysResult.make(0i64) } else { sysWindowsError() }
+    return if (unsafe { VirtualFree(addr, 0, WIN_MEM_RELEASE) } != 0i32) { SysResult.make(0i64) } else { sysWindowsError() }
 }
 
 @When[os == "Windows"]
@@ -445,7 +445,7 @@ public func sysMunmap(addr: UInt64, length: UInt64): SysResult {
 public func sysMprotect(addr: UInt64, length: UInt64, prot: Int32): SysResult {
     var oldProt = 0u32
     return if (unsafe { VirtualProtect(addr, UIntNative(length), winProtect(prot),
-        CPointer<UInt32>(inout oldProt)) }) {
+        CPointer<UInt32>(inout oldProt)) } != 0i32) {
         SysResult.make(0i64)
     } else { sysWindowsError() }
 }
@@ -561,7 +561,7 @@ public func vmemCommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
 @NoWriteBarrierRec
 public func vmemDiscardPages(addr: UInt64, sizeBytes: UInt64): Bool {
     if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    return unsafe { VirtualFree(addr, UIntNative(sizeBytes), WIN_MEM_DECOMMIT) }
+    return unsafe { VirtualFree(addr, UIntNative(sizeBytes), WIN_MEM_DECOMMIT) } != 0i32
 }
 
 @When[os == "Windows"]
@@ -728,7 +728,7 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
     }
     let ok = unsafe { WaitOnAddress(UInt64(uaddr.toUIntNative()),
         UInt64(CPointer<UInt32>(inout expectedValue).toUIntNative()), UIntNative(4), timeoutMs) }
-    if (ok) { return 0i32 }
+    if (ok != 0i32) { return 0i32 }
     return if (unsafe { GetLastError() } == UInt32(WIN_ERROR_TIMEOUT)) { -SYS_ETIMEDOUT } else { 0i32 }
 }
 
@@ -740,6 +740,7 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
 public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
     tsPtr: CPointer<KernelTimespec>): Int32 {
     let ts = unsafe { tsPtr.read() }
+    if (ts.tvSec == 0 && ts.tvNsec == 0) { return -SYS_ETIMEDOUT }
     return osAddrWait32(uaddr, expected, UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec))
 }
 
@@ -795,7 +796,7 @@ public func sysTlsGet(key: UInt32): UInt64 { return unsafe { TlsGetValue(key) } 
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysTlsSet(key: UInt32, value: UInt64): Bool { return unsafe { TlsSetValue(key, value) } }
+public func sysTlsSet(key: UInt32, value: UInt64): Bool { return unsafe { TlsSetValue(key, value) } != 0i32 }
 
 // Spawns a native Windows OS thread via `CreateThread`. Returns HANDLE (0 on failure).
 @When[os == "Windows"]
@@ -869,8 +870,8 @@ public func sysPollWaitEx(iocpHandle: UInt64, entries: CPointer<WinOverlappedEnt
     maxEntries: UInt32, timeoutMs: UInt32): SysResult {
     var removed = 0u32
     let ok = unsafe { GetQueuedCompletionStatusEx(iocpHandle, entries, maxEntries,
-        CPointer<UInt32>(inout removed), timeoutMs, false) }
-    if (ok) {
+        CPointer<UInt32>(inout removed), timeoutMs, 0i32) }
+    if (ok != 0i32) {
         return SysResult.make(Int64(removed))
     }
     let err = unsafe { GetLastError() }
@@ -886,7 +887,7 @@ public func sysPollWaitEx(iocpHandle: UInt64, entries: CPointer<WinOverlappedEnt
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysPollPost(iocpHandle: UInt64, bytes: UInt32, completionKey: UInt64, overlapped: UInt64): Bool {
-    return unsafe { PostQueuedCompletionStatus(iocpHandle, bytes, completionKey, overlapped) }
+    return unsafe { PostQueuedCompletionStatus(iocpHandle, bytes, completionKey, overlapped) } != 0i32
 }
 
 @When[os == "Windows"]
@@ -1358,4 +1359,46 @@ public func sysSyscall4(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64): 
 @Frozen
 public func sysSyscall5(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64): SysResult {
     return sysSyscall6(nr, a0, a1, a2, a3, a4, 0)
+}
+
+// Raw scheduler primitives call cj_sys_syscall6 directly. Route those
+// calls through the same Win32 PAL as typed clock and address waits.
+@When[os == "Windows"]
+@FastNative
+foreign func cj_win_set_syscall_hook(fn: UInt64): Unit
+
+@When[os == "Windows"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winSchedulerCall(nr: Int64, a: Int64, b: Int64, c: Int64, d: Int64, e: Int64, f: Int64): Int64 {
+    // schedSleepNanos uses x64 clock_nanosleep(CLOCK_MONOTONIC, 0, req, rem).
+    if (nr == 230 && b == 0) { return sysSyscall6(SYS_NR_NANOSLEEP, c, d, 0, 0, 0, 0).raw }
+    return sysSyscall6(nr, a, b, c, d, e, f).raw
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func winInstallSchedulerPal(): Unit {
+    let fn: CFunc<(Int64, Int64, Int64, Int64, Int64, Int64, Int64) -> Int64> = winSchedulerCall
+    unsafe { cj_win_set_syscall_hook(UInt64(CPointer<Unit>(fn).toUIntNative())) }
+}
+
+@When[os == "Windows"]
+@FastNative
+foreign func CancelIoEx(handle: UInt64, overlapped: UInt64): Int32
+@When[os == "Windows"]
+@FastNative
+foreign func SetFileCompletionNotificationModes(handle: UInt64, flags: UInt8): Int32
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func winCancelIo(handle: UInt64, overlapped: UInt64): Unit {
+    let _ = unsafe { CancelIoEx(handle, overlapped) }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func winSkipCompletion(handle: UInt64): Bool {
+    // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+    return unsafe { SetFileCompletionNotificationModes(handle, 3u8) } != 0i32
 }

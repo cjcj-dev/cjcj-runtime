@@ -8,6 +8,12 @@
 
 package rt_net
 
+@When[os == "Windows"]
+import rt_sys.{SysResult, SYS_ETIMEDOUT}
+@When[os == "Windows"]
+import rt_mem.rawMemZero
+@When[os == "Windows"]
+import rt_sched.{schedWinAwait, schedWinOverlapped, schedLiveTimerSleep}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
 import rt_mem.{
     FutexMutex,
@@ -560,7 +566,11 @@ public func netSchdfdWaitInlock(fd: Int32, evType: Int32): Int32 {
     if (entry == 0u64 || (atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) & FD_STATE_MASK) != FD_LIVE) {
         return ERRNO_SCHDFD_MISUSED
     }
-    return schdfdWaitCore(entry, fd, evType, 0xFFFF_FFFF_FFFF_FFFFu64)
+    @When[os == "Windows"]
+    let result = winWaitReady(fd, evType, 0xFFFF_FFFF_FFFF_FFFFu64)
+    @When[os != "Windows"]
+    let result = IO_FALLBACK
+    return if (result == IO_FALLBACK) { schdfdWaitCore(entry, fd, evType, 0xFFFF_FFFF_FFFF_FFFFu64) } else { -result }
 }
 
 // `CJ_SchdfdWaitInlockTimeout`
@@ -570,7 +580,11 @@ public func netSchdfdWaitInlockTimeout(fd: Int32, evType: Int32, timeoutNs: UInt
     if (entry == 0u64 || (atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) & FD_STATE_MASK) != FD_LIVE) {
         return ERRNO_SCHDFD_MISUSED
     }
-    return schdfdWaitCore(entry, fd, evType, timeoutNs)
+    @When[os == "Windows"]
+    let result = winWaitReady(fd, evType, timeoutNs)
+    @When[os != "Windows"]
+    let result = IO_FALLBACK
+    return if (result == IO_FALLBACK) { schdfdWaitCore(entry, fd, evType, timeoutNs) } else { -result }
 }
 
 // `CJ_SchdfdWait`
@@ -589,7 +603,11 @@ public func netSchdfdWaitTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): I
     // Avoid a scheduler round trip on a quiet request/response socket.
     // Bound the saferegion and charge the time to any finite deadline.
     var remaining = timeoutNs
-    if (evType == SCHDFD_EV_READ && timeoutNs >= 1_000_000u64 && schedCanBrieflyPoll()) {
+    @When[os == "Windows"]
+    let probe = false
+    @When[os != "Windows"]
+    let probe = evType == SCHDFD_EV_READ && timeoutNs >= 1_000_000u64 && schedCanBrieflyPoll()
+    if (probe) {
         let start = if (timeoutNs == !0u64) { 0u64 } else { UInt64(schedMonotonicNanos()) }
         let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
         if (schedSocketPollConsume(pd, evType) || netPalWaitFdReady(fd, false, 50_000u64) > 0i32) {
@@ -602,10 +620,113 @@ public func netSchdfdWaitTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): I
             remaining = if (elapsed < timeoutNs) { timeoutNs - elapsed } else { 0u64 }
         }
     }
+    @When[os == "Windows"]
+    let result = winWaitReady(fd, evType, remaining)
+    @When[os != "Windows"]
     let result = socketCompletion(fd, IO_POLL, 0u64, 0u64, evType, remaining)
     let w = if (result == IO_FALLBACK) {
         schdfdWaitCore(entry, fd, evType, remaining)
     } else if (result < 0i32) { -result } else { 0i32 }
     let _ = schdfdUnlockEntry(entry, evType)
     return w
+}
+
+// Only hold kernel references to task-stack temporaries and SocketBuffer
+// storage while the caller owns the corresponding Schdfd direction lock.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winBegin(fd: Int32, ev: Int32, ns: UInt64): UInt64 {
+    if (ns == 0u64 || !schedOnWorker()) { return 0u64 }
+    let entry = getSchdfdEntry(fd, false)
+    if (entry == 0u64) { return 0u64 }
+    let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
+    if (pd != entry + SCHDFD_POLL_OFF) { return 0u64 }
+    let ov = schedWinOverlapped(pd, ev)
+    rawMemZero(ov, 32u64)
+    return ov
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winComplete(fd: Int32, ev: Int32, ov: UInt64, rc: Int32, bytes: UInt32, ns: UInt64): SysResult {
+    if (rc != 0i32) {
+        let err = unsafe { WSAGetLastError() }
+        if (ov == 0u64 || err != 997i32) { return winError(err) } // WSA_IO_PENDING
+    }
+    if (ov == 0u64) { return SysResult.make(Int64(bytes)) }
+    let entry = getSchdfdEntry(fd, false)
+    let mask = entry + FD_OFF_TMOMASK
+    let read = ev == SCHDFD_EV_READ
+    let bit = if (read) { 1u32 } else { 2u32 }
+    let timer = entry + (if (read) { SCHDFD_READ_TIMER } else { SCHDFD_WRITE_TIMER })
+    let _ = atomicFetchAndU32(netU32Ptr(mask), !bit)
+    var armed = false
+    if (ns != !0u64 && rc != 0i32) {
+        let cb: CFunc<(UInt64) -> UInt64> = if (read) { netTrampReadTimeout } else { netTrampWriteTimeout }
+        armed = schedArmDeadline(timer, ns, UInt64(CPointer<Unit>(cb).toUIntNative()), entry)
+        if (!armed) { let _ = atomicFetchOrU32(netU32Ptr(mask), bit) }
+    }
+    // Close may have observed no PD while ConnectEx was attaching it.
+    if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
+        schdfdWake(entry + SCHDFD_POLL_OFF, ev, true)
+    }
+    schedWinAwait(entry + SCHDFD_POLL_OFF, fd, ev, mask, rc == 0i32)
+    if (armed) { schedDrainDeadline(timer) }
+    if (rc == 0i32) { return SysResult.make(Int64(bytes)) }
+    var count = 0u32
+    var flags = 0u32
+    let ok = unsafe { WSAGetOverlappedResult(UInt64(fd), ov, CPointer<UInt32>(inout count),
+        0i32, CPointer<UInt32>(inout flags)) }
+    // Successful I/O wins a race with cancellation. Never retry bytes
+    // already delivered to the peer.
+    if (ok != 0i32) { return SysResult.make(Int64(count)) }
+    let err = unsafe { WSAGetLastError() }
+    if ((atomicLoadAcquireU32(netU32Ptr(mask)) & bit) != 0u32) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
+    return winError(err)
+}
+
+// Split nonblocking calls never retain managed buffers. A zero-byte TCP
+// receive leaves the payload available for the subsequent nonblocking call.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winWaitReady(fd: Int32, ev: Int32, ns: UInt64): Int32 {
+    if (ns == 0u64 || !schedOnWorker()) { return IO_FALLBACK }
+    let entry = getSchdfdEntry(fd, false)
+    if (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD)) != entry + SCHDFD_POLL_OFF) { return IO_FALLBACK }
+    let start = UInt64(schedMonotonicNanos())
+    var kind = 0i32
+    var size = 4u32
+    let opt = netPalGetSockOpt(fd, NET_SOL_SOCKET, NET_SO_TYPE,
+        UInt64(unsafe { CPointer<Int32>(inout kind).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt32>(inout size).toUIntNative() }))
+    if (opt.isErr()) { return -opt.errno() }
+    let stream = kind == NET_SOCK_STREAM
+    var left = ns
+    while (true) {
+        if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
+            return -ERRNO_SCHDFD_FD_CLOSING
+        }
+        // A zero-length datagram is real data. Peek without consuming
+        // on read (WSAEMSGSIZE also indicates data), never send on write.
+        if (stream || ev == SCHDFD_EV_READ) {
+            var byte = 0u8
+            let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+            let r = winTransfer(fd, ev, buf, if (stream) { 0u64 } else { 1u64 },
+                if (stream) { 0i32 } else { 2i32 }, 0u64, 0u64, left)
+            if (r.isErr()) {
+                if (!stream && r.errno() == 90i32) { return 0i32 }
+                return if (r.errno() == SYS_ETIMEDOUT) { -ERRNO_SCHDFD_TIMEOUT } else { -r.errno() }
+            }
+        }
+        // Some providers complete empty sends even with a full send
+        // queue. Do not spin or report a false writable edge in that case.
+        if (ev == SCHDFD_EV_READ || netPalPoll(fd, true, 0u64) != 0i32) { return 0i32 }
+        let _ = schedLiveTimerSleep(1000000)
+        if (ns != !0u64) {
+            let elapsed = UInt64(schedMonotonicNanos()) - start
+            if (elapsed >= ns) { return -ERRNO_SCHDFD_TIMEOUT }
+            left = ns - elapsed
+        }
+    }
+    return -ERRNO_SCHDFD_TIMEOUT
 }

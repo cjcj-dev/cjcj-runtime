@@ -53,6 +53,8 @@ import rt_sys.{
     DARWIN_DEFAULT_PAGE_SIZE, VMEM_MADV_FREE as STACK_DISCARD, sysThreadSelf, sysThreadJoin,
     DarwinSigaction, sysSigaction, sysSigprocmask
 }
+@When[os == "Windows"]
+import rt_asm.asmTlsBase
 import rt_mem.{
     rawReadU8,
     rawWriteU8,
@@ -808,14 +810,23 @@ const SLAB_FLAGS = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS
 @When[os != "macOS" && os != "iOS"]
 const SLAB_FLAGS = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE
 const SLOT_LIMIT = 8u64 * 1024u64 * 1024u64
+@When[os != "Windows"]
 const SLAB_SLOTS = 64u64
+@When[os == "Windows"]
+const SLAB_SLOTS = 16u64
 const SLAB_OWNER = 16u64 // preceded by links on the P's non-full slab list
 const SLAB_USED = 24u64
 const SLAB_LIVE = 32u64
 const SLAB_FREE = 40u64
 const SLAB_CACHEABLE = 48u64
 const SLAB_HEADER = 65536u64
+@When[os != "Windows"]
 const SLOT_BYTES = 2048u64
+// Win64 needs 704 bytes for the task and 1408 for task-local TLS.
+// Keep STACK_AREA allocation-granularity aligned and limit the commit
+// charge per P (Windows charges the entire RW mapping on VirtualAlloc).
+@When[os == "Windows"]
+const SLOT_BYTES = 4096u64
 const STACK_AREA = SLAB_HEADER + SLAB_SLOTS * SLOT_BYTES
 // Extra native exception/unwind headroom below the maximum managed depth.
 // It stays demand-zero and is never included in the compiler's growth limit.
@@ -1087,6 +1098,8 @@ func schedTryStackGrowForCJThread(cjt: UInt64, stackSize: UInt64, outOffsetPtr: 
         let _ = sysMprotect(newlyAcc, increase, VMEM_PROT_NONE)
         return -1i32
     }
+    @When[os == "Windows"]
+    let _ = winSetStackLimit(cjt, newlyAcc)
     let reserved = schedReservedFreeze()
     let newGuard = newTop + (if (expanded) { 0u64 } else { reserved })
     rawWriteU64(cjt + CJT_OFF_STK_TOP, newTop)
@@ -1155,6 +1168,8 @@ public func schedLiveStackGuardExpand(): UInt64 {
         if (sysMprotect(prot, g_pageSize, VMEM_PROT_RW).isErr()) {
             return 0u64
         }
+        @When[os == "Windows"]
+        let _ = winSetStackLimit(cjt, prot)
     }
     tlsSetProtectAddr(expanded)
     rawWriteU64(cjt + CJT_OFF_STK_GUARD, expanded)
@@ -1180,6 +1195,8 @@ func schedLiveStackGuardRecoverFor(cjt: UInt64, curSp: UInt64): UInt64 {
         if (sysMprotect(prot, g_pageSize, VMEM_PROT_NONE).isErr()) {
             return 0u64
         }
+        @When[os == "Windows"]
+        let _ = winSetStackLimit(cjt, top)
     }
     tlsSetProtectAddr(reguarded)
     rawWriteU64(cjt + CJT_OFF_STK_GUARD, reguarded)
@@ -1803,6 +1820,8 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampMexit(delCjt: UInt64): UInt64 {
+    @When[os == "Windows"]
+    let _ = winEnterScheduler(delCjt)
     let _ = workerCall(MN_RETURN, 0u64, 0u64)
     let sch = rawReadU64(delCjt + CJT_OFF_SCHEDULE)
     spinLockAddr(delCjt + CJT_OFF_ROOT_LOCK)
@@ -1867,6 +1886,8 @@ func schedTrampEntryInitMutator(cjt: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampMpark(parkCjt: UInt64): UInt64 {
+    @When[os == "Windows"]
+    let _ = winEnterScheduler(parkCjt)
     let _ = workerCall(MN_RETURN, 0u64, 0u64)
     let sch = rawReadU64(parkCjt + CJT_OFF_SCHEDULE)
     let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
@@ -1906,6 +1927,8 @@ func schedTrampMpark(parkCjt: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampMresched(reCjt: UInt64): UInt64 {
+    @When[os == "Windows"]
+    let _ = winEnterScheduler(reCjt)
     let _ = workerCall(MN_RETURN, 0u64, 0u64)
     let sch = rawReadU64(reCjt + CJT_OFF_SCHEDULE)
     let mutatorPtr = rawReadU64(reCjt + CJT_OFF_MUTATOR)
@@ -1924,6 +1947,8 @@ func schedTrampMresched(reCjt: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampMraw(parkCjt: UInt64): UInt64 {
+    @When[os == "Windows"]
+    let _ = winEnterScheduler(parkCjt)
     let _ = workerCall(MN_RETURN, 0u64, 0u64)
     let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
     if (mutatorPtr != 0u64) {
@@ -1948,6 +1973,49 @@ func schedTrampMraw(parkCjt: UInt64): UInt64 {
     return 0u64
 }
 
+// WinCjCtxResume loads these three fields even on first dispatch.
+// StackLimit describes accessible memory, independent of the compiler guard.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winInitBounds(cjt: UInt64): Unit {
+    let ctx = cjt + CJT_OFF_CONTEXT
+    let res = rawReadU64(cjt + CJT_OFF_STK_RESV)
+    let pooled = rawReadU64(cjt + CJT_OFF_STK_SLAB) != 0u64
+    let low = if (pooled) { res - SLOT_MARGIN } else { rawReadU64(cjt + CJT_OFF_STK_TOP) }
+    rawWriteU64(ctx + 0xf8u64, low)
+    rawWriteU64(ctx + 0x100u64, rawReadU64(cjt + CJT_OFF_STK_BASE))
+    let guard = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
+    let allocation = if (pooled) { low } else if (res != 0u64) { res } else if (guard != 0u64) { guard } else { low }
+    rawWriteU64(ctx + 0x108u64, allocation)
+}
+
+// Guarded stacks open pages explicitly. Slab bounds remain constant.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winSetStackLimit(cjt: UInt64, low: UInt64): Unit {
+    if (rawReadU64(cjt + CJT_OFF_STK_SLAB) == 0u64) {
+        rawWriteU64(cjt + CJT_OFF_CONTEXT + 0xf8u64, low)
+        if (tlsGetCJThread() == cjt) { rawWriteU64(asmTlsBase() + 16u64, low) }
+    }
+}
+
+// Mcall and McallNosave reset SP without going through WinCjCtxResume.
+// Rebind the TEB on entry, before calling any worker or managed hooks.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winEnterScheduler(task: UInt64): Unit {
+    // Mcall just rebound the task's TLS slot to cjthread0. Read it
+    // directly so even TlsGetValue runs with the correct stack bounds.
+    let cjt0 = if (g_workerHook != 0u64) {
+        rawReadU64(task + CJT_TLS + UInt64(TLD_CJTHREAD_OFFSET))
+    } else { tlsGetCJThread() }
+    let ctx = cjt0 + CJT_OFF_CONTEXT
+    let teb = asmTlsBase()
+    rawWriteU64(teb + 8u64, rawReadU64(ctx + 0x100u64))
+    rawWriteU64(teb + 16u64, rawReadU64(ctx + 0xf8u64))
+    rawWriteU64(teb + 0x1478u64, rawReadU64(ctx + 0x108u64))
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func cjthreadMake(cjt: UInt64, fnPtr: UInt64, cjFromC: Bool): Unit {
     let _ = rtHook(SCHED_HOOK_CONSTRUCT_MUTATOR, cjt, 0u64, 0u64, 0u64)
@@ -1958,6 +2026,8 @@ func cjthreadMake(cjt: UInt64, fnPtr: UInt64, cjFromC: Bool): Unit {
     if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
         return
     }
+    @When[os == "Windows"]
+    let _ = winInitBounds(cjt)
     let stackBase = rawReadU64(cjt + CJT_OFF_STK_CJBASE)
     if (cjFromC) {
         let eFn: CFunc<(UInt64) -> UInt64> = schedTrampEntryInitMutator
@@ -1977,6 +2047,8 @@ func cjthread0Make(cjt0: UInt64): Unit {
     if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {
         return
     }
+    @When[os == "Windows"]
+    let _ = winInitBounds(cjt0)
     let stackBase = rawReadU64(cjt0 + CJT_OFF_STK_CJBASE)
     unsafe { CJThreadContextInit(u64ToUnitPtr(cjt0 + CJT_OFF_CONTEXT), CPointer<Unit>(), u64ToU8Ptr(stackBase)) }
 }
@@ -3573,6 +3645,8 @@ public func schedLiveSyscallEnter(): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampSyscallExit0(cjt: UInt64): UInt64 {
+    @When[os == "Windows"]
+    let _ = winEnterScheduler(cjt)
     let _ = workerCall(MN_RETURN, 0u64, 0u64)
     let thr = curThread()
     let mutatorPtr = rawReadU64(cjt + CJT_OFF_MUTATOR)
