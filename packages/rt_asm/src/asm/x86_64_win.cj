@@ -1293,7 +1293,7 @@ CJ_MCC_N2CStub:
     callq   MRT_GetThreadLocalData
     movq    %rax, %r15
     movq    $0, %rcx
-    callq   MRT_SetStackGrow
+    callq   MRT_SetNativeStackPin
 
     movq    -128(%rbp), %rcx
     movq    -136(%rbp), %rdx
@@ -1311,7 +1311,7 @@ unwindPCForN2CStub:
     movq    %rax,  -128(%rbp)
     movapd  %xmm0, -144(%rbp)
     movq    $1, %rcx
-    callq   MRT_SetStackGrow
+    callq   MRT_SetNativeStackPin
     movq    %rbp, %rcx
     callq   MRT_RestoreTopManagedContextFromN2CStub
     movb    -60(%rbp), %al

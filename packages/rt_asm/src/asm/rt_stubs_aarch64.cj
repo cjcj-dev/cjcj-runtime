@@ -386,7 +386,7 @@ CJ_MCC_N2CStub:
     mov     x0, x29
     bl      MRT_SaveTopManagedContextToN2CStub
     mov     x0, #0x0
-    bl      MRT_SetStackGrow
+    bl      MRT_SetNativeStackPin
     bl      MRT_GetThreadLocalData
     str     x0, [sp, #.LN2C_TLD_OFFSET]
     .ifdef .Lohos
@@ -491,7 +491,7 @@ unwindPCForN2CStub:
 .L_n2c_restore_sp_end:
 
     mov     x0, #0x1
-    bl      MRT_SetStackGrow
+    bl      MRT_SetNativeStackPin
 
     mov     x0, x29
     bl      MRT_RestoreTopManagedContextFromN2CStub

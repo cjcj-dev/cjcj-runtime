@@ -15,20 +15,24 @@ TEST_DIR="${ROOT_DIR}/packages/rt_asm/tests"
 export CANGJIE_HOME="${SDK_DIR}"
 export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
 
-TMP_DIR="$(mktemp -d /tmp/rt_asm_verify.XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rt_asm_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "==========================================================================="
 echo "  Track A1 (rt_asm) Linux x86_64 & AArch64 Stub Verification"
 echo "==========================================================================="
 
-# 1. Zero C/C++/header guard
+# 1. Zero C/C++/header guard & N2CStub MRT_SetNativeStackPin guard
 bad_c_files=$(find "${ROOT_DIR}/packages/rt_asm" \( -name '*.c' -o -name '*.cpp' -o -name '*.cc' -o -name '*.h' -o -name '*.hpp' \) | wc -l)
 if [[ "${bad_c_files}" -ne 0 ]]; then
     echo "FAIL: found ${bad_c_files} .c/.cpp/.h/.hpp files under packages/rt_asm/" >&2
     exit 1
 fi
-echo "[1/6] Zero .c/.cpp/.h/.hpp files under packages/rt_asm/: PASS (count=0)"
+if /usr/bin/grep -rn "MRT_SetStackGrow" "${ASM_DIR}"/*.cj; then
+    echo "FAIL: forbidden MRT_SetStackGrow reference in packages/rt_asm/src/asm/*.cj (must use MRT_SetNativeStackPin)" >&2
+    exit 1
+fi
+echo "[1/6] Zero .c/.cpp/.h/.hpp files & zero MRT_SetStackGrow in packages/rt_asm/: PASS (count=0)"
 
 # 2. Compile both architectures with the production layout and bindings.
 for arch in x86_64 aarch64; do
