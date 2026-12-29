@@ -179,7 +179,9 @@ const ZH_WORKER_TARGETS = ZH_WORKERS + Z_STRIPES * ZW_SIZE
 const ZH_MARK_CACHES = ZH_WORKER_TARGETS + Z_STRIPES * 128u64
 const Z_MARK_CACHE_SIZE = 1024u64
 const Z_MARK_CACHE_BYTES = Z_MARK_CACHE_SIZE * 32u64
-public const ZH_BLOCK_BYTES: UInt64 = (ZH_MARK_CACHES + Z_STRIPES * Z_MARK_CACHE_BYTES + 4095u64) & (!4095u64)
+const ZH_CACHE_BINS: UInt64 = ZH_MARK_CACHES + Z_STRIPES * Z_MARK_CACHE_BYTES // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
+const ZH_VMEM_BINS: UInt64 = ZH_CACHE_BINS + 288u64                           // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
+public const ZH_BLOCK_BYTES: UInt64 = (ZH_VMEM_BINS + 288u64 + 4095u64) & (!4095u64)
 
 // Generation phases (zGeneration.hpp `Phase`)
 public const Z_PHASE_IDLE: UInt64 = 0u64

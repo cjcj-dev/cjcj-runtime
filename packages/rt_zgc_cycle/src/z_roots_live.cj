@@ -20,7 +20,7 @@ package rt_zgc_cycle
 
 import rt_mem.{atomicExchangeU64, atomicCasValU64, atomicFetchAddU64, atomicLoadAcquireU32, cpuPause}
 import rt_sched.{g_schedMgrPtr, CJTHREAD_STATE_IDLE, COARGS_SIZE_MAX, LWT_DATA_BYTES,
-    SCHED_HOOK_CONSTRUCT_MUTATOR}
+    SCHED_HOOK_CONSTRUCT_MUTATOR, CJT_SHARDS, SHARD_LIST, MGR_SHARDS_BASE, MGR_SHARD_STRIDE}
 import rt_zgc.{zU64ToU64Ptr}
 
 // --- ZReferenceProcessor -----------------------------------------------------
@@ -301,8 +301,6 @@ const Z_CJT_TOP = 56u64
 const Z_CJT_BASE = 72u64
 const Z_CJT_ARGS = 144u64
 const Z_CJT_ROOT_LOCK = 184u64
-const Z_MGR_CJT_LOCK = 8u64
-const Z_MGR_ALL = 56u64
 @When[arch == "x86_64" && os != "Windows"]
 const Z_CTX_SIZE = 72u64
 @When[arch == "x86_64" && os == "Windows"]
@@ -437,40 +435,40 @@ func zHasTaskStacks(h: UInt64): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zSweepStacks(h: UInt64): Unit {
     if (!zHasTaskStacks(h)) { return }
-    let mgr = g_schedMgrPtr
-    zRtLock(mgr, Z_MGR_CJT_LOCK)
-    let head = mgr + Z_MGR_ALL
-    let first = zLd(head + 8u64)
-    if (first != head) {
-        zSt(h + ZH_STACK_HEAD, head)
-        zStRel(h + ZH_STACK_CURSOR, first)
-        zDispatchRoots(h, Z_JOB_STACKS, 0u64)
-    }
-    zRtUnlock(mgr, Z_MGR_CJT_LOCK)
+    zStRel(h + ZH_STACK_CURSOR, 0u64)
+    zDispatchRoots(h, Z_JOB_STACKS, 0u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zStackWorker(h: UInt64, pair: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return }
     let epoch = zLdAcq(h + ZH_STACK_WATERMARK_EPOCH)
-    let head = zLd(h + ZH_STACK_HEAD)
     var stats = ZMarkStats()
     let counts = unsafe { CPointer<ZMarkStats>(inout stats) }
     while (true) {
-        let node = zLdAcq(h + ZH_STACK_CURSOR)
-        if (node == head) { break }
-        let next = zLd(node + 8u64)
-        if (atomicCasValU64(zU64ToU64Ptr(h + ZH_STACK_CURSOR), node, next) != node) { continue }
-        let state = node - Z_CJT_ALL
-        // Serialize with the TLS clear on reuse. Check every non-idle
-        // descriptor: a direct handoff can set RUNNING before MN_DISPATCH.
-        // Actually executing tasks already published this epoch, either
-        // as part of their carrier snapshot or in the dispatch barrier.
-        zRtLock(state, Z_CJT_ROOT_LOCK)
-        let status = atomicLoadAcquireU32(zU32Ptr(state))
-        if (status != CJTHREAD_STATE_IDLE) {
-            zProcessTask(h, state + Z_CJT_TLS, epoch, pair, counts)
+        let idx = atomicFetchAddU64(zU64ToU64Ptr(h + ZH_STACK_CURSOR), 1u64)
+        if (idx >= CJT_SHARDS) { break }
+        let shard = mgr + MGR_SHARDS_BASE + idx * MGR_SHARD_STRIDE
+        zRtLock(shard, 0u64)
+        let head = shard + SHARD_LIST
+        var node = zLd(head + 8u64)
+        while (node != head) {
+            let next = zLd(node + 8u64)
+            let state = node - Z_CJT_ALL
+            // Serialize with the TLS clear on reuse. Check every non-idle
+            // descriptor: a direct handoff can set RUNNING before MN_DISPATCH.
+            // Actually executing tasks already published this epoch, either
+            // as part of their carrier snapshot or in the dispatch barrier.
+            zRtLock(state, Z_CJT_ROOT_LOCK)
+            let status = atomicLoadAcquireU32(zU32Ptr(state))
+            if (status != CJTHREAD_STATE_IDLE) {
+                zProcessTask(h, state + Z_CJT_TLS, epoch, pair, counts)
+            }
+            zRtUnlock(state, Z_CJT_ROOT_LOCK)
+            node = next
         }
-        zRtUnlock(state, Z_CJT_ROOT_LOCK)
+        zRtUnlock(shard, 0u64)
     }
     stats.flush()
 }

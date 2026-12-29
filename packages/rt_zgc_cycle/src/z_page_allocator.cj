@@ -76,9 +76,6 @@ const ZP_EXT_BIN_NEXT: UInt64 = 80u64
 const ZP_EXT_BIN_PREV: UInt64 = 88u64
 const ZP_EXT_BIN_CLASS: UInt64 = 96u64
 
-const ZH_CACHE_BINS: UInt64 = 1472u64   // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
-const ZH_VMEM_BINS: UInt64 = 1760u64    // 288B: mask (8B) + 32 bucket heads (256B) + pad (24B)
-
 @When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc

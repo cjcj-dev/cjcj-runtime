@@ -553,14 +553,16 @@ const MGR_OFF_HIGHER_PRIO_FN: UInt64 = 152u64
 const MGR_OFF_UPDATE_STK_FN: UInt64 = 160u64
 const MGR_OFF_ARK_VM: UInt64 = 168u64
 // Private, cache-line spaced inventory shards. No change to CJ_GScheduleManager.
-const CJT_SHARDS = 64u64
-const SHARD_LIST = 8u64
+public const CJT_SHARDS = 64u64
+public const SHARD_LIST = 8u64
 const SHARD_COUNT = 24u64
-const MGR_TOTAL_ALLOC: UInt64 = 256u64 + CJT_SHARDS * 64u64
+public const MGR_SHARDS_BASE = 256u64
+public const MGR_SHARD_STRIDE = 64u64
+const MGR_TOTAL_ALLOC: UInt64 = MGR_SHARDS_BASE + CJT_SHARDS * MGR_SHARD_STRIDE
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func inventoryShard(mgr: UInt64, index: UInt64): UInt64 {
-    return mgr + 256u64 + index * 64u64
+    return mgr + MGR_SHARDS_BASE + index * MGR_SHARD_STRIDE
 }
 
 // =============================================================================
