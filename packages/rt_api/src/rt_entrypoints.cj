@@ -70,6 +70,7 @@ import rt_zgc.{
     g_cjStoreGoodMask
 }
 import rt_sched.{
+    LWT_DATA_BYTES,
     HandshakeOperation,
     HandshakeTargetMutator,
     HandshakeState,
@@ -853,10 +854,11 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
     if (slot == 0u64) {
         return 0u64
     }
-    var argBuf = slot
+    var argBuf = VArray<UInt64, $5>(repeat: 0u64)
+    argBuf[0] = slot
     let argAddr = UInt64(unsafe { CPointer<UInt64>(inout argBuf).toUIntNative() })
     let entry: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtRunTaskEntry
-    if (schedLiveCJThreadNew(targetSch, 0u64, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, 8u32, 0u32, 0u64) == 0u64) {
+    if (schedLiveCJThreadNew(targetSch, 0u64, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, UInt32(LWT_DATA_BYTES), 0u32, 0u64) == 0u64) {
         let _ = rtApiLiveReleaseHandle(slot)
         return 0u64
     }

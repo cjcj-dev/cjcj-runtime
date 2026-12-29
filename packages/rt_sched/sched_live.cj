@@ -1794,6 +1794,7 @@ public func schedLiveTestStackCJThreadNew(sch: UInt64): UInt64 {
 func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColor: UInt64): Unit {
     spinLockAddr(cjt + CJT_OFF_ROOT_LOCK)
     rawMemZero(cjt + CJT_TLS, TASK_TLS_BYTES)
+    rawMemZero(cjt + CJT_OFF_ARG_BUF, COARGS_SIZE_MAX)
     rawWriteU32(cjt + CJT_OFF_ARG_SIZE, argSize)
     if (argStart != 0u64 && argSize > 0u32) {
         let copySz = if (UInt64(argSize) > COARGS_SIZE_MAX) { COARGS_SIZE_MAX } else { UInt64(argSize) }
