@@ -26,4 +26,8 @@ for source in "$tests"/*.cj; do
     echo "== $name"
     "$CANGJIE_HOME/bin/cjc" "${1:--O0}" "$source" -o "$build/$name"
     timeout 30 "$build/$name"
+    if [[ "$name" == "runtime_telemetry" ]]; then
+        echo "== $name (CJCJ_SCHED_MODE=carrier ignored -> M:N enforced)"
+        CJCJ_SCHED_MODE=carrier cjProcessorNum=2 timeout 30 "$build/$name"
+    fi
 done

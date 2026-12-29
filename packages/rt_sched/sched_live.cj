@@ -5566,9 +5566,7 @@ public func schedLiveRuntimeStart(execute: UInt64): UInt64 {
 public func schedLiveRunCJTaskToSchedule(fnPtr: UInt64, argPtr: UInt64, sch: UInt64): UInt64 {
     if (fnPtr == 0u64 || !schedLiveIsRuntimeInited()) { return 0u64 }
     let targetSch = if (sch != 0u64) { sch } else { g_schedManagerAbi.words[1] }
-    if (targetSch == 0u64) {
-        return asmCallFn3(fnPtr, argPtr, 0u64, 0u64)
-    }
+    if (targetSch == 0u64) { return 0u64 }
     var attr: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
     let attrAddr = UInt64(unsafe { CPointer<UInt8>(inout attr).toUIntNative() })
     let _ = schedLiveCJThreadAttrInit(attrAddr)
@@ -5587,9 +5585,7 @@ public func schedLiveRunCJTask(fnPtr: UInt64, argPtr: UInt64): UInt64 {
 public func schedLiveRunCJTaskWithLocal(fnPtr: UInt64, argPtr: UInt64, dataPtr: UInt64, num: Int32): UInt64 {
     if (fnPtr == 0u64 || !schedLiveIsRuntimeInited()) { return 0u64 }
     let targetSch = g_schedManagerAbi.words[1]
-    if (targetSch == 0u64) {
-        return asmCallFn3(fnPtr, argPtr, 0u64, 0u64)
-    }
+    if (targetSch == 0u64) { return 0u64 }
     var attr: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
     let attrAddr = UInt64(unsafe { CPointer<UInt8>(inout attr).toUIntNative() })
     let _ = schedLiveCJThreadAttrInit(attrAddr)

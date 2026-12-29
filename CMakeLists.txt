@@ -841,6 +841,15 @@ if (CJCJ_BUILD_NATIVE)
         "g_cjHeapRangeEnd=_CN6rt_zgc16g_cjHeapRangeEndE"
         "g_cjHeapRangeStart=_CN6rt_zgc18g_cjHeapRangeStartE")
 
+    # Additional freestanding value-type descriptors defined in Windows COFF
+    # assembly (`rt_mn.cj`) that must be normalized out of global `.ti` scope.
+    set(_win_extra_ti_symbols
+        "rt_obj:StackSlotStream.ti"
+        "rt_obj:PrologueRegStream.ti"
+        "rt_zgc_cycle:ZMarkStats.ti"
+        "rt_loader:TimBoundList.ti"
+        "rt_loader:CjTableRange.ti")
+
     # Bind calls within the Linux DSO locally. Keep exported data (including
     # the compiler-visible GC masks) subject to normal ELF resolution.
     if (_platform MATCHES "^linux-")

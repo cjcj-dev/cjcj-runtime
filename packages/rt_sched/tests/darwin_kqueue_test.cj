@@ -225,11 +225,13 @@ public func cjKqueueTest(): Int32 {
     schedFree(leaf)
     schedFree(dir)
     let mgr = ensureMgr()
+    let shard = inventoryShard(mgr, (reader / SLOT_BYTES) % CJT_SHARDS)
+    let list = shard + SHARD_LIST
     allCJThreadAdd(reader)
-    if (inventoryShard(mgr, 0u64) != mgr + 8u64 || rawReadU64(mgr + 64u64) != reader + CJT_OFF_ALL_PREV ||
-        rawReadU64(reader + CJT_OFF_ALL_NEXT) != mgr + 56u64) { return 26i32 }
+    if (inventoryShard(mgr, 0u64) != mgr + MGR_SHARDS_BASE || rawReadU64(list + 8u64) != reader + CJT_OFF_ALL_PREV ||
+        rawReadU64(reader + CJT_OFF_ALL_NEXT) != list) { return 26i32 }
     allCJThreadRemove(reader)
-    if (rawReadU64(mgr + 64u64) != mgr + 56u64 || SLAB_FLAGS != 0x1002i32 || VMEM_MADV_FREE != 5i32) { return 27i32 }
+    if (rawReadU64(list + 8u64) != list || SLAB_FLAGS != 0x1002i32 || VMEM_MADV_FREE != 5i32) { return 27i32 }
     schedFree(reader)
     schedFree(writer)
     schedFree(pd)

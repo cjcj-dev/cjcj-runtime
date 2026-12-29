@@ -79,7 +79,9 @@ import rt_sched.{
     processorEnqueueLocal,
     processorPopLocal,
     prunqDequePtr,
-    stealTop
+    stealTop,
+    g_schedManagerAbi,
+    schedLiveCJThreadNew
 }
 import rt_loader.{loaderRunPendingInitializersAbi}
 
@@ -820,6 +822,18 @@ func rtPrepareMain(): Bool {
     return asmCallFn3WithTls(initAddr, g_rtBootstrapTlsAddr, 0u64, 0u64, g_rtBootstrapTlsAddr) != 0u64
 }
 
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRunTaskEntry(argPtr: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let slot = rawReadU64(argPtr)
+    let fn = rtApiTaskSlotGetFn(slot)
+    let arg = rtApiTaskSlotGetArg(slot)
+    let tls = unsafe { rtCarrierTls() }
+    let result = asmCallFn3WithTls(fn, arg, 0u64, 0u64, tls)
+    let _ = rtApiTaskSlotComplete(slot, result)
+    return 0u64
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -831,24 +845,19 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
     if (requireSchedule && schedulePtr == 0u64) {
         return 0u64
     }
-
-    if (!requireSchedule && schedulePtr == 0u64) {
-        let attached = unsafe { rtAttachForeign() }
-        let tls = unsafe { rtCarrierTls() }
-        var slot = 0u64
-        if (tls != g_rtBootstrapTlsAddr || rtPrepareMain()) {
-            slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)
-            if (slot != 0u64) {
-                let result = asmCallFn3WithTls(funcPtr, argsPtr, 0u64, 0u64, tls)
-                let _ = rtApiTaskSlotComplete(slot, result)
-            }
-        }
-        if (attached != 0u64) { let _ = unsafe { rtDetachForeign() } }
-        return slot
+    let targetSch = if (schedulePtr != 0u64) { schedulePtr } else { g_schedManagerAbi.words[1] }
+    if (targetSch == 0u64) {
+        return 0u64
     }
-
     let slot = rtApiTaskSlotAlloc(funcPtr, argsPtr)
-    if (slot == 0u64 || !rtApiSpawnTask(slot, false)) {
+    if (slot == 0u64) {
+        return 0u64
+    }
+    var argBuf = slot
+    let argAddr = UInt64(unsafe { CPointer<UInt64>(inout argBuf).toUIntNative() })
+    let entry: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtRunTaskEntry
+    if (schedLiveCJThreadNew(targetSch, 0u64, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, 8u32, 0u32, 0u64) == 0u64) {
+        let _ = rtApiLiveReleaseHandle(slot)
         return 0u64
     }
     return slot
@@ -933,12 +942,7 @@ public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
         return RT_E_OK
     }
     if (!rtPrepareMain()) { return RT_E_FAILED }
-    if (rtUseMn()) { return rtStartMn(executePtr) }
-    let result = Int32(asmCallFn3WithTls(executePtr, 0u64, 0u64, 0u64, g_rtBootstrapTlsAddr))
-    let _ = rtStopCarrierPool(true)
-    // CjScheduler::WrapperOfMain accepts only process statuses in [0,255].
-    unsafe { exit(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 }) }
-    return RT_E_FAILED
+    return rtStartMn(executePtr)
 }
 
 @C

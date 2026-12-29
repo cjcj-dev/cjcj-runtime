@@ -10,7 +10,6 @@ build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 "$CANGJIE_HOME/bin/cjc" -O2 "$tests/fixtures/mn_socket.cj" -o "$build/socket"
 export LD_LIBRARY_PATH="$runtime:$sdk_runtime:$CANGJIE_HOME/lib/linux_$(uname -m)_cjnative:$CANGJIE_HOME/third_party/llvm/lib"
-unset CJCJ_SCHED_MODE
 export cjProcessorNum=4
 trace="$build/trace"
 trace_socket() {

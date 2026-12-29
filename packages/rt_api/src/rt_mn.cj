@@ -103,19 +103,9 @@ func rtManagedMain(args: UInt64, _: UInt64, _: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtUseMn(): Bool {
+func rtStartMn(execute: UInt64): Int32 {
     @When[os == "Windows"]
     let _ = winInstallSchedulerPal()
-    // CJCJ_SCHED_MODE=carrier
-    var key: VArray<UInt8, $16> = [67,74,67,74,95,83,67,72,69,68,95,77,79,68,69,0]
-    var carrier: VArray<UInt8, $8> = [99,97,114,114,105,101,114,0]
-    let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
-    let name = UInt64(unsafe { CPointer<UInt8>(inout carrier).toUIntNative() })
-    return val == 0u64 || rtApiCStrLen(val) != 7u64 || rtApiCStrFindSubstr(val, 7u64, name, 0u64) != 0
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtStartMn(execute: UInt64): Int32 {
     var key: VArray<UInt8, $15> = [99,106,80,114,111,99,101,115,115,111,114,78,117,109,0]
     let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
     var n = if (val == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(val) }

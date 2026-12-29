@@ -12,9 +12,6 @@
 
 package rt_sched
 
-@When[os == "Windows"]
-import rt_sys.{WinPollFd, sysWsaPoll}
-
 import rt_asm.{asmCallFn3, asmCpuPause}
 @When[os == "Linux"]
 import rt_sys.{sysEventfd2, EFD_CLOEXEC, EFD_NONBLOCK}
@@ -277,13 +274,7 @@ public func schedLiveSchdpollInit(): UInt64 {
 public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
     var sch = tlsGetSchedule()
     if (sch == 0u64) { sch = g_schedManagerAbi.words[1] }
-    if (sch == 0u64) {
-        // A standalone pthread has no scheduler event loop. Preserve the
-        // PollDesc waiter protocol while waiting directly on the file.
-        let pd = schedCalloc(PD_SIZE)
-        if (pd != 0u64) { rawWriteU32(pd + PD_OFF_CB_FD, UInt32(fd)) }
-        return pd
-    }
+    if (sch == 0u64) { return 0u64 }
     let npfd = ensureSchNetpoll(sch)
     if (npfd == 0u64) { return 0u64 }
     let pd = schedCalloc(PD_SIZE)
@@ -424,17 +415,11 @@ public func schedSocketPollWait(pd: UInt64, ev: Int32, timeoutMask: UInt64): Boo
         return false
     }
     if (tlsGetSchedule() == 0u64) {
-        let inlineFd = (memLdU32(flags, MEMORY_ORDER_ACQUIRE) & PD_INLINE) != 0u32
-        let fd = UInt64(rawReadU32(pd + (if (inlineFd) { PD_INLINE_FD } else { PD_OFF_CB_FD })))
-        let events = if (ev == SCHDPOLL_READ) { 1u64 } else { 4u64 }
-        while (memLdU64(p, MEMORY_ORDER_ACQUIRE) == PD_WAIT) {
-            let rc = carrierPoll(fd, events)
-            if (rc != 0i32 && memCasU64(p, PD_WAIT, PD_NOWAIT) == PD_WAIT) { return rc > 0i32 }
-        }
-    } else {
-        let parkFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampPollWaitPark
-        let _ = schedLiveCJThreadPark(UInt64(CPointer<Unit>(parkFn).toUIntNative()), 0u32, addr)
+        let _ = memCasU64(p, PD_WAIT, PD_NOWAIT)
+        return false
     }
+    let parkFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampPollWaitPark
+    let _ = schedLiveCJThreadPark(UInt64(CPointer<Unit>(parkFn).toUIntNative()), 0u32, addr)
     return memCasU64(p, PD_READY, PD_NOWAIT) == PD_READY && (memLdU32(flags, MEMORY_ORDER_ACQUIRE) & bit) == 0u32
 }
 
@@ -692,35 +677,6 @@ public func schedLiveFreeSchdfdManager(mgr: UInt64): UInt64 {
     let _ = rtHook(SCHED_HOOK_PTHREAD_MUTEX_DESTROY, mgr, 0u64, 0u64, 0u64)
     schedFree(mgr)
     return 0u64
-}
-
-@When[os == "Windows"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func carrierPoll(fd: UInt64, events: UInt64): Int32 {
-    var pfd = WinPollFd()
-    pfd.fd = IntNative(fd)
-    pfd.events = if (events == 1u64) { 0x0100i16 } else { 0x0010i16 }
-    let r = sysWsaPoll(unsafe { CPointer<WinPollFd>(inout pfd) }, 1u32, 10i32)
-    return if (r.isOk()) { Int32(r.valU64()) } else { -1i32 }
-}
-
-@When[os != "Windows"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func carrierPoll(fd: UInt64, events: UInt64): Int32 {
-    var pfd = fd | (events << 32u64)
-    return unsafe { poll(CPointer<UInt64>(inout pfd), 1u64, 10i32) }
-}
-
-@When[os != "Windows"]
-@FastNative
-foreign func poll(fds: CPointer<UInt64>, count: UInt64, timeoutMs: Int32): Int32
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedInstallCarrierIO(): Bool {
-    if (g_schedManagerAbi.words[52] == 0u64) {
-        g_schedManagerAbi.words[52] = schedLiveSchdfdManagerInit()
-    }
-    return g_schedManagerAbi.words[52] != 0u64
 }
 
 @When[os == "Linux"]

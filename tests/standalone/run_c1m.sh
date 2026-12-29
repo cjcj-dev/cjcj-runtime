@@ -19,7 +19,7 @@ for name in fd stack fanout; do
     "$sdk/bin/cjc" -O2 -L"$runtime" "$tests/fixtures/c1m_$name.cj" -o "$build/$name"
 done
 export LD_LIBRARY_PATH="$runtime:$sdk/runtime/lib/$target:$sdk/lib/$target:$sdk/third_party/llvm/lib"
-unset CJCJ_SCHED_MODE CJCJ_STACK_GUARD
+unset CJCJ_STACK_GUARD
 export cjProcessorNum=8 cjHeapSize=8GB CJCJ_IO_URING=0
 timeout 60 "$build/fd" </dev/null
 for kb in 8 16; do

@@ -14,7 +14,6 @@ for name in mn_stress mn_oom mn_fanout mn_deadline mn_socket; do
     "$CANGJIE_HOME/bin/cjc" -O2 "$tests/fixtures/$name.cj" -o "$build/$name"
 done
 export LD_LIBRARY_PATH="$runtime:$sdk_runtime:$CANGJIE_HOME/lib/$target:$CANGJIE_HOME/third_party/llvm/lib"
-unset CJCJ_SCHED_MODE
 for size in 64MB 256MB; do
     export cjHeapSize="$size"
     for n in 1 4 32; do

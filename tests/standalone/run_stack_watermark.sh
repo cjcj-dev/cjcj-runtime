@@ -26,7 +26,6 @@ build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 tuple="linux_$(uname -m)_cjnative"
 "$CANGJIE_HOME/bin/cjc" -O2 "$tests/fixtures/stack_watermark.cj" -o "$build/bench"
-unset CJCJ_SCHED_MODE
 export cjProcessorNum=4 cjHeapSize=256MB
 for count in 1024 4096 16384; do
     variant=baseline
