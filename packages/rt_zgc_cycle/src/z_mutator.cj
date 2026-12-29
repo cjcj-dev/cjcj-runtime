@@ -8,10 +8,11 @@ package rt_zgc_cycle
 import rt_asm.{asmReadSp, asmReadFp, asmCallFn3}
 import rt_sys.{TLD_OFFSET_BUFFER, TLD_OFFSET_POLLING_WORD, vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
-    rawMemSet, atomicStoreReleaseU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
+    rawMemSet, atomicStoreReleaseU64, atomicCasValU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
 import rt_obj.{
-    decodeFrameEntryInPlace, BorrowedSlotRow, initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
+    decodeFrameEntryInPlace, BorrowedSlotRow, FramePrologueView, aarch64CalleeSavedByteOffset,
+    initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
     TI64_INSTANCE_SIZE_OFFSET
 }
 import rt_zgc.{
@@ -23,7 +24,8 @@ import rt_zgc.{
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
     handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
-    handshakeObservedSafe, handshakeLeaveSafe, schedVisitStoppedStacks, TLS_DISARMED_POLL_WORD
+    handshakeObservedSafe, handshakeLeaveSafe, schedVisitStoppedStacks, schedVisitStoppedChunk,
+    TLS_DISARMED_POLL_WORD
 }
 
 const ZH_SHARED_EDEN = 1264u64
@@ -840,12 +842,14 @@ public func zBindCarrierStack(m: UInt64, base: UInt64, threadSlot: UInt64, poll:
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRecordCheckpoint(h: UInt64, off: UInt64): Unit {
     let entry = zLd(h + ZH_PAGE_INDEX) + ((off >> 13u64) << 7u64)
-    if (zLd(entry) == 0u64) { zSt(entry, off) }
+    if (zLdAcq(entry) == 0u64) {
+        let _ = atomicCasValU64(zU64ToU64Ptr(entry), 0u64, off)
+    }
 }
 
-// Only the stopped driver reads this index. Native synchronization
-// objects have an explicit allocation size, so their permanent pinned
-// pages use exact bits even before the first mark.
+// Parallel STW root workers read and lazily populate checkpoints via CAS.
+// Native synchronization objects have an explicit allocation size, so their
+// permanent pinned pages use exact bits even before the first mark.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zVerifiedRoot(h: UInt64, d: UInt64, off: UInt64): Bool {
     let index = zLd(h + ZH_PAGE_INDEX)
@@ -859,7 +863,7 @@ func zVerifiedRoot(h: UInt64, d: UInt64, off: UInt64): Bool {
     var pos = start
     var bucket = off >> 13u64
     while (bucket > (start >> 13u64)) {
-        let checkpoint = zLd(index + (bucket << 7u64))
+        let checkpoint = zLdAcq(index + (bucket << 7u64))
         if (checkpoint >= start && checkpoint != 0u64 && checkpoint <= off) {
             pos = checkpoint
             break
@@ -878,6 +882,11 @@ func zVerifiedRoot(h: UInt64, d: UInt64, off: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zPinRoot(h: UInt64, addr: UInt64): Unit {
+    zPinRoot(h, addr, h + ZH_DRIVER_TLS, CPointer<ZMarkStats>())
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPinRoot(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
     let off = zOffsetOf(h, addr)
     if (off >= zLd(h + ZH_VIRTUAL_SIZE) || (off & 7u64) != 0u64) { return }
     let d = zPageOf(h, addr)
@@ -885,10 +894,28 @@ func zPinRoot(h: UInt64, addr: UInt64): Unit {
     // An old page is stationary during a minor cycle. Revisit it at
     // the next major instead of carrying a stale pin into that cycle.
     if (zIsOldPage(d) && zLd(h + ZH_OLD_PHASE) != Z_PHASE_MARK) { return }
-    if (zVerifiedRoot(h, d, off)) {
-        zSt(d + ZP_STACK_PIN, 1u64)
-        zMarkObject(h, addr, h + ZH_DRIVER_TLS)
+    if (zBitTest(zLd(h + ZH_LIVE_MAP), off)) {
+        if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+        return
     }
+    if (zVerifiedRoot(h, d, off)) {
+        if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+        zMarkObject(h, addr, pair, stats)
+    }
+}
+
+// Compiler-proven base/oop StackMap slots are already exact object starts (or
+// null / non-heap constants); skip the linear zVerifiedRoot object walk.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPinExactRoot(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    let off = zOffsetOf(h, addr)
+    if (off >= zLd(h + ZH_VIRTUAL_SIZE) || (off & 7u64) != 0u64) { return }
+    let d = zPageOf(h, addr)
+    if (d == 0u64 || off >= zLdAcq(d + ZP_TOP)) { return }
+    if (zIsOldPage(d) && zLd(h + ZH_OLD_PHASE) != Z_PHASE_MARK) { return }
+    if (zLd(d + ZP_STACK_PIN) == 0u64) { zStRel(d + ZP_STACK_PIN, 1u64) }
+    if (zBitTest(zLd(h + ZH_LIVE_MAP), off)) { return }
+    zMarkObject(h, addr, pair, stats)
 }
 
 // Park can return before the collector scans this carrier. Keep the ABI
@@ -912,7 +939,7 @@ func zSaveRegisters(dst: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zScanWords(h: UInt64, low: UInt64, base: UInt64): Unit {
+func zScanWords(h: UInt64, low: UInt64, base: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
     let heapBase = zLd(h + ZH_HEAP_BASE)
     let size = zLd(h + ZH_VIRTUAL_SIZE)
     var slot = low
@@ -920,22 +947,21 @@ func zScanWords(h: UInt64, low: UInt64, base: UInt64): Unit {
         let word = zLd(slot)
         let addr = if (word - heapBase < size) { word } else { word >> 16u64 }
         // Most stack words are neither raw nor colored heap references.
-        if (addr - heapBase < size) { zPinRoot(h, addr) }
+        if (addr - heapBase < size) { zPinRoot(h, addr, pair, stats) }
         slot += 8u64
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
+func zMarkCarrierStack(h: UInt64, m: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
     let base = zLd(m + ZM_STACK_BASE)
     if (base == 0u64) { return }
     let threadSlot = zLd(m + ZM_THREAD_SLOT)
-    if (threadSlot != 0u64) { zPinRoot(h, zLdAcq(threadSlot)) }
-    zScanWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64)
+    if (threadSlot != 0u64) { zPinRoot(h, zLdAcq(threadSlot), pair, stats) }
+    zScanWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64, pair, stats)
     let low = zLd(m + ZM_STACK_LOW)
     if (low != 0u64) {
-        zScanFrames(h, low, base, zLd(m + ZM_STACK_FP))
-        zScanWords(h, low, base)
+        zScanStack(h, low, base, zLd(m + ZM_STACK_FP), pair, stats)
     }
 }
 
@@ -952,26 +978,23 @@ func zRepinWords(h: UInt64, low: UInt64, high: UInt64, old: UInt64): Unit {
         let addr = if (word - base < size) { word } else { word >> 16u64 }
         if (addr - base < size) {
             let d = zPageOf(h, addr)
-            if (d != 0u64 && zLd8(d + ZP_GEN) == old) { zSt(d + ZP_STACK_PIN, 1u64) }
+            if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLd(d + ZP_STACK_PIN) == 0u64) {
+                zStRel(d + ZP_STACK_PIN, 1u64)
+            }
         }
         p += 8u64
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zPinCarrierStacks(h: UInt64, old: UInt64): Unit {
-    var i = 0u64
-    while (i < zLd(h + ZH_MUTATOR_COUNT)) {
-        let m = zLd(h + ZH_MUTATORS + i * 8u64)
-        i += 1u64
-        let base = zLd(m + ZM_STACK_BASE)
-        if (base == 0u64) { continue }
-        let slot = zLd(m + ZM_THREAD_SLOT)
-        if (slot != 0u64) { zRepinWords(h, slot, slot + 8u64, old) }
-        zRepinWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64, old)
-        let low = zLd(m + ZM_STACK_LOW)
-        if (low != 0u64) { zRepinWords(h, low, base, old) }
-    }
+func zPinOneCarrierStack(h: UInt64, m: UInt64, old: UInt64): Unit {
+    let base = zLd(m + ZM_STACK_BASE)
+    if (base == 0u64) { return }
+    let slot = zLd(m + ZM_THREAD_SLOT)
+    if (slot != 0u64) { zRepinWords(h, slot, slot + 8u64, old) }
+    zRepinWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64, old)
+    let low = zLd(m + ZM_STACK_LOW)
+    if (low != 0u64) { zRepinStack(h, low, base, zLd(m + ZM_STACK_FP), old) }
 }
 
 // Synchronize the driver's poll write with handoff and descriptor reuse.
@@ -997,20 +1020,63 @@ public func zSwitchStack(m: UInt64, base: UInt64, poll: UInt64): Unit {
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zScanSuspended(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
-    let h = ctx & (!3u64)
-    if (ctx == h) {
-        zScanFrames(h, low, high, fp)
-        zScanWords(h, low, high)
+func zScanSuspendedMark(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
+    let h = zLd(ctx)
+    let pair = zLd(ctx + 8u64)
+    let stats = CPointer<ZMarkStats>(zU64ToBytePtr(zLd(ctx + 16u64)))
+    if (fp != 0u64) {
+        zScanStack(h, low, high, fp, pair, stats)
     } else {
-        zRepinWords(h, low, high, ctx - h - 1u64)
+        zScanWords(h, low, high, pair, stats)
+    }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zScanSuspendedRepin(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
+    let h = zLd(ctx)
+    let old = zLd(ctx + 8u64)
+    if (fp != 0u64) {
+        zRepinStack(h, low, high, fp, old)
+    } else {
+        zRepinWords(h, low, high, old)
     }
     return 0u64
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitSuspended(ctx: UInt64): Unit {
-    schedVisitStoppedStacks(zScanSuspended, ctx)
+func zVisitSuspendedChunkMark(h: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    var ctx = VArray<UInt64, $3>(repeat: 0u64)
+    ctx[0] = h
+    ctx[1] = pair
+    ctx[2] = UInt64(stats.toUIntNative())
+    schedVisitStoppedChunk(zScanSuspendedMark, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitSuspendedChunkRepin(h: UInt64, old: UInt64): Unit {
+    var ctx = VArray<UInt64, $2>(repeat: 0u64)
+    ctx[0] = h
+    ctx[1] = old
+    schedVisitStoppedChunk(zScanSuspendedRepin, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitSuspendedFallbackMark(h: UInt64, pair: UInt64): Unit {
+    var ctx = VArray<UInt64, $3>(repeat: 0u64)
+    ctx[0] = h
+    ctx[1] = pair
+    ctx[2] = 0u64
+    schedVisitStoppedStacks(zScanSuspendedMark, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitSuspendedFallbackRepin(h: UInt64, old: UInt64): Unit {
+    var ctx = VArray<UInt64, $2>(repeat: 0u64)
+    ctx[0] = h
+    ctx[1] = old
+    schedVisitStoppedStacks(zScanSuspendedRepin, UInt64(unsafe { CPointer<UInt64>(inout ctx).toUIntNative() }))
 }
 
 var g_frameLookup = 0u64
@@ -1020,40 +1086,184 @@ public func zInstallFrameLookup(lookup: UInt64): Unit {
     g_frameLookup = lookup
 }
 
+@When[(arch == "x86_64" || arch == "aarch64") && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zVisitMappedSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, high: UInt64): Unit {
+func zExactFramesSupported(): Bool { return true }
+
+@When[(arch != "x86_64" && arch != "aarch64") || os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zExactFramesSupported(): Bool { return false }
+
+@When[arch == "aarch64" && (os == "macOS" || os == "iOS")]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPrologueSlotAddr(caller: UInt64, regIdx: UInt32, slotOffset: UInt32): UInt64 {
+    return UInt64(Int64(caller) + aarch64CalleeSavedByteOffset(regIdx, slotOffset, -8))
+}
+
+@When[arch == "aarch64" && os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPrologueSlotAddr(caller: UInt64, regIdx: UInt32, slotOffset: UInt32): UInt64 {
+    return UInt64(Int64(caller) + aarch64CalleeSavedByteOffset(regIdx, slotOffset, 8))
+}
+
+@When[arch != "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPrologueSlotAddr(caller: UInt64, _: UInt32, slotOffset: UInt32): UInt64 {
+    return caller - UInt64(slotOffset) * 8u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitExactSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, high: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    if (row.width == 0u32) { return }
+    let heapBase = zLd(h + ZH_HEAP_BASE)
+    let size = zLd(h + ZH_VIRTUAL_SIZE)
     var stream = row.stream(UIntNative(fp), 8)
     while (true) {
         let slot = UInt64(unsafe { stream.nextSlotAddr() })
         if (slot == 0u64) { break }
         if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
-            zScanWords(h, slot, slot + 8u64)
+            let word = zLd(slot)
+            let addr = if (word - heapBase < size) { word } else { word >> 16u64 }
+            if (addr - heapBase < size) { zPinExactRoot(h, addr, pair, stats) }
         }
     }
 }
 
-// The saved PC belongs to the caller of each frame record. A native
-// transition can spill managed registers outside its caller's map, so
-// always retain the conservative pass and the relocation-time interior pin.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zScanFrames(h: UInt64, low: UInt64, high: UInt64, first: UInt64): Unit {
-    if (g_frameLookup == 0u64 || first == 0u64) { return }
+func zVisitPrologueSaves(h: UInt64, prologue: FramePrologueView, caller: UInt64, low: UInt64, high: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    if (prologue.calleeSavedBitmap == 0u32) { return }
+    var regs = prologue.regStream()
+    while (true) {
+        let save = unsafe { regs.next() }
+        if (!save.valid) { break }
+        let slot = zPrologueSlotAddr(caller, save.regIdx, save.slotOffset)
+        if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
+            zScanWords(h, slot, slot + 8u64, pair, stats)
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRepinExactSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, high: UInt64, old: UInt64): Unit {
+    if (row.width == 0u32) { return }
+    let base = zLd(h + ZH_HEAP_BASE)
+    let size = zLd(h + ZH_VIRTUAL_SIZE)
+    var stream = row.stream(UIntNative(fp), 8)
+    while (true) {
+        let slot = UInt64(unsafe { stream.nextSlotAddr() })
+        if (slot == 0u64) { break }
+        if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
+            let word = zLd(slot)
+            let addr = if (word - base < size) { word } else { word >> 16u64 }
+            if (addr - base < size) {
+                let d = zPageOf(h, addr)
+                if (d != 0u64 && zLd8(d + ZP_GEN) == old && zLd(d + ZP_STACK_PIN) == 0u64) {
+                    zStRel(d + ZP_STACK_PIN, 1u64)
+                }
+            }
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRepinPrologueSaves(h: UInt64, prologue: FramePrologueView, caller: UInt64, low: UInt64, high: UInt64, old: UInt64): Unit {
+    if (prologue.calleeSavedBitmap == 0u32) { return }
+    var regs = prologue.regStream()
+    while (true) {
+        let save = unsafe { regs.next() }
+        if (!save.valid) { break }
+        let slot = zPrologueSlotAddr(caller, save.regIdx, save.slotOffset)
+        if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
+            zRepinWords(h, slot, slot + 8u64, old)
+        }
+    }
+}
+
+// Walks [low, high) using exact StackMap slots + prologue callee-saved spills
+// for verified managed->managed frames, and stays fail-closed conservative for
+// native/unmapped/boundary frames and any remaining tail above the frame chain.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zScanStack(h: UInt64, low: UInt64, high: UInt64, first: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    if (g_frameLookup == 0u64 || first == 0u64 || first < low || first > high - 16u64 || (first & 7u64) != 0u64) {
+        zScanWords(h, low, high, pair, stats)
+        return
+    }
+    if (first > low) { zScanWords(h, low, first, pair, stats) }
     var fp = first
+    var cursor = first + 16u64
+    var prevMapped = false
     var meta = VArray<UInt64, $2>(repeat: 0u64)
     let out = UInt64(unsafe { CPointer<UInt64>(inout meta).toUIntNative() })
+    let canExact = zExactFramesSupported()
     while (fp >= low && fp <= high - 16u64 && (fp & 7u64) == 0u64) {
         let caller = zLd(fp)
         let pc = zLd(fp + 8u64)
-        if (caller <= fp || caller > high - 16u64 || pc == 0u64) { break }
+        if (caller <= fp || caller > high - 16u64 || (caller & 7u64) != 0u64 || pc == 0u64) { break }
         let map = asmCallFn3(g_frameLookup, pc - 1u64, out, 0u64)
+        var mapped = false
         if (map != 0u64) {
             let entry = unsafe { decodeFrameEntryInPlace(zU64ToBytePtr(map),
                 UIntNative(meta[0]), UIntNative(pc), meta[1] != 0u64, false) }
             if (entry.isValid()) {
-                zVisitMappedSlots(h, entry.baseSlotRow, caller, low, high)
-                zVisitMappedSlots(h, entry.oopSlotRow, caller, low, high)
+                mapped = true
+                if (prevMapped && canExact) {
+                    zVisitExactSlots(h, entry.baseSlotRow, caller, low, high, pair, stats)
+                    zVisitExactSlots(h, entry.oopSlotRow, caller, low, high, pair, stats)
+                    zVisitPrologueSaves(h, entry.prologue, caller, low, high, pair, stats)
+                } else {
+                    zScanWords(h, cursor, caller, pair, stats)
+                }
             }
         }
+        if (!mapped) {
+            zScanWords(h, cursor, caller, pair, stats)
+        }
+        prevMapped = mapped
         fp = caller
+        cursor = caller + 16u64
     }
+    if (cursor < high) { zScanWords(h, cursor, high, pair, stats) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRepinStack(h: UInt64, low: UInt64, high: UInt64, first: UInt64, old: UInt64): Unit {
+    if (g_frameLookup == 0u64 || first == 0u64 || first < low || first > high - 16u64 || (first & 7u64) != 0u64) {
+        zRepinWords(h, low, high, old)
+        return
+    }
+    if (first > low) { zRepinWords(h, low, first, old) }
+    var fp = first
+    var cursor = first + 16u64
+    var prevMapped = false
+    var meta = VArray<UInt64, $2>(repeat: 0u64)
+    let out = UInt64(unsafe { CPointer<UInt64>(inout meta).toUIntNative() })
+    let canExact = zExactFramesSupported()
+    while (fp >= low && fp <= high - 16u64 && (fp & 7u64) == 0u64) {
+        let caller = zLd(fp)
+        let pc = zLd(fp + 8u64)
+        if (caller <= fp || caller > high - 16u64 || (caller & 7u64) != 0u64 || pc == 0u64) { break }
+        let map = asmCallFn3(g_frameLookup, pc - 1u64, out, 0u64)
+        var mapped = false
+        if (map != 0u64) {
+            let entry = unsafe { decodeFrameEntryInPlace(zU64ToBytePtr(map),
+                UIntNative(meta[0]), UIntNative(pc), meta[1] != 0u64, false) }
+            if (entry.isValid()) {
+                mapped = true
+                if (prevMapped && canExact) {
+                    zRepinExactSlots(h, entry.baseSlotRow, caller, low, high, old)
+                    zRepinExactSlots(h, entry.oopSlotRow, caller, low, high, old)
+                    zRepinPrologueSaves(h, entry.prologue, caller, low, high, old)
+                } else {
+                    zRepinWords(h, cursor, caller, old)
+                }
+            }
+        }
+        if (!mapped) {
+            zRepinWords(h, cursor, caller, old)
+        }
+        prevMapped = mapped
+        fp = caller
+        cursor = caller + 16u64
+    }
+    if (cursor < high) { zRepinWords(h, cursor, high, old) }
 }

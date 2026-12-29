@@ -1987,6 +1987,216 @@ func testRelocateRace(): Unit {
     zHeapDestroy(h)
 }
 
+func writeTestBits(buf: UInt64, bitPos: UInt64, value: UInt64, len: UInt64): UInt64 {
+    var i = 0u64
+    while (i < len) {
+        if (((value >> i) & 1u64) != 0u64) {
+            let p = bitPos + i
+            let byteAddr = buf + (p >> 3u64)
+            let cur = zLd8(byteAddr)
+            zSt8(byteAddr, cur | (1u64 << (p & 7u64)))
+        }
+        i += 1u64
+    }
+    return bitPos + len
+}
+
+func writeTestVarInt(buf: UInt64, bitPos: UInt64, value: UInt64): UInt64 {
+    if (value <= 11u64) {
+        return writeTestBits(buf, bitPos, value, 4u64)
+    }
+    let p = writeTestBits(buf, bitPos, 12u64, 4u64)
+    return writeTestBits(buf, p, value, 8u64)
+}
+
+var g_testStackMapBuf: UInt64 = 0u64
+const TEST_START_PC: UInt64 = 0x10000u64
+const TEST_MAPPED_PC: UInt64 = 0x10020u64
+const TEST_NATIVE_PC: UInt64 = 0x20020u64
+
+@C
+func testFrameLookup(pc: UInt64, out: UInt64, _: UInt64): UInt64 {
+    if (pc == TEST_MAPPED_PC - 1u64) {
+        zSt(out, TEST_START_PC)
+        zSt(out + 8u64, 0u64) // hasStackPointerMap = false
+        return g_testStackMapBuf
+    }
+    return 0u64
+}
+
+func testRootWorkers(): Unit {
+    let h = zHeapCreate(192u64 * MIB, 512u64 * MIB, 4u64)
+    let t = Types()
+    let d = ZDriver(h)
+    let mutators = vmemCommitAnon(4096u64)
+    let poll = vmemCommitAnon(4096u64)
+    let count = 48u64
+    var i = 0u64
+    while (i < count) {
+        let m = zMutatorCreate(h, 4u64)
+        zSt(mutators + i * 8u64, m)
+        if (i == 0u64) {
+            // Start helper workers on this heap, then detach carrier stack.
+            zBindCarrierStack(m, poll + 4096u64, 0u64, poll)
+            zBindCarrierStack(m, 0u64, 0u64, 0u64)
+        }
+        zMutatorResume(m)
+        let a = newNode(m, t, i * 10u64 + 1u64)
+        let b = newNode(m, t, i * 10u64 + 2u64)
+        zFieldStore(m, a + 8u64, b)
+        zRootSet(m, 0u64, a)
+        zMutatorPark(m)
+        i += 1u64
+    }
+    for (_ in 0..3) {
+        let before = d.stat(ZH_STAT_MARKED)
+        check(d.collectMinor(), "parallel root minor completes")
+        eq(d.stat(ZH_STAT_MARKED) - before, count * 2u64, "all parallel mutator roots marked")
+    }
+    let beforeMajor = d.stat(ZH_STAT_MARKED)
+    check(d.collectMajor(), "parallel root major completes")
+    eq(d.stat(ZH_STAT_MARKED) - beforeMajor, count * 2u64, "all parallel major roots marked")
+    i = 0u64
+    while (i < count) {
+        let m = zLd(mutators + i * 8u64)
+        zMutatorResume(m)
+        let a = zRootGet(m, 0u64)
+        let b = zFieldLoad(m, a + 8u64)
+        eq(zLd(a + 24u64), i * 10u64 + 1u64, "root node intact after parallel scan")
+        eq(zLd(b + 24u64), i * 10u64 + 2u64, "child node intact after parallel scan")
+        zMutatorPark(m)
+        i += 1u64
+    }
+    eq(d.stat(ZH_STAT_BAD_REFS), 0u64, "zero bad refs after parallel root scan")
+    zHeapDestroy(h)
+    let _ = vmemRelease(mutators, 4096u64)
+    let _ = vmemRelease(poll, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
+func testExactStackMap(): Unit {
+    let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 2u64)
+    let t = Types()
+    let d = ZDriver(h)
+    // Allocate 7 witness objects on 7 distinct private small pages so each page's
+    // pin/evacuation outcome is independently observable.
+    let allocOne = { id: UInt64 =>
+        let m = zMutatorCreate(h, 2u64)
+        zMutatorResume(m)
+        let o = newNode(m, t, id)
+        zMutatorPark(m)
+        (m, o)
+    }
+    let (_, objBottom) = allocOne(101u64)
+    let (_, objBoundary) = allocOne(102u64)
+    let (_, objExact) = allocOne(103u64)
+    let (_, objPrologue) = allocOne(104u64)
+    let (mDead, objDead) = allocOne(105u64)
+    // Place a live peer on objDead's page via an explicit root slot to prove the
+    // page is relocated (not falsely pinned by objDead in an unmapped exact slot).
+    zMutatorResume(mDead)
+    let objPeer = newNode(mDead, t, 106u64)
+    zRootSet(mDead, 0u64, objPeer)
+    zMutatorPark(mDead)
+    let (_, objNative) = allocOne(107u64)
+    let (_, objTail) = allocOne(108u64)
+
+    // Encode a valid uncompressed StackMap:
+    //   prologue: frameSize=64, slotFormat=0, calleeSavedBitmap=1 (offset 1 -> caller-8)
+    //   1 PC row: pcOffset=0x20, slotIdx=1 -> baseOffset=-16, bitmap=0b0001 (ONLY caller-16 live)
+    let sm = vmemCommitAnon(4096u64)
+    var bp = 0u64
+    bp = writeTestVarInt(sm, bp, 64u64)  // frameSize
+    bp = writeTestVarInt(sm, bp, 0u64)   // slotFormat = plain, no oop slot
+    bp = writeTestVarInt(sm, bp, 1u64)   // calleeSavedBitmap = bit 0
+    bp = writeTestVarInt(sm, bp, 1u64)   // reg 0 saved at caller - 8
+    // StackMapTable (hasStackPointerMap = false)
+    bp = writeTestVarInt(sm, bp, 1u64)   // recordNum = 1
+    bp = writeTestVarInt(sm, bp, 1u64)   // regBitsLen = 1
+    bp = writeTestVarInt(sm, bp, 1u64)   // slotBitsLen = 1
+    bp = writeTestVarInt(sm, bp, 1u64)   // lineNumBitsLen = 1
+    bp = writeTestVarInt(sm, bp, 1u64)   // derivePtrBitsLen = 1
+    bp = writeTestVarInt(sm, bp, 0u64)   // padding = 0
+    bp = writeTestBits(sm, bp, 0x20u64, 32u64) // pcOffset = 0x20
+    bp = writeTestBits(sm, bp, 0u64, 1u64)     // regIdx = 0
+    bp = writeTestBits(sm, bp, 1u64, 1u64)     // slotIdx = 1
+    bp = writeTestBits(sm, bp, 0u64, 1u64)     // lineNumIdx = 0
+    bp = writeTestBits(sm, bp, 0u64, 1u64)     // derivedPtrIdx = 0
+    // RegTable: 0 records
+    bp = writeTestVarInt(sm, bp, 0u64)
+    bp = writeTestVarInt(sm, bp, 0u64)
+    // SlotTable: 1 record, baseOffBitsLen=8, bitMapBitsLen=4
+    bp = writeTestVarInt(sm, bp, 1u64)
+    bp = writeTestVarInt(sm, bp, 8u64)
+    bp = writeTestVarInt(sm, bp, 4u64)
+    bp = writeTestBits(sm, bp, 0xF0u64, 8u64)  // baseOffset = -16
+    bp = writeTestBits(sm, bp, 0b0001u64, 4u64) // bit 0 only -> caller - 16
+    // LineNumTable + DerivedPtrTable: empty
+    bp = writeTestVarInt(sm, bp, 0u64)
+    bp = writeTestVarInt(sm, bp, 0u64)
+    let _ = writeTestVarInt(sm, bp, 0u64)
+
+    g_testStackMapBuf = sm
+    let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = testFrameLookup
+    zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
+
+    // Build a synthetic 4-frame stack [stk, stk + 512):
+    //   [low, fp0):         bottom native frame -> objBottom
+    //   [fp0+16, fp1):      boundary mapped frame (prevMapped=false) -> objBoundary at unmapped slot
+    //   [fp1+16, fp2):      exact mapped->mapped frame -> objExact@fp2-16, objPrologue@fp2-8, objDead@fp2-24
+    //   [fp2+16, fp3):      unmapped native frame (pc=TEST_NATIVE_PC) -> objNative
+    //   [fp3+16, high):     tail after broken FP chain (*fp3 == 0) -> objTail
+    let stk = vmemCommitAnon(4096u64)
+    let low = stk
+    let high = stk + 512u64
+    let fp0 = stk + 64u64
+    let fp1 = stk + 160u64
+    let fp2 = stk + 256u64
+    let fp3 = stk + 352u64
+    zSt(low + 16u64, objBottom)
+    zSt(fp0, fp1); zSt(fp0 + 8u64, TEST_MAPPED_PC)
+    zSt(fp1 - 24u64, objBoundary)
+    zSt(fp1, fp2); zSt(fp1 + 8u64, TEST_MAPPED_PC)
+    zSt(fp2 - 16u64, objExact)
+    zSt(fp2 - 8u64, objPrologue)
+    zSt(fp2 - 24u64, objDead)
+    zSt(fp2, fp3); zSt(fp2 + 8u64, TEST_NATIVE_PC)
+    zSt(fp3 - 24u64, objNative)
+    zSt(fp3, 0u64); zSt(fp3 + 8u64, TEST_NATIVE_PC)
+    zSt(fp3 + 32u64, objTail)
+
+    let mStack = zMutatorCreate(h, 2u64)
+    zBindCarrierStack(mStack, high, 0u64, 0u64)
+    zSt(mStack + 56u64, low)   // ZM_STACK_LOW
+    zSt(mStack + 112u64, fp0)  // ZM_STACK_FP
+
+    check(d.collectMinor(), "exact-stackmap minor completes")
+
+    check(zPageOf(h, objBottom) != 0u64 && zLd(objBottom + 24u64) == 101u64, "bottom native root survived")
+    check(zPageOf(h, objBoundary) != 0u64 && zLd(objBoundary + 24u64) == 102u64, "boundary frame conservative root survived")
+    check(zPageOf(h, objExact) != 0u64 && zLd(objExact + 24u64) == 103u64, "exact stackmap slot root survived")
+    check(zPageOf(h, objPrologue) != 0u64 && zLd(objPrologue + 24u64) == 104u64, "prologue callee-saved root survived")
+    check(zPageOf(h, objNative) != 0u64 && zLd(objNative + 24u64) == 107u64, "unmapped native frame root survived")
+    check(zPageOf(h, objTail) != 0u64 && zLd(objTail + 24u64) == 108u64, "post-chain tail root survived")
+
+    // Positive proof of exact scanning & zero false page pinning:
+    // objDead sat in an unmapped slot of the exact frame -> its page was NOT pinned,
+    // so objPeer relocated and objDead's source page was reclaimed!
+    zMutatorResume(mDead)
+    let movedPeer = zRootGet(mDead, 0u64)
+    check(movedPeer != objPeer && zLd(movedPeer + 24u64) == 106u64, "peer on unmapped-slot page relocated without false pin")
+    eq(zPageOf(h, objDead), 0u64, "dead unmapped-slot page was reclaimed")
+    zMutatorPark(mDead)
+    eq(d.stat(ZH_STAT_BAD_REFS), 0u64, "zero bad refs after exact stackmap scan")
+
+    zInstallFrameLookup(0u64)
+    g_testStackMapBuf = 0u64
+    zHeapDestroy(h)
+    let _ = vmemRelease(stk, 4096u64)
+    let _ = vmemRelease(sm, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
@@ -2004,6 +2214,8 @@ main(args: Array<String>): Int64 {
         case "remset-copy-clear" => testRemsetCopyAndClear()
         case "mark-bytes" => testMarkBytes()
         case "mark-workers" => testMarkWorkers()
+        case "root-workers" => testRootWorkers()
+        case "exact-stackmap" => testExactStackMap()
         case "major" => testMajor()
         case "inplace" => testInPlace()
         case "inplace-old" => testInPlaceOld()

@@ -3,7 +3,8 @@
 package rt_sched
 
 import rt_asm.asmCallFn3
-import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32}
+import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, rawMemCopy, atomicLoadAcquireU32, atomicFetchAddU64}
+import rt_sys.{vmemCommitAnon, vmemRelease}
 
 public const MN_DISPATCH = 1u64
 public const MN_RETURN = 2u64
@@ -67,6 +68,26 @@ public func schedIsMonitor(entry: UInt64): Bool {
 // captured SP and register set. Ready and pending stacks use Mcall's image.
 // Cached descriptors have no live stack, including after stack decommit.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedVisitOneStopped(cjt: UInt64, visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
+    let state = atomicLoadAcquireU32(u64ToU32Ptr(cjt + CJT_OFF_STATE))
+    if (state == CJTHREAD_STATE_IDLE) { return }
+    let args = rawReadU64(cjt + CJT_OFF_ARG_START)
+    if (args != 0u64 && UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE)) == LWT_DATA_BYTES) {
+        let _ = unsafe { visit(ctx, args, args + LWT_DATA_BYTES, 0u64) }
+    }
+    let ex = cjt + CJT_TLS + 512u64 + 8u64
+    let _ = unsafe { visit(ctx, ex, ex + 8u64, 0u64) }
+    if (state == CJTHREAD_STATE_PENDING || state == CJTHREAD_STATE_READY) {
+        let sp = rawReadU64(cjt + CJT_SP)
+        let high = rawReadU64(cjt + CJT_OFF_STK_BASE)
+        if (sp >= rawReadU64(cjt + CJT_OFF_STK_TOP) && sp < high) {
+            let _ = unsafe { visit(ctx, cjt + CJT_OFF_CONTEXT, cjt + CJT_BASE, 0u64) }
+            let _ = unsafe { visit(ctx, sp, high, rawReadU64(cjt + CJT_CTX_FP_OFF)) }
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
     let mgr = g_schedMgrPtr
     if (g_workerHook == 0u64 || mgr == 0u64) { return }
@@ -76,24 +97,85 @@ public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64
     while (nd != head) {
         let cjt = nd - CJT_OFF_ALL_PREV
         nd = rawReadU64(nd + 8u64)
-        let state = atomicLoadAcquireU32(u64ToU32Ptr(cjt + CJT_OFF_STATE))
-        if (state == CJTHREAD_STATE_IDLE) { continue }
-        let args = rawReadU64(cjt + CJT_OFF_ARG_START)
-        if (args != 0u64 && UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE)) == LWT_DATA_BYTES) {
-            let _ = unsafe { visit(ctx, args, args + LWT_DATA_BYTES, 0u64) }
-        }
-        let ex = cjt + CJT_TLS + 512u64 + 8u64
-        let _ = unsafe { visit(ctx, ex, ex + 8u64, 0u64) }
-        if (state == CJTHREAD_STATE_PENDING || state == CJTHREAD_STATE_READY) {
-            let sp = rawReadU64(cjt + CJT_SP)
-            let high = rawReadU64(cjt + CJT_OFF_STK_BASE)
-            if (sp >= rawReadU64(cjt + CJT_OFF_STK_TOP) && sp < high) {
-                let _ = unsafe { visit(ctx, cjt + CJT_OFF_CONTEXT, cjt + CJT_BASE, 0u64) }
-                let _ = unsafe { visit(ctx, sp, high, rawReadU64(cjt + CJT_CTX_FP_OFF)) }
-            }
-        }
+        schedVisitOneStopped(cjt, visit, ctx)
     }
     spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+}
+
+var g_stoppedBuf = 0u64
+var g_stoppedCap = 0u64
+var g_stoppedCount = 0u64
+var g_stoppedCursor = 0u64
+
+// Snapshots non-idle CJThreads into a reusable off-heap array while holding
+// MGR_OFF_CJT_LOCK so GC helper workers can claim chunks atomically in parallel.
+// Returns count (0 if none, lock released), or !0u64 on snapshot alloc failure
+// (lock released; caller falls back to schedVisitStoppedStacks).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedStoppedStacksBegin(): UInt64 {
+    let mgr = g_schedMgrPtr
+    if (g_workerHook == 0u64 || mgr == 0u64) { return 0u64 }
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    let head = mgr + MGR_OFF_ALL_CJT_PREV
+    var count = 0u64
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let cjt = nd - CJT_OFF_ALL_PREV
+        nd = rawReadU64(nd + 8u64)
+        if (atomicLoadAcquireU32(u64ToU32Ptr(cjt + CJT_OFF_STATE)) == CJTHREAD_STATE_IDLE) { continue }
+        if (count == g_stoppedCap) {
+            let nextCap = if (g_stoppedCap == 0u64) { 1024u64 } else { g_stoppedCap << 1u64 }
+            let nextBuf = vmemCommitAnon(nextCap << 3u64)
+            if (nextBuf == 0u64) {
+                g_stoppedCount = 0u64
+                spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+                return 0xFFFF_FFFF_FFFF_FFFFu64
+            }
+            if (g_stoppedBuf != 0u64) {
+                rawMemCopy(nextBuf, g_stoppedBuf, count << 3u64)
+                let _ = vmemRelease(g_stoppedBuf, g_stoppedCap << 3u64)
+            }
+            g_stoppedBuf = nextBuf
+            g_stoppedCap = nextCap
+        }
+        rawWriteU64(g_stoppedBuf + (count << 3u64), cjt)
+        count += 1u64
+    }
+    if (count == 0u64) {
+        g_stoppedCount = 0u64
+        spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+        return 0u64
+    }
+    g_stoppedCount = count
+    g_stoppedCursor = 0u64
+    return count
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedVisitStoppedChunk(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
+    let count = g_stoppedCount
+    let buf = g_stoppedBuf
+    if (count == 0u64 || buf == 0u64) { return }
+    let chunk = if (count >= 256u64) { 16u64 } else { 4u64 }
+    let cursorPtr = unsafe { CPointer<UInt64>(inout g_stoppedCursor) }
+    while (true) {
+        let start = atomicFetchAddU64(cursorPtr, chunk)
+        if (start >= count) { break }
+        let limit = start + chunk
+        let end = if (limit < count) { limit } else { count }
+        var i = start
+        while (i < end) {
+            schedVisitOneStopped(rawReadU64(buf + (i << 3u64)), visit, ctx)
+            i += 1u64
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedStoppedStacksEnd(): Unit {
+    g_stoppedCount = 0u64
+    let mgr = g_schedMgrPtr
+    if (mgr != 0u64) { spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK) }
 }
 
 public const WORKER_IO_POLL = 0u64
