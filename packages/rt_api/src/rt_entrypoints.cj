@@ -16,7 +16,8 @@
 package rt_api
 
 import rt_zgc_cycle.{
-    zMccLoadBarrierOnOopFieldPreloaded, zMccWriteStaticRef
+    zMccLoadBarrierOnOopFieldPreloaded, zMccWriteStaticRef,
+    zRuntimeSetGcStress, zRuntimeSetPoisonSlab
 }
 
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
@@ -82,7 +83,8 @@ import rt_sched.{
     prunqDequePtr,
     stealTop,
     g_schedManagerAbi,
-    schedLiveCJThreadNew
+    schedLiveCJThreadNew,
+    schedLiveSetPoisonSlab
 }
 import rt_loader.{loaderRunPendingInitializersAbi}
 
@@ -927,6 +929,18 @@ func rtInitConfigured(entriesPtr: UInt64, count: UInt64, apiKB: UInt64): Int32 {
     let minKB = Z_PAGE_SIZE_SMALL >> 10u64
     if ((value != 0u64 || kb != 0u64) && (kb < minKB || kb > (1u64 << 31u64))) {
         return RT_E_ARGS
+    }
+    var stressKey: VArray<UInt8, $15> = [67, 74, 67, 74, 95, 71, 67, 95, 83, 84, 82, 69, 83, 83, 0] // CJCJ_GC_STRESS
+    let stressVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout stressKey).toUIntNative())) }
+    if (stressVal != 0u64) {
+        zRuntimeSetGcStress(rtApiParsePosNumFromEnv(stressVal))
+    }
+    var poisonKey: VArray<UInt8, $17> = [67, 74, 67, 74, 95, 80, 79, 73, 83, 79, 78, 95, 83, 76, 65, 66, 0] // CJCJ_POISON_SLAB
+    let poisonVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout poisonKey).toUIntNative())) }
+    if (poisonVal != 0u64) {
+        let enabled = rtApiParsePosNumFromEnv(poisonVal)
+        zRuntimeSetPoisonSlab(enabled)
+        schedLiveSetPoisonSlab(enabled)
     }
     return if (rtInitStateWithHeap(kb << 10u64)) { RT_E_OK } else { RT_E_FAILED }
 }

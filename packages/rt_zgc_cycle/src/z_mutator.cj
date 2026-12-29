@@ -8,7 +8,7 @@ package rt_zgc_cycle
 import rt_asm.{asmReadSp, asmReadFp, asmCallFn3}
 import rt_sys.{TLD_OFFSET_BUFFER, TLD_OFFSET_POLLING_WORD, vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
-    rawMemSet, atomicStoreReleaseU64, atomicCasValU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
+    rawMemSet, atomicStoreReleaseU64, atomicCasValU64, atomicFetchAddU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
 import rt_obj.{
     decodeFrameEntryInPlace, BorrowedSlotRow, FramePrologueView, aarch64CalleeSavedByteOffset,
@@ -498,7 +498,37 @@ func zReserveSharedTLAB(h: UInt64, m: UInt64, proactive: Bool): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zStressTriggerRefill(h: UInt64, proactive: Bool): Bool {
+    if (g_zGcStress == 0u64 || !proactive) { return false }
+    let max = zLd(h + ZH_MAX_CAPACITY)
+    let minRes = zGranuleSize(h) << 1u64
+    let pctRes = max >> 2u64
+    let reserve = if (minRes > pctRes) { minRes } else { pctRes }
+    let used = zLdAcq(h + ZH_USED)
+    if (used == 0u64 || max <= reserve || used + reserve >= max) { return false }
+    let n = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_zGcStressRefills) }, 1u64) + 1u64
+    // Pace synchronously for the first 16 cycles (and every 256th slow refill
+    // thereafter) so short-lived workloads undergo multiple full relocations,
+    // while waking the concurrent background driver on every 4th slow refill
+    // so large workloads (e.g. cjc) run GC continuously without mutator stalls.
+    let cycles = zLdAcq(h + ZH_STAT_MINOR) + zLdAcq(h + ZH_STAT_MAJOR)
+    if ((n & 31u64) == 0u64 && cycles < 16u64) {
+        return true
+    }
+    if ((n & 255u64) == 0u64) {
+        return true
+    }
+    if ((n & 3u64) == 0u64) {
+        if (cycles == 0u64) { return true }
+        let _ = zPostProactive(h)
+        if (zLdAcq(h + ZH_DRIVER) == 0u64) { return true }
+    }
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRefillShared(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
+    if (zStressTriggerRefill(h, proactive)) { return 0u64 }
     if (bytes > Z_SHARED_SLICE) {
         zLock(h, ZH_OVERFLOW_LOCK)
         let addr = zAllocFromSlot(h, h + ZH_SHARED_OVERFLOW, Z_PAGE_TYPE_SMALL, bytes, proactive)
@@ -522,6 +552,7 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
     if (maxCap <= 128u64 * 1024u64 * 1024u64 || count * 4u64 * granule > maxCap) {
         return zRefillShared(h, m, buf, bytes, proactive)
     }
+    if (zStressTriggerRefill(h, proactive)) { return 0u64 }
     var d = zLd(m + ZM_EDEN)
     if (d == 0u64 || zLd(d + ZP_START) + zLd(d + ZP_SIZE) - zLd(d + ZP_TOP) < bytes) {
         if (proactive && zDeferRefill(h)) { return 0u64 }
@@ -540,7 +571,13 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
     }
     let top = zLd(d + ZP_TOP)
     let free = zLd(d + ZP_START) + zLd(d + ZP_SIZE) - top
-    let size = if (free < Z_OBJECT_SIZE_LIMIT_SMALL) { free } else { Z_OBJECT_SIZE_LIMIT_SMALL }
+    let maxSlice = if (g_zGcStress == 0u64) {
+        Z_OBJECT_SIZE_LIMIT_SMALL
+    } else {
+        let small = if (bytes > 4096u64) { zAlign(bytes, 4096u64) } else { 4096u64 }
+        if (small < Z_OBJECT_SIZE_LIMIT_SMALL) { small } else { Z_OBJECT_SIZE_LIMIT_SMALL }
+    }
+    let size = if (free < maxSlice) { free } else { maxSlice }
     zStRel(d + ZP_TOP, top + size)
     return zFillSlice(h, m, buf, top, size, bytes)
 }

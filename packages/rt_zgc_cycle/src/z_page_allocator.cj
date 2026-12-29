@@ -16,7 +16,7 @@ package rt_zgc_cycle
 
 import rt_sys.{vmemCommitReserved, vmemDiscardPages, vmemGuardPages}
 import rt_mem.{
-    intrusiveListFirst, intrusiveListLast, intrusiveListNext, atomicLoadU64, atomicStoreU64, atomicFetchAddU64,
+    rawMemSet, intrusiveListFirst, intrusiveListLast, intrusiveListNext, atomicLoadU64, atomicStoreU64, atomicFetchAddU64,
     atomicFetchSubU64, MEMORY_ORDER_ACQUIRE, MEMORY_ORDER_RELEASE
 }
 import rt_zgc.{
@@ -503,6 +503,13 @@ func zAllocatePage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8, regular
         UInt32(Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT))
     unsafe { zU64ToPagePtr(d).write(page) }
     zSt(d + ZP_ZERO_END, if (start == virginTop) { start + size } else { start })
+    if (g_zPoisonSlab != 0u64 && pageType == Z_PAGE_TYPE_SMALL) {
+        zSt(d + ZP_ZERO_END, start)
+        let fill = if (size < 65536u64) { size } else { 65536u64 }
+        rawMemSet(zAddressOf(h, start), 0xA5u8, fill)
+        let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_zPoisonPageBytesTotal) }, fill)
+        let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_zPoisonPageEvents) }, 1u64)
+    }
     zPageInitListNode(zU64ToPagePtr(d))
     let _ = zPageTableOf(h).insert(zU64ToPagePtr(d))
     if (age == 0u8) { zAdd(h + ZH_EDEN_PAGES, 1u64) }
@@ -534,6 +541,16 @@ public func zFreePage(h: UInt64, d: UInt64): Unit {
     if (zIsOldPage(d)) {
         zZero(zLd(h + ZH_REMSET_0) + (start >> 6u64), bitmapBytes)
         zZero(zLd(h + ZH_REMSET_1) + (start >> 6u64), bitmapBytes)
+    }
+    if (g_zPoisonSlab != 0u64) {
+        let top = zLdAcq(d + ZP_TOP)
+        let touched = if (top > start) { top - start } else { 0u64 }
+        let fill = if (touched > size) { size } else { touched }
+        if (fill != 0u64) {
+            rawMemSet(zAddressOf(h, start), 0xA5u8, fill)
+            let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_zPoisonPageBytesTotal) }, fill)
+            let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_zPoisonPageEvents) }, 1u64)
+        }
     }
     zLock(h, ZH_ALLOC_LOCK)
     zSub(h + ZH_USED, size)

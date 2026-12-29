@@ -512,6 +512,10 @@ func zIsDynamicTenuring(h: UInt64): Bool {
 @NoWriteBarrierRec
 func zUpdateDynamicTenuring(h: UInt64, liveByAge: VArray<UInt64, $16>,
     totalYoungLive: UInt64, lastPopulatedAge: UInt64): Unit {
+    if (g_zGcStress != 0u64) {
+        zSt(h + ZH_TENURING, 1u64)
+        return
+    }
     if (!zIsDynamicTenuring(h)) {
         return
     }
@@ -715,12 +719,16 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
             oldLive += objects
         }
         // HotSpot ZRelocationSetSelectorGroup::pre_filter_page (zRelocationSetSelector.inline.hpp:75)
-        if (stackPin || pins != 0u64 || pageType == UInt64(Z_PAGE_TYPE_LARGE) || (size - live) * 100u64 <= size * limit) {
+        let denseSkip = g_zGcStress == 0u64 && (size - live) * 100u64 <= size * limit
+        if (stackPin || pins != 0u64 || pageType == UInt64(Z_PAGE_TYPE_LARGE) || denseSkip) {
             if (young) {
                 zSt(d + ZP_FLIP_PENDING, Z_SELECT_FLIP)
             } else {
                 zClearLive(h, d)
             }
+        } else if (g_zGcStress != 0u64) {
+            zSt(d + ZP_FLIP_PENDING, Z_SELECT_RELOCATE)
+            bytes = bytes + Z_FWD_HEADER_BYTES + zForwardingNEntries(zLd(d + ZP_LIVE_OBJECTS)) * 8u64
         } else if (pageType == UInt64(Z_PAGE_TYPE_SMALL) && size == granule) {
             zSt(d + ZP_FLIP_PENDING, Z_SELECT_CANDIDATE_SMALL)
             nSmall += 1u64

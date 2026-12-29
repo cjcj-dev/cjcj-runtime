@@ -63,6 +63,7 @@ import rt_mem.{
     rawReadU64,
     rawWriteU64,
     rawMemZero,
+    rawMemSet,
     rawMemCopy,
     atomicLoadU32 as memLdU32,
     atomicStoreU32 as memStU32,
@@ -246,6 +247,25 @@ public var g_schedThreadExit: UInt32 = 1u32
 public var g_schedParkWord: UInt32 = 0u32
 public var g_schmonSleepWord: UInt32 = 0u32
 public var g_schmonThreadId: UInt64 = 0u64
+
+// Opt-in slab/stack fill harness (`CJCJ_POISON_SLAB=1`): zero overhead when 0.
+public var g_schedPoisonSlab: UInt64 = 0u64
+public var g_schedPoisonBytesTotal: UInt64 = 0u64
+public var g_schedPoisonEvents: UInt64 = 0u64
+const SCHED_POISON_BYTE: UInt8 = 0xA5u8
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSetPoisonSlab(enabled: UInt64): Unit {
+    g_schedPoisonSlab = enabled
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedPoisonRange(addr: UInt64, bytes: UInt64): Unit {
+    if (addr == 0u64 || bytes == 0u64) { return }
+    rawMemSet(addr, SCHED_POISON_BYTE, bytes)
+    let _ = memAddU64(unsafe { CPointer<UInt64>(inout g_schedPoisonBytesTotal) }, bytes)
+    let _ = memAddU64(unsafe { CPointer<UInt64>(inout g_schedPoisonEvents) }, 1u64)
+}
 
 // =============================================================================
 // 4. Constants & Error Codes (matching schedule.h, waitqueue.h, sema.h)
@@ -975,6 +995,9 @@ func allocCJThreadStack(sch: UInt64, cjt: UInt64, stackSizeAlign: UInt64, stackG
         rawWriteU64(cjt + CJT_OFF_STK_CJBASE, alignDownU64(highBase, CJTHREAD_STACK_ALIGN))
         rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, 0u32)
         rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+        if (g_schedPoisonSlab != 0u64) {
+            schedPoisonRange(top, stackSizeAlign)
+        }
         return true
     }
     // Non-growable stack (e.g., cjthread0 or stackGrow=false)
@@ -1004,6 +1027,9 @@ func allocCJThreadStack(sch: UInt64, cjt: UInt64, stackSizeAlign: UInt64, stackG
     rawWriteU64(cjt + CJT_OFF_STK_CJBASE, alignDownU64(highBase, CJTHREAD_STACK_ALIGN))
     rawWriteU32(cjt + CJT_OFF_STK_GROW_CNT, 1u32)
     rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
+    if (g_schedPoisonSlab != 0u64) {
+        schedPoisonRange(top, stackSizeAlign)
+    }
     return true
 }
 
@@ -1044,12 +1070,22 @@ func resetCachedStack(cjt: UInt64): Bool {
     }
     rawWriteU32(cjt + CJT_OFF_STK_EXPANDED, 0u32)
     let resv = rawReadU64(cjt + CJT_OFF_STK_RESV)
-    if (resv == 0u64) { return true }
+    if (resv == 0u64) {
+        if (g_schedPoisonSlab != 0u64) {
+            schedPoisonRange(top, rawReadU64(cjt + CJT_OFF_STK_SIZE))
+        }
+        return true
+    }
     let page = g_pageSize
     let initSz = rawReadU64(cjt + CJT_OFF_STK_INIT_SZ)
     let retain = stableStackRetainTarget(initSz, page)
     let curSz = rawReadU64(cjt + CJT_OFF_STK_SIZE)
-    if (curSz <= retain) { return true }
+    if (curSz <= retain) {
+        if (g_schedPoisonSlab != 0u64) {
+            schedPoisonRange(top, curSz)
+        }
+        return true
+    }
     let highBase = rawReadU64(cjt + CJT_OFF_STK_BASE)
     let newTop = highBase - retain
     let releaseBytes = newTop - top
@@ -1063,6 +1099,9 @@ func resetCachedStack(cjt: UInt64): Bool {
     rawWriteU64(cjt + CJT_OFF_STK_TOTAL, retain + (if (protect) { page } else { 0u64 }))
     rawWriteU64(cjt + CJT_OFF_STK_PROTECT, if (protect) { newTop - page } else { 0u64 })
     rawWriteU64(cjt + CJT_OFF_STK_GUARD, newTop + reserved)
+    if (g_schedPoisonSlab != 0u64) {
+        schedPoisonRange(newTop, retain)
+    }
     return true
 }
 
@@ -1100,6 +1139,16 @@ func schedTryStackGrowForCJThread(cjt: UInt64, stackSize: UInt64, outOffsetPtr: 
     }
     @When[os == "Windows"]
     let _ = winSetStackLimit(cjt, newlyAcc)
+    if (g_schedPoisonSlab != 0u64) {
+        var fillEnd = oldTop
+        let curSp = asmReadSp()
+        if (curSp >= newTop && curSp < fillEnd) {
+            fillEnd = if (curSp > newTop + 128u64) { curSp - 128u64 } else { newTop }
+        }
+        if (fillEnd > newTop) {
+            schedPoisonRange(newTop, fillEnd - newTop)
+        }
+    }
     let reserved = schedReservedFreeze()
     let newGuard = newTop + (if (expanded) { 0u64 } else { reserved })
     rawWriteU64(cjt + CJT_OFF_STK_TOP, newTop)
@@ -1794,6 +1843,13 @@ public func schedLiveTestStackCJThreadNew(sch: UInt64): UInt64 {
 func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColor: UInt64): Unit {
     spinLockAddr(cjt + CJT_OFF_ROOT_LOCK)
     rawMemZero(cjt + CJT_TLS, TASK_TLS_BYTES)
+    if (g_schedPoisonSlab != 0u64) {
+        // Fill unused TASK_TLS padding [120..464) and [472..504), preserving
+        // ThreadLocalData + TASK_WORKER [0..120), CARRIER_STACK_GUARD [464..472),
+        // Z_TASK_WATERMARK [504..512), and ExceptionWrapper/unwind [512..1408).
+        schedPoisonRange(cjt + CJT_TLS + 120u64, 344u64)
+        schedPoisonRange(cjt + CJT_TLS + 472u64, 32u64)
+    }
     rawMemZero(cjt + CJT_OFF_ARG_BUF, COARGS_SIZE_MAX)
     rawWriteU32(cjt + CJT_OFF_ARG_SIZE, argSize)
     if (argStart != 0u64 && argSize > 0u32) {

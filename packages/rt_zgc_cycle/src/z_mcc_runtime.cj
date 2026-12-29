@@ -109,6 +109,23 @@ const Z_TT_FINALIZER_OFFSET: UInt64 = 32u64
 // Global pointer to off-heap runtime state slab (zero-initialized BSS).
 var g_zRuntimeState: UInt64 = 0u64
 
+// Opt-in GC stress & slab fill controls (zero overhead when 0).
+public var g_zGcStress: UInt64 = 0u64
+public var g_zPoisonSlab: UInt64 = 0u64
+var g_zGcStressRefills: UInt64 = 0u64
+public var g_zPoisonPageBytesTotal: UInt64 = 0u64
+public var g_zPoisonPageEvents: UInt64 = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeSetGcStress(level: UInt64): Unit {
+    g_zGcStress = level
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeSetPoisonSlab(enabled: UInt64): Unit {
+    g_zPoisonSlab = enabled
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRtStatePeek(): UInt64 {
     return zxLoadU64(unsafe { CPointer<UInt64>(inout g_zRuntimeState) })
@@ -1741,24 +1758,25 @@ func zDriverMain(h: UInt64): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRuntimeCollect(h: UInt64, major: Bool): Unit {
+    let wantMajor = major || (g_zGcStress != 0u64 && zNeedsMajor(h))
     zLock(h, ZH_REQUEST_LOCK)
     if (zLdAcq(h + ZH_DRIVER) == 0u64) {
-        zRunCollection(h, major)
+        zRunCollection(h, wantMajor)
         zUnlock(h, ZH_REQUEST_LOCK)
         return
     }
     let epoch = h + ZH_COMPLETE
     let before = atomicLoadAcquireU32(zU32Ptr(epoch))
     let busy = zLd(h + ZH_ACTIVE) != 0u64
-    if (major || !busy) {
-        let request = if (major) { 2u32 } else { 1u32 }
+    if (wantMajor || !busy) {
+        let request = if (wantMajor) { 2u32 } else { 1u32 }
         if (atomicLoadAcquireU32(zU32Ptr(h + ZH_REQUEST)) < request) {
             zSignal(h + ZH_REQUEST, request)
         }
     }
     zUnlock(h, ZH_REQUEST_LOCK)
     let after = zAwaitChange(epoch, before)
-    if (major && busy && after == before + 1u32) {
+    if (wantMajor && busy && after == before + 1u32) {
         let _ = zAwaitChange(epoch, after)
     }
 }
@@ -1803,9 +1821,17 @@ func zGcAllocationHysteresis(threshold: UInt64, max: UInt64): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCollectionDue(h: UInt64): Bool {
+    if (zLdAcq(h + ZH_ACTIVE) != 0u64 || zLdAcq(h + ZH_STAT_GC_RUNNING) != 0u64) { return false }
+    let used = zLdAcq(h + ZH_USED)
+    if (g_zGcStress != 0u64) {
+        let max = zLd(h + ZH_MAX_CAPACITY)
+        let minRes = zGranuleSize(h) << 1u64
+        let pctRes = max >> 2u64
+        let reserve = if (minRes > pctRes) { minRes } else { pctRes }
+        if (used != 0u64 && max > reserve && used + reserve < max) { return true }
+    }
     let threshold = zLdAcq(h + ZH_GC_THRESHOLD)
-    if (zLdAcq(h + ZH_USED) < threshold || zLdAcq(h + ZH_ACTIVE) != 0u64 ||
-        zLdAcq(h + ZH_STAT_GC_RUNNING) != 0u64) { return false }
+    if (used < threshold) { return false }
     // Explicit thresholds are absolute. Only adaptive refills need to sum
     // mutator counters to filter out page rounding after a completed cycle.
     if (zLdAcq(h + ZH_USER_THRESHOLD) != 0u64) { return true }
@@ -1815,6 +1841,10 @@ func zCollectionDue(h: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zNeedsMajor(h: UInt64): Bool {
+    if (g_zGcStress != 0u64) {
+        let cycles = zLdAcq(h + ZH_STAT_MINOR) + zLdAcq(h + ZH_STAT_MAJOR)
+        return (cycles & 1u64) == 1u64
+    }
     // Young allocation bursts can fill the heap while the driver runs.
     // A major is useful only when there is old space to reclaim.
     return zLdAcq(h + ZH_OLD_USED) >= zLdAcq(h + ZH_MAJOR_THRESHOLD)
