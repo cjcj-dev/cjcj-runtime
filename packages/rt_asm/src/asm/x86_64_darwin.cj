@@ -972,6 +972,7 @@ L_unwindPCForC2NStubStart:
     addq  %rbx, %rax
     cmpq  %rax, %rsp
     jbe   L_c2n_stack_check_fail
+L_c2n_stack_ok:
     movq  %rbp, %rsi
     leaq  L_unwindPCForC2NStub(%rip), %rdi
 L_unwindPCForC2NStub:
@@ -1041,10 +1042,32 @@ L_c2n_stack_check:
     .cfi_restore_state
 L_unwindPCForC2NFailureStart:
 L_c2n_stack_check_fail:
+    movq  %rsp, %rdi
+    movq  16(%rbp), %rsi
+    callq _MRT_C2N_TryGrowStack
+    testq %rax, %rax
+    jnz   L_c2n_stack_ok
+    xorl  %edi, %edi
     callq _MCC_ThrowStackOverflowError
+    testq %rax, %rax
+    jnz   L_c2n_throw_sof
     callq _MRT_GetThreadLocalData
     movq  %rax, -8(%rbp)
     jmp   L_c2n_stack_check
+L_c2n_throw_sof:
+    movq  %rax, %rdi
+    movq  0(%rbp), %r12
+    movq  %r12, 16(%rbp)
+    movq  8(%rbp), %r12
+    movq  %r12, 24(%rbp)
+    addq  $256, %rsp
+    movq  -8(%rbp),  %r15
+    movq  -16(%rbp), %r14
+    movq  -24(%rbp), %r13
+    movq  -32(%rbp), %r12
+    movq  -40(%rbp), %rbx
+    popq  %rbp
+    jmp   _CJ_MCC_ThrowException
 L_unwindPCForC2NFailureEnd:
     .cfi_endproc
 

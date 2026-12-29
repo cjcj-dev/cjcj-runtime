@@ -22,6 +22,8 @@ g_mock_c2n_enter_cnt:   .quad 0
 g_mock_c2n_enter_pc:    .quad 0
 g_mock_c2n_leave_cnt:   .quad 0
 g_mock_c2n_leave_arg:   .quad 0
+g_mock_c2n_grow_cnt:    .quad 0
+g_mock_c2n_grow_rc:     .quad 0
 g_mock_sof_cnt:         .quad 0
 g_mock_n2c_new_cnt:     .quad 0
 g_mock_n2c_end_cnt:     .quad 0
@@ -140,6 +142,12 @@ MRT_C2N_Leave:
 MCC_ThrowStackOverflowError:
     incq    g_mock_sof_cnt(%rip)
     xorl    %eax, %eax
+    retq
+
+    .globl  MRT_C2N_TryGrowStack
+MRT_C2N_TryGrowStack:
+    incq    g_mock_c2n_grow_cnt(%rip)
+    movq    g_mock_c2n_grow_rc(%rip), %rax
     retq
 
     .globl  MRT_NewForeignCJThread
@@ -717,10 +725,35 @@ probe_c2n_stub:
     je      7f
     movl    $64, %eax
     jmp     9f
-7:  // Test stack guard failure path
+7:  // Test stack guard grow-then-continue path (MRT_C2N_TryGrowStack returns 1)
     movq    $-1, %rax
     shrq    $1, %rax               // huge guard > rsp
     movq    %rax, g_mock_guard(%rip)
+    movq    $0, g_mock_c2n_grow_cnt(%rip)
+    movq    $1, g_mock_c2n_grow_rc(%rip)
+    pushq   $8
+    pushq   $7
+    leaq    .L_target_8args(%rip), %rax
+    pushq   %rax
+    pushq   $16
+    movq    $1, %rdi
+    movq    $2, %rsi
+    movq    $3, %rdx
+    movq    $4, %rcx
+    movq    $5, %r8
+    movq    $6, %r9
+    callq   CJ_MCC_C2NStub
+    addq    $16, %rsp
+    cmpq    $36, %rax
+    jne     71f
+    cmpq    $1, g_mock_c2n_grow_cnt(%rip)
+    jne     71f
+    cmpq    $0, g_mock_sof_cnt(%rip)
+    je      72f
+71: movl    $256, %eax
+    jmp     9f
+72: // Test stack guard failure path (MRT_C2N_TryGrowStack returns 0 -> SOF)
+    movq    $0, g_mock_c2n_grow_rc(%rip)
     leaq    .L_target_8args(%rip), %rax
     pushq   %rax
     pushq   $0

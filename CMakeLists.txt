@@ -606,6 +606,7 @@ if (CJCJ_BUILD_NATIVE)
         "MRT_C2N_Enter=rtEnterC2N"
         "MRT_C2N_Leave=rtLeaveC2N"
         "MRT_GetThreadLocalData=rtCarrierTls"
+        "MRT_C2N_TryGrowStack=rtC2nTryGrowStack"
         "MRT_StackGrow=rtStackGrow"
         "MRT_NewForeignCJThread=rtAttachForeign"
         "MRT_EndForeignCJThread=rtDetachForeign"

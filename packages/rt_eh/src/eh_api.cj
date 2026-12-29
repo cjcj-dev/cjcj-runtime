@@ -391,6 +391,22 @@ public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
     return ehImplicitObject(tls, 1u64)
 }
 
+// Standalone MCC_ThrowStackOverflowError path when no C++ EhFrameTable is bound:
+// disarm TLD+40 so StackOverflowError construction runs safely in the margin,
+// build the error object, clear the wrapper (non-prologue call site), and return
+// the object for the stub to unwind via CJ_MCC_ThrowException.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehThrowStackOverflowStandalone(): UInt64 {
+    let tls = sysCarrierTls()
+    if (tls == 0u64) { return 0u64 }
+    rawWriteU64(tls + EH_TLD_PROTECT_ADDR, 0u64)
+    let ex = ehRaiseStackOverflowObject(tls)
+    if (ex == 0u64) { return 0u64 }
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper != 0u64) { ehClearWrapper(wrapper) }
+    return ex
+}
+
 // The std.core raiser's kind 2 uses the preallocated global error. Run it
 // within the initializer boundary, then throw at the managed allocation PC.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

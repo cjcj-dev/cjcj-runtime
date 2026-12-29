@@ -533,6 +533,9 @@ public func ehLocalRegionOutOfMemory(unused: UInt64): UInt64 {
 @NoWriteBarrierRec
 public func ehStackOverflow(size: UInt32, ip: UInt64): UInt64 {
     let tbl = ehFrameTable()
+    if (tbl == 0u64) {
+        return 0u64
+    }
     let wrapper = ehHook(tbl, FT_FN_PENDING_WRAPPER, 0u64)
     if (wrapper == 0u64) {
         return 0u64
@@ -558,9 +561,13 @@ public func ehStackOverflow(size: UInt32, ip: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func ehThrowStackOverflow(size: UInt32): UInt64 {
+    let tbl = ehFrameTable()
+    if (tbl == 0u64) {
+        return ehThrowStackOverflowStandalone()
+    }
     let fp = asmReadFp()
     var ip = rawReadU64(fp + FA_RETURN)
-    if (ehIsC2R(ehFrameTable(), ip)) {
+    if (ehIsC2R(tbl, ip)) {
         ip = rawReadU64(rawReadU64(fp + FA_CALLER) + FA_RETURN)
     }
     let _ = ehStackOverflow(size, ip)

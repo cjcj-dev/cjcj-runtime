@@ -107,6 +107,14 @@ func rtGrowTo(low: UInt64): UInt64 {
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtC2nTryGrowStack(sp: UInt64, cpStackSize: UInt64): UInt64 {
+    if (sp <= cpStackSize + 16u64) { return 0u64 }
+    let low = sp - cpStackSize - 16u64
+    return if (rtExtendStack(low)) { 1u64 } else { 0u64 }
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
     let top = if (frame != 0u64) { frame } else { asmReadSp() }
     let low = top - UInt64(size)

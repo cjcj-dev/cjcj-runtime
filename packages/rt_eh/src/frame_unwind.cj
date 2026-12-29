@@ -134,6 +134,7 @@ func ehFlag(value: Bool): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehInStub(tbl: UInt64, range: UInt64, ip: UInt64): Bool {
+    if (tbl == 0u64) { return false }
     return ip > rawReadU64(tbl + range) && ip <= rawReadU64(tbl + range + 8u64)
 }
 
@@ -142,6 +143,7 @@ func ehInStub(tbl: UInt64, range: UInt64, ip: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehIsN2C(tbl: UInt64, ip: UInt64): Bool {
+    if (tbl == 0u64) { return false }
     return ip == rawReadU64(tbl + FT_N2C) || ip == rawReadU64(tbl + FT_EXCLUSIVE_FULL)
 }
 
@@ -159,6 +161,7 @@ func ehIsC2N(tbl: UInt64, ip: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehIsC2R(tbl: UInt64, ip: UInt64): Bool {
+    if (tbl == 0u64) { return false }
     return ip > rawReadU64(tbl + FT_C2R) && ip < rawReadU64(tbl + FT_C2R + 8u64)
 }
 
@@ -167,6 +170,7 @@ func ehIsC2R(tbl: UInt64, ip: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehIsInterpreterPc(tbl: UInt64, pc: UInt64): Bool {
+    if (tbl == 0u64) { return false }
     return rawReadU64(rawReadU64(tbl + FT_INTERP_START_PTR)) <= pc && pc < rawReadU64(rawReadU64(tbl + FT_INTERP_END_PTR))
 }
 
@@ -176,7 +180,7 @@ func ehIsInterpreterPc(tbl: UInt64, pc: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 func ehIsRuntimePc(tbl: UInt64, pc: UInt64): Bool {
-    if (pc == 0u64 || ehHook(tbl, FT_FN_IS_MANAGED, pc) != 0u64) {
+    if (tbl == 0u64 || pc == 0u64 || ehHook(tbl, FT_FN_IS_MANAGED, pc) != 0u64) {
         return false
     }
     return !ehIsInterpreterPc(tbl, pc)

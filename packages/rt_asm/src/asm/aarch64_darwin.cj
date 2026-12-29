@@ -866,6 +866,7 @@ L_unwindPCForC2NStubStart:
     mov  x1, sp
     cmp  x1, x0
     ble  L_c2n_stack_check_fail
+L_c2n_stack_ok:
     mov  x2, x28
     add  x28, sp, #256
     add  x19, x28, x19
@@ -941,10 +942,24 @@ L_c2n_stack_restore:
     .cfi_restore_state
 L_unwindPCForC2NFailureStart:
 L_c2n_stack_check_fail:
+    mov  x0, sp
+    mov  x1, x19
+    bl   _MRT_C2N_TryGrowStack
+    cbnz x0, L_c2n_stack_ok
+    mov  w0, #0
     bl   _MCC_ThrowStackOverflowError
+    cbnz x0, L_c2n_throw_sof
     bl   _MRT_GetThreadLocalData
     str  x0, [sp, #0x68]
     b    L_c2n_stack_restore
+L_c2n_throw_sof:
+    ldp  x19, x20, [sp, #0x20]
+    ldp  x21, x22, [sp, #0x30]
+    ldp  x23, x24, [sp, #0x40]
+    ldp  x25, x26, [sp, #0x50]
+    ldp  x27, x28, [sp, #0x60]
+    ldp  x29, x30, [sp], #256
+    b    _CJ_MCC_ThrowException
 L_unwindPCForC2NFailureEnd:
     .cfi_endproc
 

@@ -1055,6 +1055,7 @@ windowsC2NBodyStart:
     addq    %rbx, %rax
     cmpq    %rax, %rsp
     jbe     .L_c2n_stack_check_fail
+.L_c2n_stack_ok:
 
     movq    %rbp, %rdx
     call    .L_c2n_current_pc
@@ -1139,9 +1140,17 @@ windowsC2NBodyEnd:
 .L_c2n_stack_check_fail:
     .globl windowsC2NFailureStart
 windowsC2NFailureStart:
+    movq    %rsp, %rcx
+    movq    16(%rbp), %rdx
+    callq   MRT_C2N_TryGrowStack
+    testq   %rax, %rax
+    jnz     .L_c2n_stack_ok
+    xorl    %ecx, %ecx
     callq   MCC_ThrowStackOverflowError
     .globl windowsC2NOverflowReturn
 windowsC2NOverflowReturn:
+    testq   %rax, %rax
+    jnz     .L_c2n_throw_sof
     callq   MRT_GetThreadLocalData
     movq    %rax, -8(%rbp)
     movq    %rax, -64(%rbp)
@@ -1154,6 +1163,33 @@ windowsC2NFailureEnd:
     movq    -64(%rbp), %rax
     movapd  -80(%rbp), %xmm0
     jmp     .L_c2n_stack_check
+.L_c2n_throw_sof:
+    movq    %rax, %rcx
+    movq    0(%rbp), %rax
+    movq    %rax, 16(%rbp)
+    movq    8(%rbp), %rax
+    movq    %rax, 24(%rbp)
+    movapd  -176(%rbp), %xmm6
+    movapd  -192(%rbp), %xmm7
+    movapd  -208(%rbp), %xmm8
+    movapd  -224(%rbp), %xmm9
+    movapd  -240(%rbp), %xmm10
+    movapd  -256(%rbp), %xmm11
+    movapd  -272(%rbp), %xmm12
+    movapd  -288(%rbp), %xmm13
+    movapd  -304(%rbp), %xmm14
+    movapd  -320(%rbp), %xmm15
+    leaq    (.LC2NStubFrameSize - 56)(%rsi), %rsp
+    popq    %rbx
+    popq    %rsi
+    popq    %rdi
+    popq    %r12
+    popq    %r13
+    popq    %r14
+    popq    %r15
+    addq    $16, %rsp
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException
     .seh_endproc
 
     .def CJ_MCC_N2CStub

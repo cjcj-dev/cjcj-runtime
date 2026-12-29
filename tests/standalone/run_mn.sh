@@ -10,7 +10,7 @@ test -f "$runtime/libcangjie-runtime.so"
 tests="$(cd "$(dirname "$0")" && pwd)"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
-for name in mn_stress mn_oom mn_fanout mn_deadline mn_socket; do
+for name in mn_stress mn_oom mn_fanout mn_deadline mn_socket c2n_stack_grow; do
     "$CANGJIE_HOME/bin/cjc" -O2 "$tests/fixtures/$name.cj" -o "$build/$name"
 done
 export LD_LIBRARY_PATH="$runtime:$sdk_runtime:$CANGJIE_HOME/lib/$target:$CANGJIE_HOME/third_party/llvm/lib"
@@ -25,3 +25,5 @@ for size in 64MB 256MB; do
     timeout 20 "$build/mn_oom"
 done
 cjProcessorNum=4 timeout 60 "$build/mn_fanout"
+timeout 30 "$build/c2n_stack_grow"
+CJCJ_STACK_GUARD=1 timeout 30 "$build/c2n_stack_grow"

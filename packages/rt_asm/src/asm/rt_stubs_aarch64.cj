@@ -138,6 +138,7 @@ unwindPCForC2NStubStart:
     mov     x1, sp
     cmp     x1, x0
     ble     .L_c2n_stack_check_fail
+.L_c2n_stack_ok:
 
     mov     x2, x28
     add     x28, sp, #.LC2N_STUB_FRAME_SIZE
@@ -269,10 +270,27 @@ unwindPCForC2NStubEnd:
     .global unwindPCForC2NFailureStart
 unwindPCForC2NFailureStart:
 .L_c2n_stack_check_fail:
+    mov     x0, sp
+    mov     x1, x19
+    bl      MRT_C2N_TryGrowStack
+    cbnz    x0, .L_c2n_stack_ok
+    mov     w0, #0
     bl      .LMCC_ThrowStackOverflowError
+    cbnz    x0, .L_c2n_throw_sof
     bl      MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_callee_x28]
     b       .L_c2n_stack_restore
+.L_c2n_throw_sof:
+    ldp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
+    ldp     x21, x22, [sp, #.Lmrt_a64_callee_x21]
+    ldp     x23, x24, [sp, #.Lmrt_a64_callee_x23]
+    ldp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
+    ldp     x27, x28, [sp, #.Lmrt_a64_callee_x27]
+    ldp     x29, x30, [sp], #.LC2N_STUB_FRAME_SIZE
+    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
+    autiasp
+    .endif
+    b       CJ_MCC_ThrowException
     .global unwindPCForC2NFailureEnd
 unwindPCForC2NFailureEnd:
     .cfi_endproc
