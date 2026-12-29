@@ -408,11 +408,18 @@ public func schedDrainDeadline(handle: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedArmDeadline(node: UInt64, dur: UInt64, fnPtr: UInt64, args: UInt64): Bool {
+    return schedArmDeadlineAt(node, timerCalcDeadline(UInt64(schedMonotonicNanos()), dur), fnPtr, args)
+}
+
+// Absolute CLOCK_MONOTONIC time. Retries and timer removal races must
+// not restart the socket's original budget.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedArmDeadlineAt(node: UInt64, ddl: UInt64, fnPtr: UInt64, args: UInt64): Bool {
     let state = u64ToU32Ptr(node + TN_OFF_STATUS)
     while (true) {
         let st = memLdU32(state, MEMORY_ORDER_ACQUIRE)
         if (st == TIMER_STOPPED) {
-            if (schedLiveTimerReset(node, dur, 0u64, fnPtr, args) == 0i32) { return true }
+            if (timerResetAt(node, ddl, 0u64, fnPtr, args) == 0i32) { return true }
             continue
         }
         if (st == TIMER_REMOVING) { asmCpuPause(); continue }
@@ -424,17 +431,21 @@ public func schedArmDeadline(node: UInt64, dur: UInt64, fnPtr: UInt64, args: UIn
         rawWriteU64(node + TN_OFF_HEAP, heap)
         memStU32(u64ToU32Ptr(node + TN_OFF_AUTO_REL), TN_EMBEDDED, MEMORY_ORDER_RELEASE)
         memStU32(state, TIMER_REMOVED, MEMORY_ORDER_RELEASE)
-        return schedLiveTimerReset(node, dur, 0u64, fnPtr, args) == 0i32
+        return timerResetAt(node, ddl, 0u64, fnPtr, args) == 0i32
     }
     return false
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveTimerReset(handle: UInt64, dur: UInt64, period: UInt64, fnPtr: UInt64, args: UInt64): Int32 {
+    return timerResetAt(handle, timerCalcDeadline(UInt64(schedMonotonicNanos()), dur), period, fnPtr, args)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timerResetAt(handle: UInt64, ddl: UInt64, period: UInt64, fnPtr: UInt64, args: UInt64): Int32 {
     if (handle == 0u64) { return ERROR_TIMER_STOP_FAILED }
     let heap = rawReadU64(handle + TN_OFF_HEAP)
     let state = u64ToU32Ptr(handle + TN_OFF_STATUS)
-    let ddl = timerCalcDeadline(UInt64(schedMonotonicNanos()), dur)
     let st = memLdU32(state, MEMORY_ORDER_ACQUIRE)
     if ((st != TIMER_WAITING && st != TIMER_STOPPED && st != TIMER_REMOVED &&
         st != TIMER_MODIFIED_DELAYED && st != TIMER_MODIFIED_AHEAD) ||

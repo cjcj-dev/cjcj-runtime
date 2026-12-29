@@ -13,6 +13,8 @@ public const MN_SUSPEND_SAFE = 5u64
 public const MN_RESTORE_SAFE = 6u64
 public const MN_RUN_TASK = 7u64
 public const MN_POLL = 8u64
+public const MN_JOIN = 9u64
+public const MN_SELF = 10u64
 var g_workerHook = 0u64
 var g_createWorker = 0u64
 
@@ -198,7 +200,7 @@ public func schedCanBrieflyPoll(): Bool {
     if (!schedOnWorker()) { return false }
     let sch = tlsGetSchedule()
     let free = atomicLoadAcquireU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM))
-    return free != 0u32 && free + 2u32 >= rawReadU32(sch + SCH_OFF_PROC_NUM) && !scheduleHasAnyWork(sch)
+    return free != 0u32 && UInt64(free) + 2u64 >= UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM)) && !scheduleHasAnyWork(sch)
 }
 
 // Called only while all mutators are stopped. Keep the records, names and

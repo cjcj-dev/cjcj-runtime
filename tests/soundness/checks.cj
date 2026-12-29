@@ -1,7 +1,7 @@
 package rt_api
 
 import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock,
-    checkSearchRollback, checkMonitorRescue}
+    checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_mem.rawReadU64
@@ -15,6 +15,7 @@ foreign func __real_calloc(count: UIntNative, size: UIntNative): CPointer<UInt8>
 foreign func __real_free(ptr: CPointer<UInt8>): Unit
 
 var failAllocation = 0i32
+var trackSchedule = false
 var descriptor = 0u64
 var metadata = 0u64
 var frees = 0u32
@@ -25,7 +26,12 @@ func __wrap_calloc(count: UIntNative, size: UIntNative): CPointer<UInt8> {
         failAllocation--
         if (failAllocation == 0i32) { return CPointer<UInt8>() }
     }
-    return unsafe { __real_calloc(count, size) }
+    let ptr = unsafe { __real_calloc(count, size) }
+    if (trackSchedule) {
+        if (descriptor == 0u64) { descriptor = UInt64(ptr.toUIntNative()) }
+        if (UInt64(size) >= 4736u64) { metadata = UInt64(ptr.toUIntNative()) }
+    }
+    return ptr
 }
 
 @C
@@ -167,4 +173,34 @@ func schedulerClock(): Int32 {
     }
     if (failAllocation != 1i32) { return 2 }
     return 0
+}
+
+
+@C
+func schedulerStorage(): Int32 {
+    // Initialize the manager outside the fault-injection window.
+    if (!checkScheduleStorage(1u32)) { return 1i32 }
+    trackSchedule = true
+    var n = 1u32
+    while (n <= 129u32) {
+        if (n == 1u32 || n == 31u32 || n == 32u32 || n == 33u32 || n == 64u32 ||
+            n == 65u32 || n == 127u32 || n == 128u32 || n == 129u32) {
+            descriptor = 0u64
+            metadata = 0u64
+            frees = 0u32
+            if (!checkScheduleStorage(n) || frees != 3u32) { return Int32(n + 1u32) }
+        }
+        n++
+    }
+    var i = 1i32
+    while (i <= 4i32) {
+        descriptor = 0u64
+        metadata = 0u64
+        frees = 0u32
+        failAllocation = i
+        if (!checkFailedSchedule() || failAllocation != 0i32 ||
+            frees != (if (i == 1i32) { 0u32 } else { 1u32 })) { return 150i32 + i }
+        i++
+    }
+    return 0i32
 }

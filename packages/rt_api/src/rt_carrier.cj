@@ -37,6 +37,9 @@ foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UI
 @When[os != "Windows"]
 @FastNative
 foreign func pthread_join(id: UInt64, result: UInt64): Int32
+@When[os != "Windows"]
+@FastNative
+foreign func pthread_self(): UInt64
 
 @FastNative
 foreign func ExecuteCangjieStub(a0: UInt64, a1: UInt64, a2: UInt64, fn: UInt64, tls: UInt64, sret: UInt64): UInt64
@@ -333,8 +336,6 @@ public func rtSpawnClosure(fn: UInt64, obj: UInt64, scheduler: UInt64, ti: UInt6
 @When[os == "Linux" && env != "android" && env != "ohos"]
 foreign {
     @FastNative
-    func pthread_self(): UInt64
-    @FastNative
     func pthread_getattr_np(thread: UInt64, attr: UInt64): Int32
     @FastNative
     func pthread_attr_getstack(attr: UInt64, addr: CPointer<UInt64>, size: CPointer<UInt64>): Int32
@@ -362,8 +363,6 @@ func rtCarrierStackBounds(): (UInt64, UInt64) {
 
 @When[os == "macOS" || os == "iOS"]
 foreign {
-    @FastNative
-    func pthread_self(): UInt64
     @FastNative
     func pthread_get_stackaddr_np(thread: UInt64): UInt64
     @FastNative

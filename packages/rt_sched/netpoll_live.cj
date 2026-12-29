@@ -368,9 +368,11 @@ func schedTrampPollWaitPark(waiterAddr: UInt64, cjt: UInt64): UInt64 {
     let p = u64ToU64Ptr(waiterAddr)
     // Charge before publishing the pointer. A concurrent ready/close can
     // own the task (and even resume it) as soon as the CAS succeeds.
-    let waiters = u64ToU32Ptr(rawReadU64(cjt + CJT_OFF_SCHEDULE) + SCH_WAITERS)
-    let _ = atomicFetchAddU32(waiters, 1u32)
+    let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let waiters = u64ToU32Ptr(sch + SCH_WAITERS)
+    let first = atomicFetchAddU32(waiters, 1u32) == 0u32
     if (memCasU64(p, PD_WAIT, cjt) == PD_WAIT) {
+        if (first) { firstPollWaiter(sch) }
         return 0u64
     }
     let _ = atomicFetchSubU32(waiters, 1u32)
@@ -642,8 +644,7 @@ public func schedLiveSchdpollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, 
         pollAddFailed(sch, fd, pd, false, info)
         return 0u64
     }
-    let _ = atomicFetchAddU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32)
-    let _ = schedLiveProcessorWake(sch, 0u64)
+    if (atomicFetchAddU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32) == 0u32) { firstPollWaiter(sch) }
     return pd
 }
 
@@ -711,7 +712,11 @@ func transferBreak(np: UInt64, write: Bool): Unit {
     let fd = Int32(rawReadU32(np + NP_BREAK_FD))
     while (true) {
         let rc = if (write) { sysWrite(fd, buf, 8u64) } else { sysRead(fd, buf, 8u64) }
-        if (!rc.isErr() || rc.errno() != SYS_EINTR) { return }
+        if (!rc.isErr()) { return }
+        if (rc.errno() != SYS_EINTR) {
+            if (write) { atomicStoreReleaseU32(u64ToU32Ptr(np + NP_BREAK_PENDING), 0u32) }
+            return
+        }
     }
 }
 
@@ -737,7 +742,17 @@ func wakeTimerPoller(sch: UInt64, when: UInt64): Unit {
         if (until == 0u64 || when < until) { schedLiveNetpollBreak(sch) }
     } else {
         wakeSchmon(sch)
-        if (curProcessor() == 0u64) { let _ = schedLiveProcessorWake(sch, 0u64) }
+        let _ = wakeProcessors(sch, 0u64, 1u32)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func firstPollWaiter(sch: UInt64): Unit {
+    atomicFenceSeqCst()
+    let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
+    if (np == 0u64 || memLdU32(u64ToU32Ptr(np + NP_CONSUMER), MEMORY_ORDER_ACQUIRE) != NP_BLOCKING) {
+        wakeSchmon(sch)
+        let _ = wakeProcessors(sch, 0u64, 1u32)
     }
 }
 
@@ -761,6 +776,7 @@ func pollIdle(sch: UInt64, out: UInt64): Int32 {
     if (!pollCanBlock(np)) { return -1i32 }
     let owner = u64ToU32Ptr(np + NP_CONSUMER)
     if (memLdU32(owner, MEMORY_ORDER_RELAXED) != 0u32 || memCasU32(owner, 0u32, NP_BLOCKING) != 0u32) {
+        if (memLdU32(owner, MEMORY_ORDER_ACQUIRE) != NP_BLOCKING) { wakeSchmon(sch) }
         return -1i32
     }
     atomicFenceSeqCst()
@@ -770,9 +786,14 @@ func pollIdle(sch: UInt64, out: UInt64): Int32 {
     // A failed worker handoff may have tried to break the poll just before
     // we claimed it. Recheck the queues after publishing NP_BLOCKING.
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_RUNNING &&
+        memLdU32(u64ToU32Ptr(sch + SCH_RETRY), MEMORY_ORDER_ACQUIRE) == 0u32 &&
         (until != 0u64 || netpollAnyWaiters(sch)) && !scheduleHasAnyWork(sch)) {
         let timeout = timerDelayMs(until)
-        if (timeout != 0i32) { n = pollOwned(sch, np, out, POLL_READY_MAX, timeout) }
+        if (timeout != 0i32) {
+            // Bound recovery even if delivery of a backend break fails.
+            let ms = if (timeout < 0i32 || timeout > 100i32) { 100i32 } else { timeout }
+            n = pollOwned(sch, np, out, POLL_READY_MAX, ms)
+        }
     }
     atomicStoreReleaseU64(u64ToU64Ptr(np + NP_POLL_UNTIL), 0u64)
     atomicStoreReleaseU32(owner, 0u32)

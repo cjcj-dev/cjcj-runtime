@@ -43,7 +43,7 @@ import rt_sched.{
     schedLiveSchdpollDel,
     schedSocketPollWait,
     schedLiveCJThreadAddBatch,
-    schedArmDeadline, SCHDFD_READ_TIMER, SCHDFD_WRITE_TIMER,
+    schedArmDeadline, schedArmDeadlineAt, SCHDFD_READ_TIMER, SCHDFD_WRITE_TIMER,
     schedDrainDeadline, schedOnWorker, schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne,
     schedLiveWaitqueueGetWaitNum
 }
@@ -505,6 +505,26 @@ func schdfdUnlockEntry(entry: UInt64, evType: Int32): Int32 {
 // standalone `netPalWaitFdReady` (`ppoll` on Linux).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
+    return schdfdWaitUntil(entry, fd, evType, timeoutNs, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func fdDeadline(ns: UInt64): UInt64 {
+    if (ns == !0u64) { return !0u64 }
+    let now = UInt64(schedMonotonicNanos())
+    return if (ns >= !0u64 - now) { !0u64 - 1u64 } else { now + ns }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func fdRemaining(ddl: UInt64): UInt64 {
+    if (ddl == !0u64) { return !0u64 }
+    let now = UInt64(schedMonotonicNanos())
+    return if (ddl > now) { ddl - now } else { 0u64 }
+}
+
+// Zero ddl keeps relative callers lazy until after queued readiness.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdWaitUntil(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64, ddl: UInt64): Int32 {
     // Snapshot the descriptor before checking close. If a concurrent
     // attach publishes later, use bounded PAL waits for this operation.
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
@@ -538,7 +558,8 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
             UInt64(CPointer<Unit>(f).toUIntNative())
         }
         let th = entry + timerOff
-        if (!schedArmDeadline(th, timeoutNs, cbAddr, entry)) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
+        let end = if (ddl == 0u64) { fdDeadline(timeoutNs) } else { ddl }
+        if (!schedArmDeadlineAt(th, end, cbAddr, entry)) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
         let ok = schedSocketPollWait(pd, evType, entry + FD_OFF_TMOMASK)
         schedDrainDeadline(th)
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
@@ -552,9 +573,9 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
 
     // PAL callers have no PollDesc wakeup. Bound each poll so close can
     // drain references even when no further I/O arrives.
-    let start = UInt64(schedMonotonicNanos())
-    var remaining = timeoutNs
-    while (true) {
+    let end = if (ddl == 0u64) { fdDeadline(timeoutNs) } else { ddl }
+    var remaining = fdRemaining(end)
+    while (remaining != 0u64) {
         let slice = if (remaining < 10_000_000u64) { remaining } else { 10_000_000u64 }
         let rc = netPalWaitFdReady(fd, evType == SCHDFD_EV_WRITE, slice)
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
@@ -562,11 +583,7 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
         }
         if (rc > 0i32) { return 0i32 }
         if (rc < 0i32) { return -rc }
-        if (timeoutNs != !0u64) {
-            let elapsed = UInt64(schedMonotonicNanos()) - start
-            if (elapsed >= timeoutNs) { return ERRNO_SCHDFD_TIMEOUT }
-            remaining = timeoutNs - elapsed
-        }
+        remaining = fdRemaining(end)
     }
     return ERRNO_SCHDFD_TIMEOUT
 }
@@ -612,35 +629,37 @@ public func netSchdfdWaitTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): I
     let entry = getSchdfdEntry(fd, false)
     let rc = schdfdLockEntry(entry, evType)
     if (rc != 0i32) { return rc }
+    let result = waitLocked(entry, fd, evType, timeoutNs, 0u64)
+    let _ = schdfdUnlockEntry(entry, evType)
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func waitLocked(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64, absolute: UInt64): Int32 {
     // Avoid a scheduler round trip on a quiet request/response socket.
     // Bound the saferegion and charge the time to any finite deadline.
     var remaining = timeoutNs
+    var ddl = absolute
     @When[os == "Windows"]
     let probe = false
     @When[os != "Windows"]
     let probe = evType == SCHDFD_EV_READ && timeoutNs >= 1_000_000u64 && schedCanBrieflyPoll()
     if (probe) {
-        let start = if (timeoutNs == !0u64) { 0u64 } else { UInt64(schedMonotonicNanos()) }
+        if (ddl == 0u64) { ddl = fdDeadline(timeoutNs) }
         let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
         if (schedSocketPollConsume(pd, evType) || netPalWaitFdReady(fd, false, 50_000u64) > 0i32) {
             let closing = (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64
-            let _ = schdfdUnlockEntry(entry, evType)
             return if (closing) { ERRNO_SCHDFD_FD_CLOSING } else { 0i32 }
         }
-        if (timeoutNs != !0u64) {
-            let elapsed = UInt64(schedMonotonicNanos()) - start
-            remaining = if (elapsed < timeoutNs) { timeoutNs - elapsed } else { 0u64 }
-        }
+        remaining = fdRemaining(ddl)
     }
     @When[os == "Windows"]
     let result = winWaitReady(fd, evType, remaining)
     @When[os != "Windows"]
     let result = socketCompletion(fd, IO_POLL, 0u64, 0u64, evType, remaining)
-    let w = if (result == IO_FALLBACK) {
-        schdfdWaitCore(entry, fd, evType, remaining)
+    return if (result == IO_FALLBACK) {
+        schdfdWaitUntil(entry, fd, evType, remaining, ddl)
     } else if (result < 0i32) { -result } else { 0i32 }
-    let _ = schdfdUnlockEntry(entry, evType)
-    return w
 }
 
 // Only hold kernel references to task-stack temporaries and SocketBuffer

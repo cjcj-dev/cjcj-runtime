@@ -74,3 +74,112 @@ with (packages / "rt_sched/layout.cj").open("w") as sched, roots.open("a") as wa
         print(f"    if (unsafe {{ schedulerOffset({i}i32) }} != {name}) {{ return {i}i32 }}", file=walker)
     print("    return !0u64\n}", file=sched)
     print("    return 0i32\n}", file=walker)
+
+# Private native fields in byte order. Keep this independent of the
+# production declarations so a coordinated offset drift also fails.
+schedule_fields = """
+SCH_OFF_STATE 0 4
+SCH_OFF_TYPE 4 4
+SCH_OFF_ALL_PREV 8 8
+SCH_OFF_ALL_NEXT 16 8
+SCH_OFF_THREAD0 24 8
+SCH_OFF_LAST_CJT 32 8
+SCH_OFF_CJT_NUM 40 8
+SCH_OFF_PREEMPT_CNT 48 8
+SCH_OFF_PREEMPT_SYS_CNT 56 8
+SCH_OFF_STK_SIZE 64 8
+SCH_OFF_STK_PROTECT 72 4
+SCH_OFF_STK_GROW 76 4
+SCH_ALLOC_BASE 80 8
+SCH_OFF_THR_LOCK 136 4
+SCH_OFF_THR_FREE_NUM 140 4
+SCH_OFF_THR_STK_SIZE 144 8
+SCH_OFF_THR_HEAD_PREV 152 8
+SCH_OFF_THR_HEAD_NEXT 160 8
+SCH_OFF_ALLTHR_LOCK 172 4
+SCH_OFF_ALLTHR_PREV 176 8
+SCH_OFF_ALLTHR_NEXT 184 8
+SCH_OFF_PROC_NUM 192 4
+SCH_OFF_PROC_GROUP 200 8
+SCH_OFF_NP_LOCK 208 4
+SCH_OFF_NP_CLOSING_LOCK 212 4
+SCH_OFF_NP_FD 216 8
+SCH_OFF_NP_CLOSING_PD 224 8
+SCH_OFF_NOWAIT_FLAG 232 4
+SCH_OFF_NOWAIT_NPINIT 236 4
+SCH_OFF_NOWAIT_TIMEOUT 240 8
+SCH_OFF_NOWAIT_START 248 8
+SCH_OFF_PROC_GROUP_BASE 256 8
+SCH_OFF_UNBOUND_WORKERS 264 4
+SCH_IDLE_LOCK 268 4
+SCH_IDLE_HEAD 272 8
+SCH_DIRECT 284 4
+SCH_STARTING 288 4
+SCH_OFF_THR_SEARCH_NUM 320 4
+SCH_NEED_SPINNING 324 4
+SCH_OFF_PROC_FREE_NUM 384 4
+SCH_WAITERS 448 4
+SCH_OFF_RUNQ_LOCK 512 4
+SCH_OFF_RUNQ_PREV 520 8
+SCH_OFF_RUNQ_NEXT 528 8
+SCH_OFF_RUNQ_NUM 576 8
+SCH_OFF_GFREE_LOCK 640 4
+SCH_OFF_GFREE_NUM 644 4
+SCH_OFF_GFREE_PREV 648 8
+SCH_OFF_GFREE_NEXT 656 8
+SCH_MON_WAIT 704 4
+SCH_RETRY 708 4
+"""
+processor_fields = """
+PROC_OFF_ID 0 4
+PROC_OFF_RUNNEXT 16 8
+PROC_OFF_SCHEDULE 24 8
+PROC_OFF_STATE 64 4
+PROC_OFF_THREAD 72 8
+PROC_OFF_PARRAY0 80 8
+PROC_OFF_PARRAY1 88 8
+PROC_OFF_PARRAY2 96 8
+PROC_OFF_PARRAY3 104 8
+PROC_OFF_LAST_SCHED_CNT 112 8
+PROC_OFF_LAST_TIME 120 8
+PROC_OFF_FNUM 128 4
+PROC_OFF_STEAL_CUR 132 4
+PROC_OFF_FHEAD_PREV 136 8
+PROC_OFF_FHEAD_NEXT 144 8
+PROC_OFF_NEXT_TID 152 8
+PROC_OFF_END_TID 160 8
+PROC_OFF_HANDOFFS 168 8
+PROC_OFF_SCHED_CNT 176 8
+PROC_DIRECT 184 4
+PROC_OFF_SLAB_LOCK 192 4
+PROC_OFF_SLAB_LIST 200 16
+PROC_OFF_IDLE_NEXT 216 8
+PROC_OFF_INDEX 224 4
+PROC_OFF_SPARES 228 4
+PROC_OFF_CACHE_SLABS 232 4
+PROC_OFF_DEQUE 256 384
+PROC_OFF_DEQUE_BUF 640 4096
+"""
+
+with (packages / "rt_sched/layout.cj").open("a") as sched:
+    print("@C\nfunc schedulerLayout(): Int32 {", file=sched)
+    code = 1
+    for fields, limit in [(schedule_fields, 768), (processor_fields, 4736)]:
+        end = 0
+        for row in fields.splitlines():
+            if not row:
+                continue
+            name, offset, size = row.split()
+            offset, size = int(offset), int(size)
+            assert end <= offset and offset % min(size, 8) == 0, name
+            end = offset + size
+            assert end <= limit, name
+            print(f"    if ({name} != {offset}u64) {{ return {code}i32 }}", file=sched)
+            code += 1
+    print("""    if (SCH_MASKS != 768u64 || IDLE_MASK != 0u64 || TIMER_MASK != 4u64 ||
+        PROC_OFF_CJT_NEXT != PROC_OFF_RUNNEXT || THR_OFF_PROCESSOR != 56u64 ||
+        PROC_TOTAL_SIZE != 4736u64 || PROC_RUNQ_CAP != 512u64 ||
+        UInt64(sizeOf<WorkStealDeque>()) != 384u64 || DEQUE_TOP_BYTE_OFFSET != 128 ||
+        DEQUE_BOTTOM_BYTE_OFFSET != 256) { return 120i32 }
+    return 0i32
+}""", file=sched)

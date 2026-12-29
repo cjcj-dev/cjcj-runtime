@@ -240,7 +240,7 @@ func drainWorker(state: UInt64): Unit {
     let tail = ringLoad(r.cqTail)
     if (head == tail) { return }
     let sch = schedLiveGetCJThreadScheduler()
-    var ready = 0u32
+    var ready = false
     // Consume directly from the shared CQ. Only advance the head after
     // reading all fields. No scratch arrays or second pass over the CQEs.
     while (head != tail) {
@@ -263,13 +263,12 @@ func drainWorker(state: UInt64): Unit {
                 rawWriteU64(link, next)
                 if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
                 rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
-                let _ = schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)
-                ready++
+                if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { ready = true }
             }
         }
     }
     ringStore(r.cqHead, head)
-    if (ready > 1u32) { let _ = schedLiveProcessorWake(sch, 0u64) }
+    if (ready) { let _ = schedLiveProcessorWake(sch, 0u64) }
     if (rawReadU64(state + IO_COUNT) == 0u64) { rawWriteU64(state + IO_NEXT_DEADLINE, !0u64) }
 }
 
@@ -591,7 +590,7 @@ func streamReady(st: UInt64): UInt64 {
 func wakeStream(st: UInt64, waiter: UInt64, err: Int32): Unit {
     if (waiter != 0u64) {
         rawWriteU32(waiter + 8u64, UInt32(err))
-        let _ = schedLiveCJThreadReadyForBroadcast(rawReadU64(waiter), schedLiveGetCJThreadScheduler())
+        let _ = schedLiveCJThreadReadyForBroadcast(rawReadU64(waiter), 0u64)
         return
     }
     if (schedLiveWaitqueueGetWaitNum(st + ST_QUEUE) != 0u32) {

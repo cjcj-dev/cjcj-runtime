@@ -828,6 +828,23 @@ public func netSockRecvTimeout(
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    @When[os == "Linux" && env != "android" && env != "ohos"]
+    let epollTcp = netType == NET_TYPE_TCP && !hasStreamTable() && workerRing() == 0u64
+    @When[os != "Linux" || env == "android" || env == "ohos"]
+    let epollTcp = false
+    if (epollTcp) {
+        // The blocking ABI owns a stable native window for the whole
+        // operation. Never retain a split nonblocking caller's buffer.
+        let ddl = fdDeadline(timeoutNs)
+        let entry = getSchdfdEntry(rawFd, false)
+        let lock = schdfdLockEntry(entry, SCHDFD_EV_READ)
+        if (lock != 0i32) { let _ = netSockErrnoSet(lock); return -1i32 }
+        let result = recvUntil(entry, rawFd, buf, len, flags, ddl)
+        let _ = schdfdUnlockEntry(entry, SCHDFD_EV_READ)
+        if (result >= 0i32) { return result }
+        let _ = netSockErrnoSet(-result)
+        return -1i32
+    }
     let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
     if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
     while (true) {
@@ -911,20 +928,34 @@ public func netSockRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
             return -1i32
         }
     }
-    while (true) {
-        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u64)
-        if (r.isOk()) { return r.valI32() }
-        let e = r.errno()
-        if (e == SYS_EINTR) { continue }
-        if (e == SYS_EAGAIN) {
-            if (netType == NET_TYPE_TCP) { noteReadMiss(rawFd, flags) }
-            let _ = netSockErrnoSet(ERRNO_SOCK_EAGAIN)
-        } else {
-            let _ = netSockErrnoSet(e)
-        }
-        return -1i32
-    }
+    let result = recvNow(rawFd, buf, len, flags)
+    if (result >= 0i32) { return result }
+    if (result == -SYS_EAGAIN && netType == NET_TYPE_TCP) { noteReadMiss(rawFd, flags) }
+    let _ = netSockErrnoSet(if (result == -SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { -result })
     return -1i32
+}
+
+// Return byte count (including EOF) or a negative errno. No intermediate
+// writes to task-local errno while a blocking receive retries.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func recvNow(fd: Int32, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    while (true) {
+        let r = netPalRecvfrom(fd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u64)
+        if (r.isOk()) { return r.valI32() }
+        if (r.errno() != SYS_EINTR) { return -r.errno() }
+    }
+    return -SYS_EINTR
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func recvUntil(entry: UInt64, fd: Int32, buf: UInt64, len: UInt32, flags: Int32, ddl: UInt64): Int32 {
+    while (true) {
+        let result = recvNow(fd, buf, len, flags)
+        if (result != -SYS_EAGAIN) { return result }
+        let err = waitLocked(entry, fd, SCHDFD_EV_READ, fdRemaining(ddl), ddl)
+        if (err != 0i32) { return -mapWaitErr(err) }
+    }
+    return -ERRNO_SOCK_TIMEOUT
 }
 
 // `CJ_MRT_SockWaitRecvTimeout`

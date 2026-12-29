@@ -117,7 +117,7 @@ const LIVE_WAITER_SHIFT: UInt64 = 3u64
 const LIVE_WAITER_UNIT: UInt64 = 8u64
 const LIVE_STARVING_MICROS: UInt64 = 1000u64
 const LIVE_SPIN_TRIES: Int64 = 4
-const LIVE_SPIN_PAUSES: Int64 = 30
+const LIVE_SPIN_PAUSES: Int64 = 16
 const LIVE_QUEUE_LOCKED: UInt32 = 0xFFFFFFFFu32
 const LIVE_FUTURE_TRIES: Int64 = 33
 
@@ -331,18 +331,22 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         let cur = liveLoad64(mutex + LM_STATE)
         let locked = (cur & LIVE_LOCKED) != 0u64
         let starving = (cur & LIVE_STARVING) != 0u64
+        // One short unreserved probe on a fresh collision. A woken
+        // waiter already owns SPINNING. Everyone else must reserve it
+        // before spending any more cycles on the current owner.
         if (!starving && locked && tries < LIVE_SPIN_TRIES &&
-            liveCanSpin()) {
-            if (!spinFlag && (cur & LIVE_SPINNING) == 0u64 && (cur >> LIVE_WAITER_SHIFT) > 0u64 &&
-                atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, cur | LIVE_SPINNING) == cur) {
+            (spinFlag || (cur & LIVE_SPINNING) == 0u64) && liveCanSpin()) {
+            let probe = !spinFlag && tries == 0 && (cur >> LIVE_WAITER_SHIFT) == 0u64
+            if (!probe && !spinFlag) {
+                if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, cur | LIVE_SPINNING) != cur) {
+                    continue
+                }
                 spinFlag = true
             }
+            let limit = if (probe) { 4i64 } else { LIVE_SPIN_PAUSES }
             var pauses: Int64 = 0
-            while (pauses < LIVE_SPIN_PAUSES) {
-                cpuPause()
-                pauses = pauses + 1
-            }
-            tries = tries + 1
+            while (pauses < limit) { cpuPause(); pauses++ }
+            tries++
             continue
         }
         var next = cur

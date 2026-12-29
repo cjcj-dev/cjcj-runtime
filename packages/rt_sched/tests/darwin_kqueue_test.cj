@@ -137,7 +137,7 @@ public func cjKqueueTest(): Int32 {
     if (!pollCanBlock(np) || calls != 1i32 || changeCount != 1i32 ||
         lastChange[0] != KQ_WAKE_IDENT || lastChange[1] != 0x0021fff6u64 ||
         lastChange[2] != 0u64 || lastChange[3] != 0u64) { return 12i32 }
-    let sch = schedCalloc(1024u64)
+    let sch = allocScheduleStorage(1u32)
     rawWriteU64(sch + SCH_OFF_NP_FD, np)
     rawWriteU32(np + NP_CONSUMER, NP_BLOCKING)
     schedLiveNetpollBreak(sch)
@@ -236,7 +236,7 @@ public func cjKqueueTest(): Int32 {
     schedFree(writer)
     schedFree(pd)
     schedFree(out)
-    schedFree(sch)
+    freeScheduleStorage(sch)
     schedFree(np)
     return failure
 }

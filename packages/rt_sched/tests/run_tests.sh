@@ -44,7 +44,10 @@ echo "[4/5] Compiling L3 rt_sched (0 .c files)..."
     --output-type=staticlib \
     -o "${BUILD_DIR}/librt_sched.a" -O2
 
-echo "[5/5] Linking & running rt_sched_test (9 suites)..."
+# This executable contains a second scheduler. Keep its private layout,
+# hooks and global state isolated from the SDK runtime that executes spawn.
+echo '{ local: *; };' > "${BUILD_DIR}/test.map"
+echo "[5/5] Linking & running rt_sched_test (13 suites)..."
 "${CJC}" "${ROOT_DIR}/packages/rt_sched/tests/rt_sched_test.cj" \
     --import-path "${BUILD_DIR}" \
     "${BUILD_DIR}/librt_sched.a" \
@@ -53,6 +56,7 @@ echo "[5/5] Linking & running rt_sched_test (9 suites)..."
     "${BUILD_DIR}/librt_asm.a" \
     "${BUILD_DIR}/rt_asm_x86_64.o" \
     "${BUILD_DIR}/cpu_gate_x86_64.o" \
+    --link-option="--version-script=${BUILD_DIR}/test.map" \
     -o "${BUILD_DIR}/rt_sched_test" -O2
 
 LD_LIBRARY_PATH="${RT_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${BUILD_DIR}/rt_sched_test"

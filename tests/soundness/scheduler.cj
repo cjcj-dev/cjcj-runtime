@@ -26,30 +26,26 @@ func makeTestSchedule(processors: UInt32): UInt64 {
     let ptr = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
     let _ = schedLiveScheduleAttrInitWithParams(ptr, 128u64, 64u64, processors, true, false)
     let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ptr)
-    rawWriteU32(sch + SCH_OFF_STATE, SCHD_STATE_RUNNING)
+    if (sch != 0u64) { rawWriteU32(sch + SCH_OFF_STATE, SCHD_STATE_RUNNING) }
     return sch
 }
 
 @C
 func batchWakeLimit(): Int32 {
     let sch = makeTestSchedule(16u32)
-    var batch = VArray<UInt64, $8>(repeat: 0u64)
-    let ptr = UInt64(unsafe { CPointer<UInt64>(inout batch).toUIntNative() })
-    var i = 0u64
-    while (i < 8u64) {
-        let task = schedCalloc(CJT_TOTAL_ALLOC)
-        rawWriteU64(task + CJT_OFF_SCHEDULE, sch)
-        rawWriteU32(task + CJT_OFF_STATE, CJTHREAD_STATE_READY)
-        rawWriteU64(ptr + i * 8u64, task)
-        i++
-    }
-    // Stub workers keep their reservations. A second batch cannot
-    // bypass the cap, even with plenty of free Ps.
-    let _ = schedLiveCJThreadAddBatch(ptr, 4u32)
-    if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != BATCH_WAKE_LIMIT) { return 1i32 }
-    let _ = schedLiveCJThreadAddBatch(ptr + 32u64, 4u32)
-    if (rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 15u32 - BATCH_WAKE_LIMIT ||
-        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 8u64) { return 2i32 }
+    let ptr = testTasks(sch, 16u64)
+    let _ = schedLiveCJThreadAddBatch(ptr, 8u32)
+    if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32 || rawReadU32(sch + SCH_DIRECT) != 3u32 ||
+        rawReadU32(sch + SCH_STARTING) != 0u32 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 11u32 ||
+        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 4u64) { return 1i32 }
+    let _ = schedLiveCJThreadAddBatch(ptr + 64u64, 8u32)
+    if (rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 11u32 || rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 8u64 ||
+        dequeApproxLen(CPointer<WorkStealDeque>(u64ToU8Ptr(curProcessor() + PROC_OFF_DEQUE))) != 8u64) { return 2i32 }
+    let direct = procAt(sch, 12u64)
+    if (rawReadU32(direct + PROC_DIRECT) != 1u32) { return 3i32 }
+    ackDirect(direct)
+    ackDirect(direct)
+    if (rawReadU32(sch + SCH_DIRECT) != 2u32) { return 4i32 }
     return 0i32
 }
 
@@ -87,7 +83,8 @@ func idleHandoff(): Int32 {
     g_createWorker = UInt64(CPointer<Unit>(hook).toUIntNative())
     let _ = schGlobalQueuePushOne(sch, tlsGetCJThread())
     wakeAfterEnqueue(sch)
-    if (curProcessor() != p || rawReadU32(curThread() + THR_OFF_SEM) != 1u32) { return 1i32 }
+    if (curProcessor() != 0u64 || rawReadU64(curThread() + THR_OFF_NEXT_PROC) != p ||
+        rawReadU32(curThread() + THR_OFF_SEM) != 1u32) { return 1i32 }
     if (rawReadU32(curThread() + THR_OFF_SEARCHING) != 1u32 ||
         rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32) { return 2i32 }
     return 0i32
@@ -104,8 +101,12 @@ func boundCarriers(): Int32 {
         if (schedLiveBindOSThread() != 0i32) { return 1i32 }
         rawWriteU64(curThread() + THR_OFF_PROCESSOR, 0u64)
         rawWriteU64(p + PROC_OFF_THREAD, 0u64)
-        if (!threadAllocBindProcessor(p, false)) { return 2i32 }
-        let thr = rawReadU64(p + PROC_OFF_THREAD)
+        if (!admitDonation(sch) || !bindReserved(sch, p, BIND_DONATE)) { return 2i32 }
+        let thr = rawReadU64(sch + SCH_OFF_ALLTHR_PREV) - THR_OFF_ALL_PREV
+        if (rawReadU64(p + PROC_OFF_THREAD) != 0u64 || rawReadU64(thr + THR_OFF_NEXT_PROC) != p ||
+            rawReadU32(thr + THR_OFF_SEM) != 1u32) { return 7i32 }
+        futexSemWait(thr + THR_OFF_SEM)
+        consumeAssignment(thr)
         let task = rawReadU64(thr + THR_OFF_CJTHREAD0)
         rawWriteU64(task + CJT_OFF_THREAD, thr)
         tlsSetCJThread(task)
@@ -138,29 +139,26 @@ func registerIdleCarrier(sch: UInt64): Unit {
     rawWriteU32(sch + SCH_OFF_THR_FREE_NUM, 1u32)
 }
 
-func parkTestCarrier(sch: UInt64): Unit {
-    procRelease(curProcessor())
-    registerIdleCarrier(sch)
-}
-
 func checkDispatch(sch: UInt64, task: UInt64): Bool {
     let thr = curThread()
-    if (curProcessor() == 0u64 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 0u32 ||
+    if (curProcessor() != 0u64 || rawReadU64(thr + THR_OFF_NEXT_PROC) == 0u64 ||
+        rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 0u32 ||
         rawReadU32(sch + SCH_OFF_THR_FREE_NUM) != 0u32 || rawReadU32(thr + THR_OFF_SEM) != 1u32 ||
         rawReadU32(thr + THR_OFF_SEARCHING) != 1u32) { return false }
     futexSemWait(thr + THR_OFF_SEM)
+    consumeAssignment(thr)
     if (nextRunnable(curProcessor()) != task || scheduleHasAnyWork(sch)) { return false }
-    rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-    return dropSearch(sch) && rawReadU32(thr + THR_OFF_SEM) == 0u32
+    dropSearch(sch, thr)
+    return rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) == 0u32 && rawReadU32(thr + THR_OFF_SEM) == 0u32
 }
 
 public func checkSearchRollback(sch: UInt64, batch: Bool, early: Bool): Bool {
-    // The carrier holds the only P. Suspend the competing wake between
-    // procAlloc's failure and the release of its last search reservation.
-    rawWriteU32(sch + SCH_OFF_THR_SEARCH_NUM, 1u32)
-    let failed = procAlloc(sch, 0u64)
-    if (failed != 0u64) { return false }
-    if (!early) { parkTestCarrier(sch) }
+    let p = curProcessor()
+    let thr = curThread()
+    if (!early) {
+        if (!tryRetire(sch, p, thr)) { return false }
+        registerIdleCarrier(sch)
+    }
     let saved = tlsGetCJThread()
     tlsSetCJThread(0u64)
     var task = schedCalloc(CJT_TOTAL_ALLOC)
@@ -173,12 +171,17 @@ public func checkSearchRollback(sch: UInt64, batch: Bool, early: Bool): Bool {
         let _ = schedLiveCJThreadReady(task)
     }
     tlsSetCJThread(saved)
-    if (early) {
-        parkTestCarrier(sch)
-        let _ = schedLiveProcessorWake(sch, 0u64) // threadStop's last probe
-    }
-    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 1u64 || curProcessor() != 0u64) { return false }
-    return finishSearchWake(sch, failed) && checkDispatch(sch, task)
+    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 1u64) { return false }
+    if (!early) { return checkDispatch(sch, task) }
+    // Coalesced locked misses leave no phantom searcher. Even with N=1
+    // the prospective retiree consumes need without surrendering its P.
+    wakeAfterEnqueue(sch)
+    if (rawReadU32(sch + SCH_NEED_SPINNING) != 1u32 || rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 0u32 ||
+        tryRetire(sch, p, thr) || rawReadU32(sch + SCH_NEED_SPINNING) != 0u32 ||
+        rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32 || curProcessor() != p) { return false }
+    if (nextRunnable(p) != task || scheduleHasAnyWork(sch)) { return false }
+    dropSearch(sch, thr)
+    return true
 }
 
 public func checkMonitorRescue(sch: UInt64): Bool {
@@ -192,7 +195,7 @@ public func checkMonitorRescue(sch: UInt64): Bool {
     let _ = procEnqueue(p, other, false)
     rawWriteU64(curThread() + THR_OFF_PROCESSOR, 0u64)
     rawWriteU64(p + PROC_OFF_THREAD, 0u64)
-    if (threadAllocBindProcessor(p, false) || rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 2u64) { return false }
+    if (!admitDonation(sch) || bindReserved(sch, p, BIND_DONATE) || rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 2u64) { return false }
     // Bounded search retries must return the P and the last reservation.
     wakeAfterEnqueue(sch)
     if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 0u32 ||
@@ -200,7 +203,7 @@ public func checkMonitorRescue(sch: UInt64): Bool {
     // Make one carrier available without another producer or timer.
     registerIdleCarrier(sch)
     schmonRescueWork(sch)
-    if (curProcessor() != p) { return false }
+    if (curProcessor() != 0u64 || rawReadU64(curThread() + THR_OFF_NEXT_PROC) != p) { return false }
     let first = procGlobalRead(sch, p, false)
     if (first != task && first != other) { return false }
     return checkDispatch(sch, if (first == task) { other } else { task })
@@ -231,4 +234,251 @@ public func exchangePermits(incoming: UInt64, outgoing: UInt64): Unit {
         futexSemPost(outgoing)
         i++
     }
+}
+
+func testTasks(sch: UInt64, n: UInt64): UInt64 {
+    let buf = schedCalloc(8u64 * n)
+    var i = 0u64
+    while (i < n) {
+        let task = schedCalloc(CJT_TOTAL_ALLOC)
+        rawWriteU64(task + CJT_OFF_SCHEDULE, sch)
+        rawWriteU32(task + CJT_OFF_STATE, CJTHREAD_STATE_READY)
+        rawWriteU64(buf + 8u64 * i, task)
+        i++
+    }
+    return buf
+}
+
+public func checkScheduleStorage(n: UInt32): Bool {
+    let sch = makeTestSchedule(n)
+    if (sch == 0u64) { return false }
+    let base = rawReadU64(sch + 80u64)
+    if (base == 0u64 || sch % 64u64 != 0u64 || sch < base || sch - base >= 64u64) { return false }
+    var i = 0u64
+    while (i < UInt64(n)) {
+        let p = procAt(sch, i)
+        if (p % 128u64 != 0u64 || p != procAt(sch, 0u64) + i * 4736u64 ||
+            rawReadU64(p + 256u64) != p + 264u64 || rawReadU64(p + 264u64) != p + 640u64 ||
+            rawReadU64(p + 272u64) != 511u64 || rawReadU64(p + 280u64) != 512u64) { return false }
+        if (maskHas(sch, i, IDLE_MASK) != (i != 0u64) || maskHas(sch, i, TIMER_MASK)) { return false }
+        maskSet(sch, p, TIMER_MASK, true)
+        if (!maskHas(sch, i, TIMER_MASK) || maskHas(sch, i, IDLE_MASK) != (i != 0u64)) { return false }
+        i++
+    }
+    while (i > 0u64) {
+        i--
+        if (!maskHas(sch, i, TIMER_MASK)) { return false }
+        maskSet(sch, procAt(sch, i), TIMER_MASK, false)
+    }
+    tlsSetCJThread(0u64)
+    tlsSetSchedule(0u64)
+    let _ = schedLiveScheduleNonDefaultFree(sch)
+    return true
+}
+
+public func checkFailedSchedule(): Bool {
+    let previous = g_schedManagerAbi.words[1]
+    return makeTestSchedule(33u32) == 0u64 && tlsGetCJThread() == 0u64 &&
+        tlsGetSchedule() == 0u64 && g_schedManagerAbi.words[1] == previous
+}
+
+@C
+func remoteRetry(): Int32 {
+    let sch = makeTestSchedule(2u32)
+    let p = curProcessor()
+    if (threadAlloc(sch) == 0u64 || threadAlloc(sch) == 0u64) { return 1i32 }
+    let task = rawReadU64(testTasks(sch, 1u64))
+    let _ = schedLiveProcessorLocalWrite(task, false)
+    if (rawReadU32(sch + SCH_RETRY) != 1u32 || rawReadU32(sch + SCH_STARTING) != 0u32 ||
+        rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 0u32 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 1u32 ||
+        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 0u64 || schmonDelay(sch, 10000000u64) != 1000000u64) { return 2i32 }
+    schmonRescueWork(sch)
+    if (rawReadU32(sch + SCH_RETRY) == 0u32) { return 3i32 }
+    let thr = rawReadU64(sch + SCH_OFF_ALLTHR_PREV) - THR_OFF_ALL_PREV
+    dlPushHead(sch + SCH_OFF_THR_HEAD_PREV, thr + THR_OFF_LINK_PREV)
+    rawWriteU32(sch + SCH_OFF_THR_FREE_NUM, 1u32)
+    schmonRescueWork(sch)
+    if (rawReadU32(sch + SCH_RETRY) != 0u32 || rawReadU64(thr + THR_OFF_PROCESSOR) != 0u64 ||
+        rawReadU32(thr + THR_OFF_SEM) != 1u32) { return 4i32 }
+    futexSemWait(thr + THR_OFF_SEM)
+    consumeAssignment(thr)
+    let other = rawReadU64(thr + THR_OFF_PROCESSOR)
+    if (other == 0u64 || procStealFrom(other, p, false, thr + THR_POLL_READY) != 0u64 ||
+        procStealFrom(other, p, true, thr + THR_POLL_READY) != task || scheduleHasAnyWork(sch)) { return 5i32 }
+    dropSearch(sch, thr)
+    return 0i32
+}
+
+@C
+func retireProbe(): Int32 {
+    let sch = makeTestSchedule(2u32)
+    let p = curProcessor()
+    let thr = curThread()
+    let remote = procAlloc(sch, 0u64)
+    let tasks = testTasks(sch, 2u64)
+    if (!beginSearch(sch, thr)) { return 1i32 }
+    // Publish after the last steal. S suppresses both producer wakes.
+    let _ = procEnqueue(remote, rawReadU64(tasks), false)
+    wakeAfterEnqueue(sch)
+    let _ = procEnqueue(remote, rawReadU64(tasks + 8u64), false)
+    wakeAfterEnqueue(sch)
+    if (!tryRetire(sch, p, thr) || !probeDemand(sch) || elect(sch, thr) != ELECT_OWNED) { return 2i32 }
+    if (nextRunnable(curProcessor()) != rawReadU64(tasks) ||
+        nextRunnable(curProcessor()) != rawReadU64(tasks + 8u64) || scheduleHasAnyWork(sch)) { return 3i32 }
+    if (!tryRetire(sch, curProcessor(), thr) || probeDemand(sch)) { return 4i32 }
+    return 0i32
+}
+
+@C
+func batchFairness(): Int32 {
+    let sch = testSchedule()
+    let p = curProcessor()
+    let tasks = testTasks(sch, 518u64)
+    let next = rawReadU64(tasks)
+    let _ = procEnqueue(p, next, false)
+    // Hole, 512 FIFO entries and 4 global overflow entries.
+    rawWriteU64(tasks + 8u64, 0u64)
+    let _ = schedLiveCJThreadAddBatch(tasks + 8u64, 517u32)
+    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 4u64 || nextRunnable(p) != rawReadU64(tasks + 514u64 * 8u64)) { return 1i32 }
+    rawWriteU64(p + PROC_OFF_SCHED_CNT, 31u64)
+    if (nextRunnable(p) != rawReadU64(tasks + 16u64) || rawReadU64(p + PROC_OFF_SCHED_CNT) != 32u64 ||
+        nextRunnable(p) != next) { return 2i32 }
+    let _ = schedLiveCJThreadAddBatch(tasks + 16u64, 1u32)
+    let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(p + PROC_OFF_DEQUE))
+    var item = 0u64
+    var i = 3u64
+    while (i <= 514u64) {
+        let idx = if (i == 514u64) { 2u64 } else { i }
+        if (runqGrab(dq, unsafe { CPointer<UInt64>(inout item) }, 1u64) != 1u64 ||
+            item != rawReadU64(tasks + idx * 8u64)) { return 3i32 }
+        i++
+    }
+    while (i < 518u64) {
+        if (procGlobalRead(sch, p, false) != rawReadU64(tasks + i * 8u64)) { return 4i32 }
+        i++
+    }
+    return if (scheduleHasAnyWork(sch)) { 5i32 } else { 0i32 }
+}
+
+func checkLinks(head: UInt64, count: UInt32): Bool {
+    var node = head
+    var i = 0u32
+    while (i <= count) {
+        let next = rawReadU64(node + 8u64)
+        if (next == 0u64 || rawReadU64(next) != node || (next == head) != (i == count)) { return false }
+        node = next
+        i++
+    }
+    return true
+}
+
+@C
+func freeSplice(): Int32 {
+    let sch = testSchedule()
+    let p = curProcessor()
+    let tasks = testTasks(sch, 64u64)
+    var i = 0u32
+    while (i < 64u32) {
+        let task = rawReadU64(tasks + UInt64(i) * 8u64)
+        rawWriteU32(task + CJT_OFF_STATE, CJTHREAD_STATE_IDLE)
+        procFreelistPut(p, task)
+        i++
+        let local = if (i == 64u32) { 32u32 } else { i }
+        if (rawReadU32(p + PROC_OFF_FNUM) != local || !checkLinks(p + PROC_OFF_FHEAD_PREV, local) ||
+            rawReadU32(sch + SCH_OFF_GFREE_NUM) != i - local || !checkLinks(sch + SCH_OFF_GFREE_PREV, i - local)) { return 1i32 }
+    }
+    while (i != 0u32) {
+        i--
+        let idx = if (i >= 32u32) { i } else { 31u32 - i }
+        if (procFreelistGet(p) != rawReadU64(tasks + UInt64(idx) * 8u64) ||
+            !checkLinks(p + PROC_OFF_FHEAD_PREV, i % 32u32)) { return 2i32 }
+    }
+    return if (procFreelistGet(p) != 0u64 || !checkLinks(sch + SCH_OFF_GFREE_PREV, 0u32)) { 3i32 } else { 0i32 }
+}
+
+@C
+func deadlineReset(): Int32 {
+    let sch = testSchedule()
+    let np = ensureSchNetpoll(sch)
+    let node = schedCalloc(TN_SIZE)
+    let fn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = testHook
+    let callback = UInt64(CPointer<Unit>(fn).toUIntNative())
+    let ddl = UInt64(schedMonotonicNanos()) + 50000000u64
+    rawWriteU32(np + NP_CONSUMER, NP_BLOCKING)
+    rawWriteU64(np + NP_POLL_UNTIL, ddl)
+    if (!schedArmDeadlineAt(node, ddl + 1000u64, callback, node) ||
+        rawReadU32(np + NP_BREAK_PENDING) != 0u32 || timerEarliest(sch) != ddl + 1000u64) { return 1i32 }
+    schedDrainDeadline(node)
+    if (!schedArmDeadlineAt(node, ddl - 1000u64, callback, node) ||
+        rawReadU32(np + NP_BREAK_PENDING) != 1u32 || timerEarliest(sch) != ddl - 1000u64) { return 2i32 }
+    schedDrainDeadline(node)
+    rawWriteU32(np + NP_CONSUMER, 0u32)
+    let _ = schedLiveSchdpollAcquire(sch, curThread() + THR_POLL_READY, POLL_READY_MAX, 0i32)
+    if (rawReadU32(np + NP_BREAK_PENDING) != 0u32) { return 3i32 }
+    return 0i32
+}
+
+@C
+func twoSearchers(): Int32 {
+    let sch = makeTestSchedule(3u32)
+    let thr = curThread()
+    let p = curProcessor()
+    let other = threadAlloc(sch)
+    let p2 = procAlloc(sch, 0u64)
+    installProcessor(other, p2)
+    let remote = procAlloc(sch, 0u64)
+    if (!beginSearch(sch, thr) || !beginSearch(sch, other)) { return 1i32 }
+    if (!tryRetire(sch, p, thr) || rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32) { return 2i32 }
+    // Work appears between the first retirement and the last dispatch.
+    let task = rawReadU64(testTasks(sch, 1u64))
+    let _ = procEnqueue(remote, task, true)
+    wakeAfterEnqueue(sch)
+    registerIdleCarrier(sch)
+    resetSpinning(sch, other)
+    if (rawReadU64(thr + THR_OFF_NEXT_PROC) != p || rawReadU32(thr + THR_OFF_SEM) != 1u32 ||
+        rawReadU64(p + PROC_OFF_THREAD) != 0u64) { return 3i32 }
+    // Detached completion in the interval between the post and wait.
+    let pending = rawReadU64(testTasks(sch, 1u64))
+    rawWriteU32(pending + CJT_OFF_STATE, CJTHREAD_STATE_PENDING)
+    if (schedLiveCJThreadReadyForBroadcast(pending, sch) || localWork(p) ||
+        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 1u64) { return 4i32 }
+    futexSemWait(thr + THR_OFF_SEM)
+    consumeAssignment(thr)
+    if (nextRunnable(p) != pending || nextRunnable(p) != task || scheduleHasAnyWork(sch)) { return 5i32 }
+    dropSearch(sch, thr)
+    return 0i32
+}
+
+@C
+func burstBoundary(): Int32 {
+    let sch = makeTestSchedule(12u32)
+    let tasks = testTasks(sch, 16u64)
+    let _ = schedLiveCJThreadAddBatch(tasks, 4u32)
+    let _ = schedLiveCJThreadAddBatch(tasks + 32u64, 4u32)
+    if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32 || rawReadU32(sch + SCH_DIRECT) != 0u32 ||
+        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 4u64 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 10u32) { return 1i32 }
+    let _ = procAlloc(sch, 0u64)
+    let _ = procAlloc(sch, 0u64)
+    let _ = schedLiveCJThreadAddBatch(tasks + 64u64, 8u32)
+    if (rawReadU32(sch + SCH_DIRECT) != 0u32 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 8u32 ||
+        rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 8u64) { return 2i32 }
+    return 0i32
+}
+
+@C
+func burstRollback(): Int32 {
+    let sch = makeTestSchedule(16u32)
+    rawWriteU32(sch + SCH_OFF_UNBOUND_WORKERS, 16u32)
+    let _ = schedLiveCJThreadAddBatch(testTasks(sch, 8u64), 8u32)
+    if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 1u32 || rawReadU32(sch + SCH_DIRECT) != 0u32 ||
+        rawReadU32(sch + SCH_STARTING) != 0u32 || rawReadU32(sch + SCH_OFF_PROC_FREE_NUM) != 14u32 ||
+        rawReadU32(sch + SCH_RETRY) != 1u32 || rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 4u64) { return 1i32 }
+    closeAdmission(sch)
+    if (elect(sch, 0u64) != ELECT_STOP || rawReadU32(sch + SCH_RETRY) != 0u32) { return 2i32 }
+    let worker = rawReadU64(sch + SCH_OFF_ALLTHR_PREV) - THR_OFF_ALL_PREV
+    futexSemWait(worker + THR_OFF_SEM)
+    consumeAssignment(worker)
+    dropSearch(sch, worker)
+    procRelease(rawReadU64(worker + THR_OFF_PROCESSOR))
+    return if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 0u32) { 3i32 } else { 0i32 }
 }

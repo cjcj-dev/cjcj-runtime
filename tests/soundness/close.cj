@@ -46,3 +46,27 @@ func closeRace(): Int32 {
     if (netSchdfdRegister(fd) != 0i32 || netSockSendNonBlock(sock, buf, 1u32, 0i32) != 1i32) { return 12 }
     return netSockClose(sock)
 }
+
+@FastNative
+foreign func shutdown(fd: Int32, how: Int32): Int32
+
+@C
+func recvWindow(): Int32 {
+    var fds = VArray<Int32, $2>(repeat: 0i32)
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }
+    let fd = fds[0]
+    let sock = netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION)
+    if (netSchdfdRegister(fd) != 0i32) { return 2 }
+    var byte = 42u8
+    let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+    if (netSockRecvNonBlock(sock, buf, 1u32, 0i32) != -1i32 || netSockErrnoGet() != ERRNO_SOCK_EAGAIN) { return 3 }
+    let until = fdDeadline(50000000u64)
+    if (netSockRecvTimeout(sock, buf, 1u32, 0i32, 50000000u64) != -1i32 ||
+        netSockErrnoGet() != ERRNO_SOCK_TIMEOUT || fdRemaining(until) != 0u64) { return 4 }
+    if (netPalSendto(fds[1], buf, 1u64, 0i32, 0u64, 0u32).isErr() ||
+        unsafe { shutdown(fds[1], 1i32) } != 0i32) { return 5 }
+    byte = 0u8
+    if (netSockRecvTimeout(sock, buf, 1u32, 0i32, 0u64) != 1i32 || byte != 42u8) { return 6 }
+    if (netSockRecv(sock, buf, 1u32, 0i32) != 0i32) { return 7 }
+    return netSockClose(sock)
+}

@@ -18,7 +18,12 @@ cmake --build "$build/out" --target cjcj-runtime-merged --parallel
     python3 "$root/tests/soundness/aliases.py"
 # Give each case a fresh process and a fresh scheduler.
 failed=0
-for name in heapLayout threadLayout threadStateAbi shutdownRace closeRace workerCap idleHandoff boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap handleRecycle stripeFlush stripeRollover carrierPermits schedulerClock; do
+for name in heapLayout threadLayout schedulerLayout \
+    schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset \
+    burstBoundary burstRollback batchFairness freeSplice recvWindow \
+    threadStateAbi shutdownRace closeRace workerCap idleHandoff \
+    boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
+    handleRecycle stripeFlush stripeRollover carrierPermits schedulerClock; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
@@ -27,7 +32,7 @@ for name in heapLayout threadLayout threadStateAbi shutdownRace closeRace worker
         rc=$?
         echo "FAIL $name ($rc)"
         # Do not run the runtime with a known corrupt layout.
-        if [[ "$name" == heapLayout || "$name" == threadLayout ]]; then
+        if [[ "$name" == heapLayout || "$name" == threadLayout || "$name" == schedulerLayout ]]; then
             grep -F "return ${rc}i32" "$build/src/packages/rt_zgc_cycle/src/layout.cj" \
                 "$build/src/packages/rt_zgc_cycle/src/z_roots_live.cj" || true
             exit 1

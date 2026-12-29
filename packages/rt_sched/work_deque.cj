@@ -532,6 +532,7 @@ func runqPutBatch(dq: CPointer<WorkStealDeque>, src: CPointer<UInt64>, count: UI
     let t = atomicLoadI64(dequeBottomPtr(dq), MEMORY_ORDER_RELAXED)
     let h = atomicLoadI64(dequeTopPtr(dq), MEMORY_ORDER_ACQUIRE)
     let ring = unsafe { dequeLoadRingRelaxed(dq).read() }
+    if (t < h || UInt64(t - h) > ring.capacity) { return 0u64 }
     let room = ring.capacity - UInt64(t - h)
     let n = if (count < room) { count } else { room }
     var i = 0u64
@@ -542,4 +543,15 @@ func runqPutBatch(dq: CPointer<WorkStealDeque>, src: CPointer<UInt64>, count: UI
     }
     if (n != 0u64) { atomicStoreI64(dequeBottomPtr(dq), t + Int64(n), MEMORY_ORDER_RELEASE) }
     return n
+}
+
+// Unlike the approximate length hint, a negative retirement probe needs
+// stable bottom across the runnext read. Any instability justifies a retry.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func localWork(proc: UInt64): Bool {
+    let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+    let h = atomicLoadI64(dequeTopPtr(dq), MEMORY_ORDER_ACQUIRE)
+    let t = atomicLoadI64(dequeBottomPtr(dq), MEMORY_ORDER_ACQUIRE)
+    return h != t || atomicLoadU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), MEMORY_ORDER_ACQUIRE) != 0u64 ||
+        t != atomicLoadI64(dequeBottomPtr(dq), MEMORY_ORDER_ACQUIRE)
 }

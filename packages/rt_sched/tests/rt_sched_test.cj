@@ -1318,12 +1318,17 @@ func testLifecycleCliArgsThreadObjectSnapshotsAndSignals(): Unit {
         expectEqU64("lifecycle.startRet", startRet, 0x5A5Au64)
 
         // Thread object get/set/isInited + ReferenceNanoTime + coErrno
+        // Managed startup can populate this carrier's fallback slot. Start
+        // the lifecycle fixture with an empty slot and restore it afterwards.
+        let savedObject = schedLiveMccGetCurrentCJThreadObject()
+        let _ = schedLiveMccSetCurrentCJThreadObject(0u64)
         expectTrue("threadObj.initiallyFalse", !schedLiveMccIsThreadObjectInited())
         let _ = schedLiveMccSetCurrentCJThreadObject(0xCAFE_BABEu64)
         expectTrue("threadObj.afterSetTrue", schedLiveMccIsThreadObjectInited())
         expectEqU64("threadObj.getExact", schedLiveMccGetCurrentCJThreadObject(), 0xCAFE_BABEu64)
         let _ = schedLiveMccSetCurrentCJThreadObject(0u64)
         expectTrue("threadObj.cleared", !schedLiveMccIsThreadObjectInited())
+        let _ = schedLiveMccSetCurrentCJThreadObject(savedObject)
 
         let t0 = schedLiveMccReferenceNanoTime()
         let t1 = schedLiveMccReferenceNanoTime()
