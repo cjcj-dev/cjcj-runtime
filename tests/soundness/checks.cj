@@ -1,6 +1,7 @@
 package rt_api
 
-import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock}
+import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock,
+    checkSearchRollback, checkMonitorRescue}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_mem.rawReadU64
@@ -111,6 +112,18 @@ func callbackReap(): Int32 {
     frees = 0u32
     reapCallback(sch)
     return if (frees == 3u32) { 0i32 } else { 2i32 }
+}
+
+@C
+func lostWakeup(): Int32 {
+    let sch = testSchedule()
+    // Publish both before and after the last carrier becomes idle.
+    if (!checkSearchRollback(sch, false, false)) { return 1i32 }
+    if (!checkSearchRollback(sch, false, true)) { return 2i32 }
+    if (!checkSearchRollback(sch, true, false)) { return 3i32 }
+    if (!checkSearchRollback(sch, true, true)) { return 4i32 }
+    if (!checkMonitorRescue(sch)) { return 5i32 }
+    return 0i32
 }
 
 @C

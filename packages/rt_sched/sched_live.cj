@@ -1471,6 +1471,9 @@ func schGlobalQueuePushList(sch: UInt64, listPtr: UInt64, num: UInt32): Int32 {
     let cur = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
     memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), cur + UInt64(num), MEMORY_ORDER_RELEASE)
     spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    // Ready, AddBatch and spills must publish before either the searcher
+    // or free-P shortcut. Pair with the retiring worker's StoreLoad fence.
+    atomicFence(MEMORY_ORDER_SEQ_CST)
     return 0i32
 }
 
@@ -2416,6 +2419,8 @@ public func schedLiveCJThreadReady(cjt: UInt64): UInt64 {
     return 0u64
 }
 
+const BATCH_WAKE_LIMIT: UInt32 = 4u32
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
     if (listPtr == 0u64 || num == 0u32) { return 0i32 }
@@ -2442,8 +2447,13 @@ public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
             let _ = schGlobalQueuePushList(sch, rest + copied * 8u64, UInt32(n - copied))
         }
     }
-    // Publish the entire batch before starting one cascading searcher.
-    let _ = schedLiveProcessorWake(sch, 0u64)
+    // Use the partition snapshot only to size the burst. Keep the single
+    // searcher cascade unless more than two thirds of the Ps were idle.
+    // wakeProcessors rechecks capacity after publication for every start.
+    let limit = if (globalCount >= 4u32 && idle > rawReadU32(sch + SCH_OFF_PROC_NUM) * 2u32 / 3u32) {
+        BATCH_WAKE_LIMIT
+    } else { 1u32 }
+    let _ = wakeProcessors(sch, 0u64, limit)
     return 0i32
 }
 
@@ -2592,6 +2602,16 @@ func procFreeBack(sch: UInt64, proc: UInt64): Unit {
     spinUnlockAddr(sch + SCH_IDLE_LOCK)
 }
 
+// A retiring last searcher must order its decrement before checking for
+// work or passing the search on. Shutdown only balances the reservation:
+// procRelease can let the stopper destroy the schedule.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dropSearch(sch: UInt64): Bool {
+    if (memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32) != 1u32) { return false }
+    atomicFence(MEMORY_ORDER_SEQ_CST)
+    return true
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func procThreadExit(): Unit {
     let thr = curThread()
@@ -2606,7 +2626,7 @@ func procThreadExit(): Unit {
     if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
         rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
         if (sch != 0u64) {
-            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+            let _ = dropSearch(sch)
         }
     }
     // Releasing the processor lets the stopper continue: no schedule access after it.
@@ -2646,7 +2666,7 @@ func schedTrampThreadEntry(thr: UInt64): UInt64 {
     }
     if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
         rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
+        let _ = dropSearch(sch)
     }
     procRelease(rawReadU64(thr + THR_OFF_PROCESSOR))
     return 0u64
@@ -2721,6 +2741,22 @@ func threadAlloc(sch: UInt64): UInt64 {
     return created
 }
 
+// A bound carrier or syscall retake can give up a P with local work.
+// Publish that work before the idle mask hides it from thieves.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func publishLocalWork(sch: UInt64, proc: UInt64): Unit {
+    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
+    if (next != 0u64) { let _ = schGlobalQueuePushOne(sch, next) }
+    let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+    var buf = VArray<UInt64, $32>(repeat: 0u64)
+    let ptr = unsafe { CPointer<UInt64>(inout buf) }
+    while (true) {
+        let n = runqGrab(dq, ptr, 32u64)
+        if (n == 0u64) { return }
+        let _ = schGlobalQueuePushList(sch, UInt64(ptr.toUIntNative()), UInt32(n))
+    }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
     let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
@@ -2732,8 +2768,9 @@ func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
         spinLockAddr(sch + SCH_OFF_THR_LOCK)
         thr = takeIdleThreadLocked(sch)
         if (thr == 0u64) {
+            if (!searching) { publishLocalWork(sch, proc) }
             procFreeBack(sch, proc)
-            if (searching) { let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32) }
+            if (searching) { let _ = dropSearch(sch) }
         }
         spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
         if (thr == 0u64) {
@@ -2811,6 +2848,40 @@ func scheduleHasAnyWork(sch: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
+    return wakeProcessors(sch, hintProc, 1u32)
+}
+
+// A producer and the last parking P may both have relied on our reservation.
+// Once it is gone, recheck work and capacity even if procAlloc lost the P.
+// Repeated allocation failures must not spin a producer indefinitely.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func finishSearchWake(sch: UInt64, initialProc: UInt64): Bool {
+    var proc = initialProc
+    var retries = 0u32
+    while (true) {
+        if (proc == 0u64) {
+            if (!dropSearch(sch)) { return false }
+        } else if (threadAllocBindProcessor(proc, true)) {
+            return true
+        }
+        // Bind failure already dropped the reservation under the M lock.
+        if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32 ||
+            !scheduleHasAnyWork(sch)) { return false }
+        let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) { return false }
+        if (retries == 8u32) {
+            wakeSchmon(sch)
+            return false
+        }
+        if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 0u32, 1u32) != 0u32) { return false }
+        retries++
+        proc = procAlloc(sch, 0u64)
+    }
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wakeProcessors(sch: UInt64, hintProc: UInt64, limit: UInt32): UInt64 {
     if (sch == 0u64) { return 0u64 }
     let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
     if (st == SCHD_STATE_INIT || st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
@@ -2828,20 +2899,15 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
         }
         return 0u64
     }
-    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
-        return 0u64
+    let count = u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM)
+    var started = 0u32
+    while (started < limit) {
+        if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) { break }
+        let searching = memLdU32(count, MEMORY_ORDER_ACQUIRE)
+        if (searching >= limit || memCasU32(count, searching, searching + 1u32) != searching) { break }
+        if (!finishSearchWake(sch, procAlloc(sch, hintProc))) { break }
+        started++
     }
-    // The last searcher to find work passes the reservation on at dispatch.
-    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 0u32, 1u32) != 0u32) {
-        return 0u64
-    }
-    let proc = procAlloc(sch, hintProc)
-    if (proc == 0u64) {
-        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-        return 0u64
-    }
-    // The handoff owns both the P and the search reservation.
-    let _ = threadAllocBindProcessor(proc, true)
     return 0u64
 }
 
@@ -3076,7 +3142,7 @@ func processorScheduleLoop(): Unit {
             // Stop bound thread until bound CJThread wakes up
             rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
             rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
-            let _ = threadAllocBindProcessor(proc, false)
+            if (!threadAllocBindProcessor(proc, false)) { wakeAfterEnqueue(sch) }
             threadSleepLoop(thr)
             let nextP = rawReadU64(thr + THR_OFF_NEXT_PROC)
             rawWriteU64(thr + THR_OFF_PROCESSOR, nextP)
@@ -3096,7 +3162,7 @@ func processorScheduleLoop(): Unit {
         let nextCjt = nextRunnable(proc)
         if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
             rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-            if (memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32) == 1u32) {
+            if (dropSearch(sch)) {
                 // A producer may have skipped wakep while we were searching.
                 let _ = schedLiveProcessorWake(sch, 0u64)
             }
@@ -3214,6 +3280,7 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
             break
         }
         let now = UInt64(schedMonotonicNanos())
+        schmonRescueWork(sch)
         // 1. Poll netpoll (non-blocking) and dispatch ready cjthreads
         if (netpollAnyWaiters(sch) && now >= lastPoll + 10_000_000u64) {
             lastPoll = now
@@ -3251,6 +3318,15 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonRescueWork(sch: UInt64): Unit {
+    if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64 &&
+        memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) != 0u32 &&
+        memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+        let _ = schedLiveProcessorWake(sch, 0u64)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Bool {
     let pState = memLdU32(u64ToU32Ptr(proc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE)
     if (pState == PROC_STATE_IDLE || pState == PROC_STATE_EXITING) { return false }
@@ -3268,7 +3344,10 @@ func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Bool {
             if (scheduleHasAnyWork(sch) ||
                 (maskHas(sch, UInt64(rawReadU32(proc + PROC_OFF_INDEX)), TIMER_MASK) && timerCheckReadyProc(proc, now))) {
                 if (memCasU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_SYSCALL, PROC_STATE_RUNNING) == PROC_STATE_SYSCALL) {
-                    if (!threadAllocBindProcessor(proc, false)) { return false }
+                    if (!threadAllocBindProcessor(proc, false)) {
+                        wakeAfterEnqueue(sch)
+                        return false
+                    }
                     let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_PREEMPT_SYS_CNT), 1u64)
                     return true
                 }

@@ -555,7 +555,7 @@ public func syncLiveFutureInit(future: UInt64): UInt64 {
         syncFutureInit(future)
         return 0u64
     }
-    rawWriteU8(future + LF_COMPLETE, 0u8)
+    atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_COMPLETE), 0u32)
     atomicStoreReleaseU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), 0u32)
     liveStore64(future + LF_WAIT_NATIVE, 0u64)
     return 0u64
@@ -669,7 +669,7 @@ public func syncLiveFutureNotifyAll(future: UInt64): UInt64 {
         syncFutureNotifyAll(future)
         return 0u64
     }
-    rawWriteU8(future + LF_COMPLETE, 1u8)
+    atomicStoreU32(syncAddrToU32Ptr(future + LF_COMPLETE), 1u32, MEMORY_ORDER_SEQ_CST)
     atomicFenceSeqCst()
     if (atomicLoadAcquireU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE)) == 0u32) {
         return 0u64
