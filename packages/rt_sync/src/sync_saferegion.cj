@@ -14,7 +14,6 @@
 // 100% `@NoHeapAlloc` & `--freestanding -O2` clean.
 
 package rt_sync
-import rt_sched.schedOnWorker
 
 import rt_asm.{asmCallFn3}
 import rt_sched.schedCarrierId
@@ -315,17 +314,16 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
     }
     let index = (token >> 8u64) - 1u64
     var slot = 0u64
-    if (!schedOnWorker() && index < SR_MAX_THREADS && (token & 255u64) == 1u64) {
-        slot = ctrl + SR_TABLE_OFFSET + index * SR_THREAD_STRIDE
-        // A table-overflow hook token may have the same bit pattern.
-        if (atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE)) != 0u32 &&
-            atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_TID)) != syncCurrentTid()) {
-            slot = 0u64
+    let tid = syncCurrentTid()
+    if (index < SR_MAX_THREADS && (token & 255u64) == 1u64) {
+        let candidate = ctrl + SR_TABLE_OFFSET + index * SR_THREAD_STRIDE
+        // A suspended task can resume on another worker. Never use its
+        // original slot unless it still belongs to the current carrier.
+        if (atomicLoadAcquireU64(syncAddrToU64Ptr(candidate + SR_THR_OFF_TID)) == tid) {
+            slot = candidate
         }
-    } else {
-        // Nested, byte-truncated and explicit native leave tokens.
-        slot = srFindThreadSlot(ctrl, syncCurrentTid())
     }
+    if (slot == 0u64) { slot = srFindThreadSlot(ctrl, tid) }
     if ((token & 1u64) == 0u64) {
         if (slot != 0u64) {
             let depth = atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH))
@@ -354,10 +352,12 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
         let hsPtrAddr = atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_HANDSHAKE_SAFE_PTR))
         while (true) {
             if (hsPtrAddr != 0u64) {
-                atomicStoreU32(syncAddrToU32Ptr(hsPtrAddr), 0u32, MEMORY_ORDER_SEQ_CST)
+                atomicStoreReleaseU32(syncAddrToU32Ptr(hsPtrAddr), 0u32)
             }
+            // MEMORY_ORDER_SEQ_CST lowers to inline xchg on x86_64 (full
+            // store-load barrier) and stlr on AArch64 (RCsc-ordered before
+            // the subsequent ldar pause load), avoiding a redundant mfence.
             atomicStoreU32(inSafePtr, SYNC_SAFEREGION_FALSE, MEMORY_ORDER_SEQ_CST)
-            atomicFenceSeqCst()
             let pauseVal = atomicLoadU32(pausePtr, MEMORY_ORDER_SEQ_CST)
             if (pauseVal == 0u32) {
                 break
@@ -694,9 +694,15 @@ public func syncReleaseCarrier(): Unit {
 // worker active before saving SP, then rebuild nesting on the new worker.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSuspendSafe(): UInt64 {
-    let slot = srFindThreadSlot(syncSaferegionCtrlPeek(), syncCurrentTid())
+    let ctrl = syncSaferegionCtrlPeek()
+    let slot = srFindThreadSlot(ctrl, syncCurrentTid())
     if (slot == 0u64) { return 0u64 }
     let depth = atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH))
-    if (depth != 0u32) { syncLeaveSaferegion(1u64) }
+    // The active worker must cover the interval between saving SP and
+    // publishing PENDING. Pass the slot-indexed token so leave stays O(1).
+    if (depth != 0u32) {
+        let index = (slot - ctrl - SR_TABLE_OFFSET) / SR_THREAD_STRIDE
+        syncLeaveSaferegion(((index + 1u64) << 8u64) | 1u64)
+    }
     return UInt64(depth)
 }

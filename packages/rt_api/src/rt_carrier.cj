@@ -142,10 +142,10 @@ foreign func cj_tls_set_carrier(tls: UInt64): Unit
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtSetCarrier(tls: UInt64): Bool {
-    let ok = unsafe { pthread_setspecific(g_carrierKey, tls) } == 0i32
-    // Never leave a pointer to a released carrier in the fast slot.
-    if (ok || tls == 0u64) { unsafe { cj_tls_set_carrier(tls) } }
-    return ok
+    // Linux readers use only cj_carrier_tls_slot. The pthread key has
+    // no destructor and the cleaner owns a separate key.
+    unsafe { cj_tls_set_carrier(tls) }
+    return true
 }
 
 @When[os != "Linux" || env == "android" || env == "ohos"]

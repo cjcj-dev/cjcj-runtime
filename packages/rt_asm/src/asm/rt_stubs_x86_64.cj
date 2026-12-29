@@ -152,7 +152,30 @@ CJ_MCC_C2NStub:
 
     .global unwindPCForC2NStubStart
 unwindPCForC2NStubStart:
+    .ifdef .Llinux
+    // Only dispatched M:N tasks mirror the guard at TLD+40. A native
+    // caller may reuse r15, and overflow handling can disarm this word.
+    testq   %r15, %r15
+    jz      .L_c2n_guard_slow
+    testq   $7, %r15              // task TLS is naturally aligned
+    jnz     .L_c2n_guard_slow
+    movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %rax
+    cmpq    %fs:(%rax), %r15
+    jne     .L_c2n_guard_slow
+    cmpq    $0, 112(%r15)         // TASK_WORKER
+    je      .L_c2n_guard_slow
+    movq    24(%r15), %rax
+    testq   %rax, %rax
+    jz      .L_c2n_guard_slow
+    cmpl    $0, 4(%rax)          // SCHD_TYPE_DEFAULT
+    jne     .L_c2n_guard_slow
+    movq    40(%r15), %rax
+    testq   %rax, %rax
+    jnz     .L_c2n_guard_ready
+.L_c2n_guard_slow:
+    .endif
     callq   CJ_CJThreadStackGuardGet@PLT
+.L_c2n_guard_ready:
     // rbx = cpStackSize
     movq    16(%rbp), %rbx
     addq    %rbx, %rax
@@ -160,14 +183,14 @@ unwindPCForC2NStubStart:
     jbe     .L_c2n_stack_check_fail
 
     movq    %rbp, %rsi             // fa = rbp
-    call    .L_c2n_current_pc
-.L_c2n_current_pc:
+    leaq    unwindPCForC2NStub(%rip), %rdi
     .global unwindPCForC2NStub
 unwindPCForC2NStub:
-    popq    %rdi                   // pc = unwindPCForC2NStub
     movq    %r15, %rdx             // threadLocalData
     callq   MRT_C2N_Enter@PLT      // merged: SaveC2NContext + EnterSaferegion
-    movb    %al, -232(%rbp)
+    // Preserve the full 64-bit saferegion token in a nonvolatile register.
+    // The adjacent -228(%rbp) word holds the NoFP / OHOS flag.
+    movq    %rax, %rbx
     .ifdef .Lohos
     movl    $0, -228(%rbp)
     movq    %rsp, %rdi
@@ -177,13 +200,12 @@ unwindPCForC2NStub:
     // Save rsp before copying stack arguments arg6, arg7, ...
     movq    %rsp, -240(%rbp)
 
-    // rbx = cpStackSize, r12 = calleeAddr
-    movq    16(%rbp), %rbx
+    // rbx = saferegion token, r12 = calleeAddr
     movq    24(%rbp), %r12
 
     movq    %rbp, %r14
     addq    $32,  %r14
-    addq    %rbx, %r14
+    addq    16(%rbp), %r14
     movq    %rbp, %r13
     addq    $32,  %r13
 
@@ -243,7 +265,7 @@ unwindPCForC2NStub:
 
     // Restore rsp prior to arg copy and leave saferegion / C2N context
     movq    -240(%rbp), %rsp
-    movzbl  -232(%rbp), %edi
+    movq    %rbx, %rdi
     .ifdef .Lohos
     movl    -228(%rbp), %esi
     .endif
@@ -937,6 +959,7 @@ CJ_MCC_I2NStubEnd:
     .size   \funcNameStub, .-\funcNameStub
     .endm
 
+    .p2align 6
     .global unwindPCForC2RStubStart
 unwindPCForC2RStubStart:
     CalleeSavedRegistersStub .LMCC_PackageInitBegin CJ_MCC_PackageInitBegin
