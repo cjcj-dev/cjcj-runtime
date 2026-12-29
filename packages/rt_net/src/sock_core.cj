@@ -410,7 +410,7 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
                 break
             }
             if (shot != IO_FALLBACK) {
-                let err = if (shot == -SYS_EAGAIN) { streamWait(inFd, timeoutNs) } else { -shot }
+                let err = if (shot == -SYS_EAGAIN) { streamWait(inFd, timeoutNs, false) } else { -shot }
                 if (err == 0i32 || err == IO_FALLBACK) { continue }
                 let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
                 let _ = netSockErrnoSet(mapWaitErr(err))
@@ -592,6 +592,7 @@ public func netSockClose(sock: Int64): Int32 {
         return -1i32
     }
     let _ = netSchdfdDeregister(rawFd)
+    if (netType == NET_TYPE_TCP) { resetStreamHints(rawFd) }
     let cr = netPalClose(rawFd)
     if (cr.isErr()) {
         let _ = netSockErrnoSet(cr.errno())
@@ -700,6 +701,14 @@ public func netSockSendNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    if (netType == NET_TYPE_TCP && flags == 0i32 && hasStreamTable()) {
+        let rc = flushWithSend(rawFd, buf, len)
+        if (rc != IO_FALLBACK) {
+            if (rc >= 0i32) { return rc }
+            let _ = netSockErrnoSet(if (rc == -SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { -rc })
+            return -1i32
+        }
+    }
     while (true) {
         let r = netPalSendto(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u32)
         if (r.isOk()) { return r.valI32() }
@@ -774,7 +783,7 @@ public func netSockRecvTimeout(
                     let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
                     return shot
                 }
-                let err = if (shot == -SYS_EAGAIN) { streamWait(rawFd, timeoutNs) } else { -shot }
+                let err = if (shot == -SYS_EAGAIN) { streamWait(rawFd, timeoutNs, false) } else { -shot }
                 if (err == 0i32 || err == IO_FALLBACK) { continue }
                 let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
                 let _ = netSockErrnoSet(mapWaitErr(err))
@@ -849,6 +858,7 @@ public func netSockRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
         let e = r.errno()
         if (e == SYS_EINTR) { continue }
         if (e == SYS_EAGAIN) {
+            if (netType == NET_TYPE_TCP) { noteReadMiss(rawFd, flags) }
             let _ = netSockErrnoSet(ERRNO_SOCK_EAGAIN)
         } else {
             let _ = netSockErrnoSet(e)
@@ -873,7 +883,7 @@ public func netSockWaitRecvTimeout(sock: Int64, timeoutNs: UInt64): Int32 {
         let entry = getSchdfdEntry(rawFd, false)
         let lk = schdfdLockEntry(entry, SCHDFD_EV_READ)
         if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
-        let rc = streamWait(rawFd, timeoutNs)
+        let rc = streamWait(rawFd, timeoutNs, true)
         let err = if (rc == IO_FALLBACK) {
             schdfdWaitCore(entry, rawFd, SCHDFD_EV_READ, timeoutNs)
         } else { rc }

@@ -82,7 +82,7 @@ main(): Int64 {
 }
 
 // Exercise the SDK split TCP read/wait ABI. Read in fragments smaller
-// than a provided buffer and wrap the 1024-entry pool on a single stream.
+// than a provided buffer and wrap the pool repeatedly on a single stream.
 func tcpFragments(): Int64 {
     let server = TcpServerSocket(bindAt: 0)
     server.bind()
@@ -110,6 +110,47 @@ func tcpFragments(): Int64 {
     sender.get()
     socket.close()
     if (offset != block.size * 80) { return 8 }
+
+    // Keep several reads armed as other tasks submit sends. Overwrite
+    // each borrowed send buffer immediately and check ordering at the peer.
+    let peers = Array<(TcpSocket, TcpSocket)>(32, { _ =>
+        let peer = TcpSocket("127.0.0.1", port)
+        peer.connect()
+        let reader = server.accept()
+        reader.readTimeout = Duration.second * 10
+        peer.readTimeout = Duration.second * 10
+        (peer, reader)
+    })
+    let echoes = Array<Future<Bool>>(peers.size, { i =>
+        let reader = peers[i][1]
+        spawn {
+            let bytes = Array<Byte>(1, repeat: 0)
+            for (j in 0..64) {
+                if (reader.read(bytes) != 1 || bytes[0] != UInt8(i + j)) { return false }
+                reader.write(bytes)
+                bytes[0] = 255
+            }
+            true
+        }
+    })
+    let clients = Array<Future<Bool>>(peers.size, { i =>
+        let peer = peers[i][0]
+        spawn {
+            let bytes = Array<Byte>(1, repeat: 0)
+            for (j in 0..64) {
+                bytes[0] = UInt8(i + j)
+                peer.write(bytes)
+                bytes[0] = 255
+                if (peer.read(bytes) != 1 || bytes[0] != UInt8(i + j)) { return false }
+            }
+            true
+        }
+    })
+    for (i in 0..peers.size) {
+        if (!clients[i].get() || !echoes[i].get()) { return 11 }
+        peers[i][0].close()
+        peers[i][1].close()
+    }
 
     // Reuse the same small set of descriptors. Alternate closing a parked
     // reader with closing while a selected buffer still has unread bytes.

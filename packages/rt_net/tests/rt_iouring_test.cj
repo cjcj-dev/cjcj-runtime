@@ -252,7 +252,18 @@ func testTcp(ring: UInt64, client: Int32, server: Int32, out: UInt64): Unit {
         let id = UInt16(f >> IORING_CQE_BUFFER_SHIFT)
         let want = IORING_CQE_F_BUFFER | IORING_CQE_F_MORE
         check((f & want) == want && id < 4u16, 60)
-        check(rawMemCompare(data + UInt64(id) * 128u64, req, REQUEST) == 0i32, 61)
+        let selected = data + UInt64(id) * 128u64
+        check(rawMemCompare(selected, req, REQUEST) == 0i32, 61)
+        // Echo the selected bytes directly. Submit both directions in one
+        // enter and retain the buffer until SEND has actually completed.
+        check(ioUringPrepRecv(ring, client, reply, UInt32(REQUEST), 101u64) &&
+            ioUringPrepSend(ring, server, selected, UInt32(REQUEST), 102u64), 95)
+        waitFor(ring, out, 2u32, 2i32)
+        let first = rawReadU64(out)
+        let second = rawReadU64(out + 8u64)
+        check((first == 101u64 && second == 102u64) || (first == 102u64 && second == 101u64), 96)
+        check(result(out, 0u64) == Int32(REQUEST) && result(out, 1u64) == Int32(REQUEST) &&
+            rawMemCompare(reply, req, REQUEST) == 0i32, 97)
         check(ioUringRecycleBuf(ring, id) && !ioUringRecycleBuf(ring, id), 62)
         i++
     }

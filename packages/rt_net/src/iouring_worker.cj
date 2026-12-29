@@ -24,6 +24,10 @@ const IO_WRITE = 1i32
 const IO_ACCEPT = 2i32
 const IO_POLL = 3i32
 
+const IORING_SETUP_TASKRUN_FLAG = 0x200u32
+const IORING_SQ_CQ_OVERFLOW = 2u32
+const IORING_SQ_TASKRUN = 4u32
+
 // Worker state. A zero operation count permits the ordinary epoll/futex idle path.
 const IO_RING = 0u64
 const IO_HEAD = 8u64
@@ -33,13 +37,16 @@ const IO_CLOSE_EPOCH = 32u64
 const IO_STREAMS = 40u64
 const IO_TICK = 48u64
 const IO_POOL_LOCK = 56u64
-const IO_BATCH = 64u64
+const IO_POOL_TRIED = 60u64
+const IO_SEND_RESULT = 64u64
+const IO_RESCAN = 68u64
 const IO_BYTES = 4096u64
 const IO_ENTRIES = 1024u64
-const POOL_STRIDE = 4096u64
+const POOL_ENTRIES = 256u64
+const POOL_STRIDE = 2048u64
 // One 16-byte node per provided buffer: next, remaining length, offset.
-const POOL_DATA = IO_ENTRIES * POOL_STRIDE
-const POOL_BYTES = POOL_DATA + IO_ENTRIES * 16u64
+const POOL_DATA = POOL_ENTRIES * POOL_STRIDE
+const POOL_BYTES = POOL_DATA + POOL_ENTRIES * 16u64
 
 // A stable, demand-paged slot per Schdfd. Its lock protects ownership and
 // the FIFO across CJThread migration. List links belong only to the issuer.
@@ -65,6 +72,8 @@ const ST_ACCEPT_NODE = 96u64
 const ST_ARMED = 1u32
 const ST_CANCEL = 2u32
 const ST_RETIRE = 4u32
+const ST_SPLIT = 8u32
+const MIGRATION_WAITS = 16u32
 
 // Intrusive completion slots live in the suspended native frames. The
 // owner unlinks each slot before publishing its CJThread to another worker.
@@ -106,7 +115,8 @@ func workerRing(): UInt64 {
     if (!caps.supported || !caps.forced) { return 0u64 }
     // Allow task work on ordinary syscall returns (notably sendto), so
     // a ready CQ can be harvested without entering the kernel again.
-    let setup = ringSetup(UInt32(IO_ENTRIES), IORING_SETUP_SINGLE_ISSUER)
+    let setup = ringSetup(UInt32(IO_ENTRIES), IORING_SETUP_SINGLE_ISSUER |
+        IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG)
     if (setup.isErr()) { return 0u64 }
     let ring = setup.valU64()
     // A sandbox can permit setup but deny enter. Verify it before
@@ -119,12 +129,7 @@ func workerRing(): UInt64 {
     if (state == 0u64) { ioUringDestroy(ring); return 0u64 }
     rawWriteU64(state + IO_RING, ring)
     rawWriteU64(state + IO_NEXT_DEADLINE, !0u64)
-    if (caps.hasBufRing && (caps.features & IORING_FEAT_NODROP) != 0u32 && ensureStreams()) {
-        let data = vmemCommitAnon(POOL_BYTES)
-        if (data != 0u64 && !ioUringRegisterBufRing(ring, 1u16, UInt32(IO_ENTRIES), data, UInt32(POOL_STRIDE))) {
-            let _ = vmemRelease(data, POOL_BYTES)
-        }
-    }
+    if (caps.hasBufRing && (caps.features & IORING_FEAT_NODROP) != 0u32) { let _ = ensureStreams() }
     schedInstallWorkerIO(state, pumpWorkerRing)
     return state
 }
@@ -195,7 +200,12 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
     let epoch = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) })
     let first = rawReadU64(state + IO_NEXT_DEADLINE)
     let now = if (first == !0u64) { 0u64 } else { UInt64(schedMonotonicNanos()) }
-    if (!exiting && first > now && epoch == rawReadU64(state + IO_CLOSE_EPOCH)) { return first - now }
+    let rescan = netU32Ptr(state + IO_RESCAN)
+    if (!exiting && first > now && epoch == rawReadU64(state + IO_CLOSE_EPOCH) &&
+        atomicLoadAcquireU32(rescan) == 0u32) { return first - now }
+    // Clear before taking any stream lock. A concurrent change is either
+    // covered by this scan or remains visible on the next dispatch.
+    atomicStoreReleaseU32(rescan, 0u32)
     rawWriteU64(state + IO_CLOSE_EPOCH, epoch)
     let ring = rawReadU64(state + IO_RING)
     var next = retireStreams(state, exiting, now)
@@ -225,23 +235,26 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
 @When[os == "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func drainWorker(state: UInt64): Unit {
-    let batch = state + IO_BATCH
-    let ring = rawReadU64(state + IO_RING)
+    let r = unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }
+    var head = rawReadU32(r.cqHead)
+    let tail = ringLoad(r.cqTail)
+    if (head == tail) { return }
     let sch = schedLiveGetCJThreadScheduler()
     var ready = 0u32
-    while (true) {
-        let n = ioUringDrainCqes(ring, batch, batch + 512u64, batch + 768u64, 64u32)
-        var i = 0u64
-        while (i < UInt64(n)) {
-            let tag = rawReadU64(batch + i * 8u64)
-            if ((tag & 2u64) != 0u64) {
-                streamCompletion(state, tag, Int32(rawReadU32(batch + 512u64 + i * 4u64)),
-                    rawReadU32(batch + 768u64 + i * 4u64))
-                i++
-                continue
-            }
+    // Consume directly from the shared CQ. Only advance the head after
+    // reading all fields. No scratch arrays or second pass over the CQEs.
+    while (head != tail) {
+        let addr = r.cqes + UInt64(head & r.cqMask) * 16u64
+        let cqe = unsafe { CPointer<IoUringCqe>(RawAddr.make(addr).toBytePtr()).read() }
+        head++
+        let tag = cqe.userData
+        if (tag == 0u64) {
+            rawWriteU32(state + IO_SEND_RESULT, UInt32(cqe.res))
+        } else if ((tag & 2u64) != 0u64) {
+            streamCompletion(state, tag, cqe.res, cqe.flags)
+        } else {
             let op = tag & !1u64
-            if (op == tag) { rawWriteU32(op + OP_RESULT, rawReadU32(batch + 512u64 + i * 4u64)) }
+            if (op == tag) { rawWriteU32(op + OP_RESULT, UInt32(cqe.res)) }
             let refs = rawReadU64(op + OP_REFS) - 1u64
             rawWriteU64(op + OP_REFS, refs)
             if (refs == 0u64) {
@@ -253,10 +266,9 @@ func drainWorker(state: UInt64): Unit {
                 let _ = schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)
                 ready++
             }
-            i++
         }
-        if (n < 64u32) { break }
     }
+    ringStore(r.cqHead, head)
     if (ready > 1u32) { let _ = schedLiveProcessorWake(sch, 0u64) }
     if (rawReadU64(state + IO_COUNT) == 0u64) { rawWriteU64(state + IO_NEXT_DEADLINE, !0u64) }
 }
@@ -270,8 +282,8 @@ func drainWorker(state: UInt64): Unit {
 func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
     let exiting = mode == WORKER_IO_EXIT
     let ring = rawReadU64(state + IO_RING)
-    // nextRunnable calls POLL on every dispatch. Amortize GETEVENTS
-    // across busy tasks, but never defer an idle or shutdown flush.
+    // Defer pending SQEs to the next send while the worker has runnable
+    // tasks. Bound the batch by dispatches and flush immediately on idle.
     if (mode == WORKER_IO_POLL) {
         let tick = (rawReadU64(state + IO_TICK) + 1u64) & 15u64
         rawWriteU64(state + IO_TICK, tick)
@@ -285,7 +297,8 @@ func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
         let r = unsafe { ringPtr(ring).read() }
         let pending = rawReadU32(r.sqTail) != ringLoad(r.sqHead)
         let idle = min != 0u32 && rawReadU32(r.cqHead) == ringLoad(r.cqTail)
-        if ((idle || pending) && ioUringSubmitAndWait(ring, min, wait) == -95i32 && min != 0u32) {
+        if (pending && !idle) { let _ = ioUringSubmit(ring) }
+        if (idle && ioUringSubmitAndWait(ring, min, wait) == -95i32) {
             // Pre-EXT_ARG kernels support polling the ring fd.
             let _ = ioUringSubmit(ring)
             let token = syncEnterSaferegion()
@@ -346,18 +359,28 @@ func armStream(ring: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     return ioUringPrepRecvMultishot(ring, fd, st | 2u64)
 }
 
-// Called with ST_LOCK. The stream holds no reference to an SDK array.
+// Both accept and split receive now arm with the Schdfd read lock and
+// ST_LOCK held. The stream holds no reference to an SDK array.
 @When[os == "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     if (state == 0u64 || rawReadU64(state + IO_COUNT) >= IO_ENTRIES) { return false }
     let ring = rawReadU64(state + IO_RING)
-    if (unsafe { ringPtr(ring).read().buffers } == 0u64) { return false }
     let entry = getSchdfdEntry(fd, false)
     if (entry == 0u64) { return false }
-    // A buffered reader or epoll waiter already holding the read lock
-    // must remain the only consumer of the socket.
-    if (kind == IO_READ && atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_RLOCK)) != 0u32) { return false }
+    // Accept and one-shot I/O need no payload pool. Only allocate it
+    // when an empty TCP read is about to park on this issuer.
+    if (kind == IO_READ && unsafe { ringPtr(ring).read().buffers } == 0u64) {
+        if (rawReadU32(state + IO_POOL_TRIED) != 0u32) { return false }
+        rawWriteU32(state + IO_POOL_TRIED, 1u32)
+        if (!ioUringProbeCapabilities().hasBufRing) { return false }
+        let data = vmemCommitAnon(POOL_BYTES)
+        if (data == 0u64) { return false }
+        if (!ioUringRegisterBufRing(ring, 1u16, UInt32(POOL_ENTRIES), data, UInt32(POOL_STRIDE))) {
+            let _ = vmemRelease(data, POOL_BYTES)
+            return false
+        }
+    }
     let ref = netU64Ptr(entry + FD_OFF_REF)
     while (true) {
         let old = atomicLoadAcquireU64(ref)
@@ -385,8 +408,18 @@ func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func returnBuffer(state: UInt64, id: UInt16): Unit {
     streamLock(state + IO_POOL_LOCK)
-    let _ = ioUringRecycleBuf(rawReadU64(state + IO_RING), id)
+    // The worker consumes each CQE once and removes a node exactly once.
+    // Only public drain/recycle callers need the extra ownership bitmap.
+    ringProvide(unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }, id)
     streamUnlock(state + IO_POOL_LOCK)
+}
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rescanOwner(st: UInt64): Unit {
+    // ST_LOCK keeps the issuer alive. Only an actual Schdfd close needs
+    // to publish the global epoch and make every worker walk its lists.
+    atomicStoreReleaseU32(netU32Ptr(rawReadU64(st + ST_OWNER) + IO_RESCAN), 1u32)
 }
 
 @When[os == "Linux"]
@@ -396,7 +429,7 @@ func popStream(st: UInt64, node: UInt64): Unit {
     rawWriteU64(st + ST_HEAD, next)
     if (next == 0u64) {
         rawWriteU64(st + ST_TAIL, 0u64)
-        if ((rawReadU32(st + ST_FLAGS) & ST_ARMED) == 0u32) { signalRingClose() }
+        if ((rawReadU32(st + ST_FLAGS) & ST_ARMED) == 0u32) { rescanOwner(st) }
     }
 }
 
@@ -409,7 +442,7 @@ func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32)
         if (err == IO_FALLBACK) { return -SYS_EAGAIN }
         if (err != 0i32 && (flags & 2i32) == 0i32) {
             rawWriteU32(st + ST_ERROR, UInt32(IO_FALLBACK))
-            signalRingClose()
+            rescanOwner(st)
         }
         return err
     }
@@ -439,6 +472,75 @@ func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32)
     return Int32(n)
 }
 
+// A detached slot can still carry the last split read or migration hint.
+// Schdfd has drained its references and close has not yet released the fd.
+@When[os != "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func resetStreamHints(_: Int32): Unit {}
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func resetStreamHints(fd: Int32): Unit {
+    let st = streamSlot(fd)
+    if (st == 0u64) { return }
+    streamLock(st + ST_LOCK)
+    if (rawReadU64(st + ST_OWNER) == 0u64) {
+        rawWriteU32(st + ST_FLAGS, 0u32)
+        rawWriteU32(st + ST_SKIP, 0u32)
+    }
+    streamUnlock(st + ST_LOCK)
+}
+
+// Restrict prefetch to an ordinary split TCP read that actually missed.
+// A standalone readiness wait must leave the bytes on the socket.
+@When[os != "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func noteReadMiss(_: Int32, _: Int32): Unit {}
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func noteReadMiss(fd: Int32, flags: Int32): Unit {
+    var st = streamSlot(fd)
+    if (st == 0u64) {
+        // A client may never have called accept. Probe once, without
+        // setting up any worker resources until the caller really waits.
+        let bits = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ringCaps) })
+        if ((bits & PROBED) != 0u64 && (bits & FORCED) == 0u64) { return }
+        let caps = ioUringProbeCapabilities()
+        if (!caps.forced || !caps.supported || !caps.hasBufRing ||
+            (caps.features & IORING_FEAT_NODROP) == 0u32 || !ensureStreams()) { return }
+        st = streamSlot(fd)
+        if (st == 0u64) { return }
+    }
+    streamLock(st + ST_LOCK)
+    if (rawReadU64(st + ST_OWNER) == 0u64) {
+        rawWriteU32(st + ST_FLAGS, if ((flags & !NET_MSG_DONTWAIT) == 0i32) { ST_SPLIT } else { 0u32 })
+    }
+    streamUnlock(st + ST_LOCK)
+}
+
+// A tight nonblocking retry loop must make progress even without a
+// scheduling point. Only enter with an empty CQ and actual work, including
+// a rearm after a terminal shot. ioUringSubmit skips an empty SQ.
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pollStream(st: UInt64, owner: UInt64): Unit {
+    let slot = schedWorkerIOState()
+    if (slot == 0u64 || rawReadU64(slot) != owner) { return }
+    let ring = rawReadU64(owner + IO_RING)
+    let r = unsafe { ringPtr(ring).read() }
+    if (rawReadU32(r.cqHead) == ringLoad(r.cqTail)) {
+        if ((ringLoad(r.sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32) {
+            let _ = ioUringSubmitAndWait(ring, 0u32, 0u64)
+        } else if (ioUringSubmit(ring) <= 0i32) {
+            return
+        }
+    }
+    streamUnlock(st + ST_LOCK)
+    drainWorker(owner)
+    streamLock(st + ST_LOCK)
+}
+
 @When[os != "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamRead(_: Int32, _: Int32, _: UInt64, _: UInt32, _: Int32, _: Bool): Int32 { return IO_FALLBACK }
@@ -448,30 +550,26 @@ func streamRead(_: Int32, _: Int32, _: UInt64, _: UInt32, _: Int32, _: Bool): In
 func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, start: Bool): Int32 {
     // Out-of-band and error-queue reads have independent kernel queues.
     if ((flags & 0x2001i32) != 0i32) { return IO_FALLBACK }
-    let state = if (start) { workerRing() } else { 0u64 }
+    let state = if (kind == IO_ACCEPT && start) { workerRing() } else { 0u64 }
     let st = streamSlot(fd)
     if (st == 0u64) { return IO_FALLBACK }
-    if (state != 0u64) {
-        let r = unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }
-        if (rawReadU32(r.cqHead) != ringLoad(r.cqTail)) { drainWorker(state) }
-    }
     streamLock(st + ST_LOCK)
     let owner = rawReadU64(st + ST_OWNER)
     if (owner == 0u64) {
-        let skip = rawReadU32(st + ST_SKIP)
-        rawWriteU32(st + ST_SKIP, 0u32)
-        if (skip != 0u32 || (flags & !NET_MSG_DONTWAIT) != 0i32 || !startStream(state, st, fd, kind)) {
+        if (kind == IO_READ) {
             streamUnlock(st + ST_LOCK)
             return IO_FALLBACK
         }
+        if (rawReadU32(st + ST_SKIP) != 0u32 || !startStream(state, st, fd, kind)) {
+            rawWriteU32(st + ST_SKIP, 0u32)
+            streamUnlock(st + ST_LOCK)
+            return IO_FALLBACK
+        }
+    } else if (rawReadU64(st + ST_HEAD) == 0u64 && start) {
+        pollStream(st, owner)
     }
     let result = takeStream(st, kind, buf, len, flags)
     streamUnlock(st + ST_LOCK)
-    // A caller that retries nonblocking reads without ever parking must
-    // still make progress. The initial arm stays batched until dispatch.
-    if (result == -SYS_EAGAIN && owner != 0u64 && owner == state) {
-        let _ = ioUringSubmit(rawReadU64(state + IO_RING))
-    }
     return result
 }
 
@@ -503,27 +601,35 @@ func wakeStream(st: UInt64, waiter: UInt64, err: Int32): Unit {
 
 @When[os != "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func streamWait(_: Int32, _: UInt64): Int32 { return IO_FALLBACK }
+func streamWait(_: Int32, _: UInt64, _: Bool): Int32 { return IO_FALLBACK }
 
 // Caller owns the Schdfd read lock. Migration must wait for the final
 // shot before switching to epoll, or the old receiver can steal bytes.
 @When[os == "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func streamWait(fd: Int32, ns: UInt64): Int32 {
+func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
+    let state = if (arm && ns != 0u64) { workerRing() } else { 0u64 }
     let st = streamSlot(fd)
     if (st == 0u64) { return IO_FALLBACK }
-    let slot = schedWorkerIOState()
+    let slot = if (state == 0u64) { schedWorkerIOState() } else { 0u64 }
     streamLock(st + ST_LOCK)
-    let owner = rawReadU64(st + ST_OWNER)
+    var owner = rawReadU64(st + ST_OWNER)
     if (owner == 0u64) {
-        streamUnlock(st + ST_LOCK)
-        return IO_FALLBACK
+        if (state == 0u64 || rawReadU32(st + ST_FLAGS) != ST_SPLIT ||
+            rawReadU32(st + ST_SKIP) != 0u32 || !startStream(state, st, fd, IO_READ)) {
+            let skip = rawReadU32(st + ST_SKIP)
+            if (skip != 0u32) { rawWriteU32(st + ST_SKIP, skip - 1u32) }
+            rawWriteU32(st + ST_FLAGS, 0u32)
+            streamUnlock(st + ST_LOCK)
+            return IO_FALLBACK
+        }
+        owner = state
     }
     if (rawReadU64(st + ST_HEAD) != 0u64 || Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK) {
         streamUnlock(st + ST_LOCK)
         return 0i32
     }
-    if (slot != 0u64 && rawReadU64(slot) == owner) {
+    if (state == owner || (slot != 0u64 && rawReadU64(slot) == owner)) {
         // Only this issuer can complete the wait, after Mcall has saved
         // the stack. No per-request scheduler timer or waitqueue node.
         streamUnlock(st + ST_LOCK)
@@ -540,9 +646,12 @@ func streamWait(fd: Int32, ns: UInt64): Int32 {
         if (deadline < rawReadU64(owner + IO_NEXT_DEADLINE)) { rawWriteU64(owner + IO_NEXT_DEADLINE, deadline) }
         let _ = schedLiveCJThreadPark(0u64, 0u32, 0u64)
         return Int32(rawReadU32(ptr + 8u64))
-    } else {
+    }
+    // Only the issuer may cancel. Its completion wakes the stolen reader
+    // on the local runnext. Keep queued bytes until the reader takes them.
+    if (state != 0u64) {
         rawWriteU32(st + ST_FLAGS, rawReadU32(st + ST_FLAGS) | ST_RETIRE)
-        signalRingClose()
+        rescanOwner(st)
     }
     streamUnlock(st + ST_LOCK)
     if (ns == 0u64) { return ERRNO_SCHDFD_TIMEOUT }
@@ -579,8 +688,8 @@ func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32):
     var status = rawReadU32(st + ST_FLAGS)
     if ((tag & 1u64) != 0u64) {
         rawWriteU32(st + ST_FLAGS, status & !ST_CANCEL)
+        rescanOwner(st)
         streamUnlock(st + ST_LOCK)
-        signalRingClose()
         return
     }
     let ring = rawReadU64(state + IO_RING)
@@ -619,7 +728,7 @@ func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32):
             rawWriteU32(st + ST_ERROR, UInt32(result))
         }
         rawWriteU32(st + ST_FLAGS, status)
-        if ((status & ST_ARMED) == 0u32) { signalRingClose() }
+        if ((status & ST_ARMED) == 0u32) { rescanOwner(st) }
     }
     // A terminal failure such as ENOBUFS has no readable bytes. Wake
     // on detach in that case, after the owner has relinquished the fd.
@@ -647,7 +756,7 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
             if (ioUringPrepCancel(ring, st | 2u64, st | 3u64)) {
                 status = status | ST_CANCEL
             } else {
-                signalRingClose()
+                rescanOwner(st)
             }
         }
         rawWriteU32(st + ST_FLAGS, status)
@@ -674,8 +783,13 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
             // different issuer. Remote waiters use the stable queue.
             let waiter = rawReadU64(st + ST_WAITER)
             rawWriteU64(st + ST_WAITER, 0u64)
+            rawWriteU32(st + ST_FLAGS, 0u32)
             rawWriteU64(st + ST_OWNER, 0u64)
-            rawWriteU32(st + ST_SKIP, if (closing) { 0u32 } else { 1u32 })
+            // A stolen reader has just paid for cancellation. Let shared
+            // readiness handle a short burst before binding to another
+            // issuer. Keep the single retry on unsupported operations.
+            let moved = (status & ST_RETIRE) != 0u32 && rawReadU32(st + ST_KIND) == UInt32(IO_READ)
+            rawWriteU32(st + ST_SKIP, if (closing) { 0u32 } else if (moved) { MIGRATION_WAITS } else { 1u32 })
             streamUnlock(st + ST_LOCK)
             wakeStream(st, waiter, if (closing) { ERRNO_SCHDFD_FD_CLOSING } else { 0i32 })
             schdfdDropRef(entry)
@@ -706,3 +820,41 @@ func hasStreamTable(): Bool { return false }
 func hasStreamTable(): Bool {
     return atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_streamTable) }) != 0u64
 }
+
+// The split ABI borrows the caller's buffer for this call only. Append
+// a DONTWAIT send to an existing batch, returning the actual CQE before
+// the caller can unpin or reuse its bytes. No park or speculative success.
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func flushWithSend(fd: Int32, buf: UInt64, len: UInt32): Int32 {
+    let slot = schedWorkerIOState()
+    if (slot == 0u64) { return IO_FALLBACK }
+    let state = rawReadU64(slot)
+    if (state <= 1u64) { return IO_FALLBACK }
+    let ring = rawReadU64(state + IO_RING)
+    let r = unsafe { ringPtr(ring).read() }
+    let tail = rawReadU32(r.sqTail)
+    if (tail == ringLoad(r.sqHead) || (r.features & IORING_FEAT_NODROP) == 0u32) { return IO_FALLBACK }
+    if (!ringEnqueue(ring, IORING_OP_SEND, fd, buf, len, UInt32(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL),
+        0u64, 0u64, 0u16, false)) { return IO_FALLBACK }
+    rawWriteU32(state + IO_SEND_RESULT, UInt32(IO_FALLBACK))
+    let _ = ioUringSubmit(ring)
+    // No SQPOLL. A short submission leaves our final SQE unconsumed.
+    // Retract just that entry, preserving any preceding pending work.
+    if (ringLoad(r.sqHead) != tail + 1u32) {
+        ringStore(r.sqTail, tail)
+        return IO_FALLBACK
+    }
+    while (true) {
+        drainWorker(state)
+        let rc = Int32(rawReadU32(state + IO_SEND_RESULT))
+        if (rc == -SYS_EINVAL || rc == -95i32 || rc == -SYS_EINTR) { return IO_FALLBACK }
+        if (rc != IO_FALLBACK) { return rc }
+        let _ = ioUringSubmitAndWait(ring, 0u32, 0u64)
+    }
+    return IO_FALLBACK
+}
+
+@When[os != "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func flushWithSend(_: Int32, _: UInt64, _: UInt32): Int32 { return IO_FALLBACK }

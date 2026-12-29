@@ -53,6 +53,7 @@ struct IoUringRing {
     var stride: UInt32 = 0
     var count: UInt32 = 0
     var group: UInt16 = 0
+    var sqFlags: UInt64 = 0
 }
 
 @When[os == "Linux" || env == "ohos"]
@@ -118,6 +119,7 @@ func ringSetup(entries: UInt32, flags: UInt32): SysResult {
         return SysResult.make(-Int64(SYS_ENOMEM))
     }
 
+    r.sqFlags = r.sq + UInt64(params.sqOff.flags)
     r.sqHead = r.sq + UInt64(params.sqOff.head)
     r.sqTail = r.sq + UInt64(params.sqOff.tail)
     r.sqMask = rawReadU32(r.sq + UInt64(params.sqOff.ringMask))
