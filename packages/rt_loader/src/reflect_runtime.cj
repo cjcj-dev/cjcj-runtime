@@ -803,8 +803,12 @@ public func loaderCheckMethodActualArgs(mi: UInt64, genericArgs: UInt64, actualA
 // ---------------------------------------------------------------------------
 
 // `CJ_MCC_AcquireRawData(array, isCopy*) -> void*` (`CompilerCalls.cpp:1235-1260`)
-// ZGC `jni.cpp:2868-2886`: never copies; pins heap array via `LOADER_HOOK_PIN_ARRAY`
-// so ZGC relocation skips its page until `loaderReleaseRawData`.
+// Call the existing rt_api leaf directly. zRuntimePinArray -> zPageOf
+// checks unsigned (array - heapBase) < virtualSize before the page lookup.
+// LTO can inline this check without a separate heap predicate or hook call.
+@FastNative
+foreign func rtLoaderPin(array: UInt64, enter: UInt64, unused: UInt64): UInt64
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -816,15 +820,7 @@ public func loaderAcquireRawData(array: UInt64, isCopy: UInt64): UInt64 {
     if (isCopy != 0u64) {
         rawWriteU8(isCopy, 0u8)
     }
-    let heapHook = loaderGetRuntimeHook(LOADER_HOOK_IS_HEAP_ADDR)
-    let isHeap = if (heapHook != 0u64) {
-        asmCallFn3(heapHook, array, 0u64, 0u64) != 0u64
-    } else {
-        true
-    }
-    if (isHeap) {
-        let _ = loaderCallHook3(LOADER_HOOK_PIN_ARRAY, array, 1u64, 0u64)
-    }
+    let _ = unsafe { rtLoaderPin(array, 1u64, 0u64) }
     return array + MARRAY_CONTENT_OFF
 }
 
@@ -839,14 +835,6 @@ public func loaderReleaseRawData(array: UInt64, rawPtr: UInt64): UInt64 {
     if (array == 0u64) {
         return 0u64
     }
-    let heapHook = loaderGetRuntimeHook(LOADER_HOOK_IS_HEAP_ADDR)
-    let isHeap = if (heapHook != 0u64) {
-        asmCallFn3(heapHook, array, 0u64, 0u64) != 0u64
-    } else {
-        true
-    }
-    if (isHeap) {
-        let _ = loaderCallHook3(LOADER_HOOK_PIN_ARRAY, array, 0u64, 0u64)
-    }
+    let _ = unsafe { rtLoaderPin(array, 0u64, 0u64) }
     return 1u64
 }

@@ -20,6 +20,7 @@ done
 # Generated on-load calls must reach the host registry before main. Give
 # the test copy a separate package name as in the GC cycle harness.
 mkdir engine
+cp "$root/packages/rt_loader/tests/cache_probe.cj" engine/
 for src in "$root"/packages/rt_loader/src/*.cj; do
     sed 's/^package rt_loader$/package test_loader/' "$src" > "engine/${src##*/}"
 done

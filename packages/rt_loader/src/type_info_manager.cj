@@ -1656,9 +1656,8 @@ func timDispatchMiss(ti: UInt64, itf: UInt64, index: UInt64, out: UInt64): UInt6
         if (ready && dynamicWhere == 0u64 && table != 0u64 && outer != 0u64 && edIsUpdated(ed)) {
             timRemember(epoch, ti, itf, table, true, index, outer)
         }
-    } else if (index == !0u64 && ready && dynamicWhere == 0u64 && table != 0u64 && edIsUpdated(ed)) {
-        let outer = if (timIsSelf(ti, itf)) { ti } else { 0u64 }
-        timRemember(epoch, ti, itf, table, true, index, outer)
+    } else if (ready && dynamicWhere == 0u64 && table != 0u64 && edIsUpdated(ed)) {
+        timRemember(epoch, ti, itf, table, true, index, 0u64)
     }
     let _ = atomicFetchSubU64(readers, 1u64)
     return table

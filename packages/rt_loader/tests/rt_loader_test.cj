@@ -7,7 +7,7 @@ package rt_loader_test
 import rt_loader.*
 import rt_asm.asmCallFn3
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
-import rt_sys.{sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
+import rt_sys.{sysClockMonotonicNanos, KernelTimespec, sysMmap, sysMunmap, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS}
 
 foreign func _CJMetadataStart(): Unit
 
@@ -1269,6 +1269,13 @@ func testAllocArrayHook(rawArrayTi: UInt64, elemCnt: UInt64, elemBytes: UInt64):
     return addr
 }
 
+// The isolated loader has no rt_api or bound collector.
+@C
+public func rtLoaderPin(arr: UInt64, enterFlag: UInt64, _: UInt64): UInt64 {
+    if (unsafe { testIsHeapAddrHook(arr, 0u64, 0u64) } == 0u64) { return 0u64 }
+    return unsafe { testPinArrayHook(arr, enterFlag, 0u64) }
+}
+
 @C
 func testPinArrayHook(arr: UInt64, enterFlag: UInt64, _: UInt64): UInt64 {
     g_testLastPinArr = arr
@@ -1801,6 +1808,77 @@ func recursiveSuper(_: UInt64, args: UInt64, _: UInt64): UInt64 {
     return base
 }
 
+func collisionWorker(keys: Array<UInt64>, itf: UInt64, seed: Int64, count: Int64): Bool {
+    var outer = 0u64
+    let out = unsafe { UInt64(CPointer<UInt64>(inout outer).toUIntNative()) }
+    for (i in 0..count) {
+        let k = (seed + i / 4) % keys.size
+        let ti = keys[k]
+        let index = UInt64(i % 4)
+        let table = loaderGetMTableAndOuterTI(ti, itf, index, out)
+        let expected = if (index % 2u64 == 0u64) { ti } else { ti + 256u64 }
+        if (table != ti + 512u64 || outer != expected || loaderIsSubType(ti, itf + 256u64) != (k % 2 == 0)) { return false }
+    }
+    return true
+}
+
+func testCacheCollisions(): Unit {
+    let size = 32u64 * 1024u64 * 1024u64
+    let r = sysMmap(0u64, size, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("collision metadata mapping", r.isOk())
+    if (!r.isOk()) { return }
+    let itf = r.valU64()
+    rawWriteU8(itf + TI_OFF_TYPE, 129u8)
+    rawWriteU32(itf + TI_OFF_UUID, 9200u32)
+    rawWriteU8(itf + 256u64 + TI_OFF_TYPE, 128u8)
+    rawWriteU32(itf + 256u64 + TI_OFF_UUID, 9300u32)
+    let keys = Array<UInt64>(12, repeat: 0u64)
+    let set = dispatchSet(itf + 1024u64, itf)
+    var ti = itf + 1024u64
+    var n = 0
+    while (n < keys.size && ti < itf + size) {
+        if (dispatchSet(ti, itf) == set) {
+            keys[n] = ti
+            let ed = ti + 320u64
+            let ft = ti + 512u64
+            rawWriteU8(ti + TI_OFF_TYPE, 128u8)
+            rawWriteU32(ti + TI_OFF_UUID, 9201u32 + UInt32(n))
+            if (n % 2 == 0) { rawWriteU64(ti + TI_OFF_SUPER, itf + 256u64) }
+            rawWriteU8(ti + TI_OFF_VALID_INHERIT_NUM, 1u8)
+            rawWriteU64(ti + TI_OFF_VEXT, ti + 256u64)
+            rawWriteU64(ti + 256u64, ed)
+            rawWriteU8(ed + 4u64, 1u8)
+            rawWriteU8(ed + 5u64, 7u8)
+            rawWriteU8(ed + 6u64, 40u8)
+            rawWriteU64(ed + 8u64, ti)
+            rawWriteU64(ed + 16u64, itf)
+            rawWriteU64(ed + 32u64, ft)
+            for (i in 0..40) {
+                rawWriteU64(ft + 320u64 + UInt64(i) * 8u64, ti + UInt64(i % 2) * 256u64)
+            }
+            checkEqU64("collision table", loaderGetMTable(ti, itf), ft)
+            check("collision subtype", loaderIsSubType(ti, itf))
+            check("new key admitted after eviction", cacheContains(ti, itf, true) && cacheContains(ti, itf, false))
+            checkEqU64("wide index", loaderGetMethodOuterTI(ti, itf, 39u64), ti + 256u64)
+            checkEqU64("out of bounds", loaderGetMethodOuterTI(ti, itf, 40u64), 0u64)
+            n++
+        }
+        ti += 1024u64
+    }
+    check("found twelve colliding pairs", n == keys.size)
+    if (n == keys.size) {
+        var ts = KernelTimespec.fromNanos(0u64)
+        let clock = unsafe { CPointer<KernelTimespec>(inout ts) }
+        let start = sysClockMonotonicNanos(clock)
+        let readers = Array<Future<Bool>>(8, { i => spawn { => collisionWorker(keys, itf, i, 100000) } })
+        for (reader in readers) { check("consistent collision payload", reader.get()) }
+        let elapsed = sysClockMonotonicNanos(clock) - start
+        println("dispatch + subtype, 8 tasks, 12 colliding keys, 800000 pairs in ${elapsed} ns")
+    }
+    let _ = loaderPurgeImageMetadata(itf)
+    let _ = sysMunmap(itf, size)
+}
+
 func lookupWorker(tt: UInt64, args: UInt64, ti: UInt64, itf: UInt64, other: UInt64,
     ft: UInt64, out: UInt64): UInt64 {
     let first = loaderGetOrCreateTypeInfo(tt, 4u32, args)
@@ -1878,10 +1956,10 @@ func testMacroLookupCache(): Unit {
     checkEqU64("method hit after generic creation", loaderGetMTableAndOuterTI(ti, itf, 0u64, out), ft)
     checkEqU64("hit restores correct outer", rawReadU64(out), ti)
     checkEqU64("creation preserves dispatch cache", g_testDynItfCalls, 4u64)
-    checkEqU64("table-only miss", loaderGetMTable(ti, itf), ft)
+    checkEqU64("shared table-only hit", loaderGetMTable(ti, itf), ft)
     checkEqU64("table-only hit", loaderGetMTable(ti, itf), ft)
     checkEqU64("outer-only hit", loaderGetMethodOuterTI(ti, itf, 1u64), itf)
-    checkEqU64("split calls skip repeated callbacks", g_testDynItfCalls, 5u64)
+    checkEqU64("split calls skip repeated callbacks", g_testDynItfCalls, 4u64)
     checkEqU64("unload macro", loaderLibraryUnLoad(hdr), 1u64)
     check("unload invalidates positive", !loaderIsSubType(ti, itf))
     checkEqU64("unload invalidates dispatch", loaderGetMTableAndOuterTI(ti, itf, 0u64, out), 0u64)
@@ -2513,6 +2591,7 @@ main(): Int64 {
     testPackageInitConcurrencyAndCycle()
     testDynamicImageAndPackageLifecycle()
     testMacroLookupCache()
+    testCacheCollisions()
     testTypeInfoManagerAndVmt()
     testReflectRuntimeAndRawData()
     testGenericMetadataBounds()
