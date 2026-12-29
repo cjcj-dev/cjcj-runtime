@@ -5872,11 +5872,14 @@ public func schedLiveMccReferenceNanoTime(): Int64 {
 
 // Captures up to `maxPcs` return PCs via frame-pointer walk (`fp -> [fp+8]`).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schedCaptureStackPcs(startFp: UInt64, outPcs: UInt64, maxPcs: Int64): Int64 {
+func schedCaptureStackPcs(startFp: UInt64, outPcs: UInt64, maxPcs: Int64, high: UInt64): Int64 {
     if (outPcs == 0u64 || maxPcs <= 0) { return 0 }
-    var fp = if (startFp != 0u64) { startFp } else { asmReadFp() }
+    var fp = startFp
     var count: Int64 = 0
     while (fp != 0u64 && (fp & 7u64) == 0u64 && count < maxPcs) {
+        // Native callers can lack a stack bound. M:N tasks supply the high
+        // address of their stack, including for the last frame record.
+        if (high != 0u64 && (fp >= high || high - fp < 16u64)) { break }
         let nextFp = rawReadU64(fp)
         let retPc = rawReadU64(fp + 8u64)
         if (retPc == 0u64) { break }
@@ -5914,7 +5917,7 @@ public func schedLiveCaptureThreadSnapshot(
         rawWriteU64(outSnap + TSNAP_OFF_CJT_HANDLE, cjt)
         if (pcsBuf != 0u64 && maxPcs > 0) {
             let n = if (cjt == tlsGetCJThread()) {
-                schedCaptureStackPcs(asmReadFp(), pcsBuf, maxPcs)
+                schedCaptureStackPcs(asmReadFp(), pcsBuf, maxPcs, rawReadU64(cjt + CJT_OFF_STK_BASE))
             } else {
                 // Running threads can have a stale saved PC. Only sample
                 // a complete suspended context, never follow its stack here.
@@ -5936,7 +5939,7 @@ public func schedLiveCaptureThreadSnapshot(
     rawWriteU64(outSnap + TSNAP_OFF_ID, UInt64(Int64(sysGetTid())))
     rawWriteU64(outSnap + TSNAP_OFF_STATE, 2u64) // Running
     if (pcsBuf != 0u64 && maxPcs > 0) {
-        let n = schedCaptureStackPcs(asmReadFp(), pcsBuf, maxPcs)
+        let n = schedCaptureStackPcs(asmReadFp(), pcsBuf, maxPcs, 0u64)
         rawWriteU64(outSnap + TSNAP_OFF_FRAME_COUNT, UInt64(n))
         rawWriteU64(outSnap + TSNAP_OFF_PCS_ADDR, pcsBuf)
     }
@@ -5984,6 +5987,9 @@ public func schedLiveMccGetAllThreadSnapshot(
         var node = rawReadU64(head + 8u64) // head.next
         while (node != 0u64 && node != head && count < maxSnaps) {
             let cjt = node - CJT_OFF_ALL_PREV
+            node = rawReadU64(node + 8u64)
+            // Completed descriptors stay in the inventory for reuse.
+            if (schedLiveCJThreadGetState(cjt) == Int32(CJTHREAD_STATE_IDLE)) { continue }
             let snapDst = outBuf + count * TSNAP_BYTES
             let pcsDst = if (pcsPool != 0u64 && maxPcsPerThread > 0) {
                 pcsPool + count * UInt64(maxPcsPerThread) * 8u64
@@ -5992,7 +5998,6 @@ public func schedLiveMccGetAllThreadSnapshot(
             }
             let _ = schedLiveCaptureThreadSnapshot(cjt, snapDst, pcsDst, maxPcsPerThread)
             count = count + 1u64
-            node = rawReadU64(node + 8u64)
         }
         spinUnlockAddr(shard)
         i += 1u64

@@ -3,7 +3,7 @@
 package rt_sched
 
 import rt_asm.asmCallFn3
-import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU64}
+import rt_mem.{rawMemCopy, rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU64}
 
 public const MN_DISPATCH = 1u64
 public const MN_RETURN = 2u64
@@ -194,4 +194,49 @@ public func schedCanBrieflyPoll(): Bool {
     let sch = tlsGetSchedule()
     let free = atomicLoadAcquireU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM))
     return free != 0u32 && free + 2u32 >= rawReadU32(sch + SCH_OFF_PROC_NUM) && !scheduleHasAnyWork(sch)
+}
+
+// Called only while all mutators are stopped. Keep the records, names and
+// return PCs in one native allocation so no descriptor escapes the pause.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedCollectStoppedSnapshots(activeFp: CFunc<(UInt64) -> UInt64>): (UInt64, UInt64) {
+    let capacity = schedLiveMccGetCJThreadNumber() + 1u64
+    let depth = 64i64
+    let data = schedCalloc(capacity * (TSNAP_BYTES + CJTHREAD_NAME_SIZE + UInt64(depth) * 8u64))
+    if (data == 0u64) { return (0u64, 0u64) }
+    let count = schedLiveMccGetAllThreadSnapshot(data, capacity, 0u64, 0)
+    var name = data + count * TSNAP_BYTES
+    var pcs = name + count * CJTHREAD_NAME_SIZE
+    var i = 0u64
+    while (i < count) {
+        let record = data + i * TSNAP_BYTES
+        let cjt = rawReadU64(record + TSNAP_OFF_CJT_HANDLE)
+        if (cjt != 0u64) {
+            rawMemCopy(name, cjt + CJT_OFF_NAME, CJTHREAD_NAME_SIZE)
+            rawWriteU64(record + TSNAP_OFF_NAME_PTR, name)
+            let state = rawReadU64(record + TSNAP_OFF_STATE)
+            let low = rawReadU64(cjt + CJT_OFF_STK_TOP)
+            let high = rawReadU64(cjt + CJT_OFF_STK_BASE)
+            var fp = 0u64
+            if (state == UInt64(CJTHREAD_STATE_PENDING) || state == UInt64(CJTHREAD_STATE_READY)) {
+                let sp = rawReadU64(cjt + CJT_SP)
+                if (sp >= low && sp < high) {
+                    fp = rawReadU64(cjt + CJT_CTX_FP_OFF)
+                    if (fp < sp) { fp = 0u64 }
+                }
+            } else {
+                fp = unsafe { activeFp(cjt + CJT_TLS) }
+            }
+            if (low != 0u64 && fp >= low && fp < high) {
+                let n = schedCaptureStackPcs(fp, pcs, depth, high)
+                rawWriteU64(record + TSNAP_OFF_FRAME_COUNT, UInt64(n))
+                rawWriteU64(record + TSNAP_OFF_PCS_ADDR, pcs)
+            }
+            rawWriteU64(record + TSNAP_OFF_CJT_HANDLE, 0u64)
+        }
+        name += CJTHREAD_NAME_SIZE
+        pcs += UInt64(depth) * 8u64
+        i += 1u64
+    }
+    return (data, count)
 }

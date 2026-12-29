@@ -35,7 +35,7 @@ import rt_zgc.{
 }
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeOperation, HandshakePollRegistry,
-    executeHandshakeAll, handshakeObservedSafe, schedMonotonicNanos
+    executeHandshakeAll, handshakeObservedSafe, schedMonotonicNanos, schedCollectStoppedSnapshots, TLD_OFF_MUTATOR
 }
 
 @When[os == "Windows"]
@@ -725,7 +725,7 @@ func zPauseArrive(_: CPointer<HandshakeTargetMutator>, ctx: CPointer<Unit>): Uni
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zPauseBegin(h: UInt64): UInt64 {
+func zStopMutators(h: UInt64): UInt64 {
     if (h == zRuntimeBoundHeap()) { futexMutexLock(zRegistryLock(zRtStatePeek())) }
     let started = UInt64(schedMonotonicNanos())
     zStRel(h + ZH_PAUSE_ARMED, 1u64)
@@ -753,8 +753,15 @@ func zPauseBegin(h: UInt64): UInt64 {
         }
         i = i + 1u64
     }
+    return started
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPauseBegin(h: UInt64): UInt64 {
+    let started = zStopMutators(h)
     // Buffered stores belong to the phase that is ending.
-    i = 0u64
+    let count = zLdAcq(h + ZH_MUTATOR_COUNT)
+    var i = 0u64
     while (i < count) {
         zMutatorFlush(zLd(h + ZH_MUTATORS + i * 8u64))
         i = i + 1u64
@@ -767,17 +774,45 @@ func zPauseBegin(h: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zPauseEnd(h: UInt64, started: UInt64): Unit {
-    zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
     let elapsed = UInt64(schedMonotonicNanos()) - started
     zAdd(h + ZH_STAT_PAUSES, 1u64)
     zAdd(h + ZH_STAT_PAUSE_NS, elapsed)
     if (elapsed > zLd(h + ZH_STAT_PAUSE_MAX_NS)) {
         zSt(h + ZH_STAT_PAUSE_MAX_NS, elapsed)
     }
+    zResumeMutators(h)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zResumeMutators(h: UInt64): Unit {
+    zCarrierPolls(h, 0xffff_ffff_ffff_fffeu64)
     zStRel(h + ZH_PAUSE_ARMED, 0u64)
     zStRel(h + ZH_CARRIER_PAUSE, 0u64)
     let _ = osAddrWakeAll32(zU32Ptr(h + ZH_CARRIER_PAUSE))
     if (h == zRuntimeBoundHeap()) { futexMutexUnlock(zRegistryLock(zRtStatePeek())) }
+}
+
+// Only the mutator currently dispatched to this task owns its active stack.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zStoppedTaskFp(task: UInt64): UInt64 {
+    let m = zLd(task + TLD_OFF_MUTATOR)
+    if (m == 0u64 || zLd(m + ZM_TASK) != task) { return 0u64 }
+    let fp = zLd(m + ZM_STACK_FP)
+    return if (fp >= zLd(m + ZM_STACK_LOW)) { fp } else { 0u64 }
+}
+
+// Park before waiting for the registry lock, including when two callers
+// request snapshots concurrently. Decode PCs only after releasing the pause.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zCaptureThreadSnapshots(m: UInt64): (UInt64, UInt64) {
+    let h = zLd(m + ZM_HEAP)
+    zMutatorPark(m)
+    let _ = zStopMutators(h)
+    let result = schedCollectStoppedSnapshots(zStoppedTaskFp)
+    zResumeMutators(h)
+    zMutatorResume(m)
+    return result
 }
 
 // Pause Mark Start. A major collection starts old marking in the same pause, so young
