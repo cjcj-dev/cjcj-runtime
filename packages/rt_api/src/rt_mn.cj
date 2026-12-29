@@ -100,7 +100,7 @@ func rtManagedMain(args: UInt64, _: UInt64, _: UInt64): UInt64 {
     return 0u64
 }
 
-@When[os == "Linux" && env != "android" && env != "ohos"]
+@When[os == "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUseMn(): Bool {
     // CJCJ_SCHED_MODE=carrier
@@ -111,7 +111,7 @@ func rtUseMn(): Bool {
     return val == 0u64 || rtApiCStrLen(val) != 7u64 || rtApiCStrFindSubstr(val, 7u64, name, 0u64) != 0
 }
 
-@When[os != "Linux" || env == "android" || env == "ohos"]
+@When[os != "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUseMn(): Bool { return false }
 

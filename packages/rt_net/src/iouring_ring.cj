@@ -3,11 +3,11 @@
 // valid outside the moving heap until the final CQE for the operation.
 package rt_net
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sys.*
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_mem.*
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 
 public struct IoUringCaps {
@@ -18,20 +18,20 @@ public struct IoUringCaps {
     public var features: UInt32 = 0
 }
 
-@When[os != "Linux" && env != "ohos"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringProbeCapabilities(): IoUringCaps { return IoUringCaps() }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringIsSupported(): Bool { return ioUringProbeCapabilities().supported }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const DEFER_FLAGS = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN
 
 // Off-heap descriptor. Only registration changes the cached addresses.
 // With no SQPOLL the shared tail can be published immediately after each
 // complete SQE. tail - kernel head includes any short or failed submission.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @C
 struct IoUringRing {
     var fd: Int32 = -1
@@ -56,32 +56,32 @@ struct IoUringRing {
     var sqFlags: UInt64 = 0
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringPtr(ring: UInt64): CPointer<IoUringRing> {
     return CPointer<IoUringRing>(RawAddr.make(ring).toBytePtr())
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringLoad(addr: UInt64): UInt32 {
     return atomicLoadAcquireU32(RawAddr.make(addr).toU32Ptr())
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringStore(addr: UInt64, value: UInt32): Unit {
     atomicStoreReleaseU32(RawAddr.make(addr).toU32Ptr(), value)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringMap(fd: Int32, size: UInt64, offset: UInt64): UInt64 {
     let result = sysMmapFd(fd, size, offset)
     return if (result.isErr()) { 0u64 } else { result.valU64() }
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringRelease(r: IoUringRing): Unit {
     if (r.buffers != 0u64) {
@@ -94,7 +94,7 @@ func ringRelease(r: IoUringRing): Unit {
     let _ = vmemRelease(r.buffers, UInt64(r.count) * 17u64)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringSetup(entries: UInt32, flags: UInt32): SysResult {
     // Zero all reserved fields in aligned stack storage, including nested tables.
@@ -146,7 +146,7 @@ func ringSetup(entries: UInt32, flags: UInt32): SysResult {
 
 // Call once per Processor after the startup probe. A failed per-P allocation
 // returns zero so the caller can keep its existing poller.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringCreate(entries: UInt32, useDeferTaskrun: Bool): UInt64 {
     if (!ioUringIsSupported()) { return 0u64 }
@@ -155,7 +155,7 @@ public func ioUringCreate(entries: UInt32, useDeferTaskrun: Bool): UInt64 {
 }
 
 // Quiesce the owner and cancel/drain outstanding I/O before freeing payloads.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringDestroy(ring: UInt64): Unit {
     if (ring == 0u64) { return }
@@ -163,7 +163,7 @@ public func ioUringDestroy(ring: UInt64): Unit {
     let _ = vmemRelease(ring, UInt64(sizeOf<IoUringRing>()))
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringRegister(fd: Int32, op: UInt32, addr: UInt64, entries: UInt32, group: UInt16): SysResult {
     var reg = IoUringBufReg()
@@ -177,7 +177,7 @@ func ringRegister(fd: Int32, op: UInt32, addr: UInt64, entries: UInt32, group: U
 // Read the initial environment once, without introducing a libc dependency.
 // Preserve matches across short reads and only accept complete NUL-delimited
 // entries. A missing procfs leaves the mode on automatic detection.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringEnvMode(): UInt8 {
     // /proc/self/environ and CJCJ_IO_URING=
@@ -219,22 +219,22 @@ func ringEnvMode(): UInt8 {
 // Probe on the first startup call. Phase 3B can use caps.forced to
 // override its automatic selection policy when CJCJ_IO_URING=1.
 // Publish the feature word and policy bits in one atomic operation.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const PROBING = 1u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const PROBED = 2u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const SUPPORTED = 4u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const DEFERRED = 8u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const BUF_RING = 16u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 const FORCED = 32u64
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ringCaps = 0u64
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringProbe(): UInt64 {
     let mode = ringEnvMode()
@@ -263,7 +263,7 @@ func ringProbe(): UInt64 {
     return bits
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringProbeCapabilities(): IoUringCaps {
     let cache = unsafe { CPointer<UInt64>(inout g_ringCaps) }
@@ -287,7 +287,7 @@ public func ioUringProbeCapabilities(): IoUringCaps {
 
 // LP64 Linux SQE offsets. Clear every union on reuse, including the
 // reserved words. Publish only after the last store to the mapped slot.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
     opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool): Bool {
@@ -312,56 +312,56 @@ func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt
     return true
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepNop(ring: UInt64, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_NOP, -1i32, 0u64, 0u32, 0u32,
         userData, 0u64, 0u16, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepPollAdd(ring: UInt64, fd: Int32, events: UInt32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_POLL_ADD, fd, 0u64, 0u32, events,
         userData, 0u64, 0u16, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepAccept(ring: UInt64, fd: Int32, addr: UInt64, addrLen: UInt64, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_ACCEPT, fd, addr, 0u32, UInt32(NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC),
         userData, addrLen, 0u16, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepAcceptMultishot(ring: UInt64, fd: Int32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_ACCEPT, fd, 0u64, 0u32, UInt32(NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC),
         userData, 0u64, IORING_ACCEPT_MULTISHOT, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepRecv(ring: UInt64, fd: Int32, buf: UInt64, len: UInt32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_RECV, fd, buf, len, 0u32,
         userData, 0u64, 0u16, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepRecvMultishot(ring: UInt64, fd: Int32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_RECV, fd, 0u64, 0u32, 0u32,
         userData, 0u64, IORING_RECV_MULTISHOT, true)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepSend(ring: UInt64, fd: Int32, buf: UInt64, len: UInt32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_SEND, fd, buf, len, UInt32(NET_MSG_NOSIGNAL),
         userData, 0u64, 0u16, false)
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepCancel(ring: UInt64, target: UInt64, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_ASYNC_CANCEL, -1i32, target, 0u32, 0u32,
@@ -369,7 +369,7 @@ public func ioUringPrepCancel(ring: UInt64, target: UInt64, userData: UInt64): B
 }
 
 // ts points to a relative __kernel_timespec. count=0 is a pure timer.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepTimeout(ring: UInt64, ts: UInt64, count: UInt32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_TIMEOUT, -1i32, ts, 1u32, 0u32,
@@ -378,7 +378,7 @@ public func ioUringPrepTimeout(ring: UInt64, ts: UInt64, count: UInt32, userData
 
 // One group per ring. The caller owns count * stride contiguous payload
 // bytes. The descriptor mapping includes one ownership byte per buffer.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringRegisterBufRing(ring: UInt64, group: UInt16, count: UInt32,
     data: UInt64, stride: UInt32): Bool {
@@ -409,7 +409,7 @@ public func ioUringRegisterBufRing(ring: UInt64, group: UInt16, count: UInt32,
 
 // buf_ring.tail overlaps descriptor zero's reserved halfword. Never
 // overwrite it while filling a buffer, and publish it last with release.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringProvide(r: IoUringRing, id: UInt16): Unit {
     let tailPtr = CPointer<UInt16>(RawAddr.make(r.buffers + 14u64).toBytePtr())
@@ -422,7 +422,7 @@ func ringProvide(r: IoUringRing, id: UInt16): Unit {
     unsafe { tailPtr.write(tail + 1u16) }
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringRecycleBuf(ring: UInt64, id: UInt16): Bool {
     if (ring == 0u64) { return false }
@@ -435,7 +435,7 @@ public func ioUringRecycleBuf(ring: UInt64, id: UInt16): Bool {
     return true
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmit(ring: UInt64): Int32 {
     if (ring == 0u64) { return -SYS_EBADF }
@@ -449,7 +449,7 @@ public func ioUringSubmit(ring: UInt64): Int32 {
 // pumps deferred task work without blocking. !0u64 means wait indefinitely.
 // On pre-EXT_ARG kernels use a timeout SQE for a bounded wait. Never silently
 // turn a finite timeout into an infinite wait.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmitAndWait(ring: UInt64, minComplete: UInt32, timeoutNs: UInt64): Int32 {
     if (ring == 0u64) { return -SYS_EBADF }
@@ -480,7 +480,7 @@ public func ioUringSubmitAndWait(ring: UInt64, minComplete: UInt32, timeoutNs: U
 
 // Single consumer. Output arrays hold maxOut UInt64, Int32 and UInt32
 // elements respectively. Release head only after copying all three fields.
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringDrainCqes(ring: UInt64, outUserData: UInt64, outRes: UInt64,
     outFlags: UInt64, maxOut: UInt32): UInt32 {
@@ -512,14 +512,14 @@ public func ioUringDrainCqes(ring: UInt64, outUserData: UInt64, outRes: UInt64,
 // Processor layout. The consumer dispatches after drain, outside saferegion.
 public type IoUringLookup = CFunc<(UInt64) -> UInt64>
 public type IoUringCompletion = CFunc<(UInt64, Int32, UInt32) -> Unit>
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ringLookup = IoUringLookup(CPointer<Unit>())
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ringComplete = IoUringCompletion(CPointer<Unit>())
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ringBound = false
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSetHooks(lookup: IoUringLookup, complete: IoUringCompletion): Unit {
     g_ringLookup = lookup
@@ -527,14 +527,14 @@ public func ioUringSetHooks(lookup: IoUringLookup, complete: IoUringCompletion):
     g_ringBound = true
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringRingForProcessor(processor: UInt64): UInt64 {
     if (!g_ringBound) { return 0u64 }
     return unsafe { g_ringLookup(processor) }
 }
 
-@When[os == "Linux" || env == "ohos"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringCompleteOp(userData: UInt64, res: Int32, flags: UInt32): Unit {
     if (g_ringBound) { unsafe { g_ringComplete(userData, res, flags) } }

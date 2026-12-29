@@ -3,11 +3,11 @@
 // the owning thread submits, cancels and drains kernel operations.
 package rt_net
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sys.*
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_mem.*
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sched.{
     schedWorkerIOState, schedInstallWorkerIO, schedMonotonicNanos,
     schedLiveCJThreadGetHandle, schedLiveGetCJThreadScheduler, schedLiveCJThreadPark,
@@ -15,7 +15,7 @@ import rt_sched.{
     schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne, schedLiveWaitqueueGetWaitNum,
     WAIT_QUEUE_TIMEOUT_ERR, ERRNO_WQ_CALLBACK_TRUE, WORKER_IO_POLL, WORKER_IO_EXIT
 }
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 
 const IO_FALLBACK = -2147483647i32
@@ -86,20 +86,20 @@ const OP_DEADLINE = 32u64
 const OP_REFS = 40u64
 const OP_REASON = 48u64
 const OP_RESULT = 52u64
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ioCloseEpoch = 0u64
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func signalRingClose(): Unit {}
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func signalRingClose(): Unit {
     let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) }, 1u64)
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func workerRing(): UInt64 {
     let bits = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ringCaps) })
@@ -134,13 +134,13 @@ func workerRing(): UInt64 {
     return state
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func socketCompletion(_: Int32, _: Int32, _: UInt64, _: UInt64, _: Int32, _: UInt64): Int32 {
     return IO_FALLBACK
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func socketCompletion(fd: Int32, kind: Int32, addr: UInt64, size: UInt64, flags: Int32, ns: UInt64): Int32 {
     if (ns == 0u64) { return IO_FALLBACK }
@@ -194,7 +194,7 @@ func socketCompletion(fd: Int32, kind: Int32, addr: UInt64, size: UInt64, flags:
 
 // Most passes need neither a list walk nor a clock read. Close publishes
 // the bit before incrementing the epoch. Only the issuer touches the SQ.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
     let epoch = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) })
@@ -232,7 +232,7 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
     return next - now
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func drainWorker(state: UInt64): Unit {
     let r = unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }
@@ -276,7 +276,7 @@ func drainWorker(state: UInt64): Unit {
 // Bound idle waits for cross-thread closes, shared epoll and scheduler
 // timers. Short submissions stay in the SQ suffix between kernel head
 // and published tail. Never resubmit a consumed operation.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
@@ -317,10 +317,10 @@ func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
     return 0u64
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_streamTable = 0u64
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ensureStreams(): Bool {
     let ptr = unsafe { CPointer<UInt64>(inout g_streamTable) }
@@ -332,7 +332,7 @@ func ensureStreams(): Bool {
     return true
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamSlot(fd: Int32): UInt64 {
     if (fd < 0i32 || fd > SCHDFD_MAX_FD) { return 0u64 }
@@ -340,19 +340,19 @@ func streamSlot(fd: Int32): UInt64 {
     return if (base == 0u64) { 0u64 } else { base + UInt64(fd) * ST_SIZE }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamLock(addr: UInt64): Unit {
     while (!atomicCasBoolU32(netU32Ptr(addr), 0u32, 1u32)) { cpuPause() }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamUnlock(addr: UInt64): Unit {
     atomicStoreReleaseU32(netU32Ptr(addr), 0u32)
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func armStream(ring: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     if (kind == IO_ACCEPT) { return ioUringPrepAcceptMultishot(ring, fd, st | 2u64) }
@@ -361,7 +361,7 @@ func armStream(ring: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
 
 // Both accept and split receive now arm with the Schdfd read lock and
 // ST_LOCK held. The stream holds no reference to an SDK array.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     if (state == 0u64 || rawReadU64(state + IO_COUNT) >= IO_ENTRIES) { return false }
@@ -404,7 +404,7 @@ func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
 
 // Only the provided ring's producer tail is shared with migrated readers.
 // No other worker touches SQ, CQ or io_uring_enter on this ring.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func returnBuffer(state: UInt64, id: UInt16): Unit {
     streamLock(state + IO_POOL_LOCK)
@@ -414,7 +414,7 @@ func returnBuffer(state: UInt64, id: UInt16): Unit {
     streamUnlock(state + IO_POOL_LOCK)
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rescanOwner(st: UInt64): Unit {
     // ST_LOCK keeps the issuer alive. Only an actual Schdfd close needs
@@ -422,7 +422,7 @@ func rescanOwner(st: UInt64): Unit {
     atomicStoreReleaseU32(netU32Ptr(rawReadU64(st + ST_OWNER) + IO_RESCAN), 1u32)
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func popStream(st: UInt64, node: UInt64): Unit {
     let next = rawReadU64(node)
@@ -433,7 +433,7 @@ func popStream(st: UInt64, node: UInt64): Unit {
     }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32): Int32 {
     let node = rawReadU64(st + ST_HEAD)
@@ -474,11 +474,11 @@ func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32)
 
 // A detached slot can still carry the last split read or migration hint.
 // Schdfd has drained its references and close has not yet released the fd.
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func resetStreamHints(_: Int32): Unit {}
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func resetStreamHints(fd: Int32): Unit {
     let st = streamSlot(fd)
@@ -493,11 +493,11 @@ func resetStreamHints(fd: Int32): Unit {
 
 // Restrict prefetch to an ordinary split TCP read that actually missed.
 // A standalone readiness wait must leave the bytes on the socket.
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func noteReadMiss(_: Int32, _: Int32): Unit {}
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func noteReadMiss(fd: Int32, flags: Int32): Unit {
     var st = streamSlot(fd)
@@ -522,7 +522,7 @@ func noteReadMiss(fd: Int32, flags: Int32): Unit {
 // A tight nonblocking retry loop must make progress even without a
 // scheduling point. Only enter with an empty CQ and actual work, including
 // a rearm after a terminal shot. ioUringSubmit skips an empty SQ.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func pollStream(st: UInt64, owner: UInt64): Unit {
     let slot = schedWorkerIOState()
@@ -541,11 +541,11 @@ func pollStream(st: UInt64, owner: UInt64): Unit {
     streamLock(st + ST_LOCK)
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamRead(_: Int32, _: Int32, _: UInt64, _: UInt32, _: Int32, _: Bool): Int32 { return IO_FALLBACK }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, start: Bool): Int32 {
     // Out-of-band and error-queue reads have independent kernel queues.
@@ -575,7 +575,7 @@ func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, 
 
 // Waitqueue recheck closes the race with a completion between the split
 // read and wait. Never hold ST_LOCK while waking a scheduler waitqueue.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamReady(st: UInt64): UInt64 {
@@ -586,7 +586,7 @@ func streamReady(st: UInt64): UInt64 {
     return if (ready) { 1u64 } else { 0u64 }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func wakeStream(st: UInt64, waiter: UInt64, err: Int32): Unit {
     if (waiter != 0u64) {
@@ -599,13 +599,13 @@ func wakeStream(st: UInt64, waiter: UInt64, err: Int32): Unit {
     }
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamWait(_: Int32, _: UInt64, _: Bool): Int32 { return IO_FALLBACK }
 
 // Caller owns the Schdfd read lock. Migration must wait for the final
 // shot before switching to epoll, or the old receiver can steal bytes.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
     let state = if (arm && ns != 0u64) { workerRing() } else { 0u64 }
@@ -680,7 +680,7 @@ func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
     return 0i32
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32): Unit {
     let st = tag & !3u64
@@ -739,7 +739,7 @@ func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32):
     if (ready) { wakeStream(st, waiter, 0i32) }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
     var deadline = !0u64
@@ -811,11 +811,11 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
     return deadline
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func hasStreamTable(): Bool { return false }
 
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func hasStreamTable(): Bool {
     return atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_streamTable) }) != 0u64
@@ -824,7 +824,7 @@ func hasStreamTable(): Bool {
 // The split ABI borrows the caller's buffer for this call only. Append
 // a DONTWAIT send to an existing batch, returning the actual CQE before
 // the caller can unpin or reuse its bytes. No park or speculative success.
-@When[os == "Linux"]
+@When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func flushWithSend(fd: Int32, buf: UInt64, len: UInt32): Int32 {
     let slot = schedWorkerIOState()
@@ -855,6 +855,6 @@ func flushWithSend(fd: Int32, buf: UInt64, len: UInt32): Int32 {
     return IO_FALLBACK
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func flushWithSend(_: Int32, _: UInt64, _: UInt32): Int32 { return IO_FALLBACK }

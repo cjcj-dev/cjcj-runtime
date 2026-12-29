@@ -32,6 +32,9 @@ public const PLATFORM_IS_OHOS: Bool = false
 // Android API 23..28 seccomp policy blocks SYS_memfd_create (SIGSYS/ENOSYS); use anon mmap fallback.
 @When[env == "android"]
 public const PLATFORM_SECCOMP_ALLOWS_MEMFD: Bool = false
+// Android app seccomp-BPF blocks SYS_io_uring_setup (425) with SIGSYS; stay on epoll.
+@When[env == "android"]
+public const PLATFORM_SECCOMP_ALLOWS_IO_URING: Bool = false
 // Base/MemUtils.cpp:60: Android ARM64 VA width for PAC strip = 39 bits.
 @When[env == "android"]
 public const PLATFORM_PAC_VA_MASK: UInt64 = (1u64 << 39u64) - 1u64
@@ -42,6 +45,9 @@ public const PLATFORM_IS_ANDROID: Bool = false
 public const PLATFORM_IS_OHOS: Bool = true
 @When[env == "ohos"]
 public const PLATFORM_SECCOMP_ALLOWS_MEMFD: Bool = true
+// OHOS appspawn seccomp policy restricts SYS_io_uring_setup; stay on epoll.
+@When[env == "ohos"]
+public const PLATFORM_SECCOMP_ALLOWS_IO_URING: Bool = false
 // Base/MemUtils.cpp:58: OHOS ARM64 VA width for PAC strip = 48 bits.
 @When[env == "ohos"]
 public const PLATFORM_PAC_VA_MASK: UInt64 = (1u64 << 48u64) - 1u64
