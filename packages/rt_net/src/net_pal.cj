@@ -39,55 +39,137 @@ public const NET_AF_UNIX: Int32 = 1i32
 public const NET_AF_INET: Int32 = 2i32
 @When[os == "Windows"]
 public const NET_AF_INET6: Int32 = 23i32
-@When[os != "Windows"]
+@When[os == "macOS" || os == "iOS"]
+public const NET_AF_INET6: Int32 = 30i32
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
 public const NET_AF_INET6: Int32 = 10i32
 
 public const NET_SOCK_STREAM: Int32 = 1i32
 public const NET_SOCK_DGRAM: Int32 = 2i32
 public const NET_SOCK_RAW: Int32 = 3i32
 
+@When[os != "macOS" && os != "iOS"]
 public const NET_SOCK_NONBLOCK: Int32 = 0x800i32
+@When[os != "macOS" && os != "iOS"]
 public const NET_SOCK_CLOEXEC: Int32 = 0x80000i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SOCK_NONBLOCK: Int32 = 0i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SOCK_CLOEXEC: Int32 = 0i32
+
+public const NET_SOL_TCP: Int32 = 6i32
+public const NET_TCP_NODELAY: Int32 = 1i32
+
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+public const NET_SOL_SOCKET: Int32 = 1i32
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+public const NET_SO_REUSEADDR: Int32 = 2i32
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+public const NET_SO_TYPE: Int32 = 3i32
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+public const NET_SO_ERROR: Int32 = 4i32
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
+public const NET_SO_KEEPALIVE: Int32 = 9i32
+
+@When[os != "macOS" && os != "iOS"]
+public const NET_SO_SNDBUF: Int32 = 7i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_SO_RCVBUF: Int32 = 8i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_SO_LINGER: Int32 = 13i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_SO_REUSEPORT: Int32 = 15i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_TCP_KEEPIDLE: Int32 = 4i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_TCP_KEEPINTVL: Int32 = 5i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_TCP_KEEPCNT: Int32 = 6i32
 
 @When[os == "Windows"]
 public const NET_SOL_SOCKET: Int32 = 65535i32
-@When[os != "Windows"]
-public const NET_SOL_SOCKET: Int32 = 1i32
-public const NET_SOL_TCP: Int32 = 6i32
 @When[os == "Windows"]
 public const NET_SO_REUSEADDR: Int32 = 4i32
-@When[os != "Windows"]
-public const NET_SO_REUSEADDR: Int32 = 2i32
 @When[os == "Windows"]
 public const NET_SO_TYPE: Int32 = 4104i32
-@When[os != "Windows"]
-public const NET_SO_TYPE: Int32 = 3i32
 @When[os == "Windows"]
 public const NET_SO_ERROR: Int32 = 4103i32
-@When[os != "Windows"]
-public const NET_SO_ERROR: Int32 = 4i32
 @When[os == "Windows"]
 public const NET_SO_KEEPALIVE: Int32 = 8i32
-@When[os != "Windows"]
-public const NET_SO_KEEPALIVE: Int32 = 9i32
 
-public const NET_TCP_NODELAY: Int32 = 1i32
-public const NET_TCP_KEEPIDLE: Int32 = 4i32
-public const NET_TCP_KEEPINTVL: Int32 = 5i32
-public const NET_TCP_KEEPCNT: Int32 = 6i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SOL_SOCKET: Int32 = 0xFFFFi32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_REUSEADDR: Int32 = 0x0004i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_KEEPALIVE: Int32 = 0x0008i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_LINGER: Int32 = 0x0080i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_REUSEPORT: Int32 = 0x0200i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_SNDBUF: Int32 = 0x1001i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_RCVBUF: Int32 = 0x1002i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_ERROR: Int32 = 0x1007i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_SO_TYPE: Int32 = 0x1008i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_TCP_KEEPIDLE: Int32 = 0x0010i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_TCP_KEEPINTVL: Int32 = 0x0101i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_TCP_KEEPCNT: Int32 = 0x0102i32
 
 public const NET_SHUT_RD: Int32 = 0i32
 public const NET_SHUT_WR: Int32 = 1i32
 public const NET_SHUT_RDWR: Int32 = 2i32
 
+@When[os != "macOS" && os != "iOS"]
 public const NET_MSG_DONTWAIT: Int32 = 0x40i32
+@When[os != "macOS" && os != "iOS"]
 public const NET_MSG_NOSIGNAL: Int32 = 0x4000i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_MSG_DONTWAIT: Int32 = 0x0080i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_MSG_NOSIGNAL: Int32 = 0i32
 
 public const NET_EPIPE: Int32 = 32i32
+
+@When[os != "macOS" && os != "iOS"]
 public const NET_ENOTSOCK: Int32 = 88i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_EAFNOSUPPORT: Int32 = 97i32
+@When[os != "macOS" && os != "iOS"]
 public const NET_ECONNABORTED: Int32 = 103i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_ECONNRESET: Int32 = 104i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_EISCONN: Int32 = 106i32
+@When[os != "macOS" && os != "iOS"]
 public const NET_ECONNREFUSED: Int32 = 111i32
+@When[os != "macOS" && os != "iOS"]
+public const NET_EALREADY: Int32 = 114i32
+@When[os != "macOS" && os != "iOS"]
 public const NET_EINPROGRESS: Int32 = 115i32
+
+@When[os == "macOS" || os == "iOS"]
+public const NET_EINPROGRESS: Int32 = 36i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_EALREADY: Int32 = 37i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_ENOTSOCK: Int32 = 38i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_EAFNOSUPPORT: Int32 = 47i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_ECONNABORTED: Int32 = 53i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_ECONNRESET: Int32 = 54i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_EISCONN: Int32 = 56i32
+@When[os == "macOS" || os == "iOS"]
+public const NET_ECONNREFUSED: Int32 = 61i32
 
 public const NET_SOCKADDR_STORAGE_BYTES: UInt32 = 128u32
 
@@ -356,115 +438,25 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     return sysPoll1(fd, events | POLLERR | POLLHUP, timeoutNs)
 }
 
+// Cross-OS convenience PAL wrappers
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netPalAccept(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
+    return netPalAccept4(fd, addrPtr, addrLenPtr)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netPalSend(fd: Int32, buf: UInt64, len: UInt64, flags: Int32): SysResult {
+    return netPalSendto(fd, buf, len, flags, 0u64, 0u32)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func netPalRecv(fd: Int32, buf: UInt64, len: UInt64, flags: Int32): SysResult {
+    return netPalRecvfrom(fd, buf, len, flags, 0u64, 0u64)
+}
+
 // =============================================================================
-// 4. Darwin (`kqueue` / POSIX) PAL Hooks
+// 4. Darwin (`kqueue` / POSIX) PAL — Implemented in `net_pal_darwin.cj`
 // =============================================================================
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalCreateSocket(domain: Int32, sockType: Int32, protocol: Int32): SysResult {
-    let _ = domain
-    let _ = sockType
-    let _ = protocol
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalBind(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLen
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalListen(fd: Int32, backlog: Int32): SysResult {
-    let _ = fd; let _ = backlog
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalAccept4(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalConnect(fd: Int32, addrPtr: UInt64, addrLen: UInt32): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLen
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalSendto(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, destAddr: UInt64, destLen: UInt32): SysResult {
-    let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = destAddr; let _ = destLen
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalRecvfrom(fd: Int32, buf: UInt64, len: UInt64, flags: Int32, srcAddr: UInt64, srcLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = buf; let _ = len; let _ = flags; let _ = srcAddr; let _ = srcLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalShutdown(fd: Int32, how: Int32): SysResult {
-    let _ = fd; let _ = how
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalClose(fd: Int32): SysResult {
-    return sysClose(fd)
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalSetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlen: UInt32): SysResult {
-    let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlen
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalGetSockOpt(fd: Int32, level: Int32, optname: Int32, optval: UInt64, optlenPtr: UInt64): SysResult {
-    let _ = fd; let _ = level; let _ = optname; let _ = optval; let _ = optlenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalGetSockName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalGetPeerName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): SysResult {
-    let _ = fd; let _ = addrPtr; let _ = addrLenPtr
-    return SysResult.make(-Int64(SYS_EINVAL))
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
-    let _ = fd; let _ = cfgPtr
-    return SYS_EINVAL
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
-    let _ = fd; let _ = isWrite; let _ = timeoutNs
-    return -SYS_EINVAL
-}
 
 // =============================================================================
 // 5. Windows (`Winsock2` / `WSAPoll` / IOCP) PAL Hooks
@@ -684,7 +676,7 @@ func netPalWritev(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: UInt64, len2: UIn
     return sysSyscall3(NET_NR_SENDMSG, Int64(fd), addr, Int64(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL))
 }
 
-@When[os != "Linux" && env != "ohos" && os != "Windows"]
+@When[os != "Linux" && env != "ohos" && os != "Windows" && os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func netPalWritev(_: Int32, _: UInt64, _: UInt32, _: UInt64, _: UInt32): SysResult {
     return SysResult.make(-Int64(ERRNO_SOCK_NOT_SUPPORTED))

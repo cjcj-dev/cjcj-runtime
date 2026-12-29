@@ -17,7 +17,7 @@ package rt_net_test
 
 import rt_net.*
 import rt_mem.{rawReadU8, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero}
-import rt_sys.{sysGetPid, vmemCommitAnon, vmemRelease, SYS_EBADF}
+import rt_sys.{sysGetPid, vmemCommitAnon, vmemRelease, SYS_EBADF, SYS_EAGAIN, SYS_EINTR, SYS_EIO}
 import rt_sync.{syncCurrentTid, syncThreadSaferegionEnters, syncThreadSaferegionLeaves}
 
 var g_passed: Int64 = 0
@@ -355,10 +355,94 @@ func testUdpAndDomainLoopback(): Unit {
     let _ = vmemRelease(page, 8192u64)
 }
 
+func testDarwinAbiConversions(): Unit {
+    // 1. Darwin errno mapping: EAGAIN/EWOULDBLOCK(35) -> SYS_EAGAIN(11), native errnos preserved
+    check("darwin EAGAIN(35) -> SYS_EAGAIN(11)", netDarwinNormalizeSockErrno(DARWIN_EAGAIN) == SYS_EAGAIN)
+    check("darwin EWOULDBLOCK(35) -> SYS_EAGAIN(11)", netDarwinNormalizeSockErrno(DARWIN_EWOULDBLOCK) == SYS_EAGAIN)
+    check("darwin EINPROGRESS(36) preserved", netDarwinNormalizeSockErrno(DARWIN_EINPROGRESS) == 36i32)
+    check("darwin EALREADY(37) preserved", netDarwinNormalizeSockErrno(DARWIN_EALREADY) == 37i32)
+    check("darwin EISCONN(56) preserved", netDarwinNormalizeSockErrno(DARWIN_EISCONN) == 56i32)
+    check("darwin EINTR(4) preserved", netDarwinNormalizeSockErrno(DARWIN_EINTR) == SYS_EINTR)
+    check("darwin EPIPE(32) preserved", netDarwinNormalizeSockErrno(DARWIN_EPIPE) == 32i32)
+    check("darwin ECONNRESET(54) preserved", netDarwinNormalizeSockErrno(DARWIN_ECONNRESET) == 54i32)
+    check("darwin invalid errno -> SYS_EIO", netDarwinNormalizeSockErrno(0i32) == SYS_EIO)
+
+    // 2. Linux -> Darwin sockopt translation
+    let (l0, o0) = netDarwinSockOptFromLinux(1i32, 2i32)
+    check("sockopt SOL_SOCKET/SO_REUSEADDR", l0 == 0xFFFFi32 && o0 == 0x0004i32)
+    let (l1, o1) = netDarwinSockOptFromLinux(1i32, 15i32)
+    check("sockopt SOL_SOCKET/SO_REUSEPORT", l1 == 0xFFFFi32 && o1 == 0x0200i32)
+    let (l2, o2) = netDarwinSockOptFromLinux(1i32, 4i32)
+    check("sockopt SOL_SOCKET/SO_ERROR", l2 == 0xFFFFi32 && o2 == 0x1007i32)
+    let (l3, o3) = netDarwinSockOptFromLinux(1i32, 9i32)
+    check("sockopt SOL_SOCKET/SO_KEEPALIVE", l3 == 0xFFFFi32 && o3 == 0x0008i32)
+    let (l4, o4) = netDarwinSockOptFromLinux(1i32, 8i32)
+    check("sockopt SOL_SOCKET/SO_RCVBUF", l4 == 0xFFFFi32 && o4 == 0x1002i32)
+    let (l5, o5) = netDarwinSockOptFromLinux(1i32, 7i32)
+    check("sockopt SOL_SOCKET/SO_SNDBUF", l5 == 0xFFFFi32 && o5 == 0x1001i32)
+    let (l6, o6) = netDarwinSockOptFromLinux(1i32, 13i32)
+    check("sockopt SOL_SOCKET/SO_LINGER", l6 == 0xFFFFi32 && o6 == 0x0080i32)
+    let (l7, o7) = netDarwinSockOptFromLinux(6i32, 1i32)
+    check("sockopt IPPROTO_TCP/TCP_NODELAY", l7 == 6i32 && o7 == 0x01i32)
+    let (l8, o8) = netDarwinSockOptFromLinux(6i32, 4i32)
+    check("sockopt IPPROTO_TCP/TCP_KEEPALIVE", l8 == 6i32 && o8 == 0x10i32)
+    let (l9, o9) = netDarwinSockOptFromLinux(6i32, 5i32)
+    check("sockopt IPPROTO_TCP/TCP_KEEPINTVL", l9 == 6i32 && o9 == 0x101i32)
+    let (l10, o10) = netDarwinSockOptFromLinux(6i32, 6i32)
+    check("sockopt IPPROTO_TCP/TCP_KEEPCNT", l10 == 6i32 && o10 == 0x102i32)
+    let (lp, op) = netDarwinSockOptFromLinux(0xFFFFi32, 0x1022i32)
+    check("sockopt Darwin native passthrough", lp == 0xFFFFi32 && op == 0x1022i32)
+
+    // 3. Linux <-> Darwin sockaddr conversion (IPv4, IPv6, Unix)
+    let page = vmemCommitAnon(4096u64)
+    check("darwin sockaddr test page", page != 0u64)
+    let src = page
+    let dst = page + 128u64
+    let back = page + 256u64
+
+    // IPv4 127.0.0.1:8080
+    writeSockAddrInLoopback(src, 8080u16)
+    let n4 = netDarwinSockAddrFromLinux(src, 16u32, dst, 128u32)
+    check("sockaddr_in linux->darwin len=16", n4 == 16u32)
+    check("sockaddr_in darwin header", netDarwinSockAddrReadLen(dst) == 16u8 &&
+        netDarwinSockAddrReadFamily(dst) == 2u8 && readPortHostOrder(dst) == 8080u16)
+    let b4 = netDarwinSockAddrToLinux(dst, 16u32, back, 128u32)
+    check("sockaddr_in darwin->linux roundtrip", b4 == 16u32 &&
+        rawReadU8(back) == 2u8 && rawReadU8(back + 1u64) == 0u8 &&
+        readPortHostOrder(back) == 8080u16 && rawReadU8(back + 4u64) == 127u8 && rawReadU8(back + 7u64) == 1u8)
+
+    // IPv6 ::1:443 (AF_INET6: Linux 10 <-> Darwin 30)
+    rawMemZero(src, 64u64)
+    writeLeU16(src, 10u16)
+    rawWriteU8(src + 2u64, 0x01u8)
+    rawWriteU8(src + 3u64, 0xBBu8)
+    rawWriteU8(src + 23u64, 1u8)
+    let n6 = netDarwinSockAddrFromLinux(src, 28u32, dst, 128u32)
+    check("sockaddr_in6 linux->darwin len=28", n6 == 28u32 &&
+        netDarwinSockAddrReadLen(dst) == 28u8 && netDarwinSockAddrReadFamily(dst) == 30u8 &&
+        readPortHostOrder(dst) == 443u16 && rawReadU8(dst + 23u64) == 1u8)
+    let b6 = netDarwinSockAddrToLinux(dst, 28u32, back, 128u32)
+    check("sockaddr_in6 darwin->linux roundtrip", b6 == 28u32 &&
+        rawReadU8(back) == 10u8 && rawReadU8(back + 1u64) == 0u8 &&
+        readPortHostOrder(back) == 443u16 && rawReadU8(back + 23u64) == 1u8)
+
+    // Unix path truncation guard (110B Linux -> 106B Darwin max)
+    rawMemZero(src, 128u64)
+    writeLeU16(src, 1u16)
+    rawWriteU8(src + 2u64, 47u8) // '/'
+    let nu = netDarwinSockAddrFromLinux(src, 110u32, dst, 128u32)
+    check("sockaddr_un clamped to 106B", nu == 106u32 &&
+        netDarwinSockAddrReadLen(dst) == 106u8 && netDarwinSockAddrReadFamily(dst) == 1u8 &&
+        rawReadU8(dst + 2u64) == 47u8)
+
+    let _ = vmemRelease(page, 4096u64)
+}
+
 main(): Int64 {
     testHandleBitPackingAndProtoInit()
     testTcpLoopbackAndOptionsAndBuffer()
     testUdpAndDomainLoopback()
+    testDarwinAbiConversions()
     println("[rt_net_test] passed=${g_passed} failed=${g_failed}")
     if (g_failed != 0) {
         return 1

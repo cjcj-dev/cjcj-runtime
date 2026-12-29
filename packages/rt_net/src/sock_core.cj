@@ -19,7 +19,7 @@ package rt_net
 
 @When[os == "Windows"]
 import rt_sys.SYS_ETIMEDOUT
-import rt_sys.{SYS_EINTR, SYS_EAGAIN}
+import rt_sys.{SYS_EINTR, SYS_EAGAIN, SYS_ENOENT}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_mem.{
     rawReadU8,
@@ -582,16 +582,32 @@ public func netSockDisconnect(sock: Int64, isIPv6: Bool): Int32 {
     }
     var unspec: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64) // AF_UNSPEC == 0
     let uAddr = UInt64(unsafe { CPointer<UInt8>(inout unspec).toUIntNative() })
-    let r = netPalConnect(rawFd, uAddr, NET_SOCKADDR_STORAGE_BYTES)
+    let peerLen = netDisconnectAddrLen(uAddr, isIPv6)
+    let r = netPalConnect(rawFd, uAddr, peerLen)
     if (r.isErr()) {
-        // Linux UDP disconnect via AF_UNSPEC may return EAFNOSUPPORT (97) while succeeding
+        // UDP disconnect via AF_UNSPEC may return EAFNOSUPPORT while succeeding;
+        // domain DGRAM disconnect on Darwin may return ENOENT while succeeding.
         let e = r.errno()
-        if (e != 97i32) {
+        if (e != NET_EAFNOSUPPORT && !(netType == NET_TYPE_DOMAIN && e == SYS_ENOENT)) {
             let _ = netSockErrnoSet(e)
             return -1i32
         }
     }
     return 0i32
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netDisconnectAddrLen(uAddr: UInt64, isIPv6: Bool): UInt32 {
+    let len: UInt32 = if (isIPv6) { 28u32 } else { 16u32 }
+    netDarwinSockAddrWriteHeader(uAddr, UInt8(len), 0u8)
+    return len
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netDisconnectAddrLen(_: UInt64, _: Bool): UInt32 {
+    return NET_SOCKADDR_STORAGE_BYTES
 }
 
 // `CJ_MRT_SockClose`
