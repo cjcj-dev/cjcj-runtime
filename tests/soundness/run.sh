@@ -9,17 +9,29 @@ mkdir "$build/src"
 cp -R "$root"/{CMakeLists.txt,cmake,packages,scripts,src} "$build/src/"
 cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
+cp "$root/tests/soundness/lifecycle.cj" "$build/src/packages/rt_api/src/"
+cp "$root/tests/soundness/close.cj" "$build/src/packages/rt_net/src/"
+python3 "$root/tests/soundness/layout.py" "$build/src/packages"
 cmake -S "$build/src" -B "$build/out" -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM=linux-x64
 cmake --build "$build/out" --target cjcj-runtime-merged --parallel
+"$sdk/third_party/llvm/bin/llvm-dis" "$build/out/target/runtime.prelink.bc" -o - |
+    python3 "$root/tests/soundness/aliases.py"
 # Give each case a fresh process and a fresh scheduler.
 failed=0
-for name in workerCap idleHandoff boundCarriers detachedCompletion callbackReap handleRecycle stripeFlush stripeRollover; do
+for name in heapLayout threadLayout threadStateAbi shutdownRace closeRace workerCap idleHandoff boundCarriers detachedCompletion callbackReap handleRecycle stripeFlush stripeRollover; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
         echo "PASS $name"
     else
-        echo "FAIL $name ($?)"
+        rc=$?
+        echo "FAIL $name ($rc)"
+        # Do not run the runtime with a known corrupt layout.
+        if [[ "$name" == heapLayout || "$name" == threadLayout ]]; then
+            grep -F "return ${rc}i32" "$build/src/packages/rt_zgc_cycle/src/layout.cj" \
+                "$build/src/packages/rt_zgc_cycle/src/z_roots_live.cj" || true
+            exit 1
+        fi
         failed=1
     fi
 done

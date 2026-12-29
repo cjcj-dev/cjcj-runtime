@@ -45,9 +45,16 @@ public func schedLiveNetpollExit(np: UInt64): UInt64 {
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveNetpollAdd(np: UInt64, fd: Int32, key: UInt64, _: UInt32): Int32 {
+public func schedLiveNetpollAdd(np: UInt64, fd: Int32, key: UInt64, events: UInt32): Int32 {
+    return unsafe { winNetpollAdd(np, UInt64(fd), key, events) }
+}
+
+@When[os == "Windows"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winNetpollAdd(np: UInt64, fd: UInt64, key: UInt64, _: UInt32): Int32 {
     if (np == 0u64) { return ERRNO_NETPOLL_UNINIT }
-    let rc = sysPollAddHandle(rawReadU64(np), UInt64(fd), key)
+    let rc = sysPollAddHandle(rawReadU64(np), fd, key)
     return if (rc.isErr()) { rc.errno() } else { 0i32 }
 }
 
@@ -60,6 +67,13 @@ func winSetCompletionModes(fd: Int32, pd: UInt64): Unit {
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollDel(np: UInt64, _: Int32): Int32 {
+    return unsafe { winNetpollDel(np, 0u64) }
+}
+
+@When[os == "Windows"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func winNetpollDel(np: UInt64, _: UInt64): Int32 {
     // Only closesocket releases the association.
     return if (np == 0u64) { ERRNO_NETPOLL_UNINIT } else { 0i32 }
 }

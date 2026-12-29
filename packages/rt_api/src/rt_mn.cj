@@ -15,7 +15,7 @@ import rt_sched.{
     schedLiveCJThreadNew, schedLiveScheduleStart, schedLiveSchdpollInit,
     SCHD_TYPE_DEFAULT, TLS_DISARMED_POLL_WORD
 }
-import rt_loader.{loaderFindFunc, loaderImageForPC, funcDescStackMap, cjHeaderGcFlags, loaderRunPendingInitializersAbi}
+import rt_loader.{loaderBeginProcessExit, loaderFindFunc, loaderImageForPC, funcDescStackMap, cjHeaderGcFlags, loaderRunPendingInitializersAbi}
 import rt_zgc_cycle.{zInstallFrameLookup, zSwitchStack, zRuntimeDetach, zMutatorPoll}
 
 const TASK_WORKER = 112u64
@@ -100,10 +100,19 @@ func rtManagedMain(args: UInt64, _: UInt64, _: UInt64): UInt64 {
     let initFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = loaderRunPendingInitializersAbi
     let initAddr = UInt64(CPointer<Unit>(initFn).toUIntNative())
     if (asmCallFn3WithTls(initAddr, tls, 0u64, 0u64, tls) == 0u64) {
-        unsafe { exit(-1i32) }
+        return rtExitProcess(-1i32)
     }
     let result = Int32(asmCallFn3WithTls(rawReadU64(args + LWT_DATA_OFF_FN), 0u64, 0u64, 0u64, tls))
-    unsafe { exit(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 }) }
+    return rtExitProcess(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtExitProcess(code: Int32): UInt64 {
+    // exit runs native destructors. A collection on another carrier must
+    // not wait for this stack, or lose its image metadata during teardown.
+    loaderBeginProcessExit()
+    let _ = syncEnterSaferegion()
+    unsafe { exit(code) }
     return 0u64
 }
 

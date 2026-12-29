@@ -821,6 +821,7 @@ func hasStreamTable(): Bool {
     return atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_streamTable) }) != 0u64
 }
 
+// The caller holds a Schdfd reference through submission and completion.
 // The split ABI borrows the caller's buffer for this call only. Append
 // a DONTWAIT send to an existing batch, returning the actual CQE before
 // the caller can unpin or reuse its bytes. No park or speculative success.

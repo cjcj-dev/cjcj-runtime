@@ -119,6 +119,15 @@ const DYN_S_ADDR: UInt64 = 16u64
 // completed runtime initialization.
 public var g_pendingInitHdr: UInt64 = 0u64
 
+// Process exit can run .fini_array while other carriers still walk stack
+// maps and static roots. Their images stay mapped until the OS reclaims them.
+var g_processExiting = 0u32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func loaderBeginProcessExit(): Unit {
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_processExiting) }, 1u32)
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -528,6 +537,7 @@ public func loaderLibraryNativeDetach(cookie: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderLibraryUnLoad(address: UInt64): UInt64 {
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_processExiting) }) != 0u32) { return 0u64 }
     if (address == 0u64) {
         return 0u64
     }

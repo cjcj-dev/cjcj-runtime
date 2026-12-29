@@ -19,7 +19,10 @@
 package rt_zgc_cycle
 
 import rt_mem.{atomicExchangeU64, atomicCasValU64, atomicFetchAddU64, atomicLoadAcquireU32, cpuPause}
-import rt_sched.{g_schedMgrPtr, CJTHREAD_STATE_IDLE, COARGS_SIZE_MAX, LWT_DATA_BYTES,
+import rt_sched.{g_schedMgrPtr, CJTHREAD_STATE_IDLE, LWT_DATA_BYTES,
+    CJT_TLS, CJT_OFF_CONTEXT, CJT_CTX_SIZE, CJT_SP, CJT_CTX_FP_OFF, CJT_OFF_STATE,
+    CJT_OFF_ARG_SIZE, CJT_OFF_ARG_START, CJT_OFF_STK_BASE, CJT_OFF_STK_TOP,
+    CJT_OFF_ALL_PREV, CJT_OFF_ROOT_LOCK, TASK_WATERMARK, TASK_EXCEPTION,
     SCHED_HOOK_CONSTRUCT_MUTATOR, CJT_SHARDS, SHARD_LIST, MGR_SHARDS_BASE, MGR_SHARD_STRIDE}
 import rt_zgc.{zU64ToU64Ptr}
 
@@ -288,34 +291,6 @@ const Z_STACK_NONE = 0u64
 const Z_STACK_MARK = 1u64
 const Z_STACK_REPIN = 2u64 // + generation
 
-// rt_sched/sched_live.cj and standalone.cj layout, relative to CJT_BASE
-// (state immediately after the architecture-dependent context). The last
-// word before the exception wrapper is unused task TLS padding. It belongs
-// to the task, unlike the worker-owned fields rebound by rtWorkerHook.
-// cjthreadInitFields clears it under CJT_OFF_ROOT_LOCK on every reuse.
-const Z_TASK_WATERMARK = 504u64
-const Z_TASK_EXCEPTION = 512u64 + 8u64
-const Z_CJT_TLS = 368u64 + COARGS_SIZE_MAX
-const Z_CJT_ALL = 24u64
-const Z_CJT_TOP = 56u64
-const Z_CJT_BASE = 72u64
-const Z_CJT_ARGS = 144u64
-const Z_CJT_ROOT_LOCK = 184u64
-@When[arch == "x86_64" && os != "Windows"]
-const Z_CTX_SIZE = 72u64
-@When[arch == "x86_64" && os == "Windows"]
-const Z_CTX_SIZE = 272u64
-@When[arch == "aarch64"]
-const Z_CTX_SIZE = 192u64
-@When[arch == "x86_64"]
-const Z_CTX_SP = 0u64
-@When[arch == "x86_64"]
-const Z_CTX_FP = 8u64
-@When[arch == "aarch64"]
-const Z_CTX_SP = 0x70u64
-@When[arch == "aarch64"]
-const Z_CTX_FP = 0x58u64
-
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zClaimStack(word: UInt64, epoch: UInt64): Bool {
     while (true) {
@@ -339,9 +314,9 @@ func zStartStackEpoch(h: UInt64, action: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zTaskArgs(task: UInt64): UInt64 {
-    let state = task - Z_CJT_TLS
-    if (zLd32(state + 4u64) != LWT_DATA_BYTES) { return 0u64 }
-    return zLd(state + Z_CJT_ARGS)
+    let cjt = task - CJT_TLS
+    if (zLd32(cjt + CJT_OFF_ARG_SIZE) != LWT_DATA_BYTES) { return 0u64 }
+    return zLd(cjt + CJT_OFF_ARG_START)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -349,7 +324,7 @@ func zRepinTaskHead(h: UInt64, task: UInt64, old: UInt64): Unit {
     if (task == 0u64) { return }
     let args = zTaskArgs(task)
     if (args != 0u64) { zRepinWords(h, args, args + LWT_DATA_BYTES, old) }
-    let ex = task + Z_TASK_EXCEPTION
+    let ex = task + TASK_EXCEPTION
     zRepinWords(h, ex, ex + 8u64, old)
 }
 
@@ -358,7 +333,7 @@ func zTaskHead(h: UInt64, task: UInt64, action: UInt64, pair: UInt64, stats: CPo
     if (action == Z_STACK_MARK) {
         let args = zTaskArgs(task)
         if (args != 0u64) { zScanWords(h, args, args + LWT_DATA_BYTES, pair, stats) }
-        let ex = task + Z_TASK_EXCEPTION
+        let ex = task + TASK_EXCEPTION
         zScanWords(h, ex, ex + 8u64, pair, stats)
     } else if (action >= Z_STACK_REPIN) {
         zRepinTaskHead(h, task, action - Z_STACK_REPIN)
@@ -386,31 +361,31 @@ func zProcessCarrier(h: UInt64, m: UInt64, pair: UInt64, stats: CPointer<ZMarkSt
     } else if (action >= Z_STACK_REPIN) {
         zPinOneCarrierStack(h, m, action - Z_STACK_REPIN)
     }
-    if (task != 0u64) { zStRel(task + Z_TASK_WATERMARK, epoch) }
+    if (task != 0u64) { zStRel(task + TASK_WATERMARK, epoch) }
     zStRel(m + ZM_STACK_WATERMARK, epoch)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zProcessSavedStack(h: UInt64, task: UInt64, action: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
-    let state = task - Z_CJT_TLS
-    let ctx = state - Z_CTX_SIZE
-    let sp = zLd(ctx + Z_CTX_SP)
-    let high = zLd(state + Z_CJT_BASE)
-    if (sp < zLd(state + Z_CJT_TOP) || sp >= high) { return }
-    let fp = zLd(ctx + Z_CTX_FP)
+    let cjt = task - CJT_TLS
+    let ctx = cjt + CJT_OFF_CONTEXT
+    let sp = zLd(cjt + CJT_SP)
+    let high = zLd(cjt + CJT_OFF_STK_BASE)
+    if (sp < zLd(cjt + CJT_OFF_STK_TOP) || sp >= high) { return }
+    let fp = zLd(cjt + CJT_CTX_FP_OFF)
     if (action == Z_STACK_MARK) {
-        zScanWords(h, ctx, state, pair, stats)
+        zScanWords(h, ctx, ctx + CJT_CTX_SIZE, pair, stats)
         zScanStack(h, sp, high, fp, pair, stats)
     } else {
         let old = action - Z_STACK_REPIN
-        zRepinWords(h, ctx, state, old)
+        zRepinWords(h, ctx, ctx + CJT_CTX_SIZE, old)
         zRepinStack(h, sp, high, fp, old)
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zProcessTask(h: UInt64, task: UInt64, epoch: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
-    if (!zClaimStack(task + Z_TASK_WATERMARK, epoch)) { return }
+    if (!zClaimStack(task + TASK_WATERMARK, epoch)) { return }
     let action = zLd(h + ZH_STACK_ACTION)
     if (action != Z_STACK_NONE) {
         zTaskHead(h, task, action, pair, stats)
@@ -420,7 +395,7 @@ func zProcessTask(h: UInt64, task: UInt64, epoch: UInt64, pair: UInt64, stats: C
             zAdd(h + (if (action == Z_STACK_MARK) { ZH_STAT_STACK_MARK_RESUMES } else { ZH_STAT_STACK_REPIN_RESUMES }), 1u64)
         }
     }
-    zStRel(task + Z_TASK_WATERMARK, epoch)
+    zStRel(task + TASK_WATERMARK, epoch)
 }
 
 // The intrusive list itself is the snapshot. Acquire the scheduler's list
@@ -455,17 +430,17 @@ func zStackWorker(h: UInt64, pair: UInt64): Unit {
         var node = zLd(head + 8u64)
         while (node != head) {
             let next = zLd(node + 8u64)
-            let state = node - Z_CJT_ALL
+            let cjt = node - CJT_OFF_ALL_PREV
             // Serialize with the TLS clear on reuse. Check every non-idle
             // descriptor: a direct handoff can set RUNNING before MN_DISPATCH.
             // Actually executing tasks already published this epoch, either
             // as part of their carrier snapshot or in the dispatch barrier.
-            zRtLock(state, Z_CJT_ROOT_LOCK)
-            let status = atomicLoadAcquireU32(zU32Ptr(state))
+            zRtLock(cjt, CJT_OFF_ROOT_LOCK)
+            let status = atomicLoadAcquireU32(zU32Ptr(cjt + CJT_OFF_STATE))
             if (status != CJTHREAD_STATE_IDLE) {
-                zProcessTask(h, state + Z_CJT_TLS, epoch, pair, counts)
+                zProcessTask(h, cjt + CJT_TLS, epoch, pair, counts)
             }
-            zRtUnlock(state, Z_CJT_ROOT_LOCK)
+            zRtUnlock(cjt, CJT_OFF_ROOT_LOCK)
             node = next
         }
         zRtUnlock(shard, 0u64)
@@ -489,7 +464,7 @@ func zUnusedSchedHook(_: UInt64, _: UInt64, _: UInt64, _: UInt64): UInt64 { retu
 func zConstructTask(cjt: UInt64, _: UInt64, _: UInt64, _: UInt64): UInt64 {
     let h = zRuntimeBoundHeap()
     if (h == 0u64) { return 0u64 }
-    let task = cjt + 24u64 + Z_CTX_SIZE + Z_CJT_TLS
+    let task = cjt + CJT_TLS
     let epoch = zLdAcq(h + ZH_STACK_WATERMARK_EPOCH)
     let action = zLd(h + ZH_STACK_ACTION)
     // Called on the creating mutator before READY. The new stack is empty.
@@ -497,7 +472,7 @@ func zConstructTask(cjt: UInt64, _: UInt64, _: UInt64, _: UInt64): UInt64 {
     // new allocations are implicitly live. During repin even a new task
     // may publish a raw argument pointing into an evacuation candidate.
     if (action >= Z_STACK_REPIN) { zRepinTaskHead(h, task, action - Z_STACK_REPIN) }
-    zStRel(task + Z_TASK_WATERMARK, epoch)
+    zStRel(task + TASK_WATERMARK, epoch)
     return 0u64
 }
 

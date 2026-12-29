@@ -25,6 +25,7 @@ import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{
     futexMutexLock,
     futexMutexUnlock,
+    atomicLoadAcquireU32,
     atomicLoadU64,
     atomicStoreU64,
     atomicFetchAddU64,
@@ -96,10 +97,9 @@ import rt_sched.{
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiIsInitialized(): Bool {
-    if (g_ctrlSlabAddr == 0u64) {
-        return false
-    }
-    return atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) != 0u64
+    // The control slab may disappear concurrently with this query.
+    let users = atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_runtimeUsers) })
+    return users != 0u32 && users != RT_TRANSITION
 }
 
 @OverflowWrapping
@@ -670,15 +670,15 @@ public func rtApiRequestMinorCycle(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiSpawnTask(taskToken: UInt64, isResched: Bool): Bool {
-    if (!rtApiIsInitialized() || taskToken == 0u64) {
+    if (taskToken == 0u64 || !rtRetainRuntime()) {
         return false
     }
-    let overflow = processorEnqueueLocal(rtApiRunQueuePtr(), taskToken, isResched)
-    if (overflow != 0u64) {
-        return false
-    }
+    // Charge before publication: a thief can consume the token immediately.
     let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 1u64)
-    return true
+    let overflow = processorEnqueueLocal(rtApiRunQueuePtr(), taskToken, isResched)
+    // The queued token owns the reference until a pop or steal consumes it.
+    if (overflow != 0u64) { rtApiDecActiveTasks() }
+    return overflow == 0u64
 }
 
 @OverflowWrapping
@@ -693,6 +693,7 @@ func rtApiDecActiveTasks(): Unit {
             return
         }
         if (atomicCasBoolU64(ptr, cur, cur - 1u64)) {
+            rtReleaseRuntime()
             return
         }
     }
@@ -703,13 +704,14 @@ func rtApiDecActiveTasks(): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiPopLocalTask(): UInt64 {
-    if (!rtApiIsInitialized()) {
+    if (!rtRetainRuntime()) {
         return 0u64
     }
     let tok = processorPopLocal(rtApiRunQueuePtr())
     if (tok != 0u64) {
         rtApiDecActiveTasks()
     }
+    rtReleaseRuntime()
     return tok
 }
 
@@ -718,15 +720,15 @@ public func rtApiPopLocalTask(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiStealTask(): UInt64 {
-    if (!rtApiIsInitialized()) {
+    if (!rtRetainRuntime()) {
         return 0u64
     }
     let sr = stealTop(prunqDequePtr(rtApiRunQueuePtr()))
     if (sr.status == 0) {
         rtApiDecActiveTasks()
-        return sr.item
     }
-    return 0u64
+    rtReleaseRuntime()
+    return if (sr.status == 0) { sr.item } else { 0u64 }
 }
 
 // =============================================================================
@@ -832,6 +834,7 @@ func rtRunTaskEntry(argPtr: UInt64, _: UInt64, _: UInt64): UInt64 {
     let tls = unsafe { rtCarrierTls() }
     let result = asmCallFn3WithTls(fn, arg, 0u64, 0u64, tls)
     let _ = rtApiTaskSlotComplete(slot, result)
+    rtReleaseRuntime()
     return 0u64
 }
 
@@ -840,7 +843,16 @@ func rtRunTaskEntry(argPtr: UInt64, _: UInt64, _: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, requireSchedule: Bool): UInt64 {
-    if (!rtApiIsInitialized() || funcPtr == 0u64) {
+    if (!rtRetainRuntime()) { return 0u64 }
+    let slot = rtSubmitTask(funcPtr, argsPtr, schedulePtr, requireSchedule)
+    // On success rtRunTaskEntry owns the reference, even after ReleaseHandle.
+    if (slot == 0u64) { rtReleaseRuntime() }
+    return slot
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSubmitTask(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, requireSchedule: Bool): UInt64 {
+    if (funcPtr == 0u64) {
         return 0u64
     }
     if (requireSchedule && schedulePtr == 0u64) {
@@ -950,14 +962,14 @@ func rtInitConfigured(entriesPtr: UInt64, count: UInt64, apiKB: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
-    if (!rtApiIsInitialized()) {
-        return RT_E_FAILED
+    if (!rtRetainRuntime()) { return RT_E_FAILED }
+    // Own the runtime throughout dispatch, including parked and detached tasks.
+    var result = RT_E_OK
+    if (executePtr != 0u64) {
+        result = if (rtPrepareMain()) { rtStartMn(executePtr) } else { RT_E_FAILED }
     }
-    if (executePtr == 0u64) {
-        return RT_E_OK
-    }
-    if (!rtPrepareMain()) { return RT_E_FAILED }
-    return rtStartMn(executePtr)
+    rtReleaseRuntime()
+    return result
 }
 
 @C

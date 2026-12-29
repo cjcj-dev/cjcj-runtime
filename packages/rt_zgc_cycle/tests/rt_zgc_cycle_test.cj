@@ -7,7 +7,8 @@ import rt_zgc.{
     g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, zGlobalsPublishHeapRange,
     g_cjFixedLoadShift16, g_cjStoreBarrierBufferCurrentOffset
 }
-import rt_sched.{schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew, SCHD_TYPE_DEFAULT,
+import rt_sched.{CJT_TLS, CJT_SP, CJT_CTX_FP_OFF, TASK_WATERMARK,
+    schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew, SCHD_TYPE_DEFAULT,
     schedLiveTestStackCJThreadNew, schedLiveStackBaseAddrGetByCJThrd, schedLiveCJThreadSetState,
     CJTHREAD_STATE_PENDING, schedLiveScheduleSetToCurrentThread, schedLiveSetSchedulerState,
     SCHD_STATE_RUNNING, schedLiveScheduleExitMode}
@@ -2211,7 +2212,7 @@ func watermarkLookup(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     // descriptor before it reaches the sweep cursor, then park it again.
     let top = schedLiveStackBaseAddrGetByCJThrd(watermarkPeer)
     zMutatorResume(watermarkOwner)
-    zSwitchStack(watermarkOwner, top, watermarkPeer + 504u64 + TLD_OFFSET_POLLING_WORD)
+    zSwitchStack(watermarkOwner, top, watermarkPeer + CJT_TLS + TLD_OFFSET_POLLING_WORD)
     zSwitchStack(watermarkOwner, 0u64, watermarkWorkerPoll)
     zMutatorPark(watermarkOwner)
     watermarkWalks++
@@ -2230,15 +2231,15 @@ func testStackWatermark(): Unit {
     let cjt = schedLiveTestStackCJThreadNew(sch)
     let high = schedLiveStackBaseAddrGetByCJThrd(cjt)
     let sp = high - 256u64
-    let task = cjt + 96u64 + 408u64
+    let task = cjt + CJT_TLS
     watermarkHeap = h
     watermarkSp = sp
-    watermarkSlot = task + 504u64
+    watermarkSlot = task + TASK_WATERMARK
     watermarkOwner = m
     watermarkPeer = schedLiveTestStackCJThreadNew(sch)
     watermarkWorkerPoll = attr + 64u64
     let peerSp = schedLiveStackBaseAddrGetByCJThrd(watermarkPeer) - 128u64
-    zSt(watermarkPeer + 24u64, peerSp)
+    zSt(watermarkPeer + CJT_SP, peerSp)
     let _ = schedLiveCJThreadSetState(watermarkPeer, Int32(CJTHREAD_STATE_PENDING))
     let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = watermarkLookup
     zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
@@ -2246,8 +2247,8 @@ func testStackWatermark(): Unit {
     let witness = newNode(m, t, 101u64)
     zSt(sp, witness)
     zSt(peerSp, newNode(m, t, 105u64))
-    zSt(cjt + 24u64, sp)
-    zSt(cjt + 32u64, sp + 64u64)
+    zSt(cjt + CJT_SP, sp)
+    zSt(cjt + CJT_CTX_FP_OFF, sp + 64u64)
     zSt(sp + 64u64, sp + 160u64)
     zSt(sp + 72u64, TEST_NATIVE_PC)
     zSt(cjt + 40u64, newNode(m, t, 102u64)) // saved register

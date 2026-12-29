@@ -1,0 +1,48 @@
+package rt_net
+
+import rt_mem.atomicLoadAcquireU64
+import rt_sys.sysSchedYield
+
+@FastNative
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@FastNative
+foreign func pthread_join(id: UInt64, result: CPointer<UInt64>): Int32
+@FastNative
+foreign func socketpair(domain: Int32, kind: Int32, protocol: Int32, pair: CPointer<Int32>): Int32
+
+@C
+func closeSocket(handle: UInt64): UInt64 {
+    return UInt64(netSockClose(Int64(handle)))
+}
+
+// Hold the same reference as a pending SEND. Once the first close is
+// draining, neither a second closer nor a fresh send may reach the OS.
+@C
+func closeRace(): Int32 {
+    var fds = VArray<Int32, $2>(repeat: 0i32)
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }
+    let fd = fds[0]
+    let sock = netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION)
+    if (netSchdfdRegister(fd) != 0i32) { return 2 }
+    let entry = getSchdfdEntry(fd, false)
+    if (schdfdPin(entry) != 0i32) { return 3 }
+    var thread = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout thread), 0u64, closeSocket, UInt64(sock)) } != 0i32) { return 4 }
+    while ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) == 0u64) {
+        sysSchedYield()
+    }
+    if (netSockClose(sock) != -1i32) { return 5 }
+    var byte = 1u8
+    let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+    if (netSockSendNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 6 }
+    if (netPalSendto(fd, buf, 1u64, 0i32, 0u64, 0u32).isErr()) { return 7 }
+    schdfdDropRef(entry)
+    var result = 1u64
+    if (unsafe { pthread_join(thread, CPointer<UInt64>(inout result)) } != 0i32 || result != 0u64) { return 8 }
+    // Reuse the number outside Schdfd. A stale handle must leave it alone.
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 9 }
+    if (fds[0] != fd || netSockClose(sock) != -1i32) { return 10 }
+    if (netSockSendNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 11 }
+    if (netSchdfdRegister(fd) != 0i32 || netSockSendNonBlock(sock, buf, 1u32, 0i32) != 1i32) { return 12 }
+    return netSockClose(sock)
+}

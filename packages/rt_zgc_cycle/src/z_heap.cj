@@ -92,6 +92,9 @@ public const ZH_STAT_MARK_CONTINUES: UInt64 = 472u64
 public const ZH_STAT_MUTATOR_RELOCATED: UInt64 = 480u64
 public const ZH_STAT_IN_PLACE_OLD: UInt64 = 488u64  // the old-generation part of ZH_STAT_IN_PLACE
 
+public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
+public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
+
 // --- extended GC telemetry & pinned allocation slots (768..832, before ZH_COLOR@1024) ---
 public const ZH_STAT_ALLOCATED_BYTES: UInt64 = 768u64
 public const ZH_STAT_GC_FREED_BYTES: UInt64 = 776u64
@@ -122,6 +125,7 @@ const ZH_ALLOCATED_BASELINE: UInt64 = 992u64
 const ZH_SPARE_FWD = 1000u64
 const ZH_SPARE_FWD_BYTES = 1008u64
 const ZH_CACHE_EXCESS_SINCE = 1016u64
+public const ZH_COLOR: UInt64 = 1024u64         // 7 words of ZColorState, written only inside pauses
 const ZH_LOAD_BAD: UInt64 = 1080u64
 const ZH_STORE_BAD: UInt64 = 1088u64
 const ZH_STORE_GOOD: UInt64 = 1096u64
@@ -129,15 +133,34 @@ const ZH_COLOR_NULL: UInt64 = 1104u64
 const ZH_LAST_GC_NS = 1112u64
 const ZH_RATE_ALLOWANCE = 1120u64
 
-public const ZH_TARGET_SMALL: UInt64 = 512u64   // relocation target page per age [16]
-public const ZH_TARGET_MEDIUM: UInt64 = 640u64  // relocation target page per age [16]
-public const ZH_COLOR: UInt64 = 1024u64         // 7 words of ZColorState, written only inside pauses
+// Driver, allocation cursors and shared eden pages.
+const ZH_REQUEST_LOCK = 1152u64
+const ZH_EXPLICIT_GC_LOCK = 1160u64
+const ZH_DRIVER = 1216u64
+const ZH_REQUEST = 1224u64
+const ZH_COMPLETE = 1232u64
+const ZH_ACTIVE = 1240u64
+const ZH_HELPERS = 1248u64
+const ZH_LOCAL_REMAP = 1256u64
+const ZH_SHARED_EDEN = 1264u64
+const ZH_SHARED_OVERFLOW = 1272u64
+const ZH_CURSOR = 1280u64
+const ZH_LIMIT = 1288u64
+const ZH_SHARED_INITIAL = 1296u64
+const ZH_GRANULE_SHIFT = 1304u64
+
 // Stack snapshot. The driver changes the action only at a safepoint,
 // before publishing the next epoch. No heap-sized snapshot allocation.
 public const ZH_STACK_WATERMARK_EPOCH = 1344u64
 const ZH_STACK_ACTION = 1352u64
 const ZH_STACK_HEAD = 1360u64
 const ZH_STACK_CURSOR = 1408u64
+
+// Relocation selector scratch and dynamic tenuring.
+const ZH_SEL_BUF: UInt64 = 1440u64
+const ZH_SEL_BUF_BYTES: UInt64 = 1448u64
+const ZH_TENURING_AUTO: UInt64 = 1456u64   // 0=default (auto on runtime heap), 1=force auto, 2=force fixed
+
 public const ZH_STAT_STACK_MARK_RESUMES = 1472u64
 public const ZH_STAT_STACK_REPIN_RESUMES = 1480u64
 
@@ -155,6 +178,7 @@ public const ZH_VMEM_LIST: UInt64 = 2112u64
 public const ZH_ALLOC_LOCK: UInt64 = 2176u64
 public const ZH_RELOC_LOCK: UInt64 = 2240u64
 public const ZH_MEDIUM_LOCK: UInt64 = 2304u64
+const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 // Initial and regular shared slices can borrow each other's tails.
 // Overflow and medium pages have independent slots and cache lines.
 const ZH_SHARED_LOCK = 2432u64
@@ -528,7 +552,6 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
 // A single ambiguous native root vetoes evacuation of its whole page.
 // Bound this cost on small runtime heaps. Page and forwarding tables,
 // extent coalescing, write barriers and worker scans share this shift.
-const ZH_GRANULE_SHIFT = 1304u64
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func zGranuleShift(h: UInt64): UInt64 { return zLd(h + ZH_GRANULE_SHIFT) }
 

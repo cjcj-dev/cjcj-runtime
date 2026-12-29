@@ -207,7 +207,12 @@ func netTrampWriteTimeout(entry: UInt64): UInt64 {
 // 3. Public `CJ_Schdfd*` API
 // =============================================================================
 
-// `CJ_SchdfdInit`
+// CJ_SchdfdInit takes the old layer and line indices. Our table allocates
+// leaves lazily at registration, independently of that partitioning.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netInitSchdfdTable(_: Int32, _: Int32): Int32 { return netSchdfdInit() }
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdInit(): Int32 {
     return if (ensureSchdfdL1() != 0u64) { 0i32 } else { ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
@@ -312,7 +317,14 @@ public func netSchdfdPdRemove(fd: Int32): UInt64 {
     return pd
 }
 
-// `CJ_SchdfdWakeAll` (`WakeallFd`)
+// The native SchdfdWakeall entry takes the descriptor record already
+// owned by its caller. WakeallFd below is the separate fd-based API.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netWakeSchdfdEntry(record: CPointer<Unit>): Unit {
+    if (!record.isNull()) { closeEntry(UInt64(record.toUIntNative())) }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWakeAll(fd: Int32): UInt64 {
     let entry = getSchdfdEntry(fd, false)

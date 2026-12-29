@@ -110,16 +110,6 @@ func zCpuCount(): UInt64 {
 // Heap-owned driver and up to seven helpers. The driver participates as worker zero.
 // Only the driver issues jobs. A worker returns its mailbox to zero after publishing
 // all cross-generation mark work. The next job cannot start until every reply arrives.
-const ZH_REQUEST_LOCK = 1152u64
-const ZH_EXPLICIT_GC_LOCK = 1160u64
-const ZH_DRIVER = 1216u64
-const ZH_REQUEST = 1224u64
-const ZH_COMPLETE = 1232u64
-const ZH_ACTIVE = 1240u64
-const ZH_HELPERS = 1248u64
-const ZH_LOCAL_REMAP = 1256u64
-const ZH_CURSOR = 1280u64
-const ZH_LIMIT = 1288u64
 const ZW_HEAP = 0u64
 const ZW_ID = 8u64
 const ZW_THREAD = 16u64

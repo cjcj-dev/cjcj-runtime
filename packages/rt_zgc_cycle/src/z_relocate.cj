@@ -43,11 +43,6 @@ const Z_SELECT_RELOCATE: UInt64 = 2u64
 const Z_SELECT_CANDIDATE_SMALL: UInt64 = 3u64
 const Z_SELECT_CANDIDATE_MED: UInt64 = 4u64
 
-// Driver-private relocation-set selector scratch and dynamic tenuring control
-// (live in the unused heap-header range 1440..1464, before ZH_CACHE_BINS@1472).
-const ZH_SEL_BUF: UInt64 = 1440u64
-const ZH_SEL_BUF_BYTES: UInt64 = 1448u64
-const ZH_TENURING_AUTO: UInt64 = 1456u64   // 0=default (auto on runtime heap), 1=force auto, 2=force fixed
 const ZSEL_CTX_BYTES: UInt64 = 512u64
 const ZSEL_PART_BYTES: UInt64 = ZSEL_PARTITIONS * 8u64
 

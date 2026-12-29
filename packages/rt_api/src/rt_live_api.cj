@@ -1160,10 +1160,11 @@ public func rtApiLiveLoadCJLibraryWithInit(libName: UInt64): Int32 {
 // same CJThread, including when a native embedder starts on a new pthread.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtInitializeLibrary(libName: UInt64, load: Bool): Int32 {
-    if (!rtApiIsInitialized() || libName == 0u64) { return RT_E_ARGS }
+    if (libName == 0u64 || !rtRetainRuntime()) { return RT_E_ARGS }
     let attached = unsafe { rtAttachForeign() }
     let result = if (load) { loaderLoadCJLibraryWithInit(libName) } else { loaderInitCJLibrary(libName) }
     if (attached != 0u64) { let _ = unsafe { rtDetachForeign() } }
+    rtReleaseRuntime()
     return result
 }
 

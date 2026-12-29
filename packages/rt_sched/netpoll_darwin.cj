@@ -89,6 +89,7 @@ func kqWatch(kq: Int32, fd: Int32, data: UInt64, flags: UInt16, rd: Bool, wr: Bo
     let count = if (rd && wr) { 2i32 } else { 1i32 }
     let rc = kqSubmit(kq, changes, count)
     if (rc == SYS_ENOENT && flags == DARWIN_EV_DELETE) {
+        if (count == 1i32) { return 0i32 }
         // A single-filter subscription may have no READ entry. The kernel
         // can stop at that error before applying the second delete.
         let last = kqSubmit(kq, unsafe { changes + 1 }, 1i32)
@@ -105,6 +106,21 @@ func kqWatch(kq: Int32, fd: Int32, data: UInt64, flags: UInt16, rd: Bool, wr: Bo
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: UInt32): Int32 {
+    return kqChange(npfd, fd, data, events, DARWIN_EV_ADD | DARWIN_EV_CLEAR)
+}
+
+// Native callers specify the individual EVFILT_* to remove. The internal
+// scheduler closes both directions via schedLiveNetpollDel.
+@When[os == "macOS" || os == "iOS"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func darwinNetpollDel(npfd: UInt64, fd: Int32, events: UInt32): Int32 {
+    return kqChange(npfd, fd, 0u64, events, DARWIN_EV_DELETE)
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func kqChange(npfd: UInt64, fd: Int32, data: UInt64, events: UInt32, flags: UInt16): Int32 {
     if (npfd == 0u64) { return ERRNO_NETPOLL_UNINIT }
     // Native notify clients can also pass a single signed EVFILT_* value.
     let readOnly = Int32(events) == Int32(DARWIN_EVFILT_READ)
@@ -112,7 +128,7 @@ public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: U
     let rd = !writeOnly && (events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)) != 0u32
     let wr = !readOnly && (events & EPOLLOUT) != 0u32
     if (fd < 0i32 || (!rd && !wr)) { return ERRNO_NETPOLL_ARG_INVALID }
-    return kqWatch(Int32(rawReadU32(npfd)), fd, data, DARWIN_EV_ADD | DARWIN_EV_CLEAR, rd, wr)
+    return kqWatch(Int32(rawReadU32(npfd)), fd, data, flags, rd, wr)
 }
 
 @When[os == "macOS" || os == "iOS"]

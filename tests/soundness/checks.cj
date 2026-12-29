@@ -36,6 +36,7 @@ func __wrap_free(ptr: CPointer<UInt8>): Unit {
 @C
 func handleRecycle(): Int32 {
     let sch = testSchedule()
+    g_runtimeUsers = 1u32
     g_ctrlSlabAddr = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
     unsafe { rtApiCounterPtr(CNT_INITIALIZED).write(1u64) }
     let slab = apiLiveSlab()
@@ -47,7 +48,7 @@ func handleRecycle(): Int32 {
     }
     if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 0u64) { return 2i32 }
     let slot = rtApiRunTaskPure(1u64, 0u64, sch, true)
-    if (slot == 0u64) { return 3i32 }
+    if (slot == 0u64 || g_runtimeUsers != 2u32) { return 3i32 }
     let _ = rtApiLiveReleaseHandle(slot)
     if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 1u64) { return 4i32 }
     let _ = rtApiTaskSlotComplete(slot, 0u64)

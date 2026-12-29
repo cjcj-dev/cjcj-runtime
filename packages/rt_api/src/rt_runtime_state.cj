@@ -32,6 +32,7 @@ import rt_mem.{
     futexMutexInit,
     futexMutexLock,
     futexMutexUnlock,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU32, atomicFetchSubU32,
     atomicLoadU64,
     atomicStoreU64,
     atomicFetchAddU64,
@@ -343,13 +344,40 @@ public func rtApiStateInit(): Bool {
     return rtApiInit()
 }
 
+// This word outlives the control slab. One reference belongs to the
+// bootstrap thread. Shutdown can claim it only when no callback, task or
+// finalizer startup is using the runtime. Never wait for a task here:
+// the caller may be the only thread that can let it finish.
+const RT_TRANSITION = 0xffff_ffffu32
+var g_runtimeUsers = 0u32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtRetainRuntime(): Bool {
+    let users = unsafe { CPointer<UInt32>(inout g_runtimeUsers) }
+    while (true) {
+        let n = atomicLoadAcquireU32(users)
+        if (n == 0u32 || n >= RT_TRANSITION - 1u32) { return false }
+        if (atomicCasValU32(users, n, n + 1u32) == n) { return true }
+    }
+    return false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtReleaseRuntime(): Unit {
+    let _ = atomicFetchSubU32(unsafe { CPointer<UInt32>(inout g_runtimeUsers) }, 1u32)
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtInitStateWithHeap(heapBytes: UInt64): Bool {
-    if (g_ctrlSlabAddr != 0u64) {
-        if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) != 0u64) {
-            return false
-        }
-    }
+    let users = unsafe { CPointer<UInt32>(inout g_runtimeUsers) }
+    if (atomicCasValU32(users, 0u32, RT_TRANSITION) != 0u32) { return false }
+    let ok = rtBuildState(heapBytes)
+    atomicStoreReleaseU32(users, if (ok) { 1u32 } else { 0u32 })
+    return ok
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtBuildState(heapBytes: UInt64): Bool {
     if (!zRuntimeConfigureHeap(heapBytes)) { return false }
     // 1. Allocate 64 KiB off-heap control slab via L0b `rt_sys.vmemCommitAnon`.
     let slab = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
@@ -440,7 +468,7 @@ func rtInitStateWithHeap(heapBytes: UInt64): Bool {
     }
     if (!installed || g_storeBarrierBuf.isNull()) {
         // Uninstall while the key still points to valid bootstrap TLS.
-        if (installed) { rtUninstallCarrier() }
+        if (installed) { rtStopFinalizerCarrier(); rtUninstallCarrier() }
         syncUseNativeCarriers(false)
         g_rtBootstrapTlsAddr = 0u64
         safepointPageDestroy()
@@ -541,12 +569,16 @@ func rtInitStateWithHeap(heapBytes: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiStateShutdown(): Bool {
-    if (g_ctrlSlabAddr == 0u64) {
+    if (!rtRetainRuntime()) { return false }
+    let users = unsafe { CPointer<UInt32>(inout g_runtimeUsers) }
+    if (unsafe { rtCarrierTls() } != g_rtBootstrapTlsAddr ||
+        atomicCasValU32(users, 2u32, RT_TRANSITION) != 2u32) {
+        rtReleaseRuntime()
         return false
     }
-    if (atomicLoadU64(rtApiCounterPtr(CNT_INITIALIZED), MEMORY_ORDER_ACQUIRE) == 0u64) {
-        return false
-    }
+    // Drain callbacks while the loader and mutator hooks are still valid,
+    // without holding a lock that a finalizer can acquire.
+    rtStopFinalizerCarrier()
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
     zRuntimeCallbacksReset(rtApiCallbacksPtr())
@@ -577,5 +609,6 @@ public func rtApiStateShutdown(): Bool {
         let _ = vmemRelease(slabAddr, RT_CTRL_SLAB_BYTES)
     }
     safepointPageDestroy()
+    atomicStoreReleaseU32(users, 0u32)
     return true
 }

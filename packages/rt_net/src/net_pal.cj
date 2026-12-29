@@ -695,13 +695,6 @@ func winNonblockingIO(fd: Int32, ev: Int32, buf: UInt64, len: UInt64, flags: Int
     return result
 }
 
-@When[os == "Windows"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func winCloseRegistered(fd: Int32): SysResult {
-    if (netSchdfdDeregister(fd) != 0i32) { return SysResult.make(-9) }
-    return netPalClose(fd)
-}
-
 // ns == 0 is the split nonblocking API. Never submit an OVERLAPPED
 // referencing borrowed managed spans. SocketBuffer supplies stable storage.
 @When[os == "Windows"]

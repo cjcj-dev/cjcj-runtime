@@ -402,41 +402,41 @@ func futexSemWait(semAddr: UInt64): Unit {
 // GlobalAsm.cmake binds the marked byte offsets to assembler constants.
 // The x64 scheduler record stops before CjContextX64.reserved.
 @When[arch == "x86_64" && os != "Windows"]
-const CJT_CTX_SIZE: UInt64 = 72u64 // asm: X64_CTX_SIZE
+public const CJT_CTX_SIZE: UInt64 = 72u64 // asm: X64_CTX_SIZE
 @When[arch == "x86_64" && os == "Windows"]
-const CJT_CTX_SIZE: UInt64 = 272u64 // asm: WIN64_CTX_SIZE
+public const CJT_CTX_SIZE: UInt64 = 272u64 // asm: WIN64_CTX_SIZE
 @When[arch == "aarch64"]
-const CJT_CTX_SIZE: UInt64 = 192u64 // asm: A64_CTX_SIZE
+public const CJT_CTX_SIZE: UInt64 = 192u64 // asm: A64_CTX_SIZE
 
 // CJThread control block offsets (total allocated = CJT_STRUCT_SIZE + COARGS_SIZE_MAX):
 const CJT_OFF_SCHD_PREV: UInt64 = 0u64
 const CJT_OFF_SCHD_NEXT: UInt64 = 8u64
 const CJT_OFF_THREAD: UInt64 = 16u64 // asm: CJT_OFF_THREAD
-const CJT_OFF_CONTEXT: UInt64 = 24u64 // asm: CJT_OFF_CONTEXT
+public const CJT_OFF_CONTEXT: UInt64 = 24u64 // asm: CJT_OFF_CONTEXT
 @When[arch == "x86_64"]
 const CJT_CTX_PC_OFF: UInt64 = CJT_OFF_CONTEXT + 0x18u64 // asm: X64_CTX_RIP
 @When[arch == "x86_64"]
-const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x08u64 // asm: X64_CTX_RBP
+public const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x08u64 // asm: X64_CTX_RBP
 
 @When[arch == "aarch64"]
 const CJT_CTX_PC_OFF: UInt64 = CJT_OFF_CONTEXT + 0x68u64 // asm: A64_CTX_PC
 @When[arch == "aarch64"]
-const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x58u64 // asm: A64_CTX_X29_FP
+public const CJT_CTX_FP_OFF: UInt64 = CJT_OFF_CONTEXT + 0x58u64 // asm: A64_CTX_X29_FP
 
 const CJT_BASE: UInt64 = CJT_OFF_CONTEXT + CJT_CTX_SIZE     // 96 on x86_64, 216 on aarch64
-const CJT_OFF_STATE: UInt64 = CJT_BASE + 0u64     // UInt32 atomic
-const CJT_OFF_ARG_SIZE: UInt64 = CJT_BASE + 4u64  // UInt32
+public const CJT_OFF_STATE: UInt64 = CJT_BASE + 0u64     // UInt32 atomic
+public const CJT_OFF_ARG_SIZE: UInt64 = CJT_BASE + 4u64  // UInt32
 const CJT_OFF_MUTATOR: UInt64 = CJT_BASE + 8u64
 const CJT_OFF_SCHEDULE: UInt64 = CJT_BASE + 16u64
-const CJT_OFF_ALL_PREV: UInt64 = CJT_BASE + 24u64
+public const CJT_OFF_ALL_PREV: UInt64 = CJT_BASE + 24u64
 const CJT_OFF_ALL_NEXT: UInt64 = CJT_BASE + 32u64
 // Stack fields (embedded CJThreadStack, 96 bytes):
 const CJT_OFF_STACK: UInt64 = CJT_BASE + 40u64
 const CJT_OFF_STK_PROTECT: UInt64 = CJT_OFF_STACK + 0u64
 const CJT_OFF_STK_TOTAL: UInt64 = CJT_OFF_STACK + 8u64
-const CJT_OFF_STK_TOP: UInt64 = CJT_OFF_STACK + 16u64
+public const CJT_OFF_STK_TOP: UInt64 = CJT_OFF_STACK + 16u64
 const CJT_OFF_STK_GUARD: UInt64 = CJT_OFF_STACK + 24u64
-const CJT_OFF_STK_BASE: UInt64 = CJT_OFF_STACK + 32u64
+public const CJT_OFF_STK_BASE: UInt64 = CJT_OFF_STACK + 32u64
 const CJT_OFF_STK_SIZE: UInt64 = CJT_OFF_STACK + 40u64
 const CJT_OFF_STK_CJBASE: UInt64 = CJT_OFF_STACK + 48u64
 const CJT_OFF_STK_RESV: UInt64 = CJT_OFF_STACK + 56u64
@@ -447,12 +447,12 @@ const CJT_OFF_STK_GROW_CNT: UInt64 = CJT_OFF_STACK + 88u64
 const CJT_OFF_STK_EXPANDED: UInt64 = CJT_OFF_STACK + 92u64
 // Fields after stack (CJT_BASE + 136..239 -> 104 bytes before id @ CJT_BASE + 240):
 const CJT_OFF_FUNC: UInt64 = CJT_BASE + 136u64
-const CJT_OFF_ARG_START: UInt64 = CJT_BASE + 144u64
+public const CJT_OFF_ARG_START: UInt64 = CJT_BASE + 144u64
 const CJT_OFF_BOUND_THR: UInt64 = CJT_BASE + 152u64
 const CJT_OFF_PARKED_MUT: UInt64 = CJT_BASE + 160u64
 const CJT_OFF_POLL_OWNER: UInt64 = CJT_BASE + 168u64
 const CJT_OFF_ROOT_COLOR: UInt64 = CJT_BASE + 176u64 // atomic UInt64
-const CJT_OFF_ROOT_LOCK: UInt64 = CJT_BASE + 184u64  // UInt32 spinlock
+public const CJT_OFF_ROOT_LOCK: UInt64 = CJT_BASE + 184u64  // UInt32 spinlock
 const CJT_OFF_PREEMPT_OFF: UInt64 = CJT_BASE + 188u64
 const CJT_OFF_RESULT: UInt64 = CJT_BASE + 192u64     // Int32
 const CJT_OFF_FLAGS: UInt64 = CJT_BASE + 196u64      // bit0=isThread0, bit1=awaitingFirstDispatch, bit2=isLua
@@ -1846,7 +1846,7 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
     if (g_schedPoisonSlab != 0u64) {
         // Fill unused TASK_TLS padding [120..464) and [472..504), preserving
         // ThreadLocalData + TASK_WORKER [0..120), CARRIER_STACK_GUARD [464..472),
-        // Z_TASK_WATERMARK [504..512), and ExceptionWrapper/unwind [512..1408).
+        // TASK_WATERMARK [504..512), and ExceptionWrapper/unwind [512..1408).
         schedPoisonRange(cjt + CJT_TLS + 120u64, 344u64)
         schedPoisonRange(cjt + CJT_TLS + 472u64, 32u64)
     }

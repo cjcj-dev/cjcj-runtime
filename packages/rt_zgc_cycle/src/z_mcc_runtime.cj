@@ -373,6 +373,11 @@ var g_zFinalizerStarter = 0u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func zRuntimeSetFinalizerStarter(starter: UInt64): Unit {
+    // A retained heap can be reused after explicit FiniCJRuntime.
+    if (starter != 0u64) {
+        let s = zRtStatePeek()
+        if (s != 0u64) { atomicStoreReleaseU32(zU32Ptr(s + ZRS_RUNNING), 1u32) }
+    }
     g_zFinalizerStarter = starter
 }
 

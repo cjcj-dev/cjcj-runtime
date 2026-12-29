@@ -18,8 +18,13 @@ var g_createWorker = 0u64
 
 // Managed frames can spill their TLS register across a context switch.
 // Keep its address stable and rebind the worker-owned fields on dispatch.
-const CJT_TLS = CJT_OFF_ARG_BUF + COARGS_SIZE_MAX
-const TASK_TLS_BYTES = 512u64 + 896u64 // ThreadLocalData, unwind context, exception wrapper
+public const CJT_TLS = CJT_OFF_ARG_BUF + COARGS_SIZE_MAX
+// Last TLS word belongs to the task across worker migrations. The exception
+// object is the second word of the following ExceptionWrapper.
+const TASK_TLS_SIZE = 512u64
+public const TASK_WATERMARK = TASK_TLS_SIZE - 8u64
+public const TASK_EXCEPTION = TASK_TLS_SIZE + 8u64
+const TASK_TLS_BYTES = TASK_TLS_SIZE + 896u64 // ThreadLocalData, unwind context, exception wrapper
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedInstallWorkers(hook: UInt64, create: UInt64): Unit {
@@ -53,9 +58,9 @@ public func schedOnWorker(): Bool {
 }
 
 @When[arch == "x86_64"]
-const CJT_SP = CJT_OFF_CONTEXT
+public const CJT_SP = CJT_OFF_CONTEXT
 @When[arch == "aarch64"]
-const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
+public const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedIsMonitor(entry: UInt64): Bool {
@@ -74,7 +79,7 @@ func schedVisitOneStopped(cjt: UInt64, visit: CFunc<(UInt64, UInt64, UInt64, UIn
     if (args != 0u64 && UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE)) == LWT_DATA_BYTES) {
         let _ = unsafe { visit(ctx, args, args + LWT_DATA_BYTES, 0u64) }
     }
-    let ex = cjt + CJT_TLS + 512u64 + 8u64
+    let ex = cjt + CJT_TLS + TASK_EXCEPTION
     let _ = unsafe { visit(ctx, ex, ex + 8u64, 0u64) }
     if (state == CJTHREAD_STATE_PENDING || state == CJTHREAD_STATE_READY) {
         let sp = rawReadU64(cjt + CJT_SP)

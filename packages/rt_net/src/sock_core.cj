@@ -620,12 +620,13 @@ public func netSockClose(sock: Int64): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
-    @When[os == "Windows"]
-    let cr = winCloseRegistered(rawFd)
-    @When[os != "Windows"]
-    let _ = netSchdfdDeregister(rawFd)
+    if (netSchdfdDeregister(rawFd) != 0i32) {
+        // Only the caller that claimed LIVE -> BUSY may reset stream state
+        // and close the descriptor after the last reference drains.
+        let _ = netSockErrnoSet(9i32) // EBADF, as on Windows
+        return -1i32
+    }
     if (netType == NET_TYPE_TCP) { resetStreamHints(rawFd) }
-    @When[os != "Windows"]
     let cr = netPalClose(rawFd)
     if (cr.isErr()) {
         let _ = netSockErrnoSet(cr.errno())
@@ -644,8 +645,12 @@ public func netSockShutdown(sock: Int64): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
-    let _ = netSchdfdWakeAll(rawFd)
+    let entry = getSchdfdEntry(rawFd, false)
+    let rc = schdfdPin(entry)
+    if (rc != 0i32) { let _ = netSockErrnoSet(rc); return -1i32 }
+    closeEntry(entry)
     let sr = netPalShutdown(rawFd, NET_SHUT_RDWR)
+    schdfdDropRef(entry)
     if (sr.isErr()) {
         let _ = netSockErrnoSet(sr.errno())
         return -1i32
@@ -737,6 +742,18 @@ public func netSockSendNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    // The split API has no direction lock. Keep one generation pinned
+    // across SQ publication, CQ consumption and any sendto fallback.
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
+    let result = sendNonBlockPinned(rawFd, netType, buf, len, flags)
+    schdfdDropRef(entry)
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sendNonBlockPinned(rawFd: Int32, netType: UInt32, buf: UInt64, len: UInt32, flags: Int32): Int32 {
     if (netType == NET_TYPE_TCP && flags == 0i32 && hasStreamTable()) {
         let rc = flushWithSend(rawFd, buf, len)
         if (rc != IO_FALLBACK) {

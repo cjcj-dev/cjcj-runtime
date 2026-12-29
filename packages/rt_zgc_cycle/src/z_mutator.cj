@@ -25,12 +25,9 @@ import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
     handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
     handshakeObservedSafe, handshakeLeaveSafe,
-    TLS_DISARMED_POLL_WORD
+    TLS_DISARMED_POLL_WORD, TASK_WATERMARK
 }
 
-const ZH_SHARED_EDEN = 1264u64
-const ZH_SHARED_OVERFLOW = 1272u64
-const ZH_SHARED_INITIAL = 1296u64
 // Fixed slices span two parse checkpoint buckets and bound tail waste
 // on tight heaps. Larger objects use an independently locked overflow page.
 const Z_SHARED_SLICE = 16384u64
@@ -51,7 +48,6 @@ const ZM_DISPATCH_LOCK = 104u64
 const ZM_STACK_FP = 112u64
 const ZM_TASK = 120u64           // dispatched CJThread TLS, zero on scheduler/native stacks
 const ZM_STACK_WATERMARK = 192u64
-const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
 const ZM_STATE: UInt64 = 512u64       // HandshakeState
@@ -1070,7 +1066,7 @@ public func zSwitchStack(m: UInt64, base: UInt64, poll: UInt64): Unit {
         zMutatorPoll(m)
         let task = poll - TLD_OFFSET_POLLING_WORD
         let epoch = zLdAcq(h + ZH_STACK_WATERMARK_EPOCH)
-        if (zLdAcq(task + Z_TASK_WATERMARK) != epoch) {
+        if (zLdAcq(task + TASK_WATERMARK) != epoch) {
             zProcessTask(h, task, epoch, m + ZM_TLS, CPointer<ZMarkStats>())
         }
         zSt(m + ZM_TASK, task)

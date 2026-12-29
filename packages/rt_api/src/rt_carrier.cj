@@ -200,6 +200,7 @@ func rtResolveField(slot: UInt64, _: UInt64): UInt64 {
 const CARRIER_BUFFER: UInt64 = 128u64
 const CARRIER_FN: UInt64 = 320u64
 const CARRIER_OBJ: UInt64 = 328u64
+const CARRIER_FOREIGN: UInt64 = 336u64
 const CARRIER_READY: UInt64 = 344u64
 const CARRIER_STACK_GUARD: UInt64 = 464u64
 const CARRIER_THREAD: UInt64 = 512u64
@@ -267,7 +268,15 @@ func rtFinalizerCarrierMain(tls: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtEnsureFinalizerCarrier(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     let startedPtr = unsafe { CPointer<UInt32>(inout g_finalizerStarted) }
-    if (atomicLoadAcquireU32(startedPtr) != 0u32) { return 0u64 }
+    if (atomicLoadAcquireU32(startedPtr) != 0u32 || !rtRetainRuntime()) { return 0u64 }
+    // Publish the join handle (or finish rollback) before shutdown can win.
+    let result = rtStartFinalizerCarrier(startedPtr)
+    rtReleaseRuntime()
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtStartFinalizerCarrier(startedPtr: CPointer<UInt32>): UInt64 {
     if (atomicCasValU32(startedPtr, 0u32, 1u32) != 0u32) { return 0u64 }
     let tls = vmemCommitAnon(CARRIER_BYTES)
     if (tls == 0u64) {
@@ -297,7 +306,6 @@ func rtEnsureFinalizerCarrier(_: UInt64, _: UInt64, _: UInt64): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStopFinalizerCarrier(): Unit {
-    zRuntimeSetFinalizerStarter(0u64)
     let id = g_finalizerThread
     if (id != 0u64) {
         zRuntimeSignalReferenceStop()
@@ -306,6 +314,7 @@ func rtStopFinalizerCarrier(): Unit {
         syncLeaveSaferegion(token)
         g_finalizerThread = 0u64
     }
+    zRuntimeSetFinalizerStarter(0u64)
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_finalizerStarted) }, 0u32)
 }
 
@@ -499,7 +508,6 @@ func rtUnbindCarrier(tls: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtUninstallCarrier(): Unit {
-    rtStopFinalizerCarrier()
     // The bootstrap TLS lives in the API control slab. Unregister its
     // poll and stack before shutdown releases that slab. Before main is
     // prepared the slot still points at the API handshake placeholder.
@@ -529,9 +537,18 @@ func rtUninstallCarrier(): Unit {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtAttachForeign(): UInt64 {
-    if (unsafe { rtCarrierTls() } != 0u64) { return 0u64 }
+    // Pin the TLS key before looking up a new callback. A nested N2C
+    // borrows the existing binding, including on a draining finalizer.
+    let retained = rtRetainRuntime()
+    if ((retained || atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }) != 0u32) &&
+        unsafe { rtCarrierTls() } != 0u64) {
+        if (retained) { rtReleaseRuntime() }
+        return 0u64
+    }
+    if (!retained) { unsafe { abort() } }
     let tls = vmemCommitAnon(CARRIER_BYTES)
     if (tls == 0u64 || !rtAttachCarrier(tls)) { unsafe { abort() } }
+    rawWriteU64(tls + CARRIER_FOREIGN, tls)
     return 1u64
 }
 
@@ -539,10 +556,11 @@ func rtAttachForeign(): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtDetachForeign(): UInt64 {
     let tls = unsafe { rtCarrierTls() }
-    if (tls == 0u64 || tls == g_rtBootstrapTlsAddr || rawReadU64(tls + CARRIER_FN) != 0u64) {
+    if (tls == 0u64 || rawReadU64(tls + CARRIER_FOREIGN) != tls) {
         return 0u64
     }
     rtDetachCarrier(tls)
+    rtReleaseRuntime()
     return 1u64
 }
 
@@ -571,8 +589,9 @@ func CJ_MCC_GetJSLambdaAddr(obj: UInt64): UInt64 {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCleanForeign(_: UInt64): UInt64 {
-    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }) != 0u32) {
+    if (rtRetainRuntime()) {
         let _ = unsafe { rtDetachForeign() }
+        rtReleaseRuntime()
     }
     let _ = unsafe { pthread_setspecific(g_cleanerKey, 0u64) }
     return 0u64
