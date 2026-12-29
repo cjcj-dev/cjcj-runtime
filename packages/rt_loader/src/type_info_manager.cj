@@ -331,6 +331,12 @@ func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
     let kind = rawReadU8(ti + TI_OFF_TYPE)
     if (hdr != 0u64 && source != 0u64 && (tiTypeArgCount(ti) > 0u64 || kind == XM_KIND_RAWARRAY ||
         kind == XM_KIND_VARRAY || kind == XM_KIND_CPOINTER)) {
+        // A frontend specialization can arrive with only the template's
+        // reflection data. Bind a private copy before publishing the TI.
+        // Enum templates use a different layout (EnumInfo).
+        if (!omIsEnumKind(kind) && rawReadU64(ti + TI_OFF_REFLECT) == 0u64) {
+            timCopyReflectInfo(source, ti)
+        }
         atomicStoreReleaseU64(timU64Ptr(ti + TI_OFF_VEXT), rawReadU64(source + TT_OFF_VEXT))
     }
     let _ = timEnsureTiUuid(mgr, ti)

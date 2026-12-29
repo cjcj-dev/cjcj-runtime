@@ -708,3 +708,13 @@ public func omParameterSetName(param: UInt64, name: UInt64): UInt64 {
     omSetRef(param + PI_OFF_NAME, name)
     return 0u64
 }
+
+// ConstructorInfo.apply enters through the static stub, but the metadata
+// describes an instance initializer. A static method has no receiver.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func omMethodIsInitializer(method: UInt64): Bool {
+    if ((rawReadU32(method + MI_OFF_MODIFIER) & 0x1000u32) != 0u32) { return false }
+    let name = dataRefOffset64(method + MI_OFF_NAME)
+    return name != 0u64 && rawReadU8(name) == 105u8 && rawReadU8(name + 1u64) == 110u8 &&
+        rawReadU8(name + 2u64) == 105u8 && rawReadU8(name + 3u64) == 116u8 && rawReadU8(name + 4u64) == 0u8
+}

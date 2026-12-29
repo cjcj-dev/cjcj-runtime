@@ -5,7 +5,7 @@ package rt_api
 import rt_asm.{asmReadSp}
 import rt_mem.{rawReadU64, rawReadU32, rawReadU8, rawWriteU64}
 import rt_loader.{
-    omMethodGetEntryPoint, omMethodHasSRet, loaderGetMethodReturnType, loaderGetActualParameterInfo,
+    omMethodIsInitializer, omMethodGetEntryPoint, omMethodHasSRet, loaderGetMethodReturnType, loaderGetActualParameterInfo,
     MI_OFF_ACTUAL_PARAM_CNT, MI_OFF_MODIFIER, PI_OFF_TYPE, TI_OFF_TYPE_ARGS_NUM, TI_OFF_SUPER,
     TI_OFF_GCTIB, TI_OFF_FLAG, TI_MODIFIER_UNKNOWN_SIZE, TI_OFF_REFLECT, EI_OFF_MODIFIER, omTypeIsEnumCtor, miKnownEnumReceiver,
     omTypeGetReflectionVersion, omTypeGetModifier, omTypeIsOptionLikeRefEnum, omTypeIsZeroSizedEnum,
@@ -14,7 +14,7 @@ import rt_loader.{
 import rt_obj.{
     isRefTypeKind, TYPE_KIND_UNIT, TYPE_KIND_INT_NATIVE, TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET,
     TYPE_KIND_ENUM, TYPE_KIND_TEMP_ENUM, TYPE_KIND_STRUCT, TYPE_KIND_TUPLE, TYPE_KIND_VARRAY,
-    typeKindIsGeneric, TYPE_FLAG_HAS_REF_FIELD, GCTibSlotStream
+    typeKindIsClass, typeKindIsGeneric, TYPE_FLAG_HAS_REF_FIELD, GCTibSlotStream
 }
 import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_zgc.zGlobalsIsHeapAddress
@@ -185,8 +185,21 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         rtPutArgument(args, n, out)
         n += 1u64
     }
-    if (!isStatic) {
-        let ti = rawReadU64(method + 40u64)
+    let ti = rawReadU64(method + 40u64)
+    let ctor = isStatic && ti != 0u64 && typeKindIsClass(Int8(rawReadU8(ti + UInt64(TI64_TYPE_OFFSET)))) &&
+        omMethodIsInitializer(method)
+    if (ctor) {
+        // Keep the receiver in the same scanned, pinned slot used for
+        // mutable struct copies. rtApply releases it on all return paths.
+        let size = rawReadU32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
+        if (size > 0xffff_fff7u32) { return 0u64 }
+        let obj = zMccNewObject(ti, size + 8u32)
+        if (obj == 0u64) { return 0u64 }
+        rawWriteU64(frame + 8u64, obj)
+        zRuntimePinArray(obj, true)
+        rtPutArgument(args, n, obj)
+        n += 1u64
+    } else if (!isStatic) {
         if (ti == 0u64) { return 0u64 }
         let k = Int8(rawReadU8(ti + UInt64(TI64_TYPE_OFFSET)))
         var word = receiver
@@ -249,9 +262,9 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         n += 1u64
         i += 1u64
     }
-    rtPutArgument(args, n, rawReadU64(method + 40u64)) // declaring TypeInfo
+    rtPutArgument(args, n, ti) // declaring TypeInfo
     n += 1u64
-    if (isStatic) {
+    if (isStatic && !ctor) {
         rtPutArgument(args, n, thisTi)
         n += 1u64
     }
@@ -264,6 +277,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         return 0u64
     }
     let result = unsafe { ApplyCangjieMethodStub(args, spill, entry, tls, out) }
+    if (ctor && kind == TYPE_KIND_UNIT) { return rawReadU64(frame + 8u64) }
     if (isRefTypeKind(kind)) { return result }
     let box = zMccNewObject(resultTi, rawReadU32(resultTi + UInt64(TI64_INSTANCE_SIZE_OFFSET)) + 8u32)
     if (box != 0u64 && kind != TYPE_KIND_UNIT) { rawWriteU64(box + 8u64, result) }
