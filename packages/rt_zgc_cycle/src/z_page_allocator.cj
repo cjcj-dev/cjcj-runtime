@@ -22,7 +22,7 @@ import rt_mem.{
 import rt_zgc.{
     ZPage, ZOffset, zU64ToPagePtr, zU64ToU64Ptr, zPageInitListNode, zPageListInsertFirst, zPageListRemove,
     zPageListSize, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_LARGE, Z_PAGE_SIZE_SMALL,
-    Z_OBJECT_SIZE_LIMIT_SMALL, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT,
+    Z_OBJECT_SIZE_LIMIT_SMALL, Z_GRANULE_SIZE,
     Z_OBJECT_ALIGNMENT_MEDIUM_DEFAULT_SHIFT
 }
 
@@ -612,6 +612,6 @@ public func zPageAllocatorLivePartitionIndex(next: UInt64, visited: UInt64, coun
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCyclePageSize(h: UInt64, kind: UInt8, bytes: UInt64): UInt64 {
     if (kind != Z_PAGE_TYPE_SMALL) { return zPageSizeFor(kind, bytes) }
-    let granule = 1u64 << (zGranuleShift(h) & 63u64)
+    let granule = zGranuleSize(h)
     return if (bytes <= granule) { granule } else { zAlign(bytes, granule) }
 }

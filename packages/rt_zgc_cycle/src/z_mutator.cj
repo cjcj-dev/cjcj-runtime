@@ -15,8 +15,8 @@ import rt_obj.{
     TI64_INSTANCE_SIZE_OFFSET
 }
 import rt_zgc.{
-    ZAllocBuffer, Z_GRANULE_SIZE, Z_OBJECT_SIZE_LIMIT_SMALL, Z_TLAB_ZEROING_STEP, ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
-    zStoreBarrierBufferPending, zStoreBarrierBufferTryPush, ZPointer, zU64ToU64Ptr, zU64ToBytePtr,
+    ZAllocBuffer, Z_OBJECT_SIZE_LIMIT_SMALL, Z_TLAB_ZEROING_STEP, ZAddress, ThreadGCDataMasks, ZStoreBarrierBuffer, zStoreBarrierBufferPop, zStoreBarrierBufferClear,
+    zStoreBarrierBufferTryPush, ZPointer, zU64ToU64Ptr, zU64ToBytePtr,
     zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_MEDIUM,
     ZMarkThreadLocalStacks, zMarkTlsCreate, zMarkTlsDestroy
 }
@@ -29,10 +29,8 @@ import rt_sched.{
 const ZH_SHARED_EDEN = 1264u64
 const ZH_SHARED_OVERFLOW = 1272u64
 const ZH_SHARED_INITIAL = 1296u64
-// Fixed-size slices let many carriers share one eden page. Objects larger
-// than a slice use a separate, densely packed page under the same lock.
-// Two parse checkpoint buckets. Limit tail waste when thousands of
-// carriers retain partly filled slices until the next collection.
+// Fixed slices span two parse checkpoint buckets and bound tail waste
+// on tight heaps. Larger objects use an independently locked overflow page.
 const Z_SHARED_SLICE = 16384u64
 const ZP_SHARED_EDEN = 5u64 // descriptor padding, cleared on page initialization
 const ZM_HEAP: UInt64 = 0u64
@@ -350,8 +348,9 @@ func zMutatorFlush(m: UInt64): Unit {
     let h = zLd(m + ZM_HEAP)
     let cfg = zColor(h)
     let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
-    while (zStoreBarrierBufferPending(zMutatorBuffer(m)) != 0u64) {
-        let popped = zStoreBarrierBufferPop(zMutatorBuffer(m))
+    let buffer = zMutatorBuffer(m)
+    while (true) {
+        let popped = zStoreBarrierBufferPop(buffer)
         if (!popped.ok) {
             break
         }
@@ -468,14 +467,14 @@ func zReserveSharedTLAB(h: UInt64, m: UInt64, proactive: Bool): UInt64 {
     // for every carrier that starts while the others are allocating.
     let initial = zLd(m + ZM_ALLOCATED) == 0u64 && zLd(h + ZH_MAX_CAPACITY) > 128u64 * 1024u64 * 1024u64
     let slot = h + (if (initial) { ZH_SHARED_INITIAL } else { ZH_SHARED_EDEN })
-    zLock(h, ZH_MEDIUM_LOCK)
+    zLock(h, ZH_SHARED_LOCK)
     var d = zLd(slot)
     if (d == 0u64 || zLd(d + ZP_TOP) == zLd(d + ZP_START) + zLd(d + ZP_SIZE)) {
-        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zCyclePageSize(h, Z_PAGE_TYPE_SMALL, 0u64), 0u8)
+        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zGranuleSize(h), 0u8)
         if (d == 0u64) {
             d = zLd(h + (if (initial) { ZH_SHARED_EDEN } else { ZH_SHARED_INITIAL }))
             if (d == 0u64 || zLd(d + ZP_TOP) == zLd(d + ZP_START) + zLd(d + ZP_SIZE)) {
-                zUnlock(h, ZH_MEDIUM_LOCK)
+                zUnlock(h, ZH_SHARED_LOCK)
                 return 0u64
             }
         } else {
@@ -486,16 +485,16 @@ func zReserveSharedTLAB(h: UInt64, m: UInt64, proactive: Bool): UInt64 {
     zSt(m + ZM_EDEN, d)
     let top = zLd(d + ZP_TOP)
     zStRel(d + ZP_TOP, top + Z_SHARED_SLICE)
-    zUnlock(h, ZH_MEDIUM_LOCK)
+    zUnlock(h, ZH_SHARED_LOCK)
     return zAddressOf(h, top)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRefillShared(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     if (bytes > Z_SHARED_SLICE) {
-        zLock(h, ZH_MEDIUM_LOCK)
+        zLock(h, ZH_OVERFLOW_LOCK)
         let addr = zAllocFromSlot(h, h + ZH_SHARED_OVERFLOW, Z_PAGE_TYPE_SMALL, bytes, proactive)
-        zUnlock(h, ZH_MEDIUM_LOCK)
+        zUnlock(h, ZH_OVERFLOW_LOCK)
         if (addr != 0u64) { zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes) }
         return addr
     }
@@ -510,13 +509,23 @@ func zRefillShared(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: 
 func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
     zRetireTLAB(m, false)
     let maxCap = zLd(h + ZH_MAX_CAPACITY)
-    if (maxCap <= 128u64 * 1024u64 * 1024u64 || zLdAcq(h + ZH_MUTATOR_COUNT) * 4u64 * Z_GRANULE_SIZE > maxCap) {
+    let granule = zGranuleSize(h)
+    let count = zLdAcq(h + ZH_MUTATOR_COUNT)
+    if (maxCap <= 128u64 * 1024u64 * 1024u64 || count * 4u64 * granule > maxCap) {
         return zRefillShared(h, m, buf, bytes, proactive)
     }
     var d = zLd(m + ZM_EDEN)
     if (d == 0u64 || zLd(d + ZP_START) + zLd(d + ZP_SIZE) - zLd(d + ZP_TOP) < bytes) {
         if (proactive && zDeferRefill(h)) { return 0u64 }
-        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zCyclePageSize(h, Z_PAGE_TYPE_SMALL, bytes), 0u8)
+        // Start each cycle with a single granule to limit stack pinning.
+        // Busy carriers can amortize ZH_ALLOC_LOCK over a full TLAB while
+        // the heap is less than half full and all buffers fit in 1/16 of it.
+        // A larger contiguous extent is optional, even on the first attempt.
+        let required = zAlign(bytes, granule)
+        let grow = d != 0u64 && required < Z_OBJECT_SIZE_LIMIT_SMALL && count >= 16u64 &&
+            count * Z_OBJECT_SIZE_LIMIT_SMALL <= (maxCap >> 4u64) && zLdAcq(h + ZH_USED) < (maxCap >> 1u64)
+        d = if (grow) { zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, Z_OBJECT_SIZE_LIMIT_SMALL, 0u8) } else { 0u64 }
+        if (d == 0u64) { d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, required, 0u8) }
         // A partial shared page can still satisfy this request at capacity.
         if (d == 0u64) { return zRefillShared(h, m, buf, bytes, false) }
         zSt(m + ZM_EDEN, d)

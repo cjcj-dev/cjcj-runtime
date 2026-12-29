@@ -19,14 +19,15 @@ package rt_zgc_cycle
 
 import rt_mem.{
     atomicCasValU64, atomicLoadAcquireU32, atomicFetchAddU32, atomicFetchSubU32,
-    atomicFenceSeqCst, cpuPause, rawMemCopy, rawMemMove
+    atomicFenceSeqCst, rawMemCopy, rawMemMove
 }
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32, osAddrWakeAll32}
+import rt_sys.{vmemCommitAnon, vmemRelease, osAddrWait32, osAddrWakeAll32}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
     zU64ToPagePtr, zPageAllocObjectAtomic, zPageAgeNext, zBarrierSelfHealLoadGood,
-    Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_SMALL, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
+    Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_SMALL, Z_PAGE_AGE_OLD,
+    Z_FWD_DONE_OFFSET, Z_FWD_REF_COUNT_OFFSET
 }
 
 // Private sets of small relocation targets, indexed by worker and age.
@@ -34,8 +35,6 @@ const Z_FRAGMENTATION_LIMIT: UInt64 = 5u64
 const Z_YOUNG_COMPACTION_LIMIT: UInt64 = 25u64
 const Z_FWD_HEADER_BYTES: UInt64 = 128u64   // ZForwarding (80B), wait state follows
 const ZP_REMAP = 4u64 // ZPage.relocatePromoted, closed page for major remap
-const Z_FWD_DONE: UInt64 = 64u64            // ZForwarding.done
-const Z_FWD_REF_COUNT: UInt64 = 72u64       // ZForwarding.refCount (starts at 1; negative = claimed)
 const Z_FWD_WAIT_EPOCH: UInt64 = 80u64      // UInt32 futex epoch for refCount/done transitions
 const Z_FWD_WAITERS: UInt64 = 84u64         // UInt32 waiter count (avoids wake syscall when 0)
 const Z_SELECT_NONE: UInt64 = 0u64
@@ -65,8 +64,8 @@ func zFwdWakeWaiters(fwd: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFwdRetainPage(fwd: UInt64): Int64 {
-    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
-    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    let ptr = zU64ToU64Ptr(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
+    var cur = zLdAcq(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
     while (true) {
         let rc = Int64(cur)
         if (rc == 0) { return 0 }
@@ -84,8 +83,8 @@ func zFwdRetainPage(fwd: UInt64): Int64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFwdReleasePage(fwd: UInt64): Unit {
-    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
-    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    let ptr = zU64ToU64Ptr(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
+    var cur = zLdAcq(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
     while (true) {
         let rc = Int64(cur)
         let next = if (rc > 0) { UInt64(rc - 1) } else { UInt64(rc + 1) }
@@ -107,19 +106,19 @@ func zFwdReleasePage(fwd: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFwdClaimPage(fwd: UInt64): Unit {
-    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
-    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    let ptr = zU64ToU64Ptr(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
+    var cur = zLdAcq(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
     while (true) {
         let rc = Int64(cur)
         let neg = UInt64(0 - rc)
         let prev = atomicCasValU64(ptr, cur, neg)
         if (prev == cur) {
             if (rc != 1) {
-                while (Int64(zLdAcq(fwd + Z_FWD_REF_COUNT)) != -1) {
+                while (Int64(zLdAcq(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))) != -1) {
                     let epoch = atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH))
                     let _ = atomicFetchAddU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
                     atomicFenceSeqCst()
-                    if (Int64(zLdAcq(fwd + Z_FWD_REF_COUNT)) != -1) {
+                    if (Int64(zLdAcq(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))) != -1) {
                         let _ = osAddrWait32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH), epoch, 0u64)
                     }
                     let _ = atomicFetchSubU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
@@ -136,11 +135,11 @@ func zFwdClaimPage(fwd: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFwdWaitDone(fwd: UInt64): Unit {
-    if (zLdAcq(fwd + Z_FWD_DONE) != 0u64) { return }
+    if (zLdAcq(fwd + UInt64(Z_FWD_DONE_OFFSET)) != 0u64) { return }
     let epoch = atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH))
     let _ = atomicFetchAddU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
     atomicFenceSeqCst()
-    if (zLdAcq(fwd + Z_FWD_DONE) == 0u64) {
+    if (zLdAcq(fwd + UInt64(Z_FWD_DONE_OFFSET)) == 0u64) {
         let _ = osAddrWait32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH), epoch, 0u64)
     }
     let _ = atomicFetchSubU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
@@ -193,7 +192,7 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
         if (hit[0].raw != 0u64) {
             return hit[0].raw
         }
-        if (zLdAcq(fwd + Z_FWD_DONE) != 0u64) {
+        if (zLdAcq(fwd + UInt64(Z_FWD_DONE_OFFSET)) != 0u64) {
             // Every live object is forwarded; this address belongs to a dead object.
             let last = f.findAddress(ZAddressUnsafe.make(addr), cfg)[0].raw
             return if (last != 0u64) { last } else { addr }
@@ -732,7 +731,7 @@ func zRelocateWorker(h: UInt64, young: Bool, id: UInt64): Unit {
         if (index >= zLd(h + ZH_LIMIT)) { break }
         let pos = zLdAcq(table + index * 8u64)
         if (pos == 0u64 || zLd(pos) != (index << (zGranuleShift(h) & 63u64)) ||
-            zLdAcq(pos + Z_FWD_DONE) != 0u64) { continue }
+            zLdAcq(pos + UInt64(Z_FWD_DONE_OFFSET)) != 0u64) { continue }
         zRelocatePage(h, pos, unsafe { zU64ToForwardingPtr(pos).read() }, cfg, targets)
     }
 }
@@ -761,7 +760,7 @@ func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState, tar
     // Publish done before detaching so any miss rechecks the completed table.
     // Wait until all concurrent retainers release the source page before freeing it.
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
-    let rcPtr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
+    let rcPtr = zU64ToU64Ptr(fwd + UInt64(Z_FWD_REF_COUNT_OFFSET))
     if (atomicCasValU64(rcPtr, 1u64, 0u64) != 1u64) {
         zFwdClaimPage(fwd)
         zFwdReleasePage(fwd)

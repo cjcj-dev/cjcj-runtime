@@ -137,6 +137,10 @@ public const ZH_VMEM_LIST: UInt64 = 2112u64
 public const ZH_ALLOC_LOCK: UInt64 = 2176u64
 public const ZH_RELOC_LOCK: UInt64 = 2240u64
 public const ZH_MEDIUM_LOCK: UInt64 = 2304u64
+// Initial and regular shared slices can borrow each other's tails.
+// Overflow and medium pages have independent slots and cache lines.
+const ZH_SHARED_LOCK = 2432u64
+const ZH_OVERFLOW_LOCK = 2496u64
 public const ZH_HS_OP: UInt64 = 2560u64
 public const ZH_HS_REGISTRY: UInt64 = 2688u64
 public const ZH_HS_DRIVER: UInt64 = 2752u64
@@ -502,6 +506,9 @@ const ZH_GRANULE_SHIFT = 1304u64
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func zGranuleShift(h: UInt64): UInt64 { return zLd(h + ZH_GRANULE_SHIFT) }
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func zGranuleSize(h: UInt64): UInt64 { return 1u64 << (zGranuleShift(h) & 63u64) }
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThreshold: UInt64, shift: UInt64): UInt64 {
     let vsize = zAlign(virtualSize, Z_GRANULE_SIZE)
@@ -572,6 +579,8 @@ func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThres
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_ALLOC_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_RELOC_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_MEDIUM_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_SHARED_LOCK)))
+    futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_OVERFLOW_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_PINNED_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_REQUEST_LOCK)))
     futexMutexInit(CPointer<FutexMutex>(zU64ToBytePtr(h + ZH_EXPLICIT_GC_LOCK)))

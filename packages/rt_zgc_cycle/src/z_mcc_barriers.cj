@@ -27,7 +27,7 @@ import rt_obj.{
 }
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
-    zBarrierSelfHealLoadGood, Z_GRANULE_SIZE, Z_GRANULE_SIZE_SHIFT, Z_POINTER_FIXED_ADDRESS_SHIFT,
+    zBarrierSelfHealLoadGood, Z_POINTER_FIXED_ADDRESS_SHIFT,
     zGlobalsIsHeapAddress
 }
 
@@ -617,7 +617,7 @@ func zCopyHeapInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UIn
     let storeBad = zLd(h + ZH_STORE_BAD)
     let storeGood = zLd(h + ZH_STORE_GOOD)
     let colorNull = zLd(h + ZH_COLOR_NULL)
-    let onePage = ((dst ^ (dst + len - 1u64)) & !((1u64 << (zGranuleShift(h) & 63u64)) - 1u64)) == 0u64
+    let onePage = ((dst ^ (dst + len - 1u64)) & !(zGranuleSize(h) - 1u64)) == 0u64
     var checkedPage = false
     var dstIsYoung = false
     var bits = mask

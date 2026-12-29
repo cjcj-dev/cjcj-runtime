@@ -195,11 +195,11 @@ public func zForwardingLiveInsert(entries: CPointer<UInt64>, capacity: UInt64, f
     atomicFenceRelease()
     while (probes < capacity) {
         let slot = unsafe { entries + Int64(pos) }
-        if (zxCasU64(slot, 0u64, install) == 0u64) {
+        let raw = zxCasU64(slot, 0u64, install)
+        if (raw == 0u64) {
             unsafe { cursor.write(pos) }
             return toOffset
         }
-        let raw = zxLoadU64(slot)
         if ((raw >> Z_FWD_FROM_INDEX_SHIFT) == fromIndex) {
             unsafe { cursor.write(pos) }
             return (raw >> Z_FWD_TO_OFFSET_SHIFT) & Z_FWD_TO_OFFSET_MASK
@@ -463,8 +463,8 @@ public struct ZForwarding {
             if (prevRaw == 0u64) {
                 return toOff
             }
-            // CAS failed: another thread populated this slot; continue probing.
-            var entry = at(cursor)
+            // A failed CAS already acquired the immutable winning entry.
+            var entry = ZForwardingEntry.fromRaw(prevRaw)
             while (entry.populated() && probes < capacity) {
                 if (entry.fromIndex() == fromIndex) {
                     return ZOffset.make(entry.toOffset())

@@ -32,7 +32,7 @@ import rt_obj.{
     TI64_SOURCE_GENERIC_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TYPE_KIND_RAWARRAY
 }
 import rt_zgc.{
-    ZAddress, ZPointer, zU64ToBytePtr, Z_GRANULE_SIZE,
+    ZAddress, zU64ToBytePtr, Z_GRANULE_SIZE,
     zGlobalsPublishMasks, zGlobalsPublishHeapRange, zGlobalsClearHeapRanges,
     zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapStart, g_cjHeapEnd
 }

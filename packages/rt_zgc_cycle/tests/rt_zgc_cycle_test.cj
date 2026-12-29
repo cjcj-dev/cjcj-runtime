@@ -146,7 +146,46 @@ func testSharedEden(): Unit {
     let _ = vmemRelease(t.node, 4096u64)
 }
 
+// The runtime uses 64 KiB granules at 256 MiB. A 33rd registration used
+// to switch every carrier to 16 KiB slices based on the standalone 2 MiB size.
+func testPrivateEden(): Unit {
+    let h = zRuntimeHeapInit(256u64 * MIB, 512u64 * MIB, 2u64)
+    let m = zLd(h + ZH_MUTATORS)
+    zMutatorPark(m)
+    for (_ in 0..32) { check(zMutatorCreate(h, 0u64) != 0u64, "register parked carrier") }
+    let tls = vmemCommitAnon(4096u64)
+    zSt(tls, tls + 128u64)
+    zBindCarrierStack(m, tls + 4096u64, 0u64, tls + TLD_OFFSET_POLLING_WORD)
+    zMutatorResume(m)
+    let t = Types()
+    let first = zMutatorAlloc(m, t.bytes, 16u64)
+    check(first != 0u64, "first allocation")
+    eq(zMutatorAlloc(m, t.bytes, 64u64 * KIB - 48u64), first + 32u64, "one private granule")
+    eq(zLd(h + ZH_USED), 64u64 * KIB, "first refill stays small")
+    let next = zMutatorAlloc(m, t.bytes, 16u64)
+    check(next != 0u64, "busy carrier refills")
+    eq(zLd(h + ZH_USED), 320u64 * KIB, "busy carrier gets a full TLAB")
+    let a = ZPageAllocator(h)
+    let pressure = a.allocPage(2u8, 128u64 * MIB, 0u8)
+    check(pressure != 0u64, "reserve half the heap")
+    let before = a.used()
+    check(zMutatorAlloc(m, t.bytes, 64u64 * KIB - 16u64) != 0u64, "consume second granule")
+    check(zMutatorAlloc(m, t.bytes, 192u64 * KIB - 48u64) != 0u64, "consume TLAB tail")
+    let last = zMutatorAlloc(m, t.bytes, 16u64)
+    check(last != 0u64, "refill under pressure")
+    eq(a.used() - before, 64u64 * KIB, "pressure limits refill to a granule")
+    a.freePage(pressure)
+    zMutatorPark(m)
+    zBindCarrierStack(m, 0u64, 0u64, 0u64)
+    check(zDriverCollectMinor(h), "retire private buffers")
+    eq(zDriverStat(h, ZH_STAT_ALLOCATED_BYTES), 320u64 * KIB + 32u64, "charge used bytes only")
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(tls, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 func testPages(): Unit {
+    testPrivateEden()
     testSharedEden()
     testEdenZeroing()
     let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
