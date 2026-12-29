@@ -21,6 +21,7 @@ import rt_asm.asmSchedHookCall as schedPlatformHook
 @When[os == "macOS" || os == "iOS"]
 import rt_asm.asmSchedHookCall
 import rt_asm.{
+    cjTrap,
     asmCallFn3,
     asmCpuPause,
     asmCpuTicks,
@@ -85,9 +86,6 @@ import rt_mem.{
 
 @FastNative
 foreign func calloc(nmemb: UIntNative, size: UIntNative): CPointer<UInt8>
-
-@FastNative
-foreign func abort(): Unit
 
 @FastNative
 foreign func free(ptr: CPointer<UInt8>): Unit
@@ -2707,7 +2705,7 @@ func popLocked(sch: UInt64): UInt64 {
     let p = rawReadU64(sch + SCH_IDLE_HEAD)
     if (p == 0u64) { return 0u64 }
     if (memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) != PROC_STATE_IDLE) {
-        unsafe { abort() }
+        cjTrap()
     }
     rawWriteU64(sch + SCH_IDLE_HEAD, rawReadU64(p + PROC_OFF_IDLE_NEXT))
     rawWriteU64(p + PROC_OFF_IDLE_NEXT, 0u64)
@@ -2758,7 +2756,7 @@ func dropSearch(sch: UInt64, thr: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func dropSearch(sch: UInt64): Bool {
     let old = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-    if (old == 0u32) { unsafe { abort() } }
+    if (old == 0u32) { cjTrap() }
     atomicFence(MEMORY_ORDER_SEQ_CST)
     return old == 1u32
 }
@@ -3135,7 +3133,7 @@ func elect(sch: UInt64, receiver: UInt64): UInt32 {
         spinUnlockAddr(sch + SCH_IDLE_LOCK)
         return ELECT_NEED
     }
-    if (memCasU32(count, 0u32, 1u32) != 0u32) { unsafe { abort() } }
+    if (memCasU32(count, 0u32, 1u32) != 0u32) { cjTrap() }
     acceptSearchLocked(sch)
     if (receiver == 0u64) { startLocked(sch) }
     else {

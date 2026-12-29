@@ -339,6 +339,8 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
             let probe = !spinFlag && tries == 0 && (cur >> LIVE_WAITER_SHIFT) == 0u64
             if (!probe && !spinFlag) {
                 if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), cur, cur | LIVE_SPINNING) != cur) {
+                    tries++
+                    cpuPause()
                     continue
                 }
                 spinFlag = true
@@ -359,6 +361,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         if (starved && locked) {
             next = next | LIVE_STARVING
         }
+        // Consume the reservation in the same CAS that acquires or queues.
         if (spinFlag) {
             next = next & (!LIVE_SPINNING)
         }

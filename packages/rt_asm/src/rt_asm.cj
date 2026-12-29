@@ -320,6 +320,20 @@ public func asmManagedTls(): UInt64 {
     return unsafe { cj_get_managed_tls() }
 }
 
+// Fail closed on a broken runtime invariant, even before libc or TLS setup.
+// Use the same terminal instructions as the context trampolines.
+@When[arch == "x86_64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func cjTrap(): Unit {
+    while (true) { unsafe { asm("ud2", options(nostack)) } }
+}
+
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func cjTrap(): Unit {
+    while (true) { unsafe { asm("brk #1", options(nostack)) } }
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

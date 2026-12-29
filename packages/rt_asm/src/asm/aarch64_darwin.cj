@@ -1900,7 +1900,7 @@ _CJ_MCC_ThrowException:
     mov  sp, x2
     br   x0
 L_darwin_a64_throw_abort:
-    bl   _abort
+    brk #1
     .cfi_endproc
     CalleeSavedStubA64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError
     CalleeSavedStubA64 CJ_MCC_LoadPackage,                   MCC_LoadPackage

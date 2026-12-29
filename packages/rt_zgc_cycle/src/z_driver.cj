@@ -24,6 +24,7 @@
 package rt_zgc_cycle
 
 
+import rt_asm.cjTrap
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
 import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET, isRefTypeKind}
@@ -70,13 +71,13 @@ func zThreadStart(fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): UInt64 {
 @When[os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zThreadJoin(id: UInt64): Unit {
-    if (unsafe { pthread_join(id, 0u64) } != 0i32) { unsafe { abort() } }
+    if (unsafe { pthread_join(id, 0u64) } != 0i32) { cjTrap() }
 }
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zThreadJoin(id: UInt64): Unit {
-    if (sysOsThreadJoin(id, 0xffffffffu32) != 0i32) { unsafe { abort() } }
+    if (sysOsThreadJoin(id, 0xffffffffu32) != 0i32) { cjTrap() }
     let _ = winCloseHandle(id)
 }
 
@@ -326,7 +327,7 @@ func zFlushMarkStacks(h: UInt64, pair: UInt64): Unit {
     let old = zMarkTlsFlush(oldTls, zMarkSetOf(h, 1u64))
     // A failed publication leaves marked but untraced work local. As for a
     // failed push, stop before empty shared stripes can terminate marking.
-    if (!zMarkTlsIsEmpty(youngTls) || !zMarkTlsIsEmpty(oldTls)) { unsafe { abort() } }
+    if (!zMarkTlsIsEmpty(youngTls) || !zMarkTlsIsEmpty(oldTls)) { cjTrap() }
     // Mutators can flush short stacks while a peer is still tracing.
     if (young || old) { zWakeMarkers(h) }
 }
@@ -436,7 +437,7 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
     let slot = UInt64(tls.toUIntNative()) + stripe * 8u64
     let previous = zLd(slot)
     if (!zMarkTlsPush(tls, zMarkSetOf(h, old), stripe,
-        ZMarkStackEntry.forObject(off, true, true, true, false), false)) { unsafe { abort() } }
+        ZMarkStackEntry.forObject(off, true, true, true, false), false)) { cjTrap() }
     if (previous != 0u64 && previous != zLd(slot)) { zWakeMarkers(h) }
 }
 
@@ -549,17 +550,17 @@ func zFollowArray(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes
     let batch = if (end - first < 64u64 * Z_ARRAY_CHUNK) { 1u64 } else { 8u64 }
     while (pos < end) {
         let stack = zMarkStackCreate(true)
-        if (stack.isNull()) { unsafe { abort() } }
+        if (stack.isNull()) { cjTrap() }
         var n = 0u64
         while (pos < end && n < batch) {
             let next = if (end - pos < Z_ARRAY_CHUNK) { end } else { pos + Z_ARRAY_CHUNK }
             let entry = ZMarkStackEntry.forPartialArray(zOffsetOf(h, pos) >> Z_ARRAY_SHIFT,
                 (next - pos) >> 3u64, false, Z_MARK_ARRAY_CONTIGUOUS)
-            if (!zMarkStackPush(stack, entry)) { unsafe { abort() } }
+            if (!zMarkStackPush(stack, entry)) { cjTrap() }
             pos = next
             n += 1u64
         }
-        if (!zMarkStripeSetPublish(stripes, stripe, stack, true)) { unsafe { abort() } }
+        if (!zMarkStripeSetPublish(stripes, stripe, stack, true)) { cjTrap() }
         zWakeMarkers(h)
         stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
     }
@@ -613,7 +614,7 @@ func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
             missed = 0u64
             let entry = popped[1]
             if (entry.isPartialArray()) {
-                if (entry.partialArrayLayout() != Z_MARK_ARRAY_CONTIGUOUS) { unsafe { abort() } }
+                if (entry.partialArrayLayout() != Z_MARK_ARRAY_CONTIGUOUS) { cjTrap() }
                 let start = zAddressOf(h, entry.partialArrayOffset() << Z_ARRAY_SHIFT)
                 zFollowSlots(h, pair, counts, start, start + (entry.partialArrayLength() << 3u64))
                 partials += 1u64
@@ -878,7 +879,7 @@ func zTryFinishMark(h: UInt64, old: UInt64): Bool {
         let ti = zTypeInfoOf(obj)
         let bytes = zObjectSizeForType(obj, ti)
         if (bytes > budget) {
-            if (!zMarkTlsPush(tls, stripes, stripe, popped[1], true)) { unsafe { abort() } }
+            if (!zMarkTlsPush(tls, stripes, stripe, popped[1], true)) { cjTrap() }
             zFlushMarkStacks(h, pair)
             return false
         }

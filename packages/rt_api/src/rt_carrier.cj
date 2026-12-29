@@ -6,7 +6,7 @@ package rt_api
 import rt_sys.{sysTlsKeyAlloc, sysTlsKeyFree, sysTlsSet, sysTlsGet, sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle}
 @When[os == "Linux" && env != "android" && env != "ohos"]
 import rt_sys.{sysNativeCarrierTls}
-import rt_asm.{asmReadFp, asmCallFn3}
+import rt_asm.{cjTrap, asmReadFp, asmCallFn3}
 import rt_mem.{
     rawReadU64, rawWriteU64,
     atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
@@ -544,9 +544,9 @@ func rtAttachForeign(): UInt64 {
         if (retained) { rtReleaseRuntime() }
         return 0u64
     }
-    if (!retained) { unsafe { abort() } }
+    if (!retained) { cjTrap() }
     let tls = vmemCommitAnon(CARRIER_BYTES)
-    if (tls == 0u64 || !rtAttachCarrier(tls)) { unsafe { abort() } }
+    if (tls == 0u64 || !rtAttachCarrier(tls)) { cjTrap() }
     rawWriteU64(tls + CARRIER_FOREIGN, tls)
     return 1u64
 }

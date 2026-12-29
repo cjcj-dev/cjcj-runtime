@@ -11,6 +11,7 @@
 
 package rt_zgc_cycle
 
+import rt_asm.cjTrap
 import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
@@ -388,7 +389,7 @@ func zLocalAddRoot(td: UInt64, owner: UInt64, fieldSlot: UInt64): Unit {
     if (count == cap) {
         let bytes = ZLROOT_HDR_BYTES + cap * ZLROOT_ENTRY_BYTES
         let next = vmemCommitAnon(zAlign(ZLROOT_HDR_BYTES + cap * 2u64 * ZLROOT_ENTRY_BYTES, 4096u64))
-        if (next == 0u64) { unsafe { abort() } }
+        if (next == 0u64) { cjTrap() }
         rawMemCopy(next, roots, bytes)
         zSt(next + 8u64, cap * 2u64)
         zStRel(td + ZLT_ROOT_POOL, next)

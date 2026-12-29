@@ -70,3 +70,19 @@ func recvWindow(): Int32 {
     if (netSockRecv(sock, buf, 1u32, 0i32) != 0i32) { return 7 }
     return netSockClose(sock)
 }
+
+@C
+func zeroTimeoutReady(): Int32 {
+    var fds = VArray<Int32, $2>(repeat: 0i32)
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }
+    let fd = fds[0]
+    if (netSchdfdRegister(fd) != 0i32) { return 2 }
+    if (netSchdfdWaitTimeout(fd, SCHDFD_EV_READ, 0u64) != ERRNO_SCHDFD_TIMEOUT) { return 3 }
+    var byte = 42u8
+    let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+    if (netPalSendto(fds[1], buf, 1u64, 0i32, 0u64, 0u32).isErr()) { return 4 }
+    if (netSchdfdWaitTimeout(fd, SCHDFD_EV_READ, 0u64) != 0i32) { return 5 }
+    if (schdfdWaitUntil(getSchdfdEntry(fd, false), fd, SCHDFD_EV_READ, 10u64, 1u64) != 0i32) { return 6 }
+    if (fdDeadline(!0u64 - 1u64) != !0u64 - 1u64 || fdDeadline(!0u64) != !0u64) { return 7 }
+    return netSockClose(netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION))
+}

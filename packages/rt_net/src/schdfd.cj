@@ -531,10 +531,8 @@ func schdfdWaitUntil(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64,
     if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
         return ERRNO_SCHDFD_FD_CLOSING
     }
-    if (timeoutNs == 0u64) {
-        return ERRNO_SCHDFD_TIMEOUT
-    }
     if (pd != 0u64 && schedLiveIsActive() && schedLiveCJThreadGetHandle() != 0u64) {
+        if (timeoutNs == 0u64) { return ERRNO_SCHDFD_TIMEOUT }
         if (timeoutNs == !0u64) {
             let ok = schedSocketPollWait(pd, evType, 0u64)
             return if (ok && (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) == 0u64) {
@@ -575,7 +573,8 @@ func schdfdWaitUntil(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64,
     // drain references even when no further I/O arrives.
     let end = if (ddl == 0u64) { fdDeadline(timeoutNs) } else { ddl }
     var remaining = fdRemaining(end)
-    while (remaining != 0u64) {
+    // A zero or expired budget still permits one nonblocking poll.
+    do {
         let slice = if (remaining < 10_000_000u64) { remaining } else { 10_000_000u64 }
         let rc = netPalWaitFdReady(fd, evType == SCHDFD_EV_WRITE, slice)
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
@@ -584,7 +583,7 @@ func schdfdWaitUntil(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64,
         if (rc > 0i32) { return 0i32 }
         if (rc < 0i32) { return -rc }
         remaining = fdRemaining(end)
-    }
+    } while (remaining != 0u64)
     return ERRNO_SCHDFD_TIMEOUT
 }
 

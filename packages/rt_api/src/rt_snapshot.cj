@@ -2,7 +2,7 @@
 // std.core. The intrinsic arguments describe the array types to allocate.
 package rt_api
 
-import rt_asm.asmCallFn3WithTls
+import rt_asm.{cjTrap, asmCallFn3WithTls}
 import rt_eh.{ehGetImplicitExceptionRaiser, ehMccDecodeStackTraceRaw}
 import rt_loader.loaderFindFuncDesc
 import rt_mem.{rawReadU8, rawReadU64, rawWriteU64}
@@ -97,7 +97,7 @@ func snapshotAllocationFailure(): Unit {
     if (raiser != 0u64) {
         let _ = asmCallFn3WithTls(raiser, 2u64, 0u64, 0u64, unsafe { rtCarrierTls() })
     }
-    unsafe { abort() }
+    cjTrap()
 }
 
 @C

@@ -2,7 +2,7 @@
 // before the carrier and heap exist, so publish these only at runtime boot.
 package rt_api
 
-import rt_asm.asmCallFn3WithTls
+import rt_asm.{cjTrap, asmCallFn3WithTls}
 import rt_eh.{ehGetImplicitExceptionRaiser, ehCallInitializer}
 import rt_sched.{TLD_OFF_CJTHREAD, TLD_OFF_MUTATOR}
 import rt_sync.syncEnterSaferegion
@@ -169,7 +169,7 @@ func rtLoaderGeneric(fn: UInt64, count: UInt64, args: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtLoaderThrow(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     let raiser = ehGetImplicitExceptionRaiser()
-    if (raiser == 0u64) { unsafe { abort() } }
+    if (raiser == 0u64) { cjTrap() }
     // ExceptionManager::INCOMP expects a C string, not an image header.
     var msg: VArray<UInt8, $21> = [73, 110, 99, 111, 109, 112, 97, 116, 105, 98, 108, 101, 32, 112, 97, 99, 107, 97, 103, 101, 0]
     let p = UInt64(unsafe { CPointer<UInt8>(inout msg).toUIntNative() })

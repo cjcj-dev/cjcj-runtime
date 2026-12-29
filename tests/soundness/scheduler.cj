@@ -482,3 +482,35 @@ func burstRollback(): Int32 {
     procRelease(rawReadU64(worker + THR_OFF_PROCESSOR))
     return if (rawReadU32(sch + SCH_OFF_THR_SEARCH_NUM) != 0u32) { 3i32 } else { 0i32 }
 }
+
+@C
+func countDeadline(arg: UInt64, _: UInt64, _: UInt64): UInt64 {
+    rawWriteU64(arg, rawReadU64(arg) + 1u64)
+    return 0u64
+}
+
+@C
+func expiredDeadline(): Int32 {
+    let sch = testSchedule()
+    let node = schedCalloc(TN_SIZE)
+    let fn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = countDeadline
+    let callback = UInt64(CPointer<Unit>(fn).toUIntNative())
+    var calls = 0u64
+    let arg = UInt64(unsafe { CPointer<UInt64>(inout calls).toUIntNative() })
+    var now = UInt64(schedMonotonicNanos())
+    let clock = UInt64(unsafe { CPointer<UInt64>(inout now).toUIntNative() })
+    if (timerCalcDeadline(now, !0u64) != !0u64 || timerCalcDeadline(!0u64 - 2u64, 1u64) != !0u64 - 1u64) { return 1 }
+    if (!schedArmDeadline(node, !0u64, callback, arg) || timerEarliest(sch) != !0u64) { return 2 }
+    schedDrainDeadline(node)
+    // Reset a stopped, still heaped node, then reuse it after removal.
+    if (!schedArmDeadlineAt(node, now - 1u64, callback, arg)) { return 3 }
+    timerTriggerProc(curProcessor(), clock)
+    if (calls != 1u64 || timerEarliest(sch) != 0u64) { return 4 }
+    if (!schedArmDeadlineAt(node, now, callback, arg)) { return 5 }
+    timerTriggerProc(curProcessor(), clock)
+    if (calls != 2u64) { return 6 }
+    if (!schedArmDeadlineAt(node, 0u64, callback, arg)) { return 7 }
+    timerTriggerProc(curProcessor(), clock)
+    if (calls != 3u64 || timerEarliest(sch) != 0u64) { return 8 }
+    return 0
+}

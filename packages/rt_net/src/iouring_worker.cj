@@ -240,7 +240,7 @@ func drainWorker(state: UInt64): Unit {
     let tail = ringLoad(r.cqTail)
     if (head == tail) { return }
     let sch = schedLiveGetCJThreadScheduler()
-    var ready = false
+    var readyCount = 0u32
     // Consume directly from the shared CQ. Only advance the head after
     // reading all fields. No scratch arrays or second pass over the CQEs.
     while (head != tail) {
@@ -263,12 +263,12 @@ func drainWorker(state: UInt64): Unit {
                 rawWriteU64(link, next)
                 if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
                 rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
-                if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { ready = true }
+                if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
             }
         }
     }
     ringStore(r.cqHead, head)
-    if (ready) { let _ = schedLiveProcessorWake(sch, 0u64) }
+    if (readyCount > 1u32) { let _ = schedLiveProcessorWake(sch, 0u64) }
     if (rawReadU64(state + IO_COUNT) == 0u64) { rawWriteU64(state + IO_NEXT_DEADLINE, !0u64) }
 }
 

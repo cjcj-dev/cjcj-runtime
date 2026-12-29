@@ -451,7 +451,7 @@ cjcj_throw:
     movq 56(%rsp), %r15
     movq 8(%rsp), %rsp
     jmp *%rax
-1:  callq abort@PLT
+1:  ud2
 #elif defined(__aarch64__)
     mov x2, sp
     sub sp, sp, #192
@@ -483,7 +483,7 @@ cjcj_throw:
     ldp d14, d15, [sp, #168]
     mov sp, x2
     br x0
-1:  bl abort
+1:  brk #1
 #endif
     .cfi_endproc
     .size cjcj_throw, .-cjcj_throw

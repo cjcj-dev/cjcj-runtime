@@ -16,7 +16,7 @@
 package rt_zgc_cycle
 
 import rt_sched.{schedCarrierWait, schedMonotonicNanos}
-import rt_asm.{asmCallFn3, asmCallFn3WithTls}
+import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite,
     KernelTimespec, osAddrWait32, osAddrWaitTimed32, osAddrWakeAll32
@@ -555,16 +555,13 @@ func zStaticBucket(tbl: UInt64, mask: UInt64, key: UInt64): UInt64 {
 }
 
 // Marking without a complete work list or root set can free live objects.
-@FastNative
-foreign func abort(): Unit
-
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zGrowTable(s: UInt64, table: UInt64, capacity: UInt64, stride: UInt64): UInt64 {
     let old = zLd(s + table)
     let cap = zLd(s + capacity)
     let next = if (cap == 0u64) { ZRT_INITIAL_CAP } else { cap << 1u64 }
     let tbl = vmemCommitAnon(next * stride)
-    if (tbl == 0u64) { unsafe { abort() } }
+    if (tbl == 0u64) { cjTrap() }
     if (old != 0u64) {
         if (table == ZRS_STATIC_TABLE) {
             var i = 0u64

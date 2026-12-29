@@ -1868,7 +1868,7 @@ _CJ_MCC_ThrowException:
     movq  8(%rsp), %rsp
     jmpq  *%rax
 L_darwin_x64_throw_abort:
-    callq _abort
+    ud2
     .cfi_endproc
     CalleeSavedStubX64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError
     CalleeSavedStubX64 CJ_MCC_LoadPackage,                   MCC_LoadPackage

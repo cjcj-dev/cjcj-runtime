@@ -75,8 +75,7 @@ public var g_timerActiveCount: UInt64 = 0u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func timerCalcDeadline(now: UInt64, dur: UInt64): UInt64 {
-    let ddl = now + dur
-    return if (ddl < now) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { ddl }
+    return if (dur > !0u64 - now) { !0u64 } else { now + dur }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -442,7 +441,10 @@ public func schedLiveTimerReset(handle: UInt64, dur: UInt64, period: UInt64, fnP
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timerResetAt(handle: UInt64, ddl: UInt64, period: UInt64, fnPtr: UInt64, args: UInt64): Int32 {
+func timerResetAt(handle: UInt64, deadline: UInt64, period: UInt64, fnPtr: UInt64, args: UInt64): Int32 {
+    // Zero means "no timer" in both the heap minimum and the adjustment hint.
+    // Publish the earliest representable tick for an already due zero deadline.
+    let ddl = if (deadline == 0u64) { 1u64 } else { deadline }
     if (handle == 0u64) { return ERROR_TIMER_STOP_FAILED }
     let heap = rawReadU64(handle + TN_OFF_HEAP)
     let state = u64ToU32Ptr(handle + TN_OFF_STATUS)

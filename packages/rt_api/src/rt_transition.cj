@@ -5,7 +5,7 @@ package rt_api
 import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehExchangeN2C, ehRaiseStackOverflowObject}
 import rt_mem.{rawReadU64, rawWriteU64}
 import rt_sys.{vmemCommitAnon, vmemRelease}
-import rt_asm.{asmReadSp}
+import rt_asm.{cjTrap, asmReadSp}
 import rt_sched.{schedLiveHasStableStack, schedLiveSetStackGrow, schedLiveStackBaseAddrGet, schedLiveStackGrow,
     schedLiveStackSizeGet, schedLiveStackSizeForLow, schedLiveStackReversedGet}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncIsCurrentThreadInSaferegion}
@@ -80,9 +80,6 @@ func rtPinNativeStack(enable: Bool): UInt64 {
 
 // Standalone carriers use fixed-address stacks. Never treat a failure
 // code as a stack displacement: the assembly stub adds it to SP and FP.
-@FastNative
-foreign func abort(): Unit
-
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtExtendStack(low: UInt64): Bool {
     if (!schedLiveHasStableStack()) { return false }
@@ -100,7 +97,7 @@ func rtExtendStack(low: UInt64): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtGrowTo(low: UInt64): UInt64 {
     if (!rtExtendStack(low)) {
-        unsafe { abort() }
+        cjTrap()
     }
     return 0u64
 }
@@ -131,7 +128,7 @@ func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
             return 0xFFFF_FFFF_FFFF_FFFFu64
         }
     }
-    unsafe { abort() }
+    cjTrap()
     return 0u64
 }
 
@@ -144,7 +141,7 @@ func rtEntryGrow(_: UInt64, low: UInt64, _: UInt64, _: UInt64): UInt64 {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtFreeOldStack(delta: UInt64): UInt64 {
-    if (delta != 0u64) { unsafe { abort() } }
+    if (delta != 0u64) { cjTrap() }
     return 0u64
 }
 
@@ -187,7 +184,7 @@ func CJ_PushUIThreadStackTop(top: UInt64): UInt64 {
     let tls = unsafe { rtCarrierTls() }
     if (tls == 0u64 || top == 0u64) { return 0u64 }
     let node = vmemCommitAnon(16u64)
-    if (node == 0u64) { unsafe { abort() } }
+    if (node == 0u64) { cjTrap() }
     rawWriteU64(node, top)
     rawWriteU64(node + 8u64, rawReadU64(tls + 456u64))
     rawWriteU64(tls + 456u64, node)

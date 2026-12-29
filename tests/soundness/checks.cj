@@ -5,6 +5,8 @@ import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, sch
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_mem.rawReadU64
+import rt_zgc.{zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, g_cjStoreGoodMask, g_cjLoadBadMask}
+import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt}
 import rt_sys.vmemCommitAnon
 import rt_zgc.{zMarkStripeSetCreate, zMarkTlsCreate, zMarkTlsPop, zMarkTlsPush, zMarkTlsFlush,
     zMarkTlsIsEmpty, ZMarkStackEntry, Z_MARK_STACK_FIRST_CAPACITY}
@@ -203,4 +205,34 @@ func schedulerStorage(): Int32 {
         i++
     }
     return 0i32
+}
+
+// Split a scratch buffer into two registered slots with a plain slot
+// between them. Aggregate min/max bounds would decode the gap incorrectly.
+@C
+func readRefRanges(): Int32 {
+    var slots = VArray<UInt64, $3>(repeat: 0u64)
+    let first = UInt64(unsafe { CPointer<UInt64>(inout slots).toUIntNative() })
+    let gap = first + 8u64
+    let second = first + 16u64
+    if (zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64) == 0u64) { return 1 }
+    zGlobalsClearHeapRanges()
+    zGlobalsPublishHeapRange(first, gap)
+    let good = (second << 16u64) | g_cjStoreGoodMask
+    zSt(first, good)
+    if (zMccReadRefField(0u64, first) != second) { return 2 }
+    zGlobalsPublishHeapRange(second, second + 8u64)
+    zSt(second, good)
+    zSt(gap, first)
+    if (zMccReadRefField(0u64, first) != second || zMccReadRefField(0u64, second) != second) { return 3 }
+    if (zMccReadRefField(0u64, gap) != first || zMccReadRefField(1u64, gap) != first) { return 4 }
+    zSt(gap, good)
+    if (zMccReadRefField(0u64, gap) != good || zMccReadRefField(1u64, gap) != second) { return 5 }
+    zSt(first, 0u64)
+    if (zMccReadRefField(0u64, first) != 0u64) { return 6 }
+    zSt(first, g_cjLoadBadMask)
+    if (zMccReadRefField(0u64, first) != 0u64) { return 7 }
+    zSt(first, (second << 16u64) | g_cjLoadBadMask)
+    if (zMccReadRefField(0u64, first) != second || (rawReadU64(first) & g_cjLoadBadMask) != 0u64) { return 8 }
+    return 0
 }

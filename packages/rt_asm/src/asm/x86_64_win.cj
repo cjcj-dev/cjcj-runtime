@@ -1823,7 +1823,7 @@ CJ_MCC_ThrowException:
     movq    40(%rsp), %rsp
     jmpq    *%rax
 .Lwin_throw_abort:
-    callq   abort
+    ud2
     .seh_endproc
     CalleeSavedRegistersStub MCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
     CalleeSavedRegistersStub MCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize

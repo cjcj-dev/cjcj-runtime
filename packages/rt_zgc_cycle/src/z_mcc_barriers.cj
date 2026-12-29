@@ -28,7 +28,7 @@ import rt_obj.{
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
     zBarrierSelfHealLoadGood, Z_POINTER_FIXED_ADDRESS_SHIFT,
-    zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapStart, g_cjHeapEnd
+    zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, ZHeapRangeTable100
 }
 
 // =============================================================================
@@ -262,8 +262,12 @@ func zStoreNativeSlot(h: UInt64, slot: UInt64, ref: UInt64): Unit {
 @NoWriteBarrierRec
 public func zMccReadRefField(obj: UInt64, field: UInt64): UInt64 {
     let h = zRuntimeBoundHeap()
-    if (field != 0u64 && h != 0u64 && g_cjHeapRangeCount == 1u64 &&
-        field - g_cjHeapStart < g_cjHeapEnd - g_cjHeapStart) {
+    // The live heap is published first, even when the bootstrap arena is
+    // registered too. The aggregate bounds can contain non-heap gaps.
+    let starts = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeStart)) }
+    let ends = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeEnd)) }
+    if (field != 0u64 && h != 0u64 && g_cjHeapRangeCount != 0u64 &&
+        field >= unsafe { starts.read() } && field < unsafe { ends.read() }) {
         let raw = zLdAcq(field)
         if ((raw & zLd(h + ZH_LOAD_BAD)) == 0u64) { return raw >> 16u64 }
         // Resolve and heal the observed value, never a second load.

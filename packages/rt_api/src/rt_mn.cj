@@ -1,6 +1,6 @@
 package rt_api
 
-import rt_asm.{asmCallFn3, asmCallFn3WithTls}
+import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
 @When[os == "Windows"]
@@ -28,7 +28,7 @@ func rtWorkerStart(tls: UInt64): UInt64 {
     rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
     rawWriteU64(tls + 56u64, UInt64(sysGetTid()))
     // The monitor only publishes ready work. It never runs managed code.
-    if (!rtSetCarrier(tls) || (!schedIsMonitor(entry) && !rtBindMutator(tls))) { unsafe { abort() } }
+    if (!rtSetCarrier(tls) || (!schedIsMonitor(entry) && !rtBindMutator(tls))) { cjTrap() }
     let m = rawReadU64(tls + 8u64)
     if (m != 0u64) { zSwitchStack(m, 0u64, tls + 48u64) }
     let _ = asmCallFn3(entry, arg, 0u64, 0u64)
@@ -56,7 +56,7 @@ func rtCreateWorker(id: UInt64, entry: UInt64, arg: UInt64): UInt64 {
 func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
     let tls = unsafe { rtCarrierTls() }
     if (op == MN_JOIN) {
-        if (unsafe { pthread_join(arg, 0u64) } != 0i32) { unsafe { abort() } }
+        if (unsafe { pthread_join(arg, 0u64) } != 0i32) { cjTrap() }
         return 0u64
     }
     if (op == MN_SELF) {
@@ -86,12 +86,12 @@ func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
         rawWriteU64(arg + 96u64, rawReadU64(tls + 96u64))
         rawWriteU64(arg + CARRIER_STACK_GUARD, rawReadU64(arg + 40u64))
         zSwitchStack(rawReadU64(tls + 8u64), base, arg + 48u64)
-        if (!rtSetCarrier(arg)) { unsafe { abort() } }
+        if (!rtSetCarrier(arg)) { cjTrap() }
     }
     if (op == MN_RETURN) {
         let worker = rawReadU64(tls + TASK_WORKER)
         zSwitchStack(rawReadU64(tls + 8u64), 0u64, worker + 48u64)
-        if (!rtSetCarrier(worker)) { unsafe { abort() } }
+        if (!rtSetCarrier(worker)) { cjTrap() }
     }
     if (op == MN_POLL) { zMutatorPoll(rawReadU64(tls + 8u64)) }
     if (op == MN_RUN_TASK) {

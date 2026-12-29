@@ -11,6 +11,7 @@ cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/lifecycle.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/close.cj" "$build/src/packages/rt_net/src/"
+cp "$root/tests/soundness/spinner.cj" "$build/src/packages/rt_sync/src/"
 python3 "$root/tests/soundness/layout.py" "$build/src/packages"
 cmake -S "$build/src" -B "$build/out" -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM=linux-x64
 cmake --build "$build/out" --target cjcj-runtime-merged --parallel
@@ -19,11 +20,11 @@ cmake --build "$build/out" --target cjcj-runtime-merged --parallel
 # Give each case a fresh process and a fresh scheduler.
 failed=0
 for name in heapLayout threadLayout schedulerLayout \
-    schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset \
-    burstBoundary burstRollback batchFairness freeSplice recvWindow \
+    schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
+    burstBoundary burstRollback batchFairness freeSplice recvWindow zeroTimeoutReady spinnerWake \
     threadStateAbi shutdownRace closeRace workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
-    handleRecycle stripeFlush stripeRollover carrierPermits schedulerClock; do
+    handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
