@@ -84,6 +84,11 @@ func testQueues(out: UInt64): Unit {
     check(syncThreadSaferegionEnters(tid) == enters + 1u32 &&
         syncThreadSaferegionLeaves(tid) == leaves + 1u32, 27)
 
+    check(ioUringPrepNop(ring, 123u64) && ioUringSubmitAndWait(ring, 0u32, 0u64) == 1i32, 80)
+    check(syncThreadSaferegionEnters(tid) == enters + 1u32 &&
+        syncThreadSaferegionLeaves(tid) == leaves + 1u32, 81)
+    check(drain(ring, out, 1u32) == 1u32 && rawReadU64(out) == 123u64, 82)
+
     let first = 0xFEDCBA9800000000u64
     var seq = first
     while (seq < first + 1000u64) {
@@ -251,6 +256,29 @@ func testTcp(ring: UInt64, client: Int32, server: Int32, out: UInt64): Unit {
         check(ioUringRecycleBuf(ring, id) && !ioUringRecycleBuf(ring, id), 62)
         i++
     }
+    // Withhold all four buffers. The fifth request must remain readable
+    // after the terminal ENOBUFS and a new multishot submission.
+    i = 0u64
+    while (i < 4u64) {
+        sendBytes(client, req, REQUEST)
+        waitFor(ring, out, 1u32, 0i32)
+        check(result(out, 0u64) == Int32(REQUEST) && (flags(out) & IORING_CQE_F_BUFFER) != 0u32, 89)
+        i++
+    }
+    sendBytes(client, req, REQUEST)
+    waitFor(ring, out, 1u32, 0i32)
+    check(result(out, 0u64) == -105i32 && (flags(out) & IORING_CQE_F_MORE) == 0u32, 90)
+    i = 0u64
+    while (i < 4u64) {
+        check(ioUringRecycleBuf(ring, UInt16(i)), 91)
+        i++
+    }
+    check(ioUringPrepRecvMultishot(ring, server, 77u64), 92)
+    waitFor(ring, out, 1u32, 1i32)
+    let selected = UInt16(flags(out) >> IORING_CQE_BUFFER_SHIFT)
+    check(result(out, 0u64) == Int32(REQUEST) && selected < 4u16 &&
+        rawMemCompare(data + UInt64(selected) * 128u64, req, REQUEST) == 0i32 &&
+        ioUringRecycleBuf(ring, selected), 93)
     check(ioUringPrepCancel(ring, 77u64, 78u64), 63)
     waitFor(ring, out, 2u32, 1i32)
     let cancel = if (rawReadU64(out) == 78u64) { 0u64 } else { 1u64 }
@@ -271,6 +299,34 @@ func live(out: UInt64): Unit {
     waitFor(ring, out, 1u32, 0i32)
     let server = result(out, 0u64)
     check(rawReadU64(out) == 88u64 && server >= 0i32, 67)
+    // No sockaddr pointer survives the call. Both clients must arrive
+    // on the same SQE, followed by a terminal shot and a cancel completion.
+    check(ioUringPrepAcceptMultishot(ring, listener, 89u64) && ioUringSubmit(ring) == 1i32, 83)
+    var i = 0u64
+    while (i < 2u64) {
+        let peer = connectLoopback(sa)
+        waitFor(ring, out, 1u32, 0i32)
+        let accepted = result(out, 0u64)
+        check(rawReadU64(out) == 89u64 && accepted >= 0i32 && (flags(out) & IORING_CQE_F_MORE) != 0u32, 84)
+        let _ = sysClose(accepted)
+        let _ = sysClose(peer)
+        i++
+    }
+    check(ioUringPrepCancel(ring, 89u64, 90u64), 85)
+    waitFor(ring, out, 2u32, 1i32)
+    let last = if (rawReadU64(out) == 89u64) { 0u64 } else { 1u64 }
+    check(result(out, last) == -125i32 && result(out, 1u64 - last) == 0i32, 86)
+    let header = out + 8192u64
+    let body = header + 128u64
+    let input = body + 8192u64
+    rawWriteU64(header, 0x4845414445520d0au64)
+    rawWriteU64(body, 0x0123456789abcdefu64)
+    rawWriteU64(body + 8184u64, 0xfedcba9876543210u64)
+    check(netSockWritevNonBlock(server, 0u64, 8u32, body, 8192u32) == -1i32 &&
+        netSockErrnoGet() == ERRNO_SOCK_ARG_INVALID, 94)
+    check(netSockWritevNonBlock(server, header, 8u32, body, 8192u32) == 8200i32, 87)
+    recvBytes(client, input, 8200u64)
+    check(rawMemCompare(input, header, 8u64) == 0i32 && rawMemCompare(input + 8u64, body, 8192u64) == 0i32, 88)
     testTcp(ring, client, server, out)
     ioUringDestroy(ring)
     let _ = sysClose(server)

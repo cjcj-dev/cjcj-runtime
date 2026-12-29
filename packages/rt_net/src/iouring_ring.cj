@@ -95,11 +95,11 @@ func ringRelease(r: IoUringRing): Unit {
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func ringSetup(entries: UInt32, deferTaskrun: Bool): SysResult {
+func ringSetup(entries: UInt32, flags: UInt32): SysResult {
     // Zero all reserved fields in aligned stack storage, including nested tables.
     var storage = VArray<UInt64, $15>(repeat: 0u64)
     let ptr = unsafe { CPointer<IoUringParams>(inout storage) }
-    if (deferTaskrun) { rawWriteU32(UInt64(ptr.toUIntNative()) + IORING_PARAMS_FLAGS, DEFER_FLAGS) }
+    rawWriteU32(UInt64(ptr.toUIntNative()) + IORING_PARAMS_FLAGS, flags)
     let setup = sysIoUringSetup(entries, ptr)
     if (setup.isErr()) { return setup }
     let params = unsafe { ptr.read() }
@@ -148,7 +148,7 @@ func ringSetup(entries: UInt32, deferTaskrun: Bool): SysResult {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringCreate(entries: UInt32, useDeferTaskrun: Bool): UInt64 {
     if (!ioUringIsSupported()) { return 0u64 }
-    let result = ringSetup(entries, useDeferTaskrun)
+    let result = ringSetup(entries, if (useDeferTaskrun) { DEFER_FLAGS } else { 0u32 })
     return if (result.isErr()) { 0u64 } else { result.valU64() }
 }
 
@@ -238,9 +238,9 @@ func ringProbe(): UInt64 {
     let mode = ringEnvMode()
     if (mode == 48u8) { return PROBED }
     var bits = if (mode == 49u8) { PROBED | FORCED } else { PROBED }
-    var setup = ringSetup(2u32, true)
+    var setup = ringSetup(2u32, DEFER_FLAGS)
     if (setup.errno() == SYS_EINVAL) {
-        setup = ringSetup(2u32, false)
+        setup = ringSetup(2u32, 0u32)
     } else if (setup.isOk()) {
         bits = bits | DEFERRED
     }
@@ -283,17 +283,29 @@ public func ioUringProbeCapabilities(): IoUringCaps {
     return caps
 }
 
-// All prep calls return false without changing the queue if it is full.
-// A fresh value also clears every unused field when a slot wraps around.
+// LP64 Linux SQE offsets. Clear every union on reuse, including the
+// reserved words. Publish only after the last store to the mapped slot.
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func ringEnqueue(ring: UInt64, sqe: IoUringSqe): Bool {
+func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
+    opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool): Bool {
     if (ring == 0u64) { return false }
     let r = unsafe { ringPtr(ring).read() }
+    if (selectBuffer && r.buffers == 0u64) { return false }
     let tail = rawReadU32(r.sqTail)
     if (tail - ringLoad(r.sqHead) > r.sqMask) { return false }
     let slot = r.sqes + UInt64(tail & r.sqMask) * 64u64
-    unsafe { CPointer<IoUringSqe>(RawAddr.make(slot).toBytePtr()).write(sqe) }
+    let flags = if (selectBuffer) { IOSQE_BUFFER_SELECT } else { 0u8 }
+    rawWriteU32(slot, UInt32(opcode) | (UInt32(flags) << 8u32) | (UInt32(priority) << 16u32))
+    rawWriteU32(slot + 4u64, UInt32(fd))
+    rawWriteU64(slot + 8u64, off)
+    rawWriteU64(slot + 16u64, addr)
+    rawWriteU32(slot + 24u64, len)
+    rawWriteU32(slot + 28u64, opFlags)
+    rawWriteU64(slot + 32u64, userData)
+    rawWriteU64(slot + 40u64, if (selectBuffer) { UInt64(r.group) } else { 0u64 })
+    rawWriteU64(slot + 48u64, 0u64)
+    rawWriteU64(slot + 56u64, 0u64)
     ringStore(r.sqTail, tail + 1u32)
     return true
 }
@@ -301,82 +313,65 @@ func ringEnqueue(ring: UInt64, sqe: IoUringSqe): Bool {
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepNop(ring: UInt64, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_NOP
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_NOP, -1i32, 0u64, 0u32, 0u32,
+        userData, 0u64, 0u16, false)
 }
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepPollAdd(ring: UInt64, fd: Int32, events: UInt32, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_POLL_ADD
-    sqe.fd = fd
-    sqe.opFlags = events
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_POLL_ADD, fd, 0u64, 0u32, events,
+        userData, 0u64, 0u16, false)
 }
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepAccept(ring: UInt64, fd: Int32, addr: UInt64, addrLen: UInt64, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_ACCEPT
-    sqe.fd = fd
-    sqe.addr = addr
-    sqe.off = addrLen
-    sqe.opFlags = UInt32(NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC)
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_ACCEPT, fd, addr, 0u32, UInt32(NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC),
+        userData, addrLen, 0u16, false)
+}
+
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepAcceptMultishot(ring: UInt64, fd: Int32, userData: UInt64): Bool {
+    return ringEnqueue(ring, IORING_OP_ACCEPT, fd, 0u64, 0u32, UInt32(NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC),
+        userData, 0u64, IORING_ACCEPT_MULTISHOT, false)
 }
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepRecv(ring: UInt64, fd: Int32, buf: UInt64, len: UInt32, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_RECV
-    sqe.fd = fd
-    sqe.addr = buf
-    sqe.len = len
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_RECV, fd, buf, len, 0u32,
+        userData, 0u64, 0u16, false)
+}
+
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepRecvMultishot(ring: UInt64, fd: Int32, userData: UInt64): Bool {
+    return ringEnqueue(ring, IORING_OP_RECV, fd, 0u64, 0u32, 0u32,
+        userData, 0u64, IORING_RECV_MULTISHOT, true)
 }
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepSend(ring: UInt64, fd: Int32, buf: UInt64, len: UInt32, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_SEND
-    sqe.fd = fd
-    sqe.addr = buf
-    sqe.len = len
-    sqe.opFlags = UInt32(NET_MSG_NOSIGNAL)
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_SEND, fd, buf, len, UInt32(NET_MSG_NOSIGNAL),
+        userData, 0u64, 0u16, false)
 }
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepCancel(ring: UInt64, target: UInt64, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_ASYNC_CANCEL
-    sqe.addr = target
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_ASYNC_CANCEL, -1i32, target, 0u32, 0u32,
+        userData, 0u64, 0u16, false)
 }
 
 // ts points to a relative __kernel_timespec. count=0 is a pure timer.
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepTimeout(ring: UInt64, ts: UInt64, count: UInt32, userData: UInt64): Bool {
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_TIMEOUT
-    sqe.addr = ts
-    sqe.len = 1u32
-    sqe.off = UInt64(count)
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
+    return ringEnqueue(ring, IORING_OP_TIMEOUT, -1i32, ts, 1u32, 0u32,
+        userData, UInt64(count), 0u16, false)
 }
 
 // One group per ring. The caller owns count * stride contiguous payload
@@ -440,22 +435,6 @@ public func ioUringRecycleBuf(ring: UInt64, id: UInt16): Bool {
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringPrepRecvMultishot(ring: UInt64, fd: Int32, userData: UInt64): Bool {
-    if (ring == 0u64) { return false }
-    let r = unsafe { ringPtr(ring).read() }
-    if (r.buffers == 0u64) { return false }
-    var sqe = IoUringSqe()
-    sqe.opcode = IORING_OP_RECV
-    sqe.fd = fd
-    sqe.ioprio = IORING_RECV_MULTISHOT
-    sqe.flags = IOSQE_BUFFER_SELECT
-    sqe.bufGroup = r.group
-    sqe.userData = userData
-    return ringEnqueue(ring, sqe)
-}
-
-@When[os == "Linux" || env == "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmit(ring: UInt64): Int32 {
     if (ring == 0u64) { return -SYS_EBADF }
     let r = unsafe { ringPtr(ring).read() }
@@ -475,12 +454,15 @@ public func ioUringSubmitAndWait(ring: UInt64, minComplete: UInt32, timeoutNs: U
     let r = unsafe { ringPtr(ring).read() }
     if (minComplete > r.cqMask + 1u32) { return -SYS_EINVAL }
     let pending = rawReadU32(r.sqTail) - ringLoad(r.sqHead)
+    if (minComplete == 0u32) {
+        return sysIoUringEnter(r.fd, pending, 0u32, IORING_ENTER_GETEVENTS, 0u64, 0u64).valI32()
+    }
     var flags = IORING_ENTER_GETEVENTS
     var arg = 0u64
     var bytes = 0u64
     var ts = KernelTimespec()
     var ext = IoUringGeteventsArg()
-    if (minComplete != 0u32 && timeoutNs != !0u64) {
+    if (timeoutNs != !0u64) {
         if ((r.features & IORING_FEAT_EXT_ARG) == 0u32) { return -95i32 } // EOPNOTSUPP
         flags = flags | IORING_ENTER_EXT_ARG
         ts = KernelTimespec.fromNanos(timeoutNs)

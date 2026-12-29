@@ -78,5 +78,70 @@ main(): Int64 {
     server.close()
     if (!waiter.get()) { return 6 }
     println("accept, read and write deadlines and listener close passed")
+    return tcpFragments()
+}
+
+// Exercise the SDK split TCP read/wait ABI. Read in fragments smaller
+// than a provided buffer and wrap the 1024-entry pool on a single stream.
+func tcpFragments(): Int64 {
+    let server = TcpServerSocket(bindAt: 0)
+    server.bind()
+    let port = (server.localAddress as IPSocketAddress).getOrThrow().port
+    let block = Array<Byte>(65536, { i => UInt8(i % 251) })
+    let input = Array<Byte>(317, repeat: 0)
+    let client = TcpSocket("127.0.0.1", port)
+    client.connect()
+    let socket = server.accept()
+    socket.readTimeout = Duration.second * 10
+    let sender = spawn {
+        for (_ in 0..80) { client.write(block) }
+        client.close()
+    }
+    var offset = 0
+    while (true) {
+        let n = socket.read(input)
+        if (n == 0) { break }
+        for (j in 0..n) {
+            if (input[j] != block[(offset + j) % block.size]) { return 7 }
+        }
+        offset += n
+        if (offset == n) { gc(heavy: true) }
+    }
+    sender.get()
+    socket.close()
+    if (offset != block.size * 80) { return 8 }
+
+    // Reuse the same small set of descriptors. Alternate closing a parked
+    // reader with closing while a selected buffer still has unread bytes.
+    for (i in 0..32) {
+        let peer = TcpSocket("127.0.0.1", port)
+        peer.connect()
+        let reader = server.accept()
+        let task = spawn {
+            try {
+                let n = reader.read(input)
+                if (i % 2 == 0) { n == 0 } else { n > 0 && input[0] == UInt8(i) }
+            } catch (_: SocketException) { i % 2 == 0 }
+        }
+        if (i % 2 == 0) {
+            sleep(Duration.millisecond)
+            reader.close()
+        } else {
+            peer.write(Array<Byte>(8192, repeat: UInt8(i)))
+        }
+        if (!task.get()) { return 9 }
+        if (i % 2 != 0) { reader.close() }
+        peer.close()
+    }
+    let pending = spawn {
+        try {
+            let _ = server.accept()
+            false
+        } catch (_: SocketException) { true }
+    }
+    sleep(Duration.millisecond * 5)
+    server.close()
+    if (!pending.get()) { return 10 }
+    println("tcp fragments=${offset} close/reuse=32 listener close passed")
     return 0
 }

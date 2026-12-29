@@ -549,3 +549,26 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     let _ = fd; let _ = isWrite; let _ = timeoutNs
     return -SYS_EINVAL
 }
+
+// sendmsg gives writev semantics with per-call DONTWAIT and NOSIGNAL.
+// Both iovecs and the LP64 msghdr live only for this syscall.
+@When[arch == "x86_64" && (os == "Linux" || env == "ohos")]
+const NET_NR_SENDMSG = 46i64
+@When[arch == "aarch64" && (os == "Linux" || env == "ohos")]
+const NET_NR_SENDMSG = 211i64
+
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netPalWritev(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: UInt64, len2: UInt32): SysResult {
+    var vec: VArray<UInt64, $4> = [ptr1, UInt64(len1), ptr2, UInt64(len2)]
+    let iov = unsafe { UInt64(CPointer<UInt64>(inout vec).toUIntNative()) }
+    var msg: VArray<UInt64, $7> = [0, 0, iov, 2, 0, 0, 0]
+    let addr = unsafe { Int64(CPointer<UInt64>(inout msg).toUIntNative()) }
+    return sysSyscall3(NET_NR_SENDMSG, Int64(fd), addr, Int64(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL))
+}
+
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netPalWritev(_: Int32, _: UInt64, _: UInt32, _: UInt64, _: UInt32): SysResult {
+    return SysResult.make(-Int64(ERRNO_SOCK_NOT_SUPPORTED))
+}

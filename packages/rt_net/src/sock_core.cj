@@ -393,6 +393,30 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
 
     var outFd: Int32 = -1i32
     while (true) {
+        if (netType == NET_TYPE_TCP) {
+            let shot = streamRead(inFd, IO_ACCEPT, 0u64, 0u32, 0i32, timeoutNs != 0u64)
+            if (shot >= 0i32) {
+                // Multishot accept cannot reuse a caller's sockaddr between CQEs.
+                if (addrPtr != 0u64 && rawReadU64(addrPtr) != 0u64) {
+                    let peer = netPalGetPeerName(shot, saPtr, saLenPtr)
+                    if (peer.isErr()) {
+                        let _ = netPalClose(shot)
+                        let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+                        let _ = netSockErrnoSet(peer.errno())
+                        return -1
+                    }
+                }
+                outFd = shot
+                break
+            }
+            if (shot != IO_FALLBACK) {
+                let err = if (shot == -SYS_EAGAIN) { streamWait(inFd, timeoutNs) } else { -shot }
+                if (err == 0i32 || err == IO_FALLBACK) { continue }
+                let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+                let _ = netSockErrnoSet(mapWaitErr(err))
+                return -1
+            }
+        }
         let r = netPalAccept4(inFd, saPtr, saLenPtr)
         if (r.isOk()) {
             outFd = r.valI32()
@@ -742,6 +766,21 @@ public func netSockRecvTimeout(
     let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
     if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
     while (true) {
+        // A previous split read may have prefetched part of this stream.
+        if (netType == NET_TYPE_TCP) {
+            let shot = streamRead(rawFd, IO_READ, buf, len, flags, false)
+            if (shot != IO_FALLBACK) {
+                if (shot >= 0i32) {
+                    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+                    return shot
+                }
+                let err = if (shot == -SYS_EAGAIN) { streamWait(rawFd, timeoutNs) } else { -shot }
+                if (err == 0i32 || err == IO_FALLBACK) { continue }
+                let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+                let _ = netSockErrnoSet(mapWaitErr(err))
+                return -1i32
+            }
+        }
         let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, 0u64, 0u64)
         if (r.isOk()) {
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
@@ -796,6 +835,14 @@ public func netSockRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    if (netType == NET_TYPE_TCP) {
+        let shot = streamRead(rawFd, IO_READ, buf, len, flags, true)
+        if (shot != IO_FALLBACK) {
+            if (shot >= 0i32) { return shot }
+            let _ = netSockErrnoSet(if (shot == -SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { -shot })
+            return -1i32
+        }
+    }
     while (true) {
         let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, 0u64, 0u64)
         if (r.isOk()) { return r.valI32() }
@@ -819,6 +866,20 @@ public func netSockWaitRecvTimeout(sock: Int64, timeoutNs: UInt64): Int32 {
     if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
         UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
+        return -1i32
+    }
+    // A readiness poll cannot see bytes already selected by multishot.
+    if (netType == NET_TYPE_TCP && hasStreamTable()) {
+        let entry = getSchdfdEntry(rawFd, false)
+        let lk = schdfdLockEntry(entry, SCHDFD_EV_READ)
+        if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
+        let rc = streamWait(rawFd, timeoutNs)
+        let err = if (rc == IO_FALLBACK) {
+            schdfdWaitCore(entry, rawFd, SCHDFD_EV_READ, timeoutNs)
+        } else { rc }
+        let _ = schdfdUnlockEntry(entry, SCHDFD_EV_READ)
+        if (err == 0i32) { return 0i32 }
+        let _ = netSockErrnoSet(mapWaitErr(err))
         return -1i32
     }
     let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
@@ -1218,4 +1279,23 @@ public func netPollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, arg: UInt6
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPollNotifyDel(fd: Int32, pd: UInt64): Int32 {
     return schedLiveSchdpollNotifyDel(fd, pd)
+}
+
+// Raw fd, borrowed spans. Never park or retain either pointer. A short
+// result counts bytes across both spans, starting with the first.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netSockWritevNonBlock(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: UInt64, len2: UInt32): Int32 {
+    if ((len1 != 0u32 && ptr1 == 0u64) || (len2 != 0u32 && ptr2 == 0u64) || (len1 | len2) == 0u32) {
+        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
+        return -1i32
+    }
+    while (true) {
+        let r = netPalWritev(fd, ptr1, len1, ptr2, len2)
+        if (r.isOk()) { return r.valI32() }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
+        return -1i32
+    }
+    return -1i32
 }
