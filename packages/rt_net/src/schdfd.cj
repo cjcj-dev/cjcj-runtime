@@ -32,10 +32,10 @@ import rt_sched.{
     schedLiveIsActive, schedCanBrieflyPoll, schedMonotonicNanos,
     schedLiveCJThreadGetHandle,
     schedLiveGetCJThreadScheduler,
-    schedSocketPollAdd,
+    SCHDFD_L2_BITS, SCHDFD_ENTRY_BYTES, SCHDFD_POLL_OFF,
+    schedSocketPollAdd, schedSocketPollConsume, schedSocketPollCancel,
     schedLiveSchdpollDel,
     schedSocketPollWait,
-    schedLiveSchdpollReady,
     schedLiveCJThreadAddBatch,
     schedLiveTimerNew,
     schedDrainDeadline, schedOnWorker, schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne,
@@ -70,11 +70,10 @@ const SCHDFD_NETPOLL_ADDING = 2u32
 // a published leaf, and leave untouched directory/leaf pages nonresident.
 const SCHDFD_L1_COUNT = 2048u64
 const SCHDFD_L1_BYTES = SCHDFD_L1_COUNT * 8u64
-const SCHDFD_L2_BITS = 10u64
 const SCHDFD_L2_COUNT = 1u64 << SCHDFD_L2_BITS
 public const SCHDFD_MAX_FD: Int32 = 2_097_151i32
 
-// Per-fd `SchdfdEntry` (160 bytes, 8B-aligned):
+// Per-fd `SchdfdEntry` (192 bytes, 8B-aligned):
 //   refAndClosing@0 (UInt64 atomic: bit63=closing, bits0..62=refcnt)
 //   pd@8            (UInt64 atomic: SchdpollDesc*)
 //   readTimer@16    (UInt64 atomic: TimerHandle)
@@ -105,8 +104,8 @@ const FD_OFF_SCH: UInt64 = 56u64
 // Close waits here until all holders (including parked kernel I/O) have
 // released the entry. Only then may close(2) make the number reusable.
 const FD_CLOSE_QUEUE = 128u64
-const FD_ENTRY_BYTES: UInt64 = 160u64
-const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * FD_ENTRY_BYTES
+// Inline SchdpollDesc@160: flags, read waiter, write waiter, generation cookie.
+const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * SCHDFD_ENTRY_BYTES
 
 // Global zero-initialized `.bss` L1 directory pointer
 public var g_schdfdL1Dir: UInt64 = 0u64
@@ -160,17 +159,17 @@ func getSchdfdEntry(fd: Int32, create: Bool): UInt64 {
             l2 = prev
         }
     }
-    return l2 + idx2 * FD_ENTRY_BYTES
+    return l2 + idx2 * SCHDFD_ENTRY_BYTES
 }
 
 // =============================================================================
 // 2. Timer Timeout Callback Trampolines (for live M:N scheduler mode)
 // =============================================================================
 
-// SchdpollReady has already claimed PENDING -> READY.
+// Only the caller that claimed PENDING -> READY may enqueue the waiter.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schdfdWake(pd: UInt64, ev: Int32, ready: Bool): Unit {
-    var task = schedLiveSchdpollReady(pd, ev, ready)
+func schdfdWake(pd: UInt64, ev: Int32, closing: Bool): Unit {
+    var task = schedSocketPollCancel(pd, ev, closing)
     if (task != 0u64) {
         let ptr = UInt64(unsafe { CPointer<UInt64>(inout task).toUIntNative() })
         let _ = schedLiveCJThreadAddBatch(ptr, 1u32)
@@ -185,7 +184,7 @@ func netTrampReadTimeout(entry: UInt64): UInt64 {
     let _ = atomicFetchOrU32(maskPtr, 1u32)
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        schdfdWake(pd, SCHDFD_EV_READ, true)
+        schdfdWake(pd, SCHDFD_EV_READ, false)
     }
     return 0u64
 }
@@ -198,16 +197,9 @@ func netTrampWriteTimeout(entry: UInt64): UInt64 {
     let _ = atomicFetchOrU32(maskPtr, 2u32)
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        schdfdWake(pd, SCHDFD_EV_WRITE, true)
+        schdfdWake(pd, SCHDFD_EV_WRITE, false)
     }
     return 0u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schdfdUseLivePoll(entry: UInt64): Bool {
-    if (!schedLiveIsActive()) { return false }
-    if (schedLiveCJThreadGetHandle() == 0u64) { return false }
-    return atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD)) != 0u64
 }
 
 // =============================================================================
@@ -280,7 +272,9 @@ func attachEntry(entry: UInt64, fd: Int32): Int32 {
     // Attach to live M:N epoll when a CJThread scheduler is running;
     // in standalone mode (no M:N scheduler created), mark added and wait via `netPalWaitFdReady`.
     if (schedLiveIsActive() && schedLiveGetCJThreadScheduler() != 0u64) {
-        let pd = schedSocketPollAdd(fd, schedOnWorker())
+        let gen = atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) & !FD_STATE_MASK
+        let dir = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_schdfdL1Dir) })
+        let pd = schedSocketPollAdd(fd, entry + SCHDFD_POLL_OFF, gen, dir)
         if (pd == 0u64) {
             atomicStoreReleaseU32(npPtr, SCHDFD_NETPOLL_UNADDED)
             return ERRNO_SCHDFD_SCHDPOLL_ADD_FAILED
@@ -351,8 +345,8 @@ func closeEntry(entry: UInt64): Unit {
     }
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        schdfdWake(pd, SCHDFD_EV_READ, false)
-        schdfdWake(pd, SCHDFD_EV_WRITE, false)
+        schdfdWake(pd, SCHDFD_EV_READ, true)
+        schdfdWake(pd, SCHDFD_EV_WRITE, true)
     }
 }
 
@@ -507,17 +501,24 @@ func schdfdUnlockEntry(entry: UInt64, evType: Int32): Int32 {
 // standalone `netPalWaitFdReady` (`ppoll` on Linux).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
+    // Snapshot the descriptor before checking close. If a concurrent
+    // attach publishes later, use bounded PAL waits for this operation.
+    let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
         return ERRNO_SCHDFD_FD_CLOSING
     }
     if (timeoutNs == 0u64) {
         return ERRNO_SCHDFD_TIMEOUT
     }
-    if (schdfdUseLivePoll(entry)) {
-        let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
+    if (pd != 0u64 && schedLiveIsActive() && schedLiveCJThreadGetHandle() != 0u64) {
         if (timeoutNs == !0u64) {
-            let ok = schedSocketPollWait(pd, fd, evType)
+            let ok = schedSocketPollWait(pd, evType, 0u64)
             return if (ok && (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) == 0u64) {
+                0i32
+            } else { ERRNO_SCHDFD_FD_CLOSING }
+        }
+        if (schedSocketPollConsume(pd, evType)) {
+            return if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) == 0u64) {
                 0i32
             } else { ERRNO_SCHDFD_FD_CLOSING }
         }
@@ -535,7 +536,7 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
         let th = schedLiveTimerNew(timeoutNs, 0u64, cbAddr, entry)
         if (th == SCHDFD_TIMER_NULL) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
         atomicStoreReleaseU64(netU64Ptr(entry + timerOff), th)
-        let ok = schedSocketPollWait(pd, fd, evType)
+        let ok = schedSocketPollWait(pd, evType, entry + FD_OFF_TMOMASK)
         let prev = atomicExchangeU64(netU64Ptr(entry + timerOff), SCHDFD_TIMER_NULL)
         if (prev == th) { schedDrainDeadline(th) }
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
@@ -606,7 +607,8 @@ public func netSchdfdWaitTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): I
     var remaining = timeoutNs
     if (evType == SCHDFD_EV_READ && timeoutNs >= 1_000_000u64 && schedCanBrieflyPoll()) {
         let start = if (timeoutNs == !0u64) { 0u64 } else { UInt64(schedMonotonicNanos()) }
-        if (netPalWaitFdReady(fd, false, 50_000u64) > 0i32) {
+        let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
+        if (schedSocketPollConsume(pd, evType) || netPalWaitFdReady(fd, false, 50_000u64) > 0i32) {
             let closing = (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64
             let _ = schdfdUnlockEntry(entry, evType)
             return if (closing) { ERRNO_SCHDFD_FD_CLOSING } else { 0i32 }
