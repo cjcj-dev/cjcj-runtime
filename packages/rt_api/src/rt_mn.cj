@@ -130,10 +130,21 @@ func rtStartMn(execute: UInt64): Int32 {
     let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtWorkerHook
     let create: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtCreateWorker
     schedInstallWorkers(UInt64(CPointer<Unit>(hook).toUIntNative()), UInt64(CPointer<Unit>(create).toUIntNative()))
-    let _ = schedLiveStackReversedSet(64u64 * 1024u64)
+    // CJCJ_COSTACK_KB controls the initial compiler guard, not the growth cap.
+    var costackKey: VArray<UInt8, $16> = [67,74,67,74,95,67,79,83,84,65,67,75,95,75,66,0]
+    var guardKey: VArray<UInt8, $17> = [67,74,67,74,95,83,84,65,67,75,95,71,85,65,82,68,0]
+    let sizeVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout costackKey).toUIntNative())) }
+    let guardVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout guardKey).toUIntNative())) }
+    let protect = guardVal != 0u64 && rtApiParsePosNumFromEnv(guardVal) == 1u64
+    var kb = if (sizeVal == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(sizeVal) }
+    if (kb == 0u64 || kb > 8192u64) { kb = 16u64 }
+    if (protect) {
+        if (kb < 128u64) { kb = 128u64 }
+        let _ = schedLiveStackReversedSet(64u64 * 1024u64)
+    }
     var attr = VArray<UInt64, $3>(repeat: 0u64)
     let ap = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
-    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, 256u64, UInt32(n), false, true)
+    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, kb, UInt32(n), protect, true)
     let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ap)
     if (sch == 0u64) { return RT_E_FAILED }
     let _ = schedLiveSchdpollInit()

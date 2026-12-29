@@ -73,7 +73,11 @@ const SCHDPOLL_TYPE_CALLBACK_FD_OUTSIDE: UInt32 = 3u32
 const NETPOLL_ADDED: Int32 = 1i32
 
 // NetpollMetaData: epfd, break fd, sleeping flag and pending flag.
-const NP_META_SIZE: UInt64 = 16u64
+// SCH_OFF_NP_LOCK protects a reusable array of 256 epoll_event records.
+// Each record can wake both a reader and a writer.
+const POLL_EVENTS = 256i32
+const POLL_READY_MAX = 512u32
+const NP_EVENTS = 16u64
 const NP_BREAK_FD = 4u64
 const NP_SLEEPING = 8u64
 const NP_BREAK_PENDING = 12u64
@@ -108,6 +112,8 @@ const EPOLL_EV_DATA_OFF: UInt64 = 4u64
 const EPOLL_EV_SIZE: UInt64 = 16u64
 @When[arch == "aarch64"]
 const EPOLL_EV_DATA_OFF: UInt64 = 8u64
+
+const NP_META_SIZE: UInt64 = NP_EVENTS + 256u64 * EPOLL_EV_SIZE
 
 @When[arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
@@ -426,11 +432,12 @@ public func schedLiveSchdpollAcquire(sch: UInt64, outBuf: UInt64, bufLen: UInt32
         return 0i32
     }
     var maxEv = Int32(bufLen >> 1u32)
-    if (maxEv > 32i32) { maxEv = 32i32 }
-    if (maxEv <= 0i32) { maxEv = 1i32 }
-    // 32 * 16B = 512B stack buffer (64 UInt64s) covers both 12B x86_64 and 16B aarch64
-    var evRaw: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
-    let evBase = UInt64(unsafe { CPointer<UInt8>(inout evRaw).toUIntNative() })
+    if (maxEv > POLL_EVENTS) { maxEv = POLL_EVENTS }
+    if (maxEv <= 0i32 || outBuf == 0u64) {
+        spinUnlockAddr(sch + SCH_OFF_NP_LOCK)
+        return 0i32
+    }
+    let evBase = npfd + NP_EVENTS
     let nEvents = schedLiveNetpollWait(npfd, evBase, maxEv, timeoutMs)
     if (nEvents <= 0i32) {
         if (rawReadU64(sch + SCH_OFF_NP_CLOSING_PD) != 0u64) { schdpollFreeClosingPds(sch) }
@@ -665,7 +672,7 @@ func pollIdle(sch: UInt64, out: UInt64): Bool {
     if (!scheduleHasAnyWork(sch)) {
         let timeout = timerNextMs(sch)
         if (timeout != 0i32) {
-            n = schedLiveSchdpollAcquire(sch, out, 64u32, timeout)
+            n = schedLiveSchdpollAcquire(sch, out, POLL_READY_MAX, timeout)
         }
     }
     atomicStoreReleaseU32(sleeping, 0u32)

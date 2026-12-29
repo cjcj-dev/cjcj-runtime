@@ -18,7 +18,6 @@ import rt_mem.{
     rawWriteU32,
     rawReadU64,
     rawWriteU64,
-    rawMemZero,
     atomicLoadAcquireU32,
     atomicStoreReleaseU32,
     atomicCasValU32,
@@ -65,11 +64,15 @@ const SCHDFD_TIMER_CANCELLED: UInt64 = 1u64
 
 const SCHDFD_NETPOLL_UNADDED: UInt32 = 0u32
 const SCHDFD_NETPOLL_ADDED: UInt32 = 1u32
+const SCHDFD_NETPOLL_ADDING = 2u32
 
-// 2-level paged off-heap fd table: 256 pages * 256 entries = 65536 fds
-const SCHDFD_L1_COUNT: UInt64 = 256u64
-const SCHDFD_L2_COUNT: UInt64 = 256u64
-public const SCHDFD_MAX_FD: Int32 = 65535i32
+// Anonymous mappings are demand-zero. Publish once, never move or reclaim
+// a published leaf, and leave untouched directory/leaf pages nonresident.
+const SCHDFD_L1_COUNT = 2048u64
+const SCHDFD_L1_BYTES = SCHDFD_L1_COUNT * 8u64
+const SCHDFD_L2_BITS = 10u64
+const SCHDFD_L2_COUNT = 1u64 << SCHDFD_L2_BITS
+public const SCHDFD_MAX_FD: Int32 = 2_097_151i32
 
 // Per-fd `SchdfdEntry` (160 bytes, 8B-aligned):
 //   refAndClosing@0 (UInt64 atomic: bit63=closing, bits0..62=refcnt)
@@ -81,7 +84,7 @@ public const SCHDFD_MAX_FD: Int32 = 65535i32
 //   npState@40      (UInt32 atomic: 0=unadded, 1=added)
 //   timedOutMask@44 (UInt32 atomic: bit0=readTimeout, bit1=writeTimeout)
 //   fdVal@48        (Int32)
-//   active@52       (UInt32 atomic: 0=free, 1=registered)
+//   active@52       (UInt32 atomic: generation + 0=free, 1=live, 2=initializing/draining)
 //   sch@56          (UInt64: owning ScheduleHandle when registered in M:N)
 const FD_OFF_REF: UInt64 = 0u64
 const FD_OFF_PD: UInt64 = 8u64
@@ -92,6 +95,9 @@ const FD_OFF_WLOCK: UInt64 = 36u64
 const FD_OFF_NPSTATE: UInt64 = 40u64
 const FD_OFF_TMOMASK: UInt64 = 44u64
 const FD_OFF_FDVAL: UInt64 = 48u64
+const FD_LIVE = 1u32
+const FD_BUSY = 2u32
+const FD_STATE_MASK = 3u32
 const FD_OFF_ACTIVE: UInt64 = 52u64
 const FD_OFF_SCH: UInt64 = 56u64
 // One scheduler wait queue per direction. The futex remains the lock
@@ -102,7 +108,7 @@ const FD_CLOSE_QUEUE = 128u64
 const FD_ENTRY_BYTES: UInt64 = 160u64
 const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * FD_ENTRY_BYTES
 
-// Global zero-initialized `.bss` L1 directory pointer (256 * 8B = 2048B -> 4096B page)
+// Global zero-initialized `.bss` L1 directory pointer
 public var g_schdfdL1Dir: UInt64 = 0u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
@@ -125,12 +131,11 @@ func ensureSchdfdL1(): UInt64 {
     let slot = unsafe { CPointer<UInt64>(inout g_schdfdL1Dir) }
     let cur = atomicLoadAcquireU64(slot)
     if (cur != 0u64) { return cur }
-    let fresh = vmemCommitAnon(4096u64)
+    let fresh = vmemCommitAnon(SCHDFD_L1_BYTES)
     if (fresh == 0u64) { return 0u64 }
-    rawMemZero(fresh, 4096u64)
     let prev = atomicCasValU64(slot, 0u64, fresh)
     if (prev == 0u64) { return fresh }
-    let _ = vmemRelease(fresh, 4096u64)
+    let _ = vmemRelease(fresh, SCHDFD_L1_BYTES)
     return prev
 }
 
@@ -139,15 +144,14 @@ func getSchdfdEntry(fd: Int32, create: Bool): UInt64 {
     if (fd < 0i32 || fd > SCHDFD_MAX_FD) { return 0u64 }
     let l1 = if (create) { ensureSchdfdL1() } else { atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_schdfdL1Dir) }) }
     if (l1 == 0u64) { return 0u64 }
-    let idx1 = UInt64(fd) >> 8u64
-    let idx2 = UInt64(fd) & 0xFFu64
+    let idx1 = UInt64(fd) >> SCHDFD_L2_BITS
+    let idx2 = UInt64(fd) & (SCHDFD_L2_COUNT - 1u64)
     let l2Slot = netU64Ptr(l1 + idx1 * 8u64)
     var l2 = atomicLoadAcquireU64(l2Slot)
     if (l2 == 0u64) {
         if (!create) { return 0u64 }
         let fresh = vmemCommitAnon(FD_L2_PAGE_BYTES)
         if (fresh == 0u64) { return 0u64 }
-        rawMemZero(fresh, FD_L2_PAGE_BYTES)
         let prev = atomicCasValU64(l2Slot, 0u64, fresh)
         if (prev == 0u64) {
             l2 = fresh
@@ -219,15 +223,20 @@ public func netSchdfdInit(): Int32 {
 // `CJ_SchdfdRegister`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdRegister(fd: Int32): Int32 {
+    return registerEntry(fd, false)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func registerEntry(fd: Int32, attach: Bool): Int32 {
     if (fd < 0i32 || fd > SCHDFD_MAX_FD) { return ERRNO_SCHDFD_FD_OVERLIMIT }
     let entry = getSchdfdEntry(fd, true)
     if (entry == 0u64) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
     let actPtr = netU32Ptr(entry + FD_OFF_ACTIVE)
-    if (atomicCasValU32(actPtr, 0u32, 1u32) != 0u32) {
+    let gen = atomicLoadAcquireU32(actPtr)
+    if ((gen & FD_STATE_MASK) != 0u32 || atomicCasValU32(actPtr, gen, gen | FD_BUSY) != gen) {
         return ERRNO_SCHDFD_FD_REGISTED
     }
     rawWriteU32(entry + FD_OFF_FDVAL, UInt32(fd))
-    atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_REF), 1u64)
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_RTIMER), SCHDFD_TIMER_NULL)
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_WTIMER), SCHDFD_TIMER_NULL)
@@ -236,6 +245,15 @@ public func netSchdfdRegister(fd: Int32): Int32 {
     rawWriteU64(entry + FD_OFF_SCH, schedLiveGetCJThreadScheduler())
     futexMutexInit(netMutexPtr(entry + FD_OFF_RLOCK))
     futexMutexInit(netMutexPtr(entry + FD_OFF_WLOCK))
+    if (attach) {
+        let rc = attachEntry(entry, fd)
+        if (rc != 0i32) {
+            atomicStoreReleaseU32(actPtr, gen)
+            return rc
+        }
+    }
+    atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_REF), 1u64)
+    atomicStoreReleaseU32(actPtr, gen | FD_LIVE)
     return 0i32
 }
 
@@ -243,22 +261,28 @@ public func netSchdfdRegister(fd: Int32): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdNetpollAdd(fd: Int32): Int32 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
-        return ERRNO_SCHDFD_MISUSED
-    }
-    let refv = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF))
-    if ((refv & SCHDFD_CLOSING_BIT) != 0u64) {
-        return ERRNO_SCHDFD_FD_CLOSING
-    }
+    let rc = schdfdPin(entry)
+    if (rc != 0i32) { return rc }
+    let result = attachEntry(entry, fd)
+    schdfdDropRef(entry)
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func attachEntry(entry: UInt64, fd: Int32): Int32 {
     let npPtr = netU32Ptr(entry + FD_OFF_NPSTATE)
-    if (atomicLoadAcquireU32(npPtr) == SCHDFD_NETPOLL_ADDED) {
-        return 0i32
+    while (true) {
+        let prev = atomicCasValU32(npPtr, SCHDFD_NETPOLL_UNADDED, SCHDFD_NETPOLL_ADDING)
+        if (prev == SCHDFD_NETPOLL_ADDED) { return 0i32 }
+        if (prev == SCHDFD_NETPOLL_UNADDED) { break }
+        sysSchedYield()
     }
     // Attach to live M:N epoll when a CJThread scheduler is running;
     // in standalone mode (no M:N scheduler created), mark added and wait via `netPalWaitFdReady`.
     if (schedLiveIsActive() && schedLiveGetCJThreadScheduler() != 0u64) {
         let pd = schedSocketPollAdd(fd, schedOnWorker())
         if (pd == 0u64) {
+            atomicStoreReleaseU32(npPtr, SCHDFD_NETPOLL_UNADDED)
             return ERRNO_SCHDFD_SCHDPOLL_ADD_FAILED
         }
         atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_PD), pd)
@@ -271,24 +295,17 @@ public func netSchdfdNetpollAdd(fd: Int32): Int32 {
 // `CJ_SchdfdRegisterAndNetpollAdd`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdRegisterAndNetpollAdd(fd: Int32): Int32 {
-    let r = netSchdfdRegister(fd)
-    if (r != 0i32) { return r }
-    let r2 = netSchdfdNetpollAdd(fd)
-    if (r2 != 0i32) {
-        let _ = netSchdfdDeregister(fd)
-        return r2
-    }
-    return 0i32
+    return registerEntry(fd, true)
 }
 
 // `CJ_SchdfdPdPut`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdPdPut(fd: Int32, pd: UInt64): Int32 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
-        return ERRNO_SCHDFD_MISUSED
-    }
+    let rc = schdfdPin(entry)
+    if (rc != 0i32) { return rc }
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_PD), pd)
+    schdfdDropRef(entry)
     return 0i32
 }
 
@@ -296,22 +313,30 @@ public func netSchdfdPdPut(fd: Int32, pd: UInt64): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdPdRemove(fd: Int32): UInt64 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64) { return 0u64 }
-    return atomicExchangeU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
+    if (schdfdPin(entry) != 0i32) { return 0u64 }
+    let pd = atomicExchangeU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
+    schdfdDropRef(entry)
+    return pd
 }
 
 // `CJ_SchdfdWakeAll` (`WakeallFd`)
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWakeAll(fd: Int32): UInt64 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
-        return 0u64
+    if (schdfdPin(entry) == 0i32) {
+        closeEntry(entry)
+        schdfdDropRef(entry)
     }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func closeEntry(entry: UInt64): Unit {
     // Mark closing so any waiter wakes with `ERRNO_SCHDFD_FD_CLOSING`
     let refPtr = netU64Ptr(entry + FD_OFF_REF)
     while (true) {
         let old = atomicLoadAcquireU64(refPtr)
-        if ((old & SCHDFD_CLOSING_BIT) != 0u64) { break }
+        if ((old & SCHDFD_CLOSING_BIT) != 0u64) { return }
         if (atomicCasValU64(refPtr, old, old | SCHDFD_CLOSING_BIT) == old) { break }
     }
     if ((atomicLoadAcquireU64(refPtr) & !SCHDFD_CLOSING_BIT) > 1u64) { signalRingClose() }
@@ -329,7 +354,6 @@ public func netSchdfdWakeAll(fd: Int32): UInt64 {
         schdfdWake(pd, SCHDFD_EV_READ, false)
         schdfdWake(pd, SCHDFD_EV_WRITE, false)
     }
-    return 0u64
 }
 
 @C
@@ -351,21 +375,23 @@ func schdfdDropRef(entry: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdDeregister(fd: Int32): Int32 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
+    if (entry == 0u64) { return ERRNO_SCHDFD_MISUSED }
+    let active = netU32Ptr(entry + FD_OFF_ACTIVE)
+    let live = atomicLoadAcquireU32(active)
+    let gen = live & !FD_STATE_MASK
+    if ((live & FD_STATE_MASK) != FD_LIVE || atomicCasValU32(active, live, gen | FD_BUSY) != live) {
         return ERRNO_SCHDFD_MISUSED
     }
-    let _ = netSchdfdWakeAll(fd)
-    if (schedLiveIsActive() && rawReadU64(entry + FD_OFF_SCH) != 0u64) {
-        let check: CFunc<(UInt64) -> UInt64> = schdfdDrained
-        while (unsafe { schdfdDrained(entry) } == 0u64) {
-            if (schedOnWorker()) {
-                let _ = schedLiveWaitqueuePark(entry + FD_CLOSE_QUEUE, 0x7fff_ffff_ffff_ffffi64,
-                    UInt64(CPointer<Unit>(check).toUIntNative()), entry, false)
-            } else {
-                let token = syncEnterSaferegion()
-                sysSchedYield()
-                syncLeaveSaferegion(token)
-            }
+    closeEntry(entry)
+    let check: CFunc<(UInt64) -> UInt64> = schdfdDrained
+    while (unsafe { schdfdDrained(entry) } == 0u64) {
+        if (schedOnWorker()) {
+            let _ = schedLiveWaitqueuePark(entry + FD_CLOSE_QUEUE, 0x7fff_ffff_ffff_ffffi64,
+                UInt64(CPointer<Unit>(check).toUIntNative()), entry, false)
+        } else {
+            let token = syncEnterSaferegion()
+            sysSchedYield()
+            syncLeaveSaferegion(token)
         }
     }
     let pd = atomicExchangeU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
@@ -376,7 +402,7 @@ public func netSchdfdDeregister(fd: Int32): Int32 {
     }
     atomicStoreReleaseU32(netU32Ptr(entry + FD_OFF_NPSTATE), SCHDFD_NETPOLL_UNADDED)
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_REF), 0u64)
-    atomicStoreReleaseU32(netU32Ptr(entry + FD_OFF_ACTIVE), 0u32)
+    atomicStoreReleaseU32(active, gen + 4u32)
     return 0i32
 }
 
@@ -407,10 +433,11 @@ public func netSchdfdLock(fd: Int32, evType: Int32): Int32 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schdfdLockEntry(entry: UInt64, evType: Int32): Int32 {
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
-        return ERRNO_SCHDFD_MISUSED
-    }
+func schdfdPin(entry: UInt64): Int32 {
+    if (entry == 0u64) { return ERRNO_SCHDFD_MISUSED }
+    let active = netU32Ptr(entry + FD_OFF_ACTIVE)
+    let gen = atomicLoadAcquireU32(active)
+    if ((gen & FD_STATE_MASK) != FD_LIVE) { return ERRNO_SCHDFD_MISUSED }
     let refPtr = netU64Ptr(entry + FD_OFF_REF)
     while (true) {
         let old = atomicLoadAcquireU64(refPtr)
@@ -419,6 +446,20 @@ func schdfdLockEntry(entry: UInt64, evType: Int32): Int32 {
         }
         if (atomicCasValU64(refPtr, old, old + 1u64) == old) { break }
     }
+    // A delayed CAS may have incremented a new registration's identical
+    // reference count. Drop that reference before touching any mutable fields.
+    if (atomicLoadAcquireU32(active) != gen) {
+        schdfdDropRef(entry)
+        return ERRNO_SCHDFD_FD_CLOSING
+    }
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdLockEntry(entry: UInt64, evType: Int32): Int32 {
+    let rc = schdfdPin(entry)
+    if (rc != 0i32) { return rc }
+    let refPtr = netU64Ptr(entry + FD_OFF_REF)
     let lockOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RLOCK } else { FD_OFF_WLOCK }
     let lock = netMutexPtr(entry + lockOff)
     if (!futexMutexTryLock(lock)) {
@@ -506,21 +547,32 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
         return if (ok) { 0i32 } else { ERRNO_SCHDFD_FD_CLOSING }
     }
 
-    // Standalone PAL readiness wait (`ppoll` on Linux)
-    let rc = netPalWaitFdReady(fd, evType == SCHDFD_EV_WRITE, timeoutNs)
-    if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
-        return ERRNO_SCHDFD_FD_CLOSING
+    // PAL callers have no PollDesc wakeup. Bound each poll so close can
+    // drain references even when no further I/O arrives.
+    let start = UInt64(schedMonotonicNanos())
+    var remaining = timeoutNs
+    while (true) {
+        let slice = if (remaining < 10_000_000u64) { remaining } else { 10_000_000u64 }
+        let rc = netPalWaitFdReady(fd, evType == SCHDFD_EV_WRITE, slice)
+        if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
+            return ERRNO_SCHDFD_FD_CLOSING
+        }
+        if (rc > 0i32) { return 0i32 }
+        if (rc < 0i32) { return -rc }
+        if (timeoutNs != !0u64) {
+            let elapsed = UInt64(schedMonotonicNanos()) - start
+            if (elapsed >= timeoutNs) { return ERRNO_SCHDFD_TIMEOUT }
+            remaining = timeoutNs - elapsed
+        }
     }
-    if (rc > 0i32) { return 0i32 }
-    if (rc == 0i32) { return ERRNO_SCHDFD_TIMEOUT }
-    return -rc
+    return ERRNO_SCHDFD_TIMEOUT
 }
 
 // `CJ_SchdfdWaitInlock`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWaitInlock(fd: Int32, evType: Int32): Int32 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
+    if (entry == 0u64 || (atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) & FD_STATE_MASK) != FD_LIVE) {
         return ERRNO_SCHDFD_MISUSED
     }
     return schdfdWaitCore(entry, fd, evType, 0xFFFF_FFFF_FFFF_FFFFu64)
@@ -530,7 +582,7 @@ public func netSchdfdWaitInlock(fd: Int32, evType: Int32): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWaitInlockTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
     let entry = getSchdfdEntry(fd, false)
-    if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
+    if (entry == 0u64 || (atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) & FD_STATE_MASK) != FD_LIVE) {
         return ERRNO_SCHDFD_MISUSED
     }
     return schdfdWaitCore(entry, fd, evType, timeoutNs)

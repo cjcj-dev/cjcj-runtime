@@ -3,8 +3,7 @@
 package rt_sched
 
 import rt_asm.asmCallFn3
-import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, rawMemCopy, atomicLoadAcquireU32, atomicFetchAddU64}
-import rt_sys.{vmemCommitAnon, vmemRelease}
+import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU64}
 
 public const MN_DISPATCH = 1u64
 public const MN_RETURN = 2u64
@@ -88,94 +87,70 @@ func schedVisitOneStopped(cjt: UInt64, visit: CFunc<(UInt64, UInt64, UInt64, UIn
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
-    let mgr = g_schedMgrPtr
-    if (g_workerHook == 0u64 || mgr == 0u64) { return }
-    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
-    let head = mgr + MGR_OFF_ALL_CJT_PREV
+func visitStoppedShard(shard: UInt64, visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
+    let head = shard + SHARD_LIST
     var nd = rawReadU64(head + 8u64)
     while (nd != head) {
         let cjt = nd - CJT_OFF_ALL_PREV
         nd = rawReadU64(nd + 8u64)
         schedVisitOneStopped(cjt, visit, ctx)
     }
-    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
 }
 
-var g_stoppedBuf = 0u64
-var g_stoppedCap = 0u64
-var g_stoppedCount = 0u64
-var g_stoppedCursor = 0u64
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    if (g_workerHook == 0u64 || mgr == 0u64) { return }
+    var i = 0u64
+    while (i < CJT_SHARDS) {
+        let shard = inventoryShard(mgr, i)
+        spinLockAddr(shard)
+        visitStoppedShard(shard, visit, ctx)
+        spinUnlockAddr(shard)
+        i += 1u64
+    }
+}
 
-// Snapshots non-idle CJThreads into a reusable off-heap array while holding
-// MGR_OFF_CJT_LOCK so GC helper workers can claim chunks atomically in parallel.
-// Returns count (0 if none, lock released), or !0u64 on snapshot alloc failure
-// (lock released; caller falls back to schedVisitStoppedStacks).
+var g_stoppedCursor = CJT_SHARDS
+
+// Lock in increasing order until End. The lists themselves are the snapshot,
+// so Begin is independent of task count and cannot fail to allocate. The
+// dispatch work estimate includes cached descriptors, skipped by the visitor.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedStoppedStacksBegin(): UInt64 {
     let mgr = g_schedMgrPtr
     if (g_workerHook == 0u64 || mgr == 0u64) { return 0u64 }
-    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
-    let head = mgr + MGR_OFF_ALL_CJT_PREV
     var count = 0u64
-    var nd = rawReadU64(head + 8u64)
-    while (nd != head) {
-        let cjt = nd - CJT_OFF_ALL_PREV
-        nd = rawReadU64(nd + 8u64)
-        if (atomicLoadAcquireU32(u64ToU32Ptr(cjt + CJT_OFF_STATE)) == CJTHREAD_STATE_IDLE) { continue }
-        if (count == g_stoppedCap) {
-            let nextCap = if (g_stoppedCap == 0u64) { 1024u64 } else { g_stoppedCap << 1u64 }
-            let nextBuf = vmemCommitAnon(nextCap << 3u64)
-            if (nextBuf == 0u64) {
-                g_stoppedCount = 0u64
-                spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
-                return 0xFFFF_FFFF_FFFF_FFFFu64
-            }
-            if (g_stoppedBuf != 0u64) {
-                rawMemCopy(nextBuf, g_stoppedBuf, count << 3u64)
-                let _ = vmemRelease(g_stoppedBuf, g_stoppedCap << 3u64)
-            }
-            g_stoppedBuf = nextBuf
-            g_stoppedCap = nextCap
-        }
-        rawWriteU64(g_stoppedBuf + (count << 3u64), cjt)
-        count += 1u64
+    var i = 0u64
+    while (i < CJT_SHARDS) {
+        let shard = inventoryShard(mgr, i)
+        spinLockAddr(shard)
+        count += rawReadU64(shard + SHARD_COUNT)
+        i += 1u64
     }
-    if (count == 0u64) {
-        g_stoppedCount = 0u64
-        spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
-        return 0u64
-    }
-    g_stoppedCount = count
     g_stoppedCursor = 0u64
+    if (count == 0u64) { schedStoppedStacksEnd() }
     return count
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedVisitStoppedChunk(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
-    let count = g_stoppedCount
-    let buf = g_stoppedBuf
-    if (count == 0u64 || buf == 0u64) { return }
-    let chunk = if (count >= 256u64) { 16u64 } else { 4u64 }
-    let cursorPtr = unsafe { CPointer<UInt64>(inout g_stoppedCursor) }
+    let cursor = unsafe { CPointer<UInt64>(inout g_stoppedCursor) }
     while (true) {
-        let start = atomicFetchAddU64(cursorPtr, chunk)
-        if (start >= count) { break }
-        let limit = start + chunk
-        let end = if (limit < count) { limit } else { count }
-        var i = start
-        while (i < end) {
-            schedVisitOneStopped(rawReadU64(buf + (i << 3u64)), visit, ctx)
-            i += 1u64
-        }
+        let i = atomicFetchAddU64(cursor, 1u64)
+        if (i >= CJT_SHARDS) { break }
+        visitStoppedShard(inventoryShard(g_schedMgrPtr, i), visit, ctx)
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedStoppedStacksEnd(): Unit {
-    g_stoppedCount = 0u64
-    let mgr = g_schedMgrPtr
-    if (mgr != 0u64) { spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK) }
+    g_stoppedCursor = CJT_SHARDS
+    var i = CJT_SHARDS
+    while (i > 0u64) {
+        i -= 1u64
+        spinUnlockAddr(inventoryShard(g_schedMgrPtr, i))
+    }
 }
 
 public const WORKER_IO_POLL = 0u64
