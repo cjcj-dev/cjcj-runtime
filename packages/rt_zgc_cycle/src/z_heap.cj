@@ -141,6 +141,15 @@ const ZH_STACK_CURSOR = 1408u64
 public const ZH_STAT_STACK_MARK_RESUMES = 1472u64
 public const ZH_STAT_STACK_REPIN_RESUMES = 1480u64
 
+// Mark termination and per-shard weak table survivor counts.
+const ZH_MARK_WORKING = 1536u64
+const ZH_MARK_WAKE = 1544u64
+const ZH_MARK_WORKERS = 1552u64
+const ZH_KEEP_WEAK_WRAPPERS = 1560u64
+const ZH_WEAK_SURVIVORS = 1600u64
+public const ZH_STAT_PARTIAL_ARRAYS = 1664u64
+public const ZH_STAT_PARTIAL_HELPERS = 1672u64
+
 public const ZH_CACHE_LIST: UInt64 = 2048u64
 public const ZH_VMEM_LIST: UInt64 = 2112u64
 public const ZH_ALLOC_LOCK: UInt64 = 2176u64
@@ -160,11 +169,17 @@ public const Z_MAX_MUTATORS: UInt64 = 2048u64
 public const ZH_HS_STATES: UInt64 = ZH_HS_POLL_SLOTS + Z_MAX_MUTATORS * 8u64
 public const ZH_HS_SCRATCH: UInt64 = ZH_HS_STATES + Z_MAX_MUTATORS * 8u64
 public const ZH_MUTATORS: UInt64 = ZH_HS_SCRATCH + Z_MAX_MUTATORS * 8u64
-const Z_STRIPES = 8u64
+const Z_STRIPE_SHIFT = 3u64
+const Z_STRIPES = 1u64 << Z_STRIPE_SHIFT
 const ZW_SIZE = 64u64
 const ZH_WORKERS = ZH_MUTATORS + Z_MAX_MUTATORS * 8u64
 const ZH_WORKER_TARGETS = ZH_WORKERS + Z_STRIPES * ZW_SIZE
-public const ZH_BLOCK_BYTES: UInt64 = (ZH_WORKER_TARGETS + Z_STRIPES * 128u64 + 4095u64) & (!4095u64)
+// Keep the worker caches off the bounded carrier stacks. Anonymous pages
+// are initially zero and only the entries used by a worker are touched.
+const ZH_MARK_CACHES = ZH_WORKER_TARGETS + Z_STRIPES * 128u64
+const Z_MARK_CACHE_SIZE = 1024u64
+const Z_MARK_CACHE_BYTES = Z_MARK_CACHE_SIZE * 32u64
+public const ZH_BLOCK_BYTES: UInt64 = (ZH_MARK_CACHES + Z_STRIPES * Z_MARK_CACHE_BYTES + 4095u64) & (!4095u64)
 
 // Generation phases (zGeneration.hpp `Phase`)
 public const Z_PHASE_IDLE: UInt64 = 0u64

@@ -22,7 +22,7 @@ import rt_sys.{
     KernelTimespec, osAddrWait32, osAddrWaitTimed32, osAddrWakeAll32
 }
 import rt_mem.{
-    rawMemCopy,
+    rawMemCopy, rawMemMove,
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU64,
     FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock
@@ -1299,70 +1299,135 @@ func zIsStronglyLive(h: UInt64, addr: UInt64, oldGenCycle: Bool): Bool {
     return zBitTest(zLd(h + ZH_LIVE_MAP), zOffsetOf(h, addr))
 }
 
-// Called with mutators stopped at strong mark termination. Report whether
-// the driver needs to process the finalizer table after releasing the pause.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func zClearWeakReferences(h: UInt64, oldGenCycle: Bool): Bool {
+// A weak write to an old wrapper remembers the slot for healing. The
+// general remset scan treats every bit as strong. Remove these bits after
+// the flip, while mutators write only the new map. The weak cut heals them.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zExcludeWeakRemset(h: UInt64): Unit {
     let s = zRtStatePeek()
-    if (s == 0u64 || zLdAcq(s + ZRS_HEAP) != h) {
-        return false
-    }
-    let cfg = zColor(h)
-
+    if (s == 0u64 || zLdAcq(s + ZRS_HEAP) != h) { return }
     zRtLock(s, ZRS_REF_LOCK)
-    // 1. Weak references: clear referent field (at +8, first field after StateWord) if dead.
-    let weakTbl = zLd(s + ZRS_WEAKREF_TABLE)
-    if (weakTbl != 0u64) {
-        let count = zLd(s + ZRS_WEAKREF_COUNT)
-        var writeIdx: UInt64 = 0u64
-        var i: UInt64 = 0u64
-        while (i < count) {
-            let slot = weakTbl + i * 8u64
-            let weakObj = zMakeLoadGood(h, zLdAcq(slot), cfg)
-            if (weakObj != 0u64 && zIsStronglyLive(h, weakObj, oldGenCycle)) {
-                let refSlot = weakObj + UInt64(OBJECT_HEADER_SIZE)
-                let referent = zMakeLoadGood(h, zLdAcq(refSlot), cfg)
-                if (referent != 0u64) {
-                    if (!zIsStronglyLive(h, referent, oldGenCycle)) {
-                        zStRel(refSlot, cfg.colorNull().raw)
-                    } else {
-                        zStRel(refSlot, cfg.storeGood(ZAddress.make(referent)).raw)
-                    }
-                }
-                zStRel(weakTbl + writeIdx * 8u64, cfg.storeGood(ZAddress.make(weakObj)).raw)
-                writeIdx = writeIdx + 1u64
-            }
-            i = i + 1u64
-        }
-        zSt(s + ZRS_WEAKREF_COUNT, writeIdx)
+    let count = zLd(s + ZRS_WEAKREF_COUNT)
+    if (count != 0u64) {
+        let helpers = if (count < 2048u64) { 0u64 } else { zLd(h + ZH_HELPERS) }
+        zSt(h + ZH_LIMIT, helpers + 1u64)
+        zRunWorkers(h, Z_JOB_WEAK_REMSET, helpers)
     }
+    zRtUnlock(s, ZRS_REF_LOCK)
+}
 
-    // 2. String dedup weak entries: drop dead canonical arrays.
-    zRtLock(s, ZRS_DEDUP_LOCK)
-    let dedupTbl = zLd(s + ZRS_DEDUP_TABLE)
-    if (dedupTbl != 0u64) {
-        var i: UInt64 = 0u64
-        while (i < ZRT_DEDUP_CAP) {
-            let entry = dedupTbl + i * ZRT_DEDUP_ENTRY_BYTES
-            if (zLd(entry) != 0u64) {
-                let arr = zMakeLoadGood(h, zLdAcq(entry + 8u64), cfg)
-                if (arr == 0u64 || !zIsStronglyLive(h, arr, oldGenCycle)) {
-                    zSt(entry, 0u64)
-                    zStRel(entry + 8u64, 0u64)
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zWeakRemsetWorker(h: UInt64, id: UInt64): Unit {
+    let s = zRtStatePeek()
+    let cfg = zColor(h)
+    let table = zLd(s + ZRS_WEAKREF_TABLE)
+    let count = zLd(s + ZRS_WEAKREF_COUNT)
+    let previous = zRemsetPreviousMap(h)
+    var shard = id
+    while (shard < Z_STRIPES) {
+        var i = (count * shard) >> Z_STRIPE_SHIFT
+        let end = (count * (shard + 1u64)) >> Z_STRIPE_SHIFT
+        while (i < end) {
+            let obj = zMakeLoadGood(h, zLdAcq(table + i * 8u64), cfg)
+            if (zIsOldPage(zPageOf(h, obj))) {
+                let off = zOffsetOf(h, obj + UInt64(OBJECT_HEADER_SIZE))
+                if (zBitTest(previous, off)) { zBitClear(previous, off) }
+            }
+            i += 1u64
+        }
+        shard += zLd(h + ZH_LIMIT)
+    }
+}
+
+// The driver owns both registry locks throughout this job. Each shard
+// compacts its own weak slots in place, never writing into a peer's input.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zWeakWorker(h: UInt64, id: UInt64, oldGenCycle: Bool): Unit {
+    let s = zRtStatePeek()
+    let cfg = zColor(h)
+    let table = zLd(s + ZRS_WEAKREF_TABLE)
+    let count = zLd(s + ZRS_WEAKREF_COUNT)
+    let dedup = zLd(s + ZRS_DEDUP_TABLE)
+    let keepWrappers = zLd(h + ZH_KEEP_WEAK_WRAPPERS) != 0u64
+    var shard = id
+    while (shard < Z_STRIPES) {
+        let begin = (count * shard) >> Z_STRIPE_SHIFT
+        let end = (count * (shard + 1u64)) >> Z_STRIPE_SHIFT
+        var write = begin
+        var i = begin
+        while (i < end) {
+            let obj = zMakeLoadGood(h, zLdAcq(table + i * 8u64), cfg)
+            if (obj != 0u64 && (keepWrappers || zIsStronglyLive(h, obj, oldGenCycle))) {
+                let slot = obj + UInt64(OBJECT_HEADER_SIZE)
+                let ref = zMakeLoadGood(h, zLdAcq(slot), cfg)
+                if (zIsStronglyLive(h, ref, oldGenCycle)) {
+                    zStRel(slot, cfg.storeGood(ZAddress.make(ref)).raw)
                 } else {
-                    zStRel(entry + 8u64, cfg.storeGood(ZAddress.make(arr)).raw)
+                    zStRel(slot, cfg.colorNull().raw)
                 }
+                zStRel(table + write * 8u64, cfg.storeGood(ZAddress.make(obj)).raw)
+                write += 1u64
             }
-            i = i + 1u64
+            i += 1u64
         }
+        zSt(h + ZH_WEAK_SURVIVORS + shard * 8u64, write - begin)
+        if (dedup != 0u64) {
+            i = shard * (ZRT_DEDUP_CAP >> Z_STRIPE_SHIFT)
+            let limit = i + (ZRT_DEDUP_CAP >> Z_STRIPE_SHIFT)
+            while (i < limit) {
+                let slot = dedup + i * ZRT_DEDUP_ENTRY_BYTES + 8u64
+                let raw = zLdAcq(slot)
+                if (raw != 0u64) {
+                    let arr = zMakeLoadGood(h, raw, cfg)
+                    // A zero hash ends a probe. Keep a reusable tombstone
+                    // so collisions after a dead canonical remain reachable.
+                    let healed = if (zIsStronglyLive(h, arr, oldGenCycle)) {
+                        cfg.storeGood(ZAddress.make(arr)).raw
+                    } else { 0u64 }
+                    zStRel(slot, healed)
+                }
+                i += 1u64
+            }
+        }
+        shard += zLd(h + ZH_LIMIT)
     }
+}
 
-    zRtUnlock(s, ZRS_DEDUP_LOCK)
-
+// Keep the weak cut after the final SATB flush and before finalizer discovery.
+// Both weak reads and dedup hits can retain their targets during MARK.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zClearWeakReferences(h: UInt64, oldGenCycle: Bool, processed: Bool): Bool {
+    let s = zRtStatePeek()
+    if (s == 0u64 || zLdAcq(s + ZRS_HEAP) != h) { return false }
+    zRtLock(s, ZRS_REF_LOCK)
+    zRtLock(s, ZRS_DEDUP_LOCK)
+    let count = zLd(s + ZRS_WEAKREF_COUNT)
+    let dedup = zLd(s + ZRS_DEDUP_TABLE)
     let pending = zLd(s + ZRS_FINALIZER_COUNT) != 0u64
+    if (count != 0u64 || dedup != 0u64) {
+        let helpers = if (count < 2048u64 && dedup == 0u64) { 0u64 } else { zLd(h + ZH_HELPERS) }
+        // A pending finalizer may reach a currently unmarked wrapper.
+        // Clear its referent now and defer dropping it until the second cut.
+        zSt(h + ZH_KEEP_WEAK_WRAPPERS, if (pending && !processed) { 1u64 } else { 0u64 })
+        zSt(h + ZH_LIMIT, helpers + 1u64)
+        zRunWorkers(h, if (oldGenCycle) { Z_JOB_WEAK_OLD } else { Z_JOB_WEAK_YOUNG }, helpers)
+        // After the join, slide survivor runs left in order. The destination
+        // cannot overtake the next unread run. All-live runs need no copy.
+        let table = zLd(s + ZRS_WEAKREF_TABLE)
+        var kept = 0u64
+        var shard = 0u64
+        while (shard < Z_STRIPES) {
+            let begin = (count * shard) >> Z_STRIPE_SHIFT
+            let size = zLd(h + ZH_WEAK_SURVIVORS + shard * 8u64)
+            if (kept != begin && size != 0u64) {
+                rawMemMove(table + kept * 8u64, table + begin * 8u64, size * 8u64)
+            }
+            kept += size
+            shard += 1u64
+        }
+        zSt(s + ZRS_WEAKREF_COUNT, kept)
+    }
+    zRtUnlock(s, ZRS_DEDUP_LOCK)
     zRtUnlock(s, ZRS_REF_LOCK)
     return pending
 }

@@ -26,10 +26,11 @@ package rt_zgc_cycle
 
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
-import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_SUPER_OFFSET, isRefTypeKind}
+import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET, isRefTypeKind}
 import rt_zgc.{
     Z_PAGE_TYPE_SMALL, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
-    zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty,
+    zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty, zMarkPrefetchRingSwap, zMarkPrefetchRingTake,
+    zMarkStackCreate, zMarkStackPush, zMarkStripeSetPublish, Z_MARK_ARRAY_CONTIGUOUS, Z_MARK_ENTRY_PARR_OFF_MASK,
     zU64ToBytePtr
 }
 import rt_sched.{
@@ -42,7 +43,7 @@ import rt_sys.{sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle, sysWinProc
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.{sysDarwinCpuCount}
 import rt_sys.{osAddrWait32, osAddrWakeOne32, osAddrWakeAll32, sysSchedGetAffinity}
-import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU64, futexMutexLock, futexMutexUnlock}
+import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU64, atomicCasValU64, futexMutexLock, futexMutexUnlock}
 import rt_zgc.{zMarkTlsCreate, zMarkTlsDestroy, zU64ToU64Ptr}
 
 @When[os != "Windows"]
@@ -134,6 +135,9 @@ const Z_JOB_CARRIERS = 7u32
 const Z_JOB_ROOT_REPIN_YOUNG = 8u32
 const Z_JOB_ROOT_REPIN_OLD = 9u32
 const Z_JOB_STACKS = 10u32
+const Z_JOB_WEAK_YOUNG = 11u32
+const Z_JOB_WEAK_OLD = 12u32
+const Z_JOB_WEAK_REMSET = 13u32
 const Z_STOP = 0xffffffffu32
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -164,6 +168,10 @@ func zRunJob(h: UInt64, pair: UInt64, id: UInt64, job: UInt32): Unit {
         zRemsetWorker(h, pair)
     } else if (job == Z_JOB_MARK_YOUNG || job == Z_JOB_MARK_OLD) {
         zFollowWorker(h, UInt64(job - Z_JOB_MARK_YOUNG), pair, id)
+    } else if (job == Z_JOB_WEAK_REMSET) {
+        zWeakRemsetWorker(h, id)
+    } else if (job == Z_JOB_WEAK_YOUNG || job == Z_JOB_WEAK_OLD) {
+        zWeakWorker(h, id, job == Z_JOB_WEAK_OLD)
     } else if (job == Z_JOB_REMAP) {
         zRemapYoungReferences(h)
     } else if (job == Z_JOB_STACKS) {
@@ -188,6 +196,11 @@ func zDispatchRoots(h: UInt64, job: UInt32, workUnits: UInt64): Unit {
         let want = workUnits >> 4u64
         if (want >= available) { available } else if (want == 0u64) { 1u64 } else { want }
     }
+    zRunWorkers(h, job, helpers)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRunWorkers(h: UInt64, job: UInt32, helpers: UInt64): Unit {
     let end = h + ZH_WORKERS + helpers * ZW_SIZE
     var w = h + ZH_WORKERS
     while (w < end) {
@@ -220,33 +233,25 @@ func zWorkerMain(w: UInt64): UInt64 {
 func zDispatch(h: UInt64, job: UInt32): Unit {
     zSt(h + ZH_CURSOR, 0u64)
     zSt(h + ZH_LIMIT, zGranulesInUse(h))
+    let available = zLd(h + ZH_HELPERS)
     if (job == Z_JOB_MARK_YOUNG || job == Z_JOB_MARK_OLD) {
         zFlushMarkStacks(h, h + ZH_DRIVER_TLS)
         if (zMarkStripeSetIsEmpty(zMarkSetOf(h, UInt64(job - Z_JOB_MARK_YOUNG)))) { return }
+        // One root can expose a large array even on a single carrier.
+        let helpers = if (zLdAcq(h + ZH_VIRTUAL_TOP) < 4u64 * 1024u64 * 1024u64) { 0u64 } else { available }
+        zStRel(h + ZH_MARK_WORKERS, helpers + 1u64)
+        zStRel(h + ZH_MARK_WORKING, helpers + 1u64)
+        zRunWorkers(h, job, helpers)
+        return
     }
-    // A small page walk costs less than waking every helper. The driver
-    // can drain all four mark stripes even with no helpers.
-    // A single mutator can retain a large graph. During a major mark,
-    // use the full pool for tracing and the overlapping young collection.
-    let available = zLd(h + ZH_HELPERS)
+    // A small page walk costs less than waking every helper.
     let helpers = if (zLd(h + ZH_LIMIT) < 32u64) {
         0u64
     } else if (available > 1u64 && zLdAcq(h + ZH_MUTATOR_COUNT) <= 2u64 &&
         zLdAcq(h + ZH_OLD_PHASE) != Z_PHASE_MARK) {
         1u64
     } else { available }
-    let end = h + ZH_WORKERS + helpers * ZW_SIZE
-    var w = h + ZH_WORKERS
-    while (w < end) {
-        zSignal(w + ZW_JOB, job)
-        w += ZW_SIZE
-    }
-    zRunJob(h, h + ZH_DRIVER_TLS, 0u64, job)
-    w = h + ZH_WORKERS
-    while (w < end) {
-        let _ = zAwaitChange(w + ZW_JOB, job)
-        w += ZW_SIZE
-    }
+    zRunWorkers(h, job, helpers)
 }
 
 // Called under the registry lock when the first polling carrier binds. Embedders
@@ -325,25 +330,62 @@ func zMarkSetOf(h: UInt64, old: UInt64): CPointer<ZMarkStripeSet> {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFlushMarkStacks(h: UInt64, pair: UInt64): Unit {
-    let _ = zMarkTlsFlush(zTlsOf(pair, 0u64), zMarkSetOf(h, 0u64))
-    let _ = zMarkTlsFlush(zTlsOf(pair, 1u64), zMarkSetOf(h, 1u64))
+    let young = zMarkTlsFlush(zTlsOf(pair, 0u64), zMarkSetOf(h, 0u64))
+    let old = zMarkTlsFlush(zTlsOf(pair, 1u64), zMarkSetOf(h, 1u64))
+    // Mutators can flush short stacks while a peer is still tracing.
+    if (young || old) { zWakeMarkers(h) }
 }
 
-// Accumulate consecutive marks on the same page locally. Selection reads
-// the totals only after all follow workers have returned. Other callers
-// (roots, barriers) account immediately.
+// Each worker owns a direct-mapped ZMarkCache indexed by page descriptor.
+// Entry words are page, live objects, live bytes and next used entry. The
+// list lets a small root job flush just the entries it filled.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zEvictMarkEntry(entry: UInt64, page: UInt64): Unit {
+    zAdd(page + ZP_LIVE_OBJECTS, zLd(entry + 8u64))
+    zAdd(page + ZP_LIVE_BYTES, zLd(entry + 16u64))
+}
+
 @C
 struct ZMarkStats {
-    var page = 0u64
-    var objects = 0u64
-    var bytes = 0u64
+    var base = 0u64
+    var head = 0u64
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
     func flush(): Unit {
-        if (page == 0u64) { return }
-        zAdd(page + ZP_LIVE_OBJECTS, objects)
-        zAdd(page + ZP_LIVE_BYTES, bytes)
+        var entry = head
+        while (entry != 0u64) {
+            zEvictMarkEntry(entry, zLd(entry))
+            zSt(entry, 0u64)
+            entry = zLd(entry + 24u64)
+        }
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCacheMark(h: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>, d: UInt64, bytes: UInt64): Unit {
+    var local = unsafe { stats.read() }
+    if (local.base == 0u64) {
+        // Only driver and helper jobs pass non-null stats.
+        let id = if (pair == h + ZH_DRIVER_TLS) { 0u64 } else { zLd(pair - ZW_TLS + ZW_ID) }
+        local.base = h + ZH_MARK_CACHES + id * Z_MARK_CACHE_BYTES
+    }
+    let entry = local.base + (((d >> 7u64) & (Z_MARK_CACHE_SIZE - 1u64)) << 5u64)
+    let page = zLd(entry)
+    if (page == d) {
+        zSt(entry + 8u64, zLd(entry + 8u64) + 1u64)
+        zSt(entry + 16u64, zLd(entry + 16u64) + bytes)
+        return
+    }
+    if (page == 0u64) {
+        zSt(entry + 24u64, local.head)
+        local.head = entry
+        unsafe { stats.write(local) }
+    } else {
+        zEvictMarkEntry(entry, page)
+    }
+    zSt(entry, d)
+    zSt(entry + 8u64, 1u64)
+    zSt(entry + 16u64, bytes)
 }
 
 // Marks an object if its generation is marking. `pair` holds the caller's mark stacks.
@@ -376,7 +418,7 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
     // zObjectSizeForType already includes 8-byte alignment. Small
     // pages use that same alignment and never need a second byte total.
     // Charge the rarer padded pages directly, keeping the worker's
-    // consecutive-page counters independent of placement padding.
+    // cached counters independent of placement padding.
     if (zLd8(d + ZP_TYPE) != UInt64(Z_PAGE_TYPE_SMALL)) {
         zAdd(d + ZP_LIVE_OBJECTS, 1u64)
         zAdd(d + ZP_LIVE_BYTES, zAlign(objectBytes, zPageAlign(d)))
@@ -385,16 +427,7 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
         zAdd(d + ZP_LIVE_OBJECTS, 1u64)
         zAdd(d + ZP_LIVE_BYTES, objectBytes)
     } else {
-        var local = unsafe { stats.read() }
-        if (local.page != d) {
-            local.flush()
-            local.page = d
-            local.objects = 0u64
-            local.bytes = 0u64
-        }
-        local.objects += 1u64
-        local.bytes += objectBytes
-        unsafe { stats.write(local) }
+        zCacheMark(h, pair, stats, d, objectBytes)
     }
     // Account for leaves, but do not queue an empty slot walk. Arrays
     // derive their reference layout from the component, not the array flag.
@@ -402,8 +435,14 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
         let component = zLd(ti + UInt64(TI64_SUPER_OFFSET))
         if (component == 0u64 || (!isRefTypeKind(zTypeKind(component)) && !zTypeHasRefs(component))) { return }
     } else if (!zTypeHasRefs(ti)) { return }
-    if (!zMarkTlsPush(zTlsOf(pair, old), zMarkSetOf(h, old), (off >> 13u64) & (Z_STRIPES - 1u64),
+    let tls = zTlsOf(pair, old)
+    let stripe = (off >> 13u64) & (Z_STRIPES - 1u64)
+    // A replacement of a nonempty local stack publishes the old stack.
+    let slot = UInt64(tls.toUIntNative()) + stripe * 8u64
+    let previous = zLd(slot)
+    if (!zMarkTlsPush(tls, zMarkSetOf(h, old), stripe,
         ZMarkStackEntry.forObject(off, true, true, true, false), false)) { unsafe { abort() } }
+    if (previous != 0u64 && previous != zLd(slot)) { zWakeMarkers(h) }
 }
 
 // Heals and marks through one field; returns the current target address or 0.
@@ -435,37 +474,184 @@ func zMarkFollow(h: UInt64, old: UInt64): Unit {
     zDispatch(h, if (old == 0u64) { Z_JOB_MARK_YOUNG } else { Z_JOB_MARK_OLD })
 }
 
+// The wake sequence changes before notification. An idle worker samples it
+// before checking the stripes, so publication cannot race it into a lost wait.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zWakeMarkers(h: UInt64): Unit {
+    let working = zLdAcq(h + ZH_MARK_WORKING)
+    if (working != 0u64 && working < zLdAcq(h + ZH_MARK_WORKERS)) {
+        zAdd(h + ZH_MARK_WAKE, 1u64)
+        let _ = osAddrWakeAll32(zU32Ptr(h + ZH_MARK_WAKE))
+    }
+}
+
+// Only active workers may remove work. Each enters with its ring and local
+// stripes drained. Zero is terminal until the driver joins the whole job.
+// Mutator SATB buffers still require the normal final handshake.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMarkTerminate(h: UInt64, stripes: CPointer<ZMarkStripeSet>): Bool {
+    let count = zU64ToU64Ptr(h + ZH_MARK_WORKING)
+    while (true) {
+        let n = zLdAcq(h + ZH_MARK_WORKING)
+        if (n == 1u64 && !zMarkStripeSetIsEmpty(stripes)) { return false }
+        if (atomicCasValU64(count, n, n - 1u64) != n) { continue }
+        if (n == 1u64) {
+            if (zLd(h + ZH_MARK_WORKERS) > 1u64) {
+                zAdd(h + ZH_MARK_WAKE, 1u64)
+                let _ = osAddrWakeAll32(zU32Ptr(h + ZH_MARK_WAKE))
+            }
+            return true
+        }
+        break
+    }
+    let word = zU32Ptr(h + ZH_MARK_WAKE)
+    var spins = 0u64
+    while (true) {
+        let seq = atomicLoadAcquireU32(word)
+        let n = zLdAcq(h + ZH_MARK_WORKING)
+        if (n == 0u64) { return true }
+        if (!zMarkStripeSetIsEmpty(stripes)) {
+            if (atomicCasValU64(count, n, n + 1u64) == n) { return false }
+        } else if (spins < 32u64) {
+            spins += 1u64
+            cpuPause()
+        } else {
+            let _ = sysSchedYield()
+            let _ = osAddrWait32(word, seq, 0u64)
+            spins = 0u64
+        }
+    }
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFollowSlots(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, start: UInt64, end: UInt64): Unit {
+    var slot = start
+    while (slot < end) {
+        let _ = zMarkField(h, slot, pair, counts)
+        slot += 8u64
+    }
+}
+
+// The offset in a partial entry counts aligned 8 KiB blocks. Trace the
+// unaligned prefix locally and never truncate an unrepresentable address.
+const Z_ARRAY_SHIFT = 13u64
+const Z_ARRAY_CHUNK = 1u64 << Z_ARRAY_SHIFT
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFollowArray(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes: CPointer<ZMarkStripeSet>,
+    start: UInt64, end: UInt64): Unit {
+    if (end - start <= Z_ARRAY_CHUNK || zLd(h + ZH_MARK_WORKERS) == 1u64 ||
+        (zOffsetOf(h, end - 1u64) >> Z_ARRAY_SHIFT) > Z_MARK_ENTRY_PARR_OFF_MASK) {
+        zFollowSlots(h, pair, counts, start, end)
+        return
+    }
+    let first = zAlign(start + 1u64, Z_ARRAY_CHUNK)
+    var pos = first
+    var stripe = (zOffsetOf(h, first) >> Z_ARRAY_SHIFT) & (Z_STRIPES - 1u64)
+    // Stealing transfers a whole stack. Bound each batch, including when
+    // the original array was the only entry available to the worker pool.
+    let batch = if (end - first < 64u64 * Z_ARRAY_CHUNK) { 1u64 } else { 8u64 }
+    while (pos < end) {
+        let stack = zMarkStackCreate(true)
+        if (stack.isNull()) { unsafe { abort() } }
+        var n = 0u64
+        while (pos < end && n < batch) {
+            let next = if (end - pos < Z_ARRAY_CHUNK) { end } else { pos + Z_ARRAY_CHUNK }
+            let entry = ZMarkStackEntry.forPartialArray(zOffsetOf(h, pos) >> Z_ARRAY_SHIFT,
+                (next - pos) >> 3u64, false, Z_MARK_ARRAY_CONTIGUOUS)
+            if (!zMarkStackPush(stack, entry)) { unsafe { abort() } }
+            pos = next
+            n += 1u64
+        }
+        if (!zMarkStripeSetPublish(stripes, stripe, stack, true)) { unsafe { abort() } }
+        zWakeMarkers(h)
+        stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
+    }
+    zFollowSlots(h, pair, counts, start, first)
+}
+
+// The shared ring issues prefetcht0 on x86. Supply its missing ARM hint here.
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPrefetchMark(obj: UInt64, tib: UInt64): Unit {
+    unsafe { asm("prfm pldl1keep, [{a}]\nprfm pldl1keep, [{b}]", a = in("reg") obj, b = in("reg") tib, options(nostack)) }
+}
+
+@When[arch != "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zPrefetchMark(_: UInt64, _: UInt64): Unit {}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFollowObject(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes: CPointer<ZMarkStripeSet>,
+    obj: UInt64, ti: UInt64): Unit {
+    var it = ZSlotIter.forType(obj, ti)
+    if (it.refArray) {
+        zFollowArray(h, pair, counts, stripes, it.element, it.end)
+        return
+    }
+    let weak = zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
+    var slot = it.next()
+    while (slot != 0u64) {
+        if (!weak || slot != obj + UInt64(OBJECT_HEADER_SIZE)) {
+            let _ = zMarkField(h, slot, pair, counts)
+        }
+        slot = it.next()
+    }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
     let tls = zTlsOf(pair, old)
     let stripes = zMarkSetOf(h, old)
     var stats = ZMarkStats()
     let counts = unsafe { CPointer<ZMarkStats>(inout stats) }
+    var words = VArray<UInt64, $34>(repeat: 0u64)
+    let ring = unsafe { CPointer<UInt64>(inout words) }
     var stripe = id
     var missed = 0u64
-    while (missed < Z_STRIPES) {
+    var partials = 0u64
+    while (true) {
         let popped = zMarkTlsPop(tls, stripes, stripe)
-        if (!popped[0]) {
-            stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
-            missed += 1u64
-            continue
-        }
-        missed = 0u64
-        let obj = zAddressOf(h, popped[1].objectAddress())
-        let ti = zTypeInfoOf(obj)
-        let isWeakRef = ti != 0u64 && zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
-        let referentSlot = obj + UInt64(OBJECT_HEADER_SIZE)
-        var it = ZSlotIter.forType(obj, ti)
-        var slot = it.next()
-        while (slot != 0u64) {
-            if (!isWeakRef || slot != referentSlot) {
-                let addr = zLoadBarrier(h, slot)
-                if (addr != 0u64) { zMarkObject(h, addr, pair, counts) }
+        var obj = 0u64
+        if (popped[0]) {
+            missed = 0u64
+            let entry = popped[1]
+            if (entry.isPartialArray()) {
+                if (entry.partialArrayLayout() != Z_MARK_ARRAY_CONTIGUOUS) { unsafe { abort() } }
+                let start = zAddressOf(h, entry.partialArrayOffset() << Z_ARRAY_SHIFT)
+                zFollowSlots(h, pair, counts, start, start + (entry.partialArrayLength() << 3u64))
+                partials += 1u64
+                continue
             }
-            slot = it.next()
+            // Entries are already live. Carry TypeInfo in the ring's page
+            // word and prefetch its GCTIB instead of revisiting the bitmap.
+            let addr = zAddressOf(h, entry.objectAddress())
+            let ti = zTypeInfoOf(addr)
+            let tib = ti + UInt64(TI64_GCTIB_OFFSET)
+            zPrefetchMark(addr, tib)
+            obj = zMarkPrefetchRingSwap(ring, addr, ti, tib)
+            if (obj == 0u64) { continue }
+        } else {
+            obj = zMarkPrefetchRingTake(ring)
+            if (obj == 0u64) {
+                stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
+                missed += 1u64
+                if (missed == Z_STRIPES) {
+                    if (zMarkTerminate(h, stripes)) { break }
+                    missed = 0u64
+                }
+                continue
+            }
+            missed = 0u64
         }
+        zFollowObject(h, pair, counts, stripes, obj, unsafe { ring.read(1) })
     }
     stats.flush()
+    if (partials != 0u64) {
+        zAdd(h + ZH_STAT_PARTIAL_ARRAYS, partials)
+        if (id != 0u64) { zAdd(h + ZH_STAT_PARTIAL_HELPERS, partials) }
+    }
 }
 
 // Only the bounded carrier set and its explicit slots are visited here.
@@ -638,6 +824,41 @@ func zRetireEdens(h: UInt64): Unit {
     }
 }
 
+// A final SATB flush often exposes a few short chains. Bound the amount
+// traced in the pause by total object bytes, including headers. Hand back
+// any larger graph to the concurrent workers with its stacks published.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zTryFinishMark(h: UInt64, old: UInt64): Bool {
+    let stripes = zMarkSetOf(h, old)
+    if (zMarkStripeSetIsEmpty(stripes)) { return true }
+    let pair = h + ZH_DRIVER_TLS
+    let tls = zTlsOf(pair, old)
+    var budget = 8192u64
+    var stripe = 0u64
+    var missed = 0u64
+    while (missed < Z_STRIPES) {
+        let popped = zMarkTlsPop(tls, stripes, stripe)
+        if (!popped[0]) {
+            stripe = (stripe + 1u64) & (Z_STRIPES - 1u64)
+            missed += 1u64
+            continue
+        }
+        // Only whole objects can originate in a mutator buffer.
+        let obj = zAddressOf(h, popped[1].objectAddress())
+        let ti = zTypeInfoOf(obj)
+        let bytes = zObjectSizeForType(obj, ti)
+        if (bytes > budget) {
+            if (!zMarkTlsPush(tls, stripes, stripe, popped[1], true)) { unsafe { abort() } }
+            zFlushMarkStacks(h, pair)
+            return false
+        }
+        budget -= bytes
+        zFollowObject(h, pair, CPointer<ZMarkStats>(), stripes, obj, ti)
+        missed = 0u64
+    }
+    return true
+}
+
 // Pause Mark End: false if stopped mutators still held unmarked work.
 @OverflowWrapping
 @NoHeapAlloc
@@ -645,14 +866,14 @@ func zRetireEdens(h: UInt64): Unit {
 @NoWriteBarrierRec
 func zPauseMarkEnd(h: UInt64, old: UInt64, processed: Bool): Bool {
     let started = zPauseBegin(h)
-    if (!zMarkStripeSetIsEmpty(zMarkSetOf(h, old))) {
+    if (!zTryFinishMark(h, old)) {
         zAdd(h + ZH_STAT_MARK_CONTINUES, 1u64)
         zPauseEnd(h, started)
         return false
     }
     // Weak reads keep their referent alive only in MARK. Linearize clearing
     // with the last SATB flush so a reader cannot resurrect a cleared edge.
-    let pending = zClearWeakReferences(h, old == 1u64)
+    let pending = zClearWeakReferences(h, old == 1u64, processed)
     if (pending && !processed) {
         // Finish finalizer discovery and transitive marking with the world
         // running. Retain the previous forwardings through that traversal.
@@ -804,6 +1025,7 @@ func zHealPageFields(h: UInt64, d: UInt64): Unit {
 @NoWriteBarrierRec
 func zCollectYoung(h: UInt64, major: Bool): Bool {
     zPauseMarkStart(h, major)
+    zExcludeWeakRemset(h)
     zRemsetScan(h)
     zMarkFollow(h, 0u64)
     while (!zPauseMarkEnd(h, 0u64, false)) {

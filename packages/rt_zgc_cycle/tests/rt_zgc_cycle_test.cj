@@ -628,6 +628,165 @@ func testMarkWorkers(): Unit {
     let _ = vmemRelease(t.node, 4096u64)
 }
 
+// One driver, more distinct small pages than cache entries. Repeated
+// collections exercise both eviction and the final flush of the used list.
+func testMarkCache(): Unit {
+    let h = zRuntimeHeapInit(192u64 * MIB, 512u64 * MIB, 1u64)
+    bindTestCarrier(h)
+    let t = Types()
+    // Keep the raw table pointer stable until all stores are installed.
+    zRuntimeSetGCThreshold(160u64 * MIB)
+    let n = 1031u64
+    let table = zMccNewObjArray(t.nodes, Int64(n))
+    let handle = zMccCreateExportHandle(table)
+    var i = 0u64
+    while (i < n) {
+        let child = zMccNewArray8(t.bytes, 65520)
+        let _ = zMccWriteRefFieldStrong(child, table, table + 16u64 + i * 8u64)
+        i++
+    }
+    eq(zMccGetGCCount(), 0u64, "no collection during cache setup")
+    for (_ in 0..2) {
+        let before = zLd(h + ZH_STAT_MARKED)
+        let _ = zMccInvokeGC(true)
+        eq(zLd(h + ZH_STAT_MARKED) - before, n + 1u64, "marks survive cache conflicts")
+        eq(zMccGetAllocatedHeapSize(), n * 65536u64 + n * 8u64 + 16u64, "exact bytes after cache eviction")
+    }
+    let _ = zMccRemoveExportedRef(handle)
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
+// Publish a single root. The serial prefix lets idle workers reach the
+// termination barrier before the last node exposes the array.
+func testPartialArray(): Unit {
+    let h = zHeapCreate(160u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let m = zMutatorCreate(h, 4u64)
+    let d = ZDriver(h)
+    let poll = vmemCommitAnon(4096u64)
+    zBindCarrierStack(m, poll + 4096u64, 0u64, poll)
+    zBindCarrierStack(m, 0u64, 0u64, 0u64)
+    zMutatorResume(m)
+    let count = 524287u64
+    check(fillTable(m, t, count), "array with a one-slot trailing chunk fits")
+    var root = zRootGet(m, 0u64)
+    let prefix = 4096u64
+    var i = 0u64
+    while (i < prefix) {
+        let parent = newNode(m, t, i)
+        zFieldStore(m, parent + 8u64, root)
+        root = parent
+        i++
+    }
+    zRootSet(m, 0u64, root)
+    for (_ in 0..3) {
+        let before = d.stat(ZH_STAT_MARKED)
+        let chunks = d.stat(ZH_STAT_PARTIAL_ARRAYS)
+        major(d, m)
+        eq(d.stat(ZH_STAT_MARKED) - before, count * 2u64 + 1u64 + prefix, "array closure marked once")
+        eq(d.stat(ZH_STAT_PARTIAL_ARRAYS) - chunks, 512u64, "all aligned chunks including the tail")
+        eq(d.stat(ZH_STAT_MARK_CONTINUES), 0u64, "no extra mark-end handshake")
+    }
+    check(d.stat(ZH_STAT_PARTIAL_HELPERS) > 0u64, "helpers followed partial entries")
+    root = zRootGet(m, 0u64)
+    i = 0u64
+    while (i < prefix) {
+        root = zFieldLoad(m, root + 8u64)
+        i++
+    }
+    zRootSet(m, 0u64, root)
+    verifyTable(h, m, count, 1u64, "partial array after promotion")
+    finish(h, m)
+    let _ = vmemRelease(poll, 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
+func testParallelWeak(): Unit {
+    let h = zRuntimeHeapInit(128u64 * MIB, 512u64 * MIB, 1u64)
+    bindTestCarrier(h)
+    let m = zRuntimeCurrentMutator(h)
+    zMutatorPark(m)
+    zBindCarrierStack(m, testTls + 4096u64, 0u64, testTls + TLD_OFFSET_POLLING_WORD)
+    zBindCarrierStack(m, 0u64, 0u64, 0u64)
+    zMutatorResume(m)
+    let blk = makeMccTypes()
+    let count = 8195u64
+    let wrappers = zMccNewObjArray(blk + 768u64, Int64(count))
+    let tableHandle = zMccCreateExportHandle(wrappers)
+    let live = zMccNewObject(blk, 32u32)
+    let liveHandle = zMccCreateExportHandle(live)
+    var i = 0u64
+    while (i < count) {
+        let weak = zMccNewWeakRefObject(blk + 256u64, 16u32)
+        let target = if (i % 2u64 == 0u64) { live } else { zMccNewObject(blk, 32u32) }
+        let _ = zMccWriteRefFieldWeak(target, weak, weak + 8u64)
+        if (i % 3u64 != 0u64) {
+            let _ = zMccWriteRefFieldStrong(weak, wrappers, wrappers + 16u64 + 8u64 * i)
+        }
+        i++
+    }
+    // A finalizer can resurrect a wrapper that had no strong path at
+    // the first weak cut. Its weak field must already have been cleared.
+    let finalizable = zMccNewObject(blk, 32u32)
+    let hidden = zMccNewWeakRefObject(blk + 256u64, 16u32)
+    let _ = zMccWriteRefFieldStrong(hidden, finalizable, finalizable + 8u64)
+    let _ = zMccWriteRefFieldWeak(finalizable, hidden, hidden + 8u64)
+    let _ = zMccOnFinalizerCreated(finalizable)
+    // Both byte strings hash to bucket 42. The second canonical must
+    // remain discoverable through the first canonical's vacated bucket.
+    let bytes = blk + 2048u64
+    let first = zMccNewArray8(bytes, 2)
+    let second = zMccNewArray8(bytes, 2)
+    zSt32(first + 16u64, 432u64)
+    zSt32(second + 16u64, 513u64)
+    let _ = zMccStringDedupCanonical(bytes, first)
+    let _ = zMccStringDedupCanonical(bytes, second)
+    let stringHandle = zMccCreateExportHandle(second)
+    let _ = zMccInvokeGC(true)
+    let pending = zReferencePollPending()
+    check(pending != 0u64, "finalizer enqueued")
+    if (pending != 0u64) {
+        let wrapper = zMccReadRefField(pending, pending + 8u64)
+        check(wrapper != 0u64 && zMccReadWeakRef(wrapper, wrapper + 8u64) == 0u64,
+            "finalizer sees a cleared weak edge")
+    }
+    let duplicate = zMccNewArray8(bytes, 2)
+    zSt32(duplicate + 16u64, 513u64)
+    eq(zMccStringDedupCanonical(bytes, duplicate), zMccGetExportedRef(stringHandle), "live dedup collision")
+    let replacement = zMccNewArray8(bytes, 2)
+    zSt32(replacement + 16u64, 432u64)
+    eq(zMccStringDedupCanonical(bytes, replacement), replacement, "dead canonical dropped")
+    for (round in 0..2) {
+        let table = zMccGetExportedRef(tableHandle)
+        let kept = zMccGetExportedRef(liveHandle)
+        var bad = 0u64
+        i = 0u64
+        while (i < count) {
+            if (i % 3u64 != 0u64) {
+                let weak = zMccReadRefField(table, table + 16u64 + 8u64 * i)
+                let expected = if (round == 0 && i % 2u64 == 0u64) { kept } else { 0u64 }
+                if (weak == 0u64 || zMccReadWeakRef(weak, weak + 8u64) != expected) { bad++ }
+                if (round == 0) {
+                    let young = zMccNewObject(blk, 32u32)
+                    let _ = zMccWriteRefFieldWeak(young, weak, weak + 8u64)
+                }
+            }
+            i++
+        }
+        eq(bad, 0u64, "mixed live and dead wrappers after compaction, round ${round}")
+        if (round == 0) { let _ = zMccInvokeGC(false) }
+    }
+    eq(zLd(h + ZH_STAT_BAD_REFS), 0u64, "no stale weak edges")
+    let _ = zMccRemoveExportedRef(stringHandle)
+    let _ = zMccRemoveExportedRef(liveHandle)
+    let _ = zMccRemoveExportedRef(tableHandle)
+    unbindTestCarrier()
+    let _ = zRuntimeHeapShutdown()
+    let _ = vmemRelease(blk, 4096u64)
+}
+
 func testMajor(): Unit {
     let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
     let t = Types()
@@ -2321,6 +2480,9 @@ main(args: Array<String>): Int64 {
         case "pinned-retry" => testPinnedRetry()
         case "remset-copy-clear" => testRemsetCopyAndClear()
         case "mark-bytes" => testMarkBytes()
+        case "mark-cache" => testMarkCache()
+        case "partial-array" => testPartialArray()
+        case "parallel-weak" => testParallelWeak()
         case "mark-workers" => testMarkWorkers()
         case "stack-watermark" => testStackWatermark()
         case "root-workers" => testRootWorkers()
@@ -2341,7 +2503,7 @@ main(args: Array<String>): Int64 {
         case "stress" => testStress(96u64 * MIB, false)
         case "stress-tight" => testStress(20u64 * MIB, true)
         case _ =>
-            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|mark-bytes|mark-workers|root-workers|stack-watermark|exact-stackmap|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
+            println("usage: rt_zgc_cycle_test pages|live|minor|remset|static-roots|gc-headroom|gc-tight|pinned-retry|remset-copy-clear|mark-bytes|mark-workers|mark-cache|partial-array|parallel-weak|root-workers|stack-watermark|exact-stackmap|major|inplace|inplace-old|big|live-relocate|live-pagealloc|live-select|live-control|live-roots|mcc-alloc|mcc-barriers|mcc-local|mcc-gc-refs|stress|stress-tight")
             return 2
     }
     println("${if (failures == 0) { "PASS" } else { "FAIL" }} ${name} checks=${checks} failures=${failures}")
