@@ -12,9 +12,25 @@ The standalone entry path starts with 256 KiB of stack space and a 64 KiB guard 
 
 ## Waiting for work
 
-Sockets use one edge-triggered registration in the schedule's epoll instance. A readiness or close notification atomically claims a waiting task. The resulting ready task enters a run queue exactly once. A contended socket direction, condition, mutex or future uses a scheduler wait queue with a predicate recheck. Timers cover sleep and socket deadlines.
+Each managed socket gets one dormant registration in the schedule's epoll instance. On EAGAIN the waiter arms the requested directions with EPOLLONESHOT and EPOLLET. MOD checks for readiness that arrived before the park. When one waiter returns, it rearms the other direction if needed. This avoids waking the poller on every request when a socket stays readable. A readiness or close notification atomically claims a waiting task. The resulting ready task enters a run queue exactly once. A contended socket direction, condition, mutex or future uses a scheduler wait queue with a predicate recheck. Timers cover sleep and socket deadlines.
 
 One idle worker publishes its intention to block before rechecking queues and timer minima. A new runnable task or earlier timer can interrupt the wait through a nonblocking eventfd. A pending flag coalesces writes until the poller drains the event. Other idle workers wait on futexes. Blocking epoll, worker sleep and monitor waits use safe regions. Under sustained load the scheduler also samples epoll every 16 dispatches. The monitor remains a fallback.
+
+On a quiet schedule with a spare processor and no queued work, a split read wait can first spend up to 50 µs in ppoll inside a safe region. Kernel timer slack and scheduling can extend the actual wait. The runtime subtracts elapsed time from a finite budget and skips the shortcut for deadlines under 1 ms. Infinite waits skip timer allocation and deadline clock reads.
+
+## Linux completion I/O
+
+| `CJCJ_IO_URING` | M:N socket policy |
+|---|---|
+| unset or `auto` | Use shared epoll. See the [paired HTTP results](linux_mn_io.md). |
+| `0` | Skip ring setup and use epoll. |
+| `1` | Try a worker ring on the first eligible wait. A failed probe, unsupported operation or unavailable worker ring leaves epoll available. |
+
+Each default scheduler **Thread** owns its ring. Processor migration never transfers the ring. The issuer submits one SQE at a time and drains CQEs in batches of 64. It checks completions in the dispatch loop and bounds idle waits by the next I/O deadline and 1 ms so that cross-thread closes, ordinary timers and shared readiness still make progress. An issuer with pending work cannot enter indefinite scheduler sleep. On exit the issuer cancels outstanding operations, drains them and unmaps its ring.
+
+After EAGAIN, buffered stream reads and writes use RECV and SEND with the existing off-heap slab. Accept uses ACCEPT. The v0.0.8 TCP implementation also has a split API that releases its borrowed managed array before calling a wait function. That path uses POLL_ADD and lets the caller retry with a fresh borrow. A completion slot on the parked CJThread stack stays linked to the issuer until the kernel is done. The scheduler keeps that stack mapped while pending.
+
+Close sets the Schdfd closing bit and advances a counter so issuers can skip scanning their lists when nothing has closed. Close and expiry request ASYNC_CANCEL on the issuer. A submitted cancel holds a second reference to the slot. The issuer waits for both CQEs in either order, preserving successful I/O if completion won the race. Only then can the task release its socket direction and slab reference. Deregistration waits for the holders before allowing fd reuse. The ring bounds outstanding operations to 1,024 per worker, leaving room for a cancellation CQE per operation.
 
 ## Heap policy
 
@@ -33,9 +49,12 @@ bash scripts/verify_all.sh --skip-cross
 bash scripts/verify_all.sh
 bash packages/rt_sched/tests/run_tests.sh
 CJCJ_TEST_RUNTIME_DIR="$runtime" bash packages/rt_zgc_cycle/tests/run_tests.sh
-bash tests/standalone/run_mn.sh "$runtime"
+CJCJ_IO_URING=0 bash tests/standalone/run_mn.sh "$runtime"
+CJCJ_IO_URING=1 bash tests/standalone/run_mn.sh "$runtime"
+bash packages/rt_net/tests/run_iouring_test.sh
+bash tests/standalone/run_mn_io.sh "$runtime"
 ```
 
-Here `runtime` is the directory containing the installed `libcangjie-runtime.so`. The socket test requires room for at least 2,001 open sockets. It checks identities, captured objects and per-round arrays across 12 socket and mutex rounds with alternating minor and major collections. The deadline test alternates a timed-out read with a successful read on the same fd. The OOM test covers a single oversized allocation and exhaustion with retained arrays in a spawned task. The fan-out test parks 10,000 tasks on one mutex with a four-worker limit and collects before releasing them.
+Here `runtime` is the directory containing the installed `libcangjie-runtime.so`. The socket test requires room for at least 2,001 open sockets. It checks identities, captured objects and per-round arrays across 12 socket and mutex rounds with alternating minor and major collections. The deadline test alternates a timed-out read with a successful read on the same fd. The Unix socket test parks 1,000 reads, forces both collection modes and closes half the sockets while delivering data to the rest. It also exercises full send buffers, read deadline reuse, accept timeout and close during accept. The OOM test covers a single oversized allocation and exhaustion with retained arrays in a spawned task. The fan-out test parks 10,000 tasks on one mutex with a four-worker limit and collects before releasing them.
 
 See [HTTP measurements](linux_mn_http.md) for the benchmark configuration and results.

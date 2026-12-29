@@ -437,7 +437,10 @@ const THR_OFF_SEM: UInt64 = 116u64                // UInt32 futex semaphore
 const THR_OFF_SEARCHING: UInt64 = 120u64          // UInt32
 const THR_OFF_EXIT_BLOCKED: UInt64 = 124u64       // UInt32
 public const THR_OFF_CONTEXT: UInt64 = 128u64     // CJT_CTX_SIZE (72 SysV x64, 272 Win64, 192 AArch64)
-const THR_TOTAL_ALLOC: UInt64 = THR_OFF_CONTEXT + CJT_CTX_SIZE + 16u64
+// Only the owning OS thread accesses these slots. A Processor can migrate.
+const THR_IO_FN = THR_OFF_CONTEXT + CJT_CTX_SIZE + 16u64
+const THR_IO_STATE = THR_IO_FN + 8u64
+const THR_TOTAL_ALLOC: UInt64 = THR_IO_STATE + 8u64
 
 // `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`).
 // The pure-Cangjie scheduler owns this processor record.  Its single-slot LIFO
@@ -2292,6 +2295,7 @@ func procThreadExit(): Unit {
     let thr = curThread()
     if (thr == 0u64) { return }
     let sch = tlsGetSchedule()
+    let _ = workerIO(thr, WORKER_IO_EXIT)
     // ScheduleStop runs on a cjthread that still has to finalize the runtime. If
     // the bootstrap carrier returned here, `main` would call exit() and destroy
     // static state underneath it, so carriers of the default schedule park.
@@ -2422,6 +2426,10 @@ func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
 func threadSleepLoop(thr: UInt64): Unit {
     let sch = tlsGetSchedule()
     while (true) {
+        // A bound task or syscall retake can detach this thread from its
+        // processor while it still owns completions for other tasks.
+        if (memLdU32(u64ToU32Ptr(thr + THR_OFF_SEM), MEMORY_ORDER_ACQUIRE) == 0u32 &&
+            workerIO(thr, WORKER_IO_IDLE)) { continue }
         futexSemWait(thr + THR_OFF_SEM)
         let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
         if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
@@ -2570,6 +2578,7 @@ func nextRunnable(procArg: UInt64): UInt64 {
         if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
             procThreadExit()
         }
+        let _ = workerIO(thr, WORKER_IO_POLL)
         // 1. Check local timers
         var now: UInt64 = 0u64
         timerTriggerProc(proc, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
@@ -2678,6 +2687,9 @@ func nextRunnable(procArg: UInt64): UInt64 {
                     rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
                     let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
                 }
+                // Never park this issuer on a futex or the shared epoll fd
+                // with pending operations. Other workers cannot pump it.
+                if (workerIO(thr, WORKER_IO_IDLE)) { continue }
                 if (pollIdle(sch, UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }))) {
                     continue
                 }
@@ -3180,6 +3192,9 @@ func scheduleStopMode(sch: UInt64, threadExit: UInt32): Int32 {
             }
         }
         memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
+        if (tlsGetSchedule() == sch && curThread() != 0u64) {
+            let _ = workerIO(curThread(), WORKER_IO_EXIT)
+        }
         // Wake and join schmon
         let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
         let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), 0x7FFF_FFFFi32)

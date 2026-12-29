@@ -404,6 +404,13 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
             let _ = netSockErrnoSet(e)
             return -1
         }
+        let result = socketCompletion(inFd, IO_ACCEPT, saPtr, saLenPtr, 0i32, timeoutNs)
+        if (result != IO_FALLBACK) {
+            if (result >= 0i32) { outFd = result; break }
+            let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
+            let _ = netSockErrnoSet(mapWaitErr(-result))
+            return -1
+        }
         let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
             netSchdfdWaitInlock(inFd, SCHDFD_EV_READ)
         } else {
@@ -627,6 +634,13 @@ public func netSockSendTimeout(
             let _ = netSockErrnoSet(e)
             return -1i32
         }
+        let result = socketCompletion(rawFd, IO_WRITE, buf, UInt64(len), flags, timeoutNs)
+        if (result != IO_FALLBACK) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
+            if (result >= 0i32) { return result }
+            let _ = netSockErrnoSet(mapWaitErr(-result))
+            return -1
+        }
         let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
             netSchdfdWaitInlock(rawFd, SCHDFD_EV_WRITE)
         } else {
@@ -739,6 +753,13 @@ public func netSockRecvTimeout(
             let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
             let _ = netSockErrnoSet(e)
             return -1i32
+        }
+        let result = socketCompletion(rawFd, IO_READ, buf, UInt64(len), flags, timeoutNs)
+        if (result != IO_FALLBACK) {
+            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+            if (result >= 0i32) { return result }
+            let _ = netSockErrnoSet(mapWaitErr(-result))
+            return -1
         }
         let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
             netSchdfdWaitInlock(rawFd, SCHDFD_EV_READ)

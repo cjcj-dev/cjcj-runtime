@@ -98,8 +98,13 @@ func sbIncRef(sockBuf: UInt64): Bool {
     let cntPtr = netU32Ptr(sockBuf + SB_OFF_COUNT)
     let prev = atomicFetchAddU32(cntPtr, 1u32)
     let handle = atomicLoadAcquireU64(netU64Ptr(sockBuf + SB_OFF_HANDLE))
-    if (handle == SB_INVALID_HANDLE || prev == 0u32) {
+    if (prev == 0u32) {
         let _ = atomicFetchSubU32(cntPtr, 1u32)
+        return true
+    }
+    if (handle == SB_INVALID_HANDLE) {
+        // Close may already have dropped its reference.
+        let _ = sbDecRef(sockBuf)
         return true
     }
     return false
@@ -120,6 +125,9 @@ func sbDecRef(sockBuf: UInt64): Bool {
     return false
 }
 
+// Hold the slab reference across the entire call, including any parked
+// RECV/SEND and its cancellation. The kernel only sees these off-heap
+// addresses. A concurrent BufferClose cannot unmap them before the CQE.
 // `CJ_SOCKET_BufferRead`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSocketBufferRead(

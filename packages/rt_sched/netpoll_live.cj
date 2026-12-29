@@ -22,7 +22,7 @@ import rt_sys.{sysRead, sysWrite}
 import rt_mem.{atomicStoreReleaseU32, atomicFenceSeqCst}
 import rt_sys.{
     EPOLL_CLOEXEC,
-    EPOLL_CTL_ADD,
+    EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLLONESHOT,
     EPOLL_CTL_DEL,
     EPOLLIN,
     EPOLLOUT,
@@ -246,6 +246,13 @@ public func schedLiveSchdpollInit(): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
+    return schedSocketPollAdd(fd, false)
+}
+
+// Schdfd serializes waiters per direction. Keep the public Schdpoll API
+// edge-triggered, but leave managed sockets dormant until their first EAGAIN.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedSocketPollAdd(fd: Int32, dormant: Bool): UInt64 {
     var sch = tlsGetSchedule()
     if (sch == 0u64) { sch = g_schedManagerAbi.words[1] }
     if (sch == 0u64) {
@@ -262,11 +269,46 @@ public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
     rawWriteU64(pd + PD_OFF_READ_W, PD_NOWAIT)
     rawWriteU64(pd + PD_OFF_WRITE_W, PD_NOWAIT)
     rawWriteU32(pd + PD_OFF_TYPE, SCHDPOLL_TYPE_CJTHREAD)
-    if (schedLiveNetpollAdd(npfd, fd, pd, EPOLLIN | EPOLLOUT | EPOLLRDHUP) != 0i32) {
+    let events = if (dormant) { EPOLLONESHOT } else { EPOLLIN | EPOLLOUT | EPOLLRDHUP }
+    if (schedLiveNetpollAdd(npfd, fd, pd, events) != 0i32) {
         schedFree(pd)
         return 0u64
     }
     return pd
+}
+
+// The last eight bytes of a socket PollDesc hold an interest lock and
+// mask. MOD samples current readiness, covering arrivals before parking.
+// A one-shot event disables both directions, so rearm a concurrent peer.
+const PD_ARM_LOCK = 48u64
+const PD_INTEREST = 52u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func socketInterest(pd: UInt64, fd: Int32, ev: Int32, enable: Bool): Bool {
+    let np = rawReadU64(tlsGetSchedule() + SCH_OFF_NP_FD)
+    let bits = if (ev == SCHDPOLL_READ) { EPOLLIN | EPOLLRDHUP } else { EPOLLOUT }
+    spinLockAddr(pd + PD_ARM_LOCK)
+    let old = rawReadU32(pd + PD_INTEREST)
+    let mask = if (enable) { old | bits } else { old & !bits }
+    var ok = true
+    if (mask != 0u32) {
+        var buf = VArray<UInt64, $2>(repeat: 0u64)
+        let ptr = UInt64(unsafe { CPointer<UInt64>(inout buf).toUIntNative() })
+        epollEventWrite(ptr, mask | EPOLLONESHOT | EPOLLET, pd)
+        ok = sysEpollCtlRaw(Int32(rawReadU32(np)), EPOLL_CTL_MOD, fd, ptr).isOk()
+    }
+    if (ok || !enable) { rawWriteU32(pd + PD_INTEREST, mask) }
+    spinUnlockAddr(pd + PD_ARM_LOCK)
+    return ok
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedSocketPollWait(pd: UInt64, fd: Int32, ev: Int32): Bool {
+    if (!schedOnWorker()) { return schedLiveSchdpollWait(pd, ev) }
+    if (pd == 0u64 || !socketInterest(pd, fd, ev, true)) { return false }
+    let ok = schedLiveSchdpollWait(pd, ev)
+    let _ = socketInterest(pd, fd, ev, false)
+    return ok
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

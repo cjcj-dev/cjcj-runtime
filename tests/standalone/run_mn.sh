@@ -10,7 +10,7 @@ test -f "$runtime/libcangjie-runtime.so"
 tests="$(cd "$(dirname "$0")" && pwd)"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
-for name in mn_stress mn_oom mn_fanout mn_deadline; do
+for name in mn_stress mn_oom mn_fanout mn_deadline mn_socket; do
     "$CANGJIE_HOME/bin/cjc" -O2 "$tests/fixtures/$name.cj" -o "$build/$name"
 done
 export LD_LIBRARY_PATH="$runtime:$sdk_runtime:$CANGJIE_HOME/lib/$target:$CANGJIE_HOME/third_party/llvm/lib"
@@ -21,6 +21,7 @@ for size in 64MB 256MB; do
         echo "heap=$size workers=$n"
         cjProcessorNum="$n" timeout 60 "$build/mn_stress"
         cjProcessorNum="$n" timeout 20 "$build/mn_deadline"
+        cjProcessorNum="$n" timeout 60 "$build/mn_socket"
     done
     timeout 20 "$build/mn_oom"
 done

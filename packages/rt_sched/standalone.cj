@@ -95,3 +95,46 @@ public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64
     }
     spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
 }
+
+public const WORKER_IO_POLL = 0u64
+public const WORKER_IO_IDLE = 1u64
+public const WORKER_IO_EXIT = 2u64
+
+// Install the reverse call lazily, on the worker's first socket wait.
+// Exclusive, bound and foreign callers keep the ordinary poll path.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedWorkerIOState(): UInt64 {
+    if (!schedOnWorker()) { return 0u64 }
+    let thr = curThread()
+    if (thr == 0u64 || rawReadU64(thr + THR_OFF_BOUND_CJT) != 0u64 ||
+        Int32(rawReadU32(tlsGetSchedule() + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT) { return 0u64 }
+    return thr + THR_IO_STATE
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedInstallWorkerIO(state: UInt64, hook: CFunc<(UInt64, UInt64) -> UInt64>): Unit {
+    let thr = curThread()
+    rawWriteU64(thr + THR_IO_STATE, state)
+    rawWriteU64(thr + THR_IO_FN, UInt64(CPointer<Unit>(hook).toUIntNative()))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func workerIO(thr: UInt64, mode: UInt64): Bool {
+    let hook = rawReadU64(thr + THR_IO_FN)
+    if (hook == 0u64) { return false }
+    let state = rawReadU64(thr + THR_IO_STATE)
+    if (mode == WORKER_IO_EXIT) {
+        rawWriteU64(thr + THR_IO_FN, 0u64)
+        rawWriteU64(thr + THR_IO_STATE, 0u64)
+    }
+    return asmCallFn3(hook, state, mode, 0u64) != 0u64
+}
+
+// A latency hint only. Never hold up a runnable peer or the last worker.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedCanBrieflyPoll(): Bool {
+    if (!schedOnWorker()) { return false }
+    let sch = tlsGetSchedule()
+    let free = atomicLoadAcquireU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM))
+    return free != 0u32 && free + 2u32 >= rawReadU32(sch + SCH_OFF_PROC_NUM) && !scheduleHasAnyWork(sch)
+}
