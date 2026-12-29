@@ -36,15 +36,7 @@ public struct DarwinKevent {
 }
 
 @When[os == "macOS" || os == "iOS"]
-@C
-public struct DarwinPollEvent {
-    public var ident: UInt64 = 0u64
-    public var filter: Int16 = 0i16
-    public var flags: UInt16 = 0u16
-    public var fflags: UInt32 = 0u32
-    public var data: Int64 = 0i64
-    public var udata: UInt64 = 0u64
-}
+public type DarwinPollEvent = DarwinKevent
 
 @When[os == "macOS" || os == "iOS"]
 @C
@@ -98,7 +90,7 @@ foreign {
     func close(fd: Int32): Int32
     func read(fd: Int32, buf: CPointer<UInt8>, count: UIntNative): IntNative
     func write(fd: Int32, buf: CPointer<UInt8>, count: UIntNative): IntNative
-    func fcntl(fd: Int32, cmd: Int32, arg: Int32): Int32
+    func cj_darwin_fcntl(fd: Int32, cmd: Int32, arg: Int32): Int32
 
     // Mach VM primitives (public on macOS & iOS 64-bit)
     func task_self_trap(): UInt32
@@ -143,7 +135,6 @@ foreign {
     func pthread_cond_wait(cond: CPointer<UInt8>, mutex: CPointer<UInt8>): Int32
     func pthread_cond_timedwait(cond: CPointer<UInt8>, mutex: CPointer<UInt8>,
         abstime: CPointer<KernelTimespec>): Int32
-    func pthread_cond_signal(cond: CPointer<UInt8>): Int32
     func pthread_cond_broadcast(cond: CPointer<UInt8>): Int32
 
     // POSIX signals
@@ -273,6 +264,8 @@ public const DARWIN_EV_EOF: UInt16 = 0x8000u16
 public const DARWIN_EV_ERROR: UInt16 = 0x4000u16
 @When[os == "macOS" || os == "iOS"]
 public const DARWIN_EVFILT_USER: Int16 = -10i16
+@When[os == "macOS" || os == "iOS"]
+public const DARWIN_NOTE_TRIGGER: UInt32 = 0x01000000u32
 
 // Darwin `<sys/signal.h>` constants
 @When[os == "macOS" || os == "iOS"]
@@ -946,15 +939,9 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
 @NoStackGrow
 @NoWriteBarrierRec
 public func osAddrWakeOne32(uaddr: CPointer<UInt32>): Int32 {
-    let tbl = iosFutexTable()
-    if (tbl == 0u64) { return 0i32 }
-    let bucket = iosFutexBucket(tbl, UInt64(uaddr.toUIntNative()))
-    let mtx = darwinBytePtr(bucket)
-    let cond = darwinBytePtr(bucket + IOS_FUTEX_COND_OFF)
-    let _ = unsafe { pthread_mutex_lock(mtx) }
-    let _ = unsafe { pthread_cond_signal(cond) }
-    let _ = unsafe { pthread_mutex_unlock(mtx) }
-    return 1i32
+    // Different addresses share a condition variable. A signal can pick
+    // an unrelated waiter and leave the intended worker asleep forever.
+    return osAddrWakeAll32(uaddr)
 }
 
 @When[os == "iOS"]
@@ -998,7 +985,11 @@ public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
 public func sysPollCreate(): SysResult {
     let kq = unsafe { kqueue() }
     if (kq == -1i32) { return sysDarwinErrno() }
-    let _ = unsafe { fcntl(kq, DARWIN_F_SETFD, DARWIN_FD_CLOEXEC) }
+    if (unsafe { cj_darwin_fcntl(kq, DARWIN_F_SETFD, DARWIN_FD_CLOEXEC) } < 0i32) {
+        let err = sysDarwinErrno()
+        let _ = sysClose(kq)
+        return err
+    }
     return SysResult.make(Int64(kq))
 }
 
@@ -1010,8 +1001,7 @@ public func sysPollCreate(): SysResult {
 public func sysPollWait(kq: Int32, changes: CPointer<DarwinPollEvent>, changeCount: Int32,
     events: CPointer<DarwinPollEvent>, eventCount: Int32, timeout: CPointer<KernelTimespec>): SysResult {
     let r = unsafe {
-        kevent(kq, CPointer<DarwinKevent>(changes), changeCount,
-            CPointer<DarwinKevent>(events), eventCount, timeout)
+        kevent(kq, changes, changeCount, events, eventCount, timeout)
     }
     return if (r == -1i32) { sysDarwinErrno() } else { SysResult.make(Int64(r)) }
 }
@@ -1593,9 +1583,10 @@ func darwinEpollPwaitCompat(kq: Int32, eventsAddr: UInt64, maxEvents: Int32, tim
     if (eventsAddr == 0u64 || maxEvents <= 0i32) {
         return SysResult.make(-Int64(SYS_EINVAL))
     }
-    let cap = if (maxEvents > 32i32) { 32i32 } else { maxEvents }
-    // 32 * 32B = 1024B stack kevent buffer (128 UInt64 words)
-    var kevRaw: VArray<UInt64, $128> = VArray<UInt64, $128>(repeat: 0u64)
+    // Only explicit sysEpollPwaitRaw callers need packed output. The
+    // scheduler passes its native buffer straight to sysPollWait.
+    let cap = if (maxEvents > 256i32) { 256i32 } else { maxEvents }
+    var kevRaw = VArray<DarwinKevent, $256>(repeat: DarwinKevent())
     let kevPtr = unsafe { CPointer<DarwinKevent>(inout kevRaw) }
     var ts = KernelTimespec()
     var tsPtr = CPointer<KernelTimespec>()
@@ -1637,6 +1628,10 @@ public func sysSyscall6(
 ): SysResult {
     let _ = a4
     let _ = a5
+    if (nr == SYS_NR_RT_SIGPROCMASK) {
+        return sysSigprocmask(Int32(a0), CPointer<UInt32>(darwinBytePtr(UInt64(a1))),
+            CPointer<UInt32>(darwinBytePtr(UInt64(a2))))
+    }
     if (nr == SYS_NR_FUTEX) {
         let uaddr = CPointer<UInt32>(darwinBytePtr(UInt64(a0)))
         let op = Int32(a1) & 127i32
@@ -1810,4 +1805,14 @@ public func sysSyscall4(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64): 
 @Frozen
 public func sysSyscall5(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64): SysResult {
     return sysSyscall6(nr, a0, a1, a2, a3, a4, 0)
+}
+
+
+// sysFutexWaitRelNanos enters through the raw assembly ABI, even before
+// scheduler hooks exist. Return the signed result in the scalar C ABI.
+@When[os == "macOS" || os == "iOS"]
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func cjDarwinSyscall6(nr: Int64, a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64): Int64 {
+    return sysSyscall6(nr, a0, a1, a2, a3, a4, a5).raw
 }

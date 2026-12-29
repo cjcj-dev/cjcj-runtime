@@ -97,11 +97,18 @@ _cj_sys_syscall6:
     .cfi_startproc
     movq _g_cj_darwin_syscall_handler(%rip), %rax
     testq %rax, %rax
-    jz   Lsys6_enosys
+    jz   Lsys6_default
     jmpq *%rax
-Lsys6_enosys:
-    movq $-38, %rax
-    retq
+Lsys6_default:
+    jmp _cjDarwinSyscall6
+    .cfi_endproc
+
+// SysV variadic calls report the number of vector arguments in AL.
+    .globl _cj_darwin_fcntl
+_cj_darwin_fcntl:
+    .cfi_startproc
+    xorl %eax, %eax
+    jmp _fcntl
     .cfi_endproc
 
 // =============================================================================
@@ -1007,6 +1014,7 @@ L_c2n_copy_end:
     movapd %xmm0, -80(%rbp)
     movapd %xmm1, -96(%rbp)
     movq  -232(%rbp), %rdi
+    xorl  %esi, %esi
     callq _MRT_C2N_Leave
     movq  %rax, -8(%rbp)
     movq  -48(%rbp),  %rdx
@@ -1190,7 +1198,7 @@ L_n2c_copy_end:
     callq _MRT_GetThreadLocalData
     movq  %rax, %r15
     xorl  %edi, %edi
-    callq _MRT_SetStackGrow
+    callq _MRT_SetNativeStackPin
     movq  -112(%rbp), %rdi
     movq  -120(%rbp), %rsi
     movq  -128(%rbp), %rdx
@@ -1222,7 +1230,7 @@ L_n2c_ret_ok:
     movapd %xmm0, -144(%rbp)
     movapd %xmm1, -160(%rbp)
     movq  $1, %rdi
-    callq _MRT_SetStackGrow
+    callq _MRT_SetNativeStackPin
     movq  %rbp, %rdi
     callq _MRT_RestoreTopManagedContextFromN2CStub
     cmpb  $0, -60(%rbp)

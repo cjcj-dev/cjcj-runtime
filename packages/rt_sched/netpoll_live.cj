@@ -18,24 +18,21 @@ import rt_sys.{WinPollFd, sysWsaPoll}
 import rt_asm.{asmCallFn3, asmCpuPause}
 @When[os == "Linux"]
 import rt_sys.{sysEventfd2, EFD_CLOEXEC, EFD_NONBLOCK}
+@When[os != "macOS" && os != "iOS"]
 import rt_sys.{sysRead, sysWrite}
 import rt_mem.{atomicStoreReleaseU32, atomicStoreReleaseU64, atomicFetchOrU32, atomicFenceSeqCst}
+@When[os != "macOS" && os != "iOS"]
 import rt_sys.{
     EPOLL_CLOEXEC,
     EPOLL_CTL_ADD,
     EPOLL_CTL_DEL,
-    EPOLLIN,
-    EPOLLOUT,
-    EPOLLERR,
-    EPOLLHUP,
-    EPOLLRDHUP,
     EPOLLET,
     SYS_EINTR,
     sysEpollCreate1,
     sysEpollCtlRaw,
-    sysEpollPwaitRaw,
-    sysClose
+    sysEpollPwaitRaw
 }
+import rt_sys.{EPOLLIN, EPOLLOUT, EPOLLERR, EPOLLHUP, EPOLLRDHUP, sysClose}
 import rt_mem.{
     rawReadU32,
     rawWriteU32,
@@ -121,19 +118,15 @@ const NUI_OFF_ARG: UInt64 = 16u64
 const NUI_SIZE: UInt64 = 24u64
 
 // Epoll event ABI: 12B packed on x86_64 (`events@0`, `dataLo@4`, `dataHi@8`), 16B on aarch64 (`events@0`, `data@8`)
-@When[arch == "x86_64"]
-const EPOLL_EV_SIZE: UInt64 = 12u64
-@When[arch == "x86_64"]
-const EPOLL_EV_DATA_OFF: UInt64 = 4u64
+@When[os != "macOS" && os != "iOS" && arch == "x86_64"]
+const POLL_EVENT_SIZE: UInt64 = 12u64
 
-@When[arch == "aarch64"]
-const EPOLL_EV_SIZE: UInt64 = 16u64
-@When[arch == "aarch64"]
-const EPOLL_EV_DATA_OFF: UInt64 = 8u64
+@When[os != "macOS" && os != "iOS" && arch == "aarch64"]
+const POLL_EVENT_SIZE: UInt64 = 16u64
 
-const NP_META_SIZE: UInt64 = NP_EVENTS + 256u64 * EPOLL_EV_SIZE
+const NP_META_SIZE: UInt64 = NP_EVENTS + 256u64 * POLL_EVENT_SIZE
 
-@When[arch == "x86_64"]
+@When[os != "macOS" && os != "iOS" && arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
     rawWriteU32(buf, events)
@@ -141,7 +134,7 @@ func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
     rawWriteU32(buf + 8u64, UInt32(data >> 32u64))
 }
 
-@When[arch == "aarch64"]
+@When[os != "macOS" && os != "iOS" && arch == "aarch64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
     rawWriteU32(buf, events)
@@ -149,7 +142,7 @@ func epollEventWrite(buf: UInt64, events: UInt32, data: UInt64): Unit {
     rawWriteU64(buf + 8u64, data)
 }
 
-@When[arch == "x86_64"]
+@When[os != "macOS" && os != "iOS" && arch == "x86_64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventReadData(buf: UInt64): UInt64 {
     let lo = UInt64(rawReadU32(buf + 4u64))
@@ -157,16 +150,23 @@ func epollEventReadData(buf: UInt64): UInt64 {
     return lo | (hi << 32u64)
 }
 
-@When[arch == "aarch64"]
+@When[os != "macOS" && os != "iOS" && arch == "aarch64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 func epollEventReadData(buf: UInt64): UInt64 {
     return rawReadU64(buf + 8u64)
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func pollDecode(addr: UInt64): (UInt32, UInt64) {
+    return (rawReadU32(addr), epollEventReadData(addr))
 }
 
 // =============================================================================
 // 2. Direct Linux Kernel `epoll` Netpoll (`NetpollCreate/Add/Del/Wait/Exit`)
 // =============================================================================
 
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollCreate(): UInt64 {
     let meta = schedCalloc(NP_META_SIZE)
@@ -198,6 +198,7 @@ public func schedLiveNetpollExit(npfd: UInt64): UInt64 {
     return 0u64
 }
 
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: UInt32): Int32 {
     if (npfd == 0u64) { return ERRNO_NETPOLL_UNINIT }
@@ -210,6 +211,7 @@ public func schedLiveNetpollAdd(npfd: UInt64, fd: Int32, data: UInt64, events: U
     return 0i32
 }
 
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollDel(npfd: UInt64, fd: Int32): Int32 {
     if (npfd == 0u64) { return ERRNO_NETPOLL_UNINIT }
@@ -221,6 +223,7 @@ public func schedLiveNetpollDel(npfd: UInt64, fd: Int32): Int32 {
     return 0i32
 }
 
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveNetpollWait(npfd: UInt64, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): Int32 {
     if (npfd == 0u64) { return -1i32 }
@@ -288,7 +291,7 @@ public func schedLiveSchdpollAdd(fd: Int32): UInt64 {
     rawWriteU32(pd + PD_OFF_TYPE, SCHDPOLL_TYPE_CJTHREAD)
     let events = EPOLLIN | EPOLLOUT | EPOLLRDHUP
     if (schedLiveNetpollAdd(npfd, fd, pd, events) != 0i32) {
-        schedFree(pd)
+        pollAddFailed(sch, fd, pd, false, 0u64)
         return 0u64
     }
     return pd
@@ -313,7 +316,7 @@ public func schedSocketPollAdd(fd: Int32, pd: UInt64, gen: UInt32, directory: UI
     rawWriteU64(pd + PD_OFF_WRITE_W, PD_NOWAIT)
     atomicStoreReleaseU64(u64ToU64Ptr(pd + PD_COOKIE), cookie)
     if (schedLiveNetpollAdd(np, fd, cookie, EPOLLIN | EPOLLOUT | EPOLLRDHUP) != 0i32) {
-        atomicStoreReleaseU64(u64ToU64Ptr(pd + PD_COOKIE), 0u64)
+        pollAddFailed(sch, fd, pd, true, 0u64)
         return 0u64
     }
     return pd
@@ -469,6 +472,21 @@ func pollUnblock(pd: UInt64, ev: Int32, ioReady: Bool): UInt64 {
     return 0u64
 }
 
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func freePollDesc(pd: UInt64): Unit { schedFree(pd) }
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func pollAddFailed(_: UInt64, _: Int32, pd: UInt64, isInline: Bool, info: UInt64): Unit {
+    if (isInline) {
+        atomicStoreReleaseU64(u64ToU64Ptr(pd + PD_COOKIE), 0u64)
+    } else {
+        schedFree(pd)
+        if (info != 0u64) { schedFree(info) }
+    }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schdpollFreeClosingPds(sch: UInt64): Unit {
     spinLockAddr(sch + SCH_OFF_NP_CLOSING_LOCK)
@@ -477,7 +495,7 @@ func schdpollFreeClosingPds(sch: UInt64): Unit {
     spinUnlockAddr(sch + SCH_OFF_NP_CLOSING_LOCK)
     while (cur != 0u64) {
         let next = rawReadU64(cur + PD_OFF_NEXT)
-        schedFree(cur)
+        freePollDesc(cur)
         cur = next
     }
 }
@@ -518,9 +536,8 @@ func pollOwned(sch: UInt64, npfd: UInt64, outBuf: UInt64, bufLen: UInt32, timeou
     var bufIdx: Int32 = 0i32
     var i: Int32 = 0i32
     while (i < nEvents) {
-        let evAddr = evBase + UInt64(i) * EPOLL_EV_SIZE
-        let events = rawReadU32(evAddr)
-        let data = epollEventReadData(evAddr)
+        let evAddr = evBase + UInt64(i) * POLL_EVENT_SIZE
+        let (events, data) = pollDecode(evAddr)
         let socket = (data & PD_SOCKET_TAG) != 0u64
         let pd = if (socket) { pinSocketEvent(npfd, data) } else { data }
         if (pd == PD_NETPOLL_BREAK) {
@@ -621,8 +638,7 @@ public func schedLiveSchdpollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, 
     rawWriteU32(pd + PD_OFF_CB_FD, UInt32(fd))
     rawWriteU32(pd + PD_OFF_TYPE, SCHDPOLL_TYPE_CALLBACK)
     if (schedLiveNetpollAdd(npfd, fd, pd, UInt32(events)) != 0i32) {
-        schedFree(pd)
-        schedFree(info)
+        pollAddFailed(sch, fd, pd, false, info)
         return 0u64
     }
     let _ = atomicFetchAddU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32)
@@ -711,10 +727,11 @@ func installBreakFd(meta: UInt64): Bool {
     return schedLiveNetpollAdd(meta, fd.valI32(), PD_NETPOLL_BREAK, EPOLLIN) == 0i32
 }
 
-@When[os != "Linux"]
+@When[os != "Linux" && os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func installBreakFd(_: UInt64): Bool { return true }
 
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func transferBreak(np: UInt64, write: Bool): Unit {
     var one = 1u64
@@ -757,13 +774,19 @@ func netpollAnyWaiters(sch: UInt64): Bool {
     return memLdU32(u64ToU32Ptr(sch + SCH_WAITERS), MEMORY_ORDER_ACQUIRE) != 0u32
 }
 
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func pollCanBlock(np: UInt64): Bool {
+    return np != 0u64 && Int32(rawReadU32(np + NP_BREAK_FD)) >= 0i32
+}
+
 // Called after pidleput and the last work check, with no P and no
 // search reservation. -1 means another M owns the poll or none is needed.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func pollIdle(sch: UInt64, out: UInt64): Int32 {
     if (!netpollAnyWaiters(sch) && !timerAnyExistenceInSchedule(sch)) { return -1i32 }
     let np = ensureSchNetpoll(sch)
-    if (np == 0u64 || Int32(rawReadU32(np + NP_BREAK_FD)) < 0i32) { return -1i32 }
+    if (!pollCanBlock(np)) { return -1i32 }
     let owner = u64ToU32Ptr(np + NP_CONSUMER)
     if (memLdU32(owner, MEMORY_ORDER_RELAXED) != 0u32 || memCasU32(owner, 0u32, NP_BLOCKING) != 0u32) {
         return -1i32

@@ -12,6 +12,13 @@
 package rt_sched
 
 import rt_asm.{asmCallFn3}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.{
+    DARWIN_SIGBUS as SIG_BUS, DARWIN_SIGUSR2,
+    DARWIN_SIG_BLOCK as SIG_BLOCK, DARWIN_SIG_UNBLOCK as SIG_UNBLOCK,
+    DARWIN_SIG_SETMASK as SIG_SETMASK, DARWIN_SA_SIGINFO as SA_SIGINFO, DARWIN_SA_ONSTACK as SA_ONSTACK,
+    DARWIN_SA_RESTART as SA_RESTART, DARWIN_SA_NODEFER as SA_NODEFER, DARWIN_SA_RESETHAND as SA_RESETHAND
+}
 import rt_sys.{
     SYS_NR_RT_SIGPROCMASK,
     sysSyscall4,
@@ -34,15 +41,33 @@ import rt_mem.{
 }
 
 // =============================================================================
-// 1. Linux Signal Constants & ABI Sizes (x86_64 & aarch64 glibc)
+// 1. Signal constants and native ABI sizes
 // =============================================================================
 
+// SIGUSR1/2 (30/31) are asynchronous. SIGBUS (10) is a synchronous
+// fault. Forward the original ucontext_t, whose mcontext is indirect at +48,
+// to the platform hook. ZGC polls and stack guards use compiler stubs.
+@When[os == "macOS" || os == "iOS"]
+const SIG_NSIG = DARWIN_SIGUSR2 + 1i32
+@When[os == "macOS" || os == "iOS"]
+const SIGSET_BYTES = 4u64
+@When[os == "macOS" || os == "iOS"]
+const SIGACT_SIZE = 16u64
+@When[os == "macOS" || os == "iOS"]
+const SIGACT_OFF_FLAGS = 12u64
+// Cangjie.h SignalAction has uint64_t scFlags aligned at +16.
+@When[os == "macOS" || os == "iOS"]
+const CJ_SIGACT_SIZE = 24u64
+@When[os != "macOS" && os != "iOS"]
+const SIGSET_BYTES = 128u64
+@When[os != "macOS" && os != "iOS"]
 const SIG_NSIG: Int32 = 65i32
 const SIG_MAX_HANDLERS: UInt32 = 16u32
 
 const SIG_ILL: Int32 = 4i32
 const SIG_TRAP: Int32 = 5i32
 const SIG_ABRT: Int32 = 6i32
+@When[os != "macOS" && os != "iOS"]
 const SIG_BUS: Int32 = 7i32
 const SIG_FPE: Int32 = 8i32
 const SIG_SEGV: Int32 = 11i32
@@ -53,14 +78,22 @@ const SIG_DFL_VAL: UInt64 = 0u64
 const SIG_IGN_VAL: UInt64 = 1u64
 const SIG_ERR_VAL: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
+@When[os != "macOS" && os != "iOS"]
 const SIG_BLOCK: Int32 = 0i32
+@When[os != "macOS" && os != "iOS"]
 const SIG_UNBLOCK: Int32 = 1i32
+@When[os != "macOS" && os != "iOS"]
 const SIG_SETMASK: Int32 = 2i32
 
+@When[os != "macOS" && os != "iOS"]
 const SA_SIGINFO: UInt32 = 4u32
+@When[os != "macOS" && os != "iOS"]
 const SA_ONSTACK: UInt32 = 0x08000000u32
+@When[os != "macOS" && os != "iOS"]
 const SA_RESTART: UInt32 = 0x10000000u32
+@When[os != "macOS" && os != "iOS"]
 const SA_NODEFER: UInt32 = 0x40000000u32
+@When[os != "macOS" && os != "iOS"]
 const SA_RESETHAND: UInt32 = 0x80000000u32
 
 // glibc `struct sigaction` on Linux x86_64 & aarch64 = 152 bytes:
@@ -68,15 +101,18 @@ const SA_RESETHAND: UInt32 = 0x80000000u32
 //   sa_mask (sigset_t = 128B) @ +8 (128B)
 //   sa_flags @ +136 (4B)
 //   sa_restorer @ +144 (8B)
+@When[os != "macOS" && os != "iOS"]
 const SIGACT_SIZE: UInt64 = 152u64
 const SIGACT_OFF_HANDLER: UInt64 = 0u64
 const SIGACT_OFF_MASK: UInt64 = 8u64
+@When[os != "macOS" && os != "iOS"]
 const SIGACT_OFF_FLAGS: UInt64 = 136u64
 
 // `struct SignalAction` in Cangjie.h = 144 bytes:
 //   saSignalAction @ +0 (8B)
 //   scMask (sigset_t = 128B) @ +8
 //   scFlags @ +136 (4B)
+@When[os != "macOS" && os != "iOS"]
 const CJ_SIGACT_SIZE: UInt64 = 144u64
 const CJ_SIGACT_OFF_FN: UInt64 = 0u64
 const CJ_SIGACT_OFF_MASK: UInt64 = 8u64
@@ -124,6 +160,15 @@ func sigSlotAddr(slots: UInt64, sig: Int32): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func fillSignalMask(addr: UInt64): Unit {
+    var k = 0u64
+    while (k < SIGSET_BYTES) {
+        rawWriteU32(addr + k, 0xffff_ffffu32)
+        k += 4u64
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func sigSetAddBit(setAddr: UInt64, sig: Int32): Unit {
     if (sig <= 0i32 || sig >= SIG_NSIG) { return }
     let bit = UInt64(sig - 1i32)
@@ -156,6 +201,19 @@ func sigSetIsMember(setAddr: UInt64, sig: Int32): Bool {
 // 3. Async-Signal-Safe Pending Queue & Chained Native Handler Execution
 // =============================================================================
 
+// iOS parks on striped pthread condition variables. Never take their
+// mutexes from a signal handler. The dispatcher rechecks the atomic count.
+@When[os == "iOS"]
+const SIGNAL_WAIT_NS = 1000000u64
+@When[os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func signalWake(_: UInt64): Unit {}
+@When[os != "iOS"]
+const SIGNAL_WAIT_NS = 0u64
+@When[os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func signalWake(addr: UInt64): Unit { let _ = sysFutexWakeAddr(addr, 1i32) }
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func notifyPendingSignal(sig: Int32): Unit {
     if (sig < 0i32 || sig > SIG_NSIG) { return }
@@ -163,7 +221,7 @@ func notifyPendingSignal(sig: Int32): Unit {
     let _ = memAddU32(u64ToU32Ptr(base + UInt64(sig) * 4u64), 1u32)
     let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
     let _ = memAddU32(u64ToU32Ptr(semAddr), 1u32)
-    let _ = sysFutexWakeAddr(semAddr, 1i32)
+    signalWake(semAddr)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -194,15 +252,15 @@ func callChainedHandler(sig: Int32, siginfo: UInt64, uctx: UInt64): Bool {
     var prevMask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
     let maskAddr = UInt64(unsafe { CPointer<UInt8>(inout mask).toUIntNative() })
     let prevAddr = UInt64(unsafe { CPointer<UInt8>(inout prevMask).toUIntNative() })
-    rawMemCopy(maskAddr, actAddr + SIGACT_OFF_MASK, 128u64)
-    if ((flags & SA_NODEFER) == 0u32) {
+    rawMemCopy(maskAddr, actAddr + SIGACT_OFF_MASK, SIGSET_BYTES)
+    if ((flags & UInt32(SA_NODEFER)) == 0u32) {
         sigSetAddBit(maskAddr, sig)
     }
-    if ((flags & SA_RESETHAND) != 0u32) {
+    if ((flags & UInt32(SA_RESETHAND)) != 0u32) {
         rawWriteU64(actAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
     }
     let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), maskAddr, prevAddr, 0u64)
-    if ((flags & SA_SIGINFO) != 0u32) {
+    if ((flags & UInt32(SA_SIGINFO)) != 0u32) {
         let _ = asmCallFn3(handler, UInt64(sig), siginfo, uctx)
     } else {
         let _ = asmCallFn3(handler, UInt64(sig), 0u64, 0u64)
@@ -265,7 +323,7 @@ func blockForSignal(): Unit {
             if (memCasU32(p, cur, cur - 1u32) == cur) { break }
             continue
         }
-        let _ = sysFutexWaitRelNanos(semAddr, 0u32, 0u64)
+        let _ = sysFutexWaitRelNanos(semAddr, 0u32, SIGNAL_WAIT_NS)
     }
     let _ = schedLiveSyscallExit()
     let _ = rtHook(SCHED_HOOK_SIG_LEAVE_SAFE, entered, 0u64, 0u64, 0u64)
@@ -367,14 +425,10 @@ public func schedLiveSignalMarkSig(sig: Int32): UInt64 {
     if (needReg) {
         var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
         let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
-        var k: UInt64 = 0u64
-        while (k < 16u64) {
-            rawWriteU64(newAddr + SIGACT_OFF_MASK + k * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
-            k = k + 1u64
-        }
+        fillSignalMask(newAddr + SIGACT_OFF_MASK)
         let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
         rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
-        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_SIGINFO | SA_ONSTACK)
+        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_SIGINFO | SA_ONSTACK))
         let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
     }
     return 0u64
@@ -401,15 +455,10 @@ public func schedLiveSignalAddHandler(sig: Int32, saPtr: UInt64): UInt64 {
     if (needReg) {
         var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
         let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
-        // sigfillset: set all 128 bytes to 0xFF
-        var k: UInt64 = 0u64
-        while (k < 16u64) {
-            rawWriteU64(newAddr + SIGACT_OFF_MASK + k * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
-            k = k + 1u64
-        }
+        fillSignalMask(newAddr + SIGACT_OFF_MASK)
         let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
         rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
-        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_SIGINFO | SA_ONSTACK)
+        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_SIGINFO | SA_ONSTACK))
         let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
     }
     return 0u64
@@ -477,7 +526,7 @@ public func schedLiveSignal(sig: Int32, handler: UInt64): UInt64 {
     var sa: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
     let saAddr = UInt64(unsafe { CPointer<UInt8>(inout sa).toUIntNative() })
     rawWriteU64(saAddr + SIGACT_OFF_HANDLER, handler)
-    rawWriteU32(saAddr + SIGACT_OFF_FLAGS, SA_RESTART | SA_ONSTACK)
+    rawWriteU32(saAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_ONSTACK))
     let slots = g_sigSlotsPtr
     if (slots != 0u64) {
         let slot = sigSlotAddr(slots, sig)
@@ -499,7 +548,7 @@ public func schedLiveSigprocmask(how: Int32, newSet: UInt64, oldSet: UInt64): In
     }
     var tmp: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
     let tmpAddr = UInt64(unsafe { CPointer<UInt8>(inout tmp).toUIntNative() })
-    rawMemCopy(tmpAddr, newSet, 128u64)
+    rawMemCopy(tmpAddr, newSet, SIGSET_BYTES)
     let slots = g_sigSlotsPtr
     if (slots != 0u64 && (how == SIG_BLOCK || how == SIG_SETMASK)) {
         var s: Int32 = 1i32

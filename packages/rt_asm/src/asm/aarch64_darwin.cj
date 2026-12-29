@@ -58,10 +58,27 @@ _cj_sys_syscall6:
     .cfi_startproc
     adrp x9, _g_cj_darwin_syscall_handler@PAGE
     ldr  x9, [x9, _g_cj_darwin_syscall_handler@PAGEOFF]
-    cbz  x9, Lsys6_enosys
+    cbz  x9, Lsys6_default
     br   x9
-Lsys6_enosys:
-    mov  x0, #-38
+Lsys6_default:
+    b    _cjDarwinSyscall6
+    .cfi_endproc
+
+// Darwin arm64 passes the variadic third fcntl argument on the stack.
+    .globl _cj_darwin_fcntl
+_cj_darwin_fcntl:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov x29, sp
+    .cfi_def_cfa_register x29
+    str x2, [sp, #-16]!
+    bl _fcntl
+    add sp, sp, #16
+    ldp x29, x30, [sp], #16
+    .cfi_def_cfa sp, 0
     ret
     .cfi_endproc
 
@@ -888,6 +905,7 @@ L_c2n_copy_end:
     stp  d0, d1, [sp, #0x80]
     stp  d2, d3, [sp, #0x90]
     ldr  x0, [x29, #0x10]
+    mov  x1, xzr
     bl   _MRT_C2N_Leave
     str  x0, [sp, #0x68]
     mov  x0, x21
@@ -1061,7 +1079,7 @@ _CJ_MCC_N2CStub:
     mov  x0, x29
     bl   _MRT_SaveTopManagedContextToN2CStub
     mov  x0, #0
-    bl   _MRT_SetStackGrow
+    bl   _MRT_SetNativeStackPin
     bl   _MRT_GetThreadLocalData
     ldp  x8,  x9,  [sp, #0xa0]
     ldp  q0,  q1,  [sp, #0xb0]
@@ -1097,7 +1115,7 @@ L_unwindPCForN2CStub:
     stp  d2, d3, [x29, #0xc0]
     mov  sp, x29
     mov  x0, #1
-    bl   _MRT_SetStackGrow
+    bl   _MRT_SetNativeStackPin
     mov  x0, x29
     bl   _MRT_RestoreTopManagedContextFromN2CStub
     ldr  x0, [x29, #0x48]

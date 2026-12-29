@@ -16,8 +16,11 @@
 
 package rt_sched
 
+@When[os != "macOS" && os != "iOS"]
+import rt_asm.asmSchedHookCall as schedPlatformHook
+@When[os == "macOS" || os == "iOS"]
+import rt_asm.asmSchedHookCall
 import rt_asm.{
-    asmSchedHookCall,
     asmCallFn3,
     asmCpuPause,
     asmCpuTicks,
@@ -27,9 +30,8 @@ import rt_asm.{
 import rt_sys.{
     VMEM_PROT_NONE,
     VMEM_PROT_RW,
-    VMEM_MAP_PRIVATE, VMEM_MAP_NORESERVE,
+    VMEM_MAP_PRIVATE,
     VMEM_MAP_ANONYMOUS,
-    VMEM_MADV_DONTNEED,
     VMEM_MADV_NOHUGEPAGE,
     vmemCommitAnon,
     vmemRelease,
@@ -43,6 +45,13 @@ import rt_sys.{
     sysSchedYield,
     sysFutexWaitRelNanos,
     sysFutexWakeAddr
+}
+@When[os != "macOS" && os != "iOS"]
+import rt_sys.{VMEM_MAP_NORESERVE, VMEM_MADV_DONTNEED as STACK_DISCARD}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.{
+    DARWIN_DEFAULT_PAGE_SIZE, VMEM_MADV_FREE as STACK_DISCARD, sysThreadSelf, sysThreadJoin,
+    DarwinSigaction, sysSigaction, sysSigprocmask
 }
 import rt_mem.{
     rawReadU8,
@@ -164,7 +173,36 @@ func rtHook(op: UInt64, a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): UInt64 
     if (g_createWorker != 0u64 && op == SCHED_HOOK_PTHREAD_CREATE) {
         return asmCallFn3(g_createWorker, a0, a2, a3)
     }
-    return asmSchedHookCall(op, a0, a1, a2, a3)
+    return schedPlatformHook(op, a0, a1, a2, a3)
+}
+
+@When[os == "macOS" || os == "iOS"]
+@FastNative
+foreign func __error(): CPointer<Int32>
+
+// The ZGC watermark table only provides the construction hook. Keep native thread
+// identity distinct from the numeric thread ID, and preserve errno even
+// when SyscallExit resumes a CJThread on another pthread.
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schedPlatformHook(op: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64): UInt64 {
+    if (g_workerHook == 0u64) { return asmSchedHookCall(op, a, b, c, d) }
+    if (op == SCHED_HOOK_PTHREAD_SELF) { return sysThreadSelf() }
+    if (op == SCHED_HOOK_PTHREAD_JOIN) { return UInt64(sysThreadJoin(a, CPointer<UInt64>()).errno()) }
+    if (op == SCHED_HOOK_READ_ERRNO) { return unsafe { UInt64(__error().read()) } }
+    if (op == SCHED_HOOK_WRITE_ERRNO) { unsafe { __error().write(Int32(a)) }; return 0u64 }
+    if (op == SCHED_HOOK_SIG_LIBC_ACTION) {
+        let res = sysSigaction(Int32(a), CPointer<DarwinSigaction>(u64ToU8Ptr(b)),
+            CPointer<DarwinSigaction>(u64ToU8Ptr(c)))
+        return if (res.isOk()) { 0u64 } else { !0u64 }
+    }
+    if (op == SCHED_HOOK_SIG_LIBC_PROCMASK) {
+        let res = sysSigprocmask(Int32(a), u64ToU32Ptr(b), u64ToU32Ptr(c))
+        return if (res.isOk()) { 0u64 } else { !0u64 }
+    }
+    if (op == SCHED_HOOK_SIG_ENTER_SAFE) { return workerCall(MN_ENTER_SAFE, 0u64, 0u64) }
+    if (op == SCHED_HOOK_SIG_LEAVE_SAFE) { return workerCall(MN_LEAVE_SAFE, a, 0u64) }
+    return asmSchedHookCall(op, a, b, c, d)
 }
 
 // =============================================================================
@@ -184,6 +222,9 @@ public struct CJThreadKeysAbiBuf {
 // Exported via --defsym as CJ_GScheduleManager, CJ_GGetTlsFunc, CJ_GPageSize, etc.
 public var g_schedManagerAbi: SchedManagerAbiBuf = SchedManagerAbiBuf()
 public var g_getTlsFunc: UInt64 = 0u64
+@When[os == "macOS" || os == "iOS"]
+public var g_pageSize: UInt64 = DARWIN_DEFAULT_PAGE_SIZE
+@When[os != "macOS" && os != "iOS"]
 public var g_pageSize: UInt64 = 4096u64
 public var g_cjthreadStackReservedSize: UInt64 = 4096u64
 public var g_cjthreadStackReservedState: UInt64 = 4096u64 << 1u64
@@ -756,12 +797,16 @@ func schedReservedFreeze(): UInt64 {
 // 10. Stable stack arenas and guard state
 // =============================================================================
 
-// Linux M:N uses stable SPs (including native frames and wait nodes referenced
+// M:N uses stable SPs (including native frames and wait nodes referenced
 // from other stacks). rtExtendStack caps growth at 8 MiB and rtFreeOldStack
 // forbids relocation. Reserve that much *address space* per slot, but fault in
 // only pages actually used. A single RW mapping covers the header, packed
 // control blocks with inline TLS, and all the stacks. Disable huge pages so
 // touching one stack does not allocate 2 MiB.
+@When[os == "macOS" || os == "iOS"]
+const SLAB_FLAGS = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS
+@When[os != "macOS" && os != "iOS"]
+const SLAB_FLAGS = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE
 const SLOT_LIMIT = 8u64 * 1024u64 * 1024u64
 const SLAB_SLOTS = 64u64
 const SLAB_OWNER = 16u64 // preceded by links on the P's non-full slab list
@@ -786,8 +831,7 @@ func allocSlabTask(sch: UInt64): UInt64 {
     spinLockAddr(p + PROC_OFF_SLAB_LOCK)
     var slab = rawReadU64(head + 8u64)
     if (slab == head) {
-        let m = sysMmap(0u64, SLAB_BYTES, VMEM_PROT_RW,
-            VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE, -1i32, 0u64)
+        let m = sysMmap(0u64, SLAB_BYTES, VMEM_PROT_RW, SLAB_FLAGS, -1i32, 0u64)
         if (m.isErr()) {
             spinUnlockAddr(p + PROC_OFF_SLAB_LOCK)
             return 0u64
@@ -1001,7 +1045,7 @@ func resetCachedStack(cjt: UInt64): Bool {
     if (rawReadU64(cjt + CJT_OFF_STK_SLAB) == 0u64 && sysMprotect(top, releaseBytes, VMEM_PROT_NONE).isErr()) {
         return false
     }
-    let _ = sysMadvise(top, releaseBytes, VMEM_MADV_DONTNEED)
+    let _ = sysMadvise(top, releaseBytes, STACK_DISCARD)
     let protect = rawReadU64(cjt + CJT_OFF_STK_PROTECT) != 0u64
     rawWriteU64(cjt + CJT_OFF_STK_TOP, newTop)
     rawWriteU64(cjt + CJT_OFF_STK_SIZE, retain)
@@ -1664,7 +1708,7 @@ func cjthreadMemFree(cjt: UInt64): Unit {
         // exceptional deep frames even if this slot is never reused.
         let size = rawReadU64(cjt + CJT_OFF_STK_SIZE)
         if (size > STABLE_STACK_RETAIN_LIMIT) {
-            let _ = sysMadvise(rawReadU64(cjt + CJT_OFF_STK_TOP), size, VMEM_MADV_DONTNEED)
+            let _ = sysMadvise(rawReadU64(cjt + CJT_OFF_STK_TOP), size, STACK_DISCARD)
         }
         freeSlabTask(cjt, slab)
     } else {
