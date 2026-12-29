@@ -1736,6 +1736,218 @@ func testMccGcRefsAndDedup(): Unit {
     let _ = zRuntimeHeapShutdown()
 }
 
+// Verifies 64-bit word-op zRemsetMoveObject against a bit-by-bit oracle across
+// arbitrary bit offsets, cross-word boundaries, disjoint moves, and overlapping
+// downward in-place slides with stale destination bits and guard bits.
+@OverflowWrapping
+func testRemsetWordMove(): Unit {
+    let h = zHeapCreate(16u64 * MIB, 128u64 * MIB, 2u64)
+    let a = ZPageAllocator(h)
+    let p0 = a.allocPage(0u8, 64u64, 15u8) // old page 0
+    let p1 = a.allocPage(0u8, 64u64, 15u8) // old page 1
+    check(p0 != 0u64 && p1 != 0u64, "allocated two old pages")
+    let rs = ZRememberedSet(h)
+    let base0 = zAddressOf(h, zLd(p0 + ZP_START))
+    let base1 = zAddressOf(h, zLd(p1 + ZP_START))
+    let map = zLd(h + ZH_REMSET_0 + (zLdAcq(h + ZH_REMSET_CURRENT) << 3u64))
+    let windowBits = 512u64 // 8 words = 4096 heap bytes per test region
+
+    func runCase(samePage: Bool, sBitOff: UInt64, dBitOff: UInt64, nBits: UInt64, seed: UInt64): Bool {
+        // Clear both 512-bit windows
+        zZero(map + (zOffsetOf(h, base0) >> 6u64), 64u64)
+        zZero(map + (zOffsetOf(h, base1) >> 6u64), 64u64)
+        // Build expected bit array for region 0 (and region 1 if disjoint)
+        let exp0 = Array<Bool>(Int64(windowBits), repeat: false)
+        let exp1 = Array<Bool>(Int64(windowBits), repeat: false)
+        var rng = seed
+        var b = 0u64
+        while (b < windowBits) {
+            rng = rng ^ (rng << 13u64)
+            rng = rng ^ (rng >> 7u64)
+            rng = rng ^ (rng << 17u64)
+            if ((rng & 3u64) == 0u64) {
+                let _ = rs.remember(base0, base0 + b * 8u64)
+                exp0[Int64(b)] = true
+            }
+            if (!samePage && ((rng >> 4u64) & 3u64) == 0u64) {
+                let _ = rs.remember(base1, base1 + b * 8u64)
+                exp1[Int64(b)] = true
+            }
+            b += 1u64
+        }
+        // Apply bit-by-bit reference oracle
+        var k = 0u64
+        while (k < nBits) {
+            let bit = exp0[Int64(sBitOff + k)]
+            exp0[Int64(sBitOff + k)] = false
+            if (samePage) {
+                exp0[Int64(dBitOff + k)] = bit
+            } else {
+                exp1[Int64(dBitOff + k)] = bit
+            }
+            k += 1u64
+        }
+        let fromAddr = base0 + sBitOff * 8u64
+        let toAddr = (if (samePage) { base0 } else { base1 }) + dBitOff * 8u64
+        zRemsetMoveObject(h, fromAddr, toAddr, nBits * 8u64)
+        // Verify EVERY bit in both windows (including guards outside [src/dst])
+        b = 0u64
+        while (b < windowBits) {
+            if (rs.isRemembered(base0 + b * 8u64) != exp0[Int64(b)]) { return false }
+            if (!samePage && rs.isRemembered(base1 + b * 8u64) != exp1[Int64(b)]) { return false }
+            b += 1u64
+        }
+        return true
+    }
+
+    let offsets: Array<UInt64> = [0u64, 1u64, 7u64, 31u64, 62u64, 63u64, 64u64, 65u64, 127u64]
+    let lengths: Array<UInt64> = [1u64, 2u64, 7u64, 8u64, 63u64, 64u64, 65u64, 128u64, 193u64]
+    var okDisjoint = true
+    var okOverlap = true
+    var seed = 0x123456789ABCDEFu64
+    for (so in offsets) {
+        for (doff in offsets) {
+            for (len in lengths) {
+                seed += 0x9E3779B97F4A7C15u64
+                if (!runCase(false, so, doff, len, seed)) { okDisjoint = false }
+                if (doff <= so) {
+                    if (!runCase(true, so, doff, len, seed ^ 0x55AA55AAu64)) { okOverlap = false }
+                }
+            }
+        }
+    }
+    check(okDisjoint, "word-op zRemsetMoveObject matches oracle across all disjoint alignments/sizes")
+    check(okOverlap, "word-op zRemsetMoveObject matches oracle across all overlapping in-place slides")
+    a.freePage(p0)
+    a.freePage(p1)
+    zHeapDestroy(h)
+}
+
+// Many mutators racing concurrently with GC workers to relocate the EXACT SAME
+// shared pages simultaneously (minor, major old-to-old, and tight in-place).
+func testRelocateRace(): Unit {
+    let h = zHeapCreate(24u64 * MIB, 512u64 * MIB, 1u64)
+    let t = Types()
+    let d = ZDriver(h)
+    let shared = vmemCommitAnon(4096u64) // [0]=stop, [1]=done, [2]=bad, [3]=loads, [4]=sharedTable
+    let threads = 8u64
+    let tableLen = 2048u64
+
+    // Build one shared table of nodes with old-to-young cross edges so every mutator
+    // races on the exact same pages during every single minor & major relocation.
+    let initM = zMutatorCreate(h, 4u64)
+    zMutatorResume(initM)
+    let tbl = zMutatorAlloc(initM, t.nodes, tableLen)
+    var k = 0u64
+    while (k < tableLen) {
+        let n = newNode(initM, t, k + 1000u64)
+        let child = newNode(initM, t, k + 100000u64)
+        zFieldStore(initM, n + 8u64, child)
+        zFieldStore(initM, tbl + 16u64 + k * 8u64, n)
+        k += 1u64
+    }
+    zRootSet(initM, 0u64, tbl)
+    zMutatorPark(initM)
+
+    // Spawn 8 mutators that all hold the SAME shared table root and hammer loads
+    // & allocations concurrently while GC drives minor + major + tight collections.
+    var i = 0u64
+    while (i < threads) {
+        let m = zMutatorCreate(h, 4u64)
+        zMutatorResume(m)
+        zRootSet(m, 0u64, tbl)
+        zMutatorPark(m)
+        let tid = i
+        spawn { =>
+            zMutatorResume(m)
+            var rng = 0xCAFEBABE1234567u64 + tid * 31337u64
+            var bad = 0u64
+            var loads = 0u64
+            while (zLdAcq(shared) == 0u64) {
+                zMutatorPoll(m)
+                let rootTbl = zRootGet(m, 0u64)
+                if (rootTbl == 0u64 || zPageOf(h, rootTbl) == 0u64) {
+                    bad += 1u64
+                    break
+                }
+                // Walk a contiguous stripe of the shared table to maximize same-page CAS races
+                var s = 0u64
+                while (s < 32u64) {
+                    rng = rng ^ ((rng & 0x7FFFFFFFFFFu64) << 13u64)
+                    rng = rng ^ (rng >> 7u64)
+                    rng = rng ^ ((rng & 0x7FFFFFFFFFFFu64) << 17u64)
+                    let idx = (rng >> 8u64) % tableLen
+                    let n = zFieldLoad(m, rootTbl + 16u64 + idx * 8u64)
+                    if (n == 0u64 || zPageOf(h, n) == 0u64 || zLd(n + 24u64) != idx + 1000u64) {
+                        bad += 1u64
+                    } else {
+                        let ch = zFieldLoad(m, n + 8u64)
+                        if (ch == 0u64 || zPageOf(h, ch) == 0u64 || zLd(ch + 24u64) != idx + 100000u64) {
+                            bad += 1u64
+                        }
+                    }
+                    loads += 2u64
+                    s += 1u64
+                }
+                // Create young churn & occasional old->young updates
+                let garbage = newNode(m, t, 777u64)
+                if (garbage != 0u64 && (loads & 255u64) == 0u64) {
+                    let idx = (rng >> 16u64) % tableLen
+                    let n = zFieldLoad(m, rootTbl + 16u64 + idx * 8u64)
+                    if (n != 0u64) {
+                        let fresh = newNode(m, t, idx + 100000u64)
+                        if (fresh != 0u64) {
+                            zFieldStore(m, n + 8u64, fresh)
+                        }
+                    }
+                }
+            }
+            zAdd(shared + 16u64, bad)
+            zAdd(shared + 24u64, loads)
+            zMutatorPark(m)
+            zAdd(shared + 8u64, 1u64)
+        }
+        i += 1u64
+    }
+
+    var cycle = 0
+    var ok = true
+    while (cycle < 40) {
+        ok = (if (cycle % 3 == 2) { d.collectMajor() } else { d.collectMinor() }) && ok
+        cycle += 1
+    }
+    zStRel(shared, 1u64)
+    while (zLdAcq(shared + 8u64) != threads) {
+        let _ = sysSchedYield()
+    }
+    ok = d.collectMajor() && ok
+
+    // Final single-threaded full integrity verification of every shared table entry
+    zMutatorResume(initM)
+    let finalTbl = zRootGet(initM, 0u64)
+    var intact = 0u64
+    k = 0u64
+    while (k < tableLen) {
+        let n = zFieldLoad(initM, finalTbl + 16u64 + k * 8u64)
+        if (n != 0u64 && zPageOf(h, n) != 0u64 && zLd(n + 24u64) == k + 1000u64) {
+            let ch = zFieldLoad(initM, n + 8u64)
+            if (ch != 0u64 && zPageOf(h, ch) != 0u64 && zLd(ch + 24u64) == k + 100000u64) {
+                intact += 1u64
+            }
+        }
+        k += 1u64
+    }
+    zMutatorPark(initM)
+    println("  reloc-race: loads=${zLd(shared + 24u64)} intact=${intact}/${tableLen} mutator-reloc=${d.stat(ZH_STAT_MUTATOR_RELOCATED)} promoted=${d.stat(ZH_STAT_PROMOTED)} in-place=${d.stat(ZH_STAT_IN_PLACE)} bad=${zLd(shared + 16u64)}")
+    check(ok, "all concurrent race cycles complete")
+    eq(zLd(shared + 16u64), 0u64, "zero damaged objects under 8-thread same-page relocation race")
+    eq(intact, tableLen, "all 2048 shared nodes and old-to-young children intact after race")
+    eq(d.stat(ZH_STAT_BAD_REFS), 0u64, "zero bad refs under concurrent relocation race")
+    check(d.stat(ZH_STAT_MUTATOR_RELOCATED) > 0u64, "mutators actively raced to relocate objects")
+    let _ = vmemRelease(shared, 4096u64)
+    zHeapDestroy(h)
+}
+
 main(args: Array<String>): Int64 {
     let name = if (args.size > 0) { args[0] } else { "" }
     match (name) {
@@ -1743,6 +1955,8 @@ main(args: Array<String>): Int64 {
         case "live" => testLive()
         case "minor" => testMinor()
         case "remset" => testRemset()
+        case "remset-word-move" => testRemsetWordMove()
+        case "reloc-race" => testRelocateRace()
         case "static-roots" => testStaticRoots()
         case "gc-headroom" => testGCHeadroom()
         case "gc-large" => testLargeHeapPacing()

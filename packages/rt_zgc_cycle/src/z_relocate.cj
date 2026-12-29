@@ -17,10 +17,11 @@
 
 package rt_zgc_cycle
 
-import rt_mem.{atomicCasValU64}
-
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
-import rt_mem.{cpuPause, rawMemCopy, rawMemMove}
+import rt_mem.{
+    atomicCasValU64, atomicLoadAcquireU32, atomicFetchAddU32, atomicFetchSubU32,
+    atomicFenceSeqCst, cpuPause, rawMemCopy, rawMemMove
+}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32, osAddrWakeAll32}
 import rt_zgc.{
     ZColorState, ZPointer, ZAddress, ZAddressUnsafe, ZOffset, ZForwarding, zForwardingNEntries,
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
@@ -31,13 +32,119 @@ import rt_zgc.{
 // Private sets of small relocation targets, indexed by worker and age.
 const Z_FRAGMENTATION_LIMIT: UInt64 = 5u64
 const Z_YOUNG_COMPACTION_LIMIT: UInt64 = 25u64
-const Z_FWD_HEADER_BYTES: UInt64 = 128u64   // ZForwarding, entries follow
-const Z_FWD_LOCK = 80u64 // zero-initialized FutexMutex in the header after ZForwarding
+const Z_FWD_HEADER_BYTES: UInt64 = 128u64   // ZForwarding (80B), wait state follows
 const ZP_REMAP = 4u64 // ZPage.relocatePromoted, closed page for major remap
 const Z_FWD_DONE: UInt64 = 64u64            // ZForwarding.done
+const Z_FWD_REF_COUNT: UInt64 = 72u64       // ZForwarding.refCount (starts at 1; negative = claimed)
+const Z_FWD_WAIT_EPOCH: UInt64 = 80u64      // UInt32 futex epoch for refCount/done transitions
+const Z_FWD_WAITERS: UInt64 = 84u64         // UInt32 waiter count (avoids wake syscall when 0)
 const Z_SELECT_NONE: UInt64 = 0u64
 const Z_SELECT_FLIP: UInt64 = 1u64
 const Z_SELECT_RELOCATE: UInt64 = 2u64
+
+// --- forwarding reference counting (HotSpot zForwarding.cpp:85-183) -----------
+// refCount > 0: active retainers (starts at 1 for the owning relocation worker).
+// refCount < 0: page claimed for in-place compaction or teardown; no new retainers.
+// refCount == 0: page detached/released.
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdWakeWaiters(fwd: UInt64): Unit {
+    let _ = atomicFetchAddU32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH), 1u32)
+    atomicFenceSeqCst()
+    if (atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAITERS)) != 0u32) {
+        let _ = osAddrWakeAll32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH))
+    }
+}
+
+// Returns 1 if retained, 0 if already released, -1 if claimed.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdRetainPage(fwd: UInt64): Int64 {
+    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
+    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    while (true) {
+        let rc = Int64(cur)
+        if (rc == 0) { return 0 }
+        if (rc < 0) { return -1 }
+        let next = UInt64(rc + 1)
+        let prev = atomicCasValU64(ptr, cur, next)
+        if (prev == cur) { return 1 }
+        cur = prev
+    }
+    return 0
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdReleasePage(fwd: UInt64): Unit {
+    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
+    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    while (true) {
+        let rc = Int64(cur)
+        let next = if (rc > 0) { UInt64(rc - 1) } else { UInt64(rc + 1) }
+        let prev = atomicCasValU64(ptr, cur, next)
+        if (prev == cur) {
+            if ((rc == 1 || rc == -2 || rc == -1) &&
+                atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAITERS)) != 0u32) {
+                zFwdWakeWaiters(fwd)
+            }
+            return
+        }
+        cur = prev
+    }
+}
+
+// Inverts positive refCount -> -refCount and waits until all other retainers drain to -1.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdClaimPage(fwd: UInt64): Unit {
+    let ptr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
+    var cur = zLdAcq(fwd + Z_FWD_REF_COUNT)
+    while (true) {
+        let rc = Int64(cur)
+        let neg = UInt64(0 - rc)
+        let prev = atomicCasValU64(ptr, cur, neg)
+        if (prev == cur) {
+            if (rc != 1) {
+                while (Int64(zLdAcq(fwd + Z_FWD_REF_COUNT)) != -1) {
+                    let epoch = atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH))
+                    let _ = atomicFetchAddU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
+                    atomicFenceSeqCst()
+                    if (Int64(zLdAcq(fwd + Z_FWD_REF_COUNT)) != -1) {
+                        let _ = osAddrWait32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH), epoch, 0u64)
+                    }
+                    let _ = atomicFetchSubU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
+                }
+            }
+            return
+        }
+        cur = prev
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zFwdWaitDone(fwd: UInt64): Unit {
+    if (zLdAcq(fwd + Z_FWD_DONE) != 0u64) { return }
+    let epoch = atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH))
+    let _ = atomicFetchAddU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
+    atomicFenceSeqCst()
+    if (zLdAcq(fwd + Z_FWD_DONE) == 0u64) {
+        let _ = osAddrWait32(zU32Ptr(fwd + Z_FWD_WAIT_EPOCH), epoch, 0u64)
+    }
+    let _ = atomicFetchSubU32(zU32Ptr(fwd + Z_FWD_WAITERS), 1u32)
+}
 
 // --- remapping ----------------------------------------------------------------
 
@@ -82,16 +189,16 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
     }
     let f = unsafe { zU64ToForwardingPtr(fwd).read() }
     while (true) {
-        let found = f.findAddress(ZAddressUnsafe.make(addr), cfg)[0].raw
-        if (found != 0u64) {
-            return found
+        let hit = f.findAddress(ZAddressUnsafe.make(addr), cfg)
+        if (hit[0].raw != 0u64) {
+            return hit[0].raw
         }
         if (zLdAcq(fwd + Z_FWD_DONE) != 0u64) {
             // Every live object is forwarded; this address belongs to a dead object.
             let last = f.findAddress(ZAddressUnsafe.make(addr), cfg)[0].raw
             return if (last != 0u64) { last } else { addr }
         }
-        let moved = zRelocateObject(h, fwd, f, addr, cfg, driver, 0u64)
+        let moved = zRelocateObject(h, fwd, f, addr, hit[1], 0u64, cfg, driver, 0u64)
         if (moved != 0u64 || driver) {
             return moved
         }
@@ -101,9 +208,8 @@ func zForwardObject(h: UInt64, which: UInt64, addr: UInt64, cfg: ZColorState, dr
             zCompactInPlace(h, fwd, f, cfg)
             continue
         }
-        // No target memory: wait for the driver to compact this page in place.
-        cpuPause()
-        let _ = sysSchedYield()
+        // No target memory or page claimed for in-place compaction: wait until done.
+        zFwdWaitDone(fwd)
     }
     return addr
 }
@@ -173,7 +279,7 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
     zLock(h, ZH_RELOC_LOCK)
     let latest = zLdAcq(slot)
     var addr = 0u64
-    if (latest != current && latest != 0u64) {
+    if (latest != 0u64) {
         addr = zPageAllocObjectAtomic(zU64ToPagePtr(latest), bytes, base)
     }
     if (addr == 0u64) {
@@ -211,25 +317,45 @@ func zAllocWorkerTarget(h: UInt64, slot: UInt64, kind: UInt8, age: UInt8, bytes:
     return zBumpPage(d, kind, bytes, zLd(h + ZH_HEAP_BASE))
 }
 
-// Copies one object out of its page. Returns 0 if no target memory is available.
+// Rewinds a lost relocation target allocation if `top` has not moved past it.
+// If another thread already allocated above `to`, the complete copied object
+// remains safely parseable by page walks and will be reclaimed on the next cycle.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: ZColorState, driver: Bool, targets: UInt64): UInt64 {
-    zLock(fwd, Z_FWD_LOCK)
-    let hit = f.findAddress(ZAddressUnsafe.make(addr), cfg)
-    if (hit[0].raw != 0u64) {
-        zUnlock(fwd, Z_FWD_LOCK)
-        return hit[0].raw
+func zUndoAllocTarget(h: UInt64, to: UInt64, bytes: UInt64): Unit {
+    let d = zPageOf(h, to)
+    if (d == 0u64) { return }
+    let off = zOffsetOf(h, to)
+    let aligned = zAlign(bytes, zPageAlign(d))
+    let _ = atomicCasValU64(zU64ToU64Ptr(d + ZP_TOP), off + aligned, off)
+}
+
+// Lock-free copy-then-CAS relocation (HotSpot zRelocate.cpp:360-410, :610-650).
+// Retains the source page on mutator paths, allocates target memory, copies
+// the object, and atomically inserts the forwarding entry via CAS. On CAS loss,
+// undoes the target bump (if still at top) and returns the winning address.
+// Returns 0 if no target memory is available or the source page was claimed/released.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cursor: UInt64,
+    fromPage: UInt64, cfg: ZColorState, driver: Bool, targets: UInt64): UInt64 {
+    if (!driver) {
+        let retained = zFwdRetainPage(fwd)
+        if (retained <= 0) {
+            return 0u64
+        }
+        // Dead objects (e.g. SATB pre-store references) must not consume target
+        // space or forwarding table slots while evacuation is still in progress.
+        if (!zBitTest(zLd(h + ZH_LIVE_MAP), zOffsetOf(h, addr))) {
+            zFwdReleasePage(fwd)
+            return addr
+        }
     }
-    // A miss may have raced the last copy and page retirement. Never
-    // interpret a recycled source page as an object from this forwarding.
-    if (!driver && zLdAcq(fwd + Z_FWD_DONE) != 0u64) {
-        zUnlock(fwd, Z_FWD_LOCK)
-        return addr
-    }
-    let from = zPageOf(h, addr)
+    let from = if (fromPage != 0u64) { fromPage } else { zPageOf(h, addr) }
     let bytes = zObjectSize(addr)
     let kind = zLd8(from + ZP_TYPE)
     let age = UInt64(f.toAge)
@@ -238,18 +364,35 @@ func zRelocateObject(h: UInt64, fwd: UInt64, f: ZForwarding, addr: UInt64, cfg: 
     } else {
         zAllocTarget(h, kind, age, bytes)
     }
-    if (to != 0u64) {
-        zCopyUp(addr, to, bytes)
-        zFinishCopy(h, f, addr, to, bytes, hit[1], cfg)
+    if (to == 0u64) {
+        if (!driver) { zFwdReleasePage(fwd) }
+        return 0u64
+    }
+    rawMemCopy(to, addr, bytes)
+    let winner = f.insertAddress(ZAddress.make(addr), ZAddress.make(to), cursor, cfg).raw
+    if (winner == to) {
+        // Only the CAS winner performs remembered-set upkeep and accounting.
+        // Source page remains retained until after remset upkeep finishes.
+        if (f.fromAge == Z_PAGE_AGE_OLD) {
+            zRemsetCopyObject(h, addr, to, bytes)
+        } else if (f.toAge == Z_PAGE_AGE_OLD) {
+            zRememberPromotedFields(h, to, cfg)
+            zAdd(h + ZH_STAT_PROMOTED, 1u64)
+        }
         if (!driver) {
             zAdd(h + ZH_STAT_MUTATOR_RELOCATED, 1u64)
         }
+    } else {
+        zUndoAllocTarget(h, to, bytes)
     }
-    zUnlock(fwd, Z_FWD_LOCK)
-    return to
+    if (!driver) {
+        zFwdReleasePage(fwd)
+    }
+    return winner
 }
 
-// Remembered-set upkeep, then publication of the forwarding entry.
+// Remembered-set upkeep, then publication of the forwarding entry (in-place path;
+// caller holds exclusive ownership via zFwdClaimPage).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -600,33 +743,42 @@ func zRelocateWorker(h: UInt64, young: Bool, id: UInt64): Unit {
 @NoWriteBarrierRec
 func zRelocatePage(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState, targets: UInt64): Unit {
     let live = zLd(h + ZH_LIVE_MAP)
-    let end = zLdAcq(zPageOf(h, zAddressOf(h, f.startOffset)) + ZP_TOP)
+    let d = zPageOf(h, zAddressOf(h, f.startOffset))
+    let end = zLdAcq(d + ZP_TOP)
     var off = zBitNext(live, f.startOffset, end)
     while (off < end) {
-        if (zRelocateObject(h, fwd, f, zAddressOf(h, off), cfg, true, targets) == 0u64) {
-            zCompactInPlace(h, fwd, f, cfg)
-            return
+        let addr = zAddressOf(h, off)
+        let hit = f.findAddress(ZAddressUnsafe.make(addr), cfg)
+        if (hit[0].raw == 0u64) {
+            if (zRelocateObject(h, fwd, f, addr, hit[1], d, cfg, true, targets) == 0u64) {
+                zCompactInPlace(h, fwd, f, cfg)
+                return
+            }
         }
         off = zBitNext(live, off + 8u64, end)
     }
-    zLock(fwd, Z_FWD_LOCK)
-    let d = zPageOf(h, zAddressOf(h, f.startOffset))
     zAdd(h + ZH_STAT_RELOCATED, zLd(d + ZP_LIVE_OBJECTS))
-    // All previous copies released this same lock. A later miss must
-    // recheck done under it before accessing the source descriptor.
+    // Publish done before detaching so any miss rechecks the completed table.
+    // Wait until all concurrent retainers release the source page before freeing it.
     zForwardingMarkDoneAtomic(zU64ToForwardingPtr(fwd))
-    zUnlock(fwd, Z_FWD_LOCK)
+    let rcPtr = zU64ToU64Ptr(fwd + Z_FWD_REF_COUNT)
+    if (atomicCasValU64(rcPtr, 1u64, 0u64) != 1u64) {
+        zFwdClaimPage(fwd)
+        zFwdReleasePage(fwd)
+    } else if (atomicLoadAcquireU32(zU32Ptr(fwd + Z_FWD_WAITERS)) != 0u32) {
+        zFwdWakeWaiters(fwd)
+    }
     zFreePage(h, d)
 }
 
 // Slides the objects not yet copied out to the start of their own page, which then serves
-// as the next relocation target. Holding the lock keeps mutators out of half-moved memory.
+// as the next relocation target. Claiming the page keeps mutators out of half-moved memory.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): Unit {
-    zLock(fwd, Z_FWD_LOCK)
+    zFwdClaimPage(fwd)
     zForwardingSetInPlaceAtomic(zU64ToForwardingPtr(fwd))
     let d = zPageOf(h, zAddressOf(h, f.startOffset))
     let live = zLd(h + ZH_LIVE_MAP)
@@ -648,7 +800,11 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
                 zCopyUp(from, to, bytes)
             }
             zFinishCopy(h, f, from, to, bytes, hit[1], cfg)
-            top = top + zAlign(bytes, align)
+            let nextTop = top + zAlign(bytes, align)
+            if (f.fromAge == Z_PAGE_AGE_OLD && nextTop > top + bytes) {
+                zRemsetClearRange(h, top + bytes, nextTop)
+            }
+            top = nextTop
         }
     }
     zRemsetClearRange(h, top, end)
@@ -669,7 +825,7 @@ func zCompactInPlace(h: UInt64, fwd: UInt64, f: ZForwarding, cfg: ZColorState): 
     if (f.fromAge == Z_PAGE_AGE_OLD) {
         zAdd(h + ZH_STAT_IN_PLACE_OLD, 1u64)
     }
-    zUnlock(fwd, Z_FWD_LOCK)
+    zFwdReleasePage(fwd)
 }
 
 @OverflowWrapping

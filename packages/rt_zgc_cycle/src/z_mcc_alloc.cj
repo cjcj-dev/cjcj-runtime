@@ -10,6 +10,7 @@
 package rt_zgc_cycle
 
 import rt_mem.rawMemCopy
+import rt_sys.{sysCarrierTls, TLD_OFFSET_MUTATOR}
 import rt_obj.{
     initObjectHeaderRelease, StateWord, isRefTypeKind,
     OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, MAX_MANAGED_ARRAY_BYTES,
@@ -26,7 +27,8 @@ import rt_obj.{
     TYPE_KIND_VARRAY, TYPE_KIND_TUPLE, TYPE_KIND_STRUCT, TYPE_KIND_ENUM
 }
 import rt_zgc.{
-    zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE
+    zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE,
+    Z_OBJECT_SIZE_LIMIT_SMALL
 }
 
 // =============================================================================
@@ -66,6 +68,7 @@ func zMulCheckedU64(a: UInt64, b: UInt64, limit: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func zCalcArrayBytes(nElems: Int64, elemBytes: UInt64): UInt64 {
     if (nElems < 0) {
         return 0u64
@@ -74,30 +77,19 @@ func zCalcArrayBytes(nElems: Int64, elemBytes: UInt64): UInt64 {
     if (elemBytes == 0u64 || nElems == 0) {
         return hdr
     }
+    let n = UInt64(nElems)
     let maxPayload = MAX_MANAGED_ARRAY_BYTES - hdr - 8u64
-    let payload = zMulCheckedU64(UInt64(nElems), elemBytes, maxPayload)
+    // Fast path: 32-bit operands cannot overflow 64-bit multiplication.
+    let payload = if (((n | elemBytes) >> 32u64) == 0u64) {
+        let p = n * elemBytes
+        if (p > maxPayload) { Z_NO_OFFSET } else { p }
+    } else {
+        zMulCheckedU64(n, elemBytes, maxPayload)
+    }
     if (payload == Z_NO_OFFSET) {
         return 0u64
     }
     return zAlign(hdr + payload, 8u64)
-}
-
-// Allocates `bytes` from the live ZGC heap, triggering a minor then major GC on stall.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
-    if (h == 0u64 || m == 0u64 || bytes == 0u64) {
-        return 0u64
-    }
-    let addr = zAllocRaw(m, bytes, true)
-    // TLAB bytes (including inline bumps) are counted together at retirement.
-    if (addr != 0u64 && (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL || zLd(m + ZM_TLAB) == 0u64)) {
-        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
-    }
-    return addr
 }
 
 // Allocates from a pinned page (ZP_PINNED = 1), guaranteed never to relocate.
@@ -166,6 +158,32 @@ func zTryPinnedPage(h: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64
 //                    `MCC_NewGenericObject`)
 // =============================================================================
 
+// Outlined slow path for object allocation when fast TLAB bump misses.
+// Reuses already-resolved (h, m) to avoid a second carrier TLS lookup on TLAB refills.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMccNewObjectSlow(klass: UInt64, bytes: UInt64, hIn: UInt64, mIn: UInt64): UInt64 {
+    let h = if (hIn != 0u64) { hIn } else { zRuntimeEnsureHeap() }
+    let m = if (mIn != 0u64) { mIn } else { zRuntimeCurrentMutator(h) }
+    if (h == 0u64 || m == 0u64) {
+        return 0u64
+    }
+    let addr = zAllocRaw(m, bytes, true)
+    if (addr == 0u64) {
+        return 0u64
+    }
+    if (bytes > Z_OBJECT_SIZE_LIMIT_SMALL) {
+        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
+        zZero(addr + 8u64, bytes - 8u64)
+    } else if (zLd(m + ZM_TLAB) == 0u64) {
+        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
+    }
+    zStRel(addr, StateWord.encode(klass, false).rawBits)
+    return addr
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -177,15 +195,27 @@ public func zMccNewObject(klass: UInt64, size: UInt32): UInt64 {
     let minBytes = UInt64(OBJECT_HEADER_SIZE)
     let rawBytes = if (UInt64(size) < minBytes) { minBytes } else { UInt64(size) }
     let bytes = zAlign(rawBytes, 8u64)
-    let h = zRuntimeEnsureHeap()
-    let m = zRuntimeCurrentMutator(h)
-    let addr = zAllocHeapBytesRetry(h, m, bytes)
-    if (addr == 0u64) {
-        return 0u64
+    let h = zRuntimeBoundHeap()
+    var m = 0u64
+    if (h != 0u64) {
+        let tls = sysCarrierTls()
+        if (tls != 0u64) {
+            let cand = zLd(tls + TLD_OFFSET_MUTATOR)
+            if (cand != 0u64 && zLd(cand + ZM_HEAP) == h) {
+                m = cand
+                let buf = zLd(cand + ZM_TLAB)
+                if (buf != 0u64) {
+                    let top = zLd(buf)
+                    if (bytes <= zLd(buf + 8u64) - top) {
+                        zSt(buf, top + bytes)
+                        zStRel(top, StateWord.encode(klass, false).rawBits)
+                        return top
+                    }
+                }
+            }
+        }
     }
-    if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 8u64, bytes - 8u64) }
-    zStRel(addr, StateWord.encode(klass, false).rawBits)
-    return addr
+    return zMccNewObjectSlow(klass, bytes, h, m)
 }
 
 @OverflowWrapping
@@ -240,6 +270,32 @@ public func zMccNewGenericObject(klass: UInt64, size: UInt32): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func zAllocArraySlow(arrayInfo: UInt64, nElems: Int64, bytes: UInt64, hIn: UInt64, mIn: UInt64): UInt64 {
+    let h = if (hIn != 0u64) { hIn } else { zRuntimeEnsureHeap() }
+    let m = if (mIn != 0u64) { mIn } else { zRuntimeCurrentMutator(h) }
+    if (h == 0u64 || m == 0u64) {
+        return 0u64
+    }
+    let addr = zAllocRaw(m, bytes, true)
+    if (addr == 0u64) {
+        return 0u64
+    }
+    if (bytes > Z_OBJECT_SIZE_LIMIT_SMALL) {
+        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
+        zZero(addr + 16u64, bytes - 16u64)
+    } else if (zLd(m + ZM_TLAB) == 0u64) {
+        zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
+    }
+    zSt(addr + 8u64, UInt64(nElems))
+    zStRel(addr, StateWord.encode(arrayInfo, false).rawBits)
+    return addr
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
 func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): UInt64 {
     if (arrayInfo == 0u64 || nElems < 0) {
         return 0u64
@@ -248,16 +304,28 @@ func zAllocArrayWithWidth(arrayInfo: UInt64, nElems: Int64, elemBytes: UInt64): 
     if (bytes == 0u64) {
         return 0u64
     }
-    let h = zRuntimeEnsureHeap()
-    let m = zRuntimeCurrentMutator(h)
-    let addr = zAllocHeapBytesRetry(h, m, bytes)
-    if (addr == 0u64) {
-        return 0u64
+    let h = zRuntimeBoundHeap()
+    var m = 0u64
+    if (h != 0u64) {
+        let tls = sysCarrierTls()
+        if (tls != 0u64) {
+            let cand = zLd(tls + TLD_OFFSET_MUTATOR)
+            if (cand != 0u64 && zLd(cand + ZM_HEAP) == h) {
+                m = cand
+                let buf = zLd(cand + ZM_TLAB)
+                if (buf != 0u64) {
+                    let top = zLd(buf)
+                    if (bytes <= zLd(buf + 8u64) - top) {
+                        zSt(buf, top + bytes)
+                        zSt(top + 8u64, UInt64(nElems))
+                        zStRel(top, StateWord.encode(arrayInfo, false).rawBits)
+                        return top
+                    }
+                }
+            }
+        }
     }
-    if (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL) { zZero(addr + 16u64, bytes - 16u64) }
-    zSt(addr + 8u64, UInt64(nElems))
-    zStRel(addr, StateWord.encode(arrayInfo, false).rawBits)
-    return addr
+    return zAllocArraySlow(arrayInfo, nElems, bytes, h, m)
 }
 
 @OverflowWrapping

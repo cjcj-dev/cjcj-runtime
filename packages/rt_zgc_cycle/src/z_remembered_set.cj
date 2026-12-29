@@ -104,6 +104,23 @@ func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
     return old
 }
 
+// Atomically replaces bits under `mask` with `value` (`(value & !mask) == 0`).
+// Skips the locked CAS when the target bits already match.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func zxReplaceBits(ptr: CPointer<UInt64>, mask: UInt64, value: UInt64): Unit {
+    var old = zxLoadU64(ptr)
+    while ((old & mask) != value) {
+        let desired = (old & !mask) | value
+        let seen = zxCasU64(ptr, old, desired)
+        if (seen == old) { return }
+        old = seen
+    }
+}
+
 @When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
@@ -413,24 +430,112 @@ func zScanRememberedField(h: UInt64, slot: UInt64, pair: UInt64): Unit {
     }
 }
 
-// Moves the current bits of a relocated old object; `to` may overlap below `from`.
+// Copies the current remset bits of a relocated old object between disjoint pages
+// (concurrent relocation): OR-only into `dst` so concurrent mutator store-barrier bits
+// on the winning to-space copy are never cleared; skips destination touches when 0.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRemsetMoveObject(h: UInt64, from: UInt64, to: UInt64, bytes: UInt64): Unit {
+func zRemsetCopyObject(h: UInt64, from: UInt64, to: UInt64, bytes: UInt64): Unit {
     let map = zRemsetCurrentMap(h)
-    let src = zOffsetOf(h, from)
-    let dst = zOffsetOf(h, to)
-    var i: UInt64 = 0u64
-    while (i < bytes) {
-        if (zBitTest(map, src + i)) {
-            zBitClear(map, src + i)
-            let _ = zBitSet(map, dst + i)
+    var sBit = zOffsetOf(h, from) >> 3u64
+    var dBit = zOffsetOf(h, to) >> 3u64
+    var rem = (bytes + 7u64) >> 3u64
+    if (rem == 0u64 || sBit == dBit) { return }
+    while (rem != 0u64) {
+        let dWord = dBit >> 6u64
+        let dOff = dBit & 63u64
+        let dRoom = 64u64 - dOff
+        let chunk = if (rem < dRoom) { rem } else { dRoom }
+        let chunkMask = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 - chunk) & 63u64)
+
+        let sWord = sBit >> 6u64
+        let sOff = sBit & 63u64
+        let sRoom = 64u64 - sOff
+        let sLoPtr = zU64ToU64Ptr(map + (sWord << 3u64))
+        let rawLo = zxLoadU64(sLoPtr)
+        var bits = 0u64
+        if (chunk <= sRoom) {
+            bits = (rawLo >> sOff) & chunkMask
+            if (bits != 0u64) {
+                let _ = atomicFetchAndU64(sLoPtr, !(chunkMask << sOff))
+                let _ = zxSetBits(zU64ToU64Ptr(map + (dWord << 3u64)), bits << dOff)
+            }
         } else {
-            zBitClear(map, dst + i) // stale bit of a dead object compacted over
+            let sHiPtr = zU64ToU64Ptr(map + ((sWord + 1u64) << 3u64))
+            let rawHi = zxLoadU64(sHiPtr)
+            bits = ((rawLo >> sOff) | (rawHi << (sRoom & 63u64))) & chunkMask
+            if (bits != 0u64) {
+                let loClear = 0xFFFF_FFFF_FFFF_FFFFu64 << sOff
+                if ((rawLo & loClear) != 0u64) {
+                    let _ = atomicFetchAndU64(sLoPtr, !loClear)
+                }
+                let hiClear = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 - (chunk - sRoom)) & 63u64)
+                if ((rawHi & hiClear) != 0u64) {
+                    let _ = atomicFetchAndU64(sHiPtr, !hiClear)
+                }
+                let _ = zxSetBits(zU64ToU64Ptr(map + (dWord << 3u64)), bits << dOff)
+            }
         }
-        i = i + 8u64
+        sBit = sBit + chunk
+        dBit = dBit + chunk
+        rem = rem - chunk
+    }
+}
+
+// Moves the current bits of a relocated old object; `to` may overlap below `from`
+// (in-place compaction). Overwrites `dst` bits (clearing stale dead-object bits)
+// and clears `src` bits using 64-bit word shift/mask operations.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zRemsetMoveObject(h: UInt64, from: UInt64, to: UInt64, bytes: UInt64): Unit {
+    let map = zRemsetCurrentMap(h)
+    var sBit = zOffsetOf(h, from) >> 3u64
+    var dBit = zOffsetOf(h, to) >> 3u64
+    var rem = (bytes + 7u64) >> 3u64
+    if (rem == 0u64 || sBit == dBit) { return }
+    while (rem != 0u64) {
+        let dWord = dBit >> 6u64
+        let dOff = dBit & 63u64
+        let dRoom = 64u64 - dOff
+        let chunk = if (rem < dRoom) { rem } else { dRoom }
+        let chunkMask = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 - chunk) & 63u64)
+
+        let sWord = sBit >> 6u64
+        let sOff = sBit & 63u64
+        let sRoom = 64u64 - sOff
+        let sLoPtr = zU64ToU64Ptr(map + (sWord << 3u64))
+        let rawLo = zxLoadU64(sLoPtr)
+        var bits = 0u64
+        if (chunk <= sRoom) {
+            bits = (rawLo >> sOff) & chunkMask
+            if (bits != 0u64) {
+                let _ = atomicFetchAndU64(sLoPtr, !(chunkMask << sOff))
+            }
+        } else {
+            let sHiPtr = zU64ToU64Ptr(map + ((sWord + 1u64) << 3u64))
+            let rawHi = zxLoadU64(sHiPtr)
+            bits = ((rawLo >> sOff) | (rawHi << (sRoom & 63u64))) & chunkMask
+            if (bits != 0u64) {
+                let loClear = 0xFFFF_FFFF_FFFF_FFFFu64 << sOff
+                if ((rawLo & loClear) != 0u64) {
+                    let _ = atomicFetchAndU64(sLoPtr, !loClear)
+                }
+                let hiClear = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 - (chunk - sRoom)) & 63u64)
+                if ((rawHi & hiClear) != 0u64) {
+                    let _ = atomicFetchAndU64(sHiPtr, !hiClear)
+                }
+            }
+        }
+        let dPtr = zU64ToU64Ptr(map + (dWord << 3u64))
+        zxReplaceBits(dPtr, chunkMask << dOff, bits << dOff)
+
+        sBit = sBit + chunk
+        dBit = dBit + chunk
+        rem = rem - chunk
     }
 }
 
