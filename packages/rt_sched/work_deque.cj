@@ -500,3 +500,46 @@ public func dequeGrowWithDesc(
         return res
     }
 }
+
+// The live run queue has one tail producer. All consumers, including the
+// owner, advance the head. Never mix these operations with popBottom:
+// Chase-Lev lets an owner retreat across a speculative multi-item grab.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func runqGrab(dq: CPointer<WorkStealDeque>, dst: CPointer<UInt64>, limit: UInt64): UInt64 {
+    let head = dequeTopPtr(dq)
+    while (true) {
+        let h = atomicLoadI64(head, MEMORY_ORDER_ACQUIRE)
+        let t = atomicLoadI64(dequeBottomPtr(dq), MEMORY_ORDER_ACQUIRE)
+        if (t <= h) { return 0u64 }
+        let ring = unsafe { dequeLoadRingAcquire(dq).read() }
+        if (UInt64(t - h) > ring.capacity) { continue }
+        let half = (UInt64(t - h) + 1u64) >> 1u64
+        let count = if (half < limit) { half } else { limit }
+        var i = 0u64
+        while (i < count) {
+            let slot = dequeSlotPtr(ring.buffer, h + Int64(i), ring.mask)
+            unsafe { (dst + Int64(i)).write(atomicLoadU64(slot, MEMORY_ORDER_RELAXED)) }
+            i += 1u64
+        }
+        // Do not dereference speculative entries until this CAS commits.
+        if (atomicCasBoolI64(head, h, h + Int64(count))) { return count }
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func runqPutBatch(dq: CPointer<WorkStealDeque>, src: CPointer<UInt64>, count: UInt64): UInt64 {
+    let t = atomicLoadI64(dequeBottomPtr(dq), MEMORY_ORDER_RELAXED)
+    let h = atomicLoadI64(dequeTopPtr(dq), MEMORY_ORDER_ACQUIRE)
+    let ring = unsafe { dequeLoadRingRelaxed(dq).read() }
+    let room = ring.capacity - UInt64(t - h)
+    let n = if (count < room) { count } else { room }
+    var i = 0u64
+    while (i < n) {
+        let slot = dequeSlotPtr(ring.buffer, t + Int64(i), ring.mask)
+        atomicStoreU64(slot, unsafe { (src + Int64(i)).read() }, MEMORY_ORDER_RELAXED)
+        i += 1u64
+    }
+    if (n != 0u64) { atomicStoreI64(dequeBottomPtr(dq), t + Int64(n), MEMORY_ORDER_RELEASE) }
+    return n
+}

@@ -49,8 +49,8 @@ for count in 200000 1000000; do
         case "$phase" in
             initial) base_maps=$maps; base_size=$size ;;
             parked) (( maps - base_maps < 1024 )) ;;
-            # Bound residual slots by the four cached tasks per P, each
-            # potentially in a separate arena, plus worker and heap mappings.
+            # Bound retained stack slabs and spare mappings per P, plus
+            # worker and heap mappings.
             drained) (( size - base_size < 32 * 1024 * 1024 )) ;;
         esac
         kill -CONT "$pid"

@@ -86,6 +86,43 @@ func halfClose(): Bool {
     }
 }
 
+// With eight Ps this forces at least one heap past its initial 256 slots.
+// Leave half the long waits pending while cancelling and rearming the
+// others. A short deadline must not wait behind the old heap minimum.
+func deadlineBatch(): Bool {
+    let count = 2304
+    let fds = Array<Int32>(count, { _ => unsafe { eventfd(0, 0x800) } })
+    for (fd in fds) {
+        if (fd < 0 || unsafe { CJ_SchdfdRegisterAndNetpollAdd(fd) } != 0) { return false }
+    }
+    let tasks = Array<Future<Bool>>(count, { i =>
+        let fd = fds[i]
+        spawn {
+            unsafe {
+                var value = 0u64
+                let ns = if (i % 2 == 0) { 10000000000u64 } else { 20000000000u64 }
+                CJ_SchdfdWaitTimeout(fd, 0, ns) == 0 &&
+                    eventfd_read(fd, CPointer<UInt64>(inout value)) == 0 && value == 1 &&
+                    (i % 2 == 0 || CJ_SchdfdWaitTimeout(fd, 0, 500000) == 0x10100006)
+            }
+        }
+    })
+    while (getBlockingThreadCount() < count) { sleep(Duration.millisecond) }
+    for (parity in [1, 0]) {
+        for (i in 0..count) {
+            if (i % 2 == parity && unsafe { eventfd_write(fds[i], 1) } != 0) { return false }
+        }
+        for (i in 0..count) {
+            if (i % 2 == parity && !tasks[i].get()) { return false }
+        }
+    }
+    for (fd in fds) {
+        if (unsafe { CJ_SchdfdDeregister(fd) != 0 || close(fd) != 0 }) { return false }
+    }
+    println("timed eventfds=${count} shorter deadlines and cancellation passed")
+    return true
+}
+
 // Park one CJThread per distinct kernel poll descriptor before starting I/O.
 func epollFanout(count: Int64): Int64 {
     let fds = Array<Int32>(count, { _ => unsafe { eventfd(0, 0) } })
@@ -122,6 +159,7 @@ main(args: Array<String>): Int64 {
     if (args.size == 1) { return epollFanout(Int64.parse(args[0])) }
     if (!earlyEdge()) { return 16 }
     if (!halfClose()) { return 17 }
+    if (!deadlineBatch()) { return 18 }
     println("early edge, repeated waits, stale events and half-close passed")
     let fds: Array<Int32> = [0, 1024, 65535, 65536, 100000, 200000, 1000000, 1048576, 2000000, 2097151]
     unsafe {

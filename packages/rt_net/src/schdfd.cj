@@ -37,7 +37,7 @@ import rt_sched.{
     schedLiveSchdpollDel,
     schedSocketPollWait,
     schedLiveCJThreadAddBatch,
-    schedLiveTimerNew,
+    schedArmDeadline, SCHDFD_READ_TIMER, SCHDFD_WRITE_TIMER,
     schedDrainDeadline, schedOnWorker, schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne,
     schedLiveWaitqueueGetWaitNum
 }
@@ -59,9 +59,6 @@ public const SCHDFD_EV_READ: Int32 = 0i32
 public const SCHDFD_EV_WRITE: Int32 = 1i32
 
 public const SCHDFD_CLOSING_BIT: UInt64 = 1u64 << 63u64
-const SCHDFD_TIMER_NULL: UInt64 = 0u64
-const SCHDFD_TIMER_CANCELLED: UInt64 = 1u64
-
 const SCHDFD_NETPOLL_UNADDED: UInt32 = 0u32
 const SCHDFD_NETPOLL_ADDED: UInt32 = 1u32
 const SCHDFD_NETPOLL_ADDING = 2u32
@@ -73,11 +70,10 @@ const SCHDFD_L1_BYTES = SCHDFD_L1_COUNT * 8u64
 const SCHDFD_L2_COUNT = 1u64 << SCHDFD_L2_BITS
 public const SCHDFD_MAX_FD: Int32 = 2_097_151i32
 
-// Per-fd `SchdfdEntry` (192 bytes, 8B-aligned):
+// Per-fd `SchdfdEntry` (320 bytes, 8B-aligned):
 //   refAndClosing@0 (UInt64 atomic: bit63=closing, bits0..62=refcnt)
 //   pd@8            (UInt64 atomic: SchdpollDesc*)
-//   readTimer@16    (UInt64 atomic: TimerHandle)
-//   writeTimer@24   (UInt64 atomic: TimerHandle)
+//   reserved@16..31 (former timer handles)
 //   readLock@32     (FutexMutex = 4B)
 //   writeLock@36    (FutexMutex = 4B)
 //   npState@40      (UInt32 atomic: 0=unadded, 1=added)
@@ -87,8 +83,6 @@ public const SCHDFD_MAX_FD: Int32 = 2_097_151i32
 //   sch@56          (UInt64: owning ScheduleHandle when registered in M:N)
 const FD_OFF_REF: UInt64 = 0u64
 const FD_OFF_PD: UInt64 = 8u64
-const FD_OFF_RTIMER: UInt64 = 16u64
-const FD_OFF_WTIMER: UInt64 = 24u64
 const FD_OFF_RLOCK: UInt64 = 32u64
 const FD_OFF_WLOCK: UInt64 = 36u64
 const FD_OFF_NPSTATE: UInt64 = 40u64
@@ -104,6 +98,7 @@ const FD_OFF_SCH: UInt64 = 56u64
 // Close waits here until all holders (including parked kernel I/O) have
 // released the entry. Only then may close(2) make the number reusable.
 const FD_CLOSE_QUEUE = 128u64
+// Embedded read and write TimerNodes occupy bytes 192..319.
 // Inline SchdpollDesc@160: flags, read waiter, write waiter, generation cookie.
 const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * SCHDFD_ENTRY_BYTES
 
@@ -230,8 +225,6 @@ func registerEntry(fd: Int32, attach: Bool): Int32 {
     }
     rawWriteU32(entry + FD_OFF_FDVAL, UInt32(fd))
     atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
-    atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_RTIMER), SCHDFD_TIMER_NULL)
-    atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_WTIMER), SCHDFD_TIMER_NULL)
     atomicStoreReleaseU32(netU32Ptr(entry + FD_OFF_NPSTATE), SCHDFD_NETPOLL_UNADDED)
     atomicStoreReleaseU32(netU32Ptr(entry + FD_OFF_TMOMASK), 0u32)
     rawWriteU64(entry + FD_OFF_SCH, schedLiveGetCJThreadScheduler())
@@ -334,15 +327,8 @@ func closeEntry(entry: UInt64): Unit {
         if (atomicCasValU64(refPtr, old, old | SCHDFD_CLOSING_BIT) == old) { break }
     }
     if ((atomicLoadAcquireU64(refPtr) & !SCHDFD_CLOSING_BIT) > 1u64) { signalRingClose() }
-    // Cancel pending read/write timers
-    let rt = atomicExchangeU64(netU64Ptr(entry + FD_OFF_RTIMER), SCHDFD_TIMER_CANCELLED)
-    if (rt != SCHDFD_TIMER_NULL && rt != SCHDFD_TIMER_CANCELLED) {
-        schedDrainDeadline(rt)
-    }
-    let wt = atomicExchangeU64(netU64Ptr(entry + FD_OFF_WTIMER), SCHDFD_TIMER_CANCELLED)
-    if (wt != SCHDFD_TIMER_NULL && wt != SCHDFD_TIMER_CANCELLED) {
-        schedDrainDeadline(wt)
-    }
+    // The waiter owns its embedded deadline through unlock. Wake it and
+    // let it drain any in-flight callback before dropping its reference.
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
         schdfdWake(pd, SCHDFD_EV_READ, true)
@@ -497,7 +483,7 @@ func schdfdUnlockEntry(entry: UInt64, evType: Int32): Int32 {
     return 0i32
 }
 
-// Internal wait helper supporting both live M:N `SchdpollWait` + `TimerNew` and
+// Internal wait helper supporting both live M:N `SchdpollWait` + embedded deadline and
 // standalone `netPalWaitFdReady` (`ppoll` on Linux).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
@@ -522,7 +508,7 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
                 0i32
             } else { ERRNO_SCHDFD_FD_CLOSING }
         }
-        let timerOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RTIMER } else { FD_OFF_WTIMER }
+        let timerOff = if (evType == SCHDFD_EV_READ) { SCHDFD_READ_TIMER } else { SCHDFD_WRITE_TIMER }
         let maskBit: UInt32 = if (evType == SCHDFD_EV_READ) { 1u32 } else { 2u32 }
         let maskPtr = netU32Ptr(entry + FD_OFF_TMOMASK)
         let _ = atomicFetchAndU32(maskPtr, !maskBit)
@@ -533,12 +519,10 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
             let f: CFunc<(UInt64) -> UInt64> = netTrampWriteTimeout
             UInt64(CPointer<Unit>(f).toUIntNative())
         }
-        let th = schedLiveTimerNew(timeoutNs, 0u64, cbAddr, entry)
-        if (th == SCHDFD_TIMER_NULL) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
-        atomicStoreReleaseU64(netU64Ptr(entry + timerOff), th)
+        let th = entry + timerOff
+        if (!schedArmDeadline(th, timeoutNs, cbAddr, entry)) { return ERRNO_SCHDFD_INIT_RESOURCE_FAILED }
         let ok = schedSocketPollWait(pd, evType, entry + FD_OFF_TMOMASK)
-        let prev = atomicExchangeU64(netU64Ptr(entry + timerOff), SCHDFD_TIMER_NULL)
-        if (prev == th) { schedDrainDeadline(th) }
+        schedDrainDeadline(th)
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
             return ERRNO_SCHDFD_FD_CLOSING
         }

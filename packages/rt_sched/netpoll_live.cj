@@ -41,6 +41,7 @@ import rt_mem.{
     rawWriteU32,
     rawReadU64,
     rawWriteU64,
+    atomicFetchAddU32, atomicFetchSubU32,
     atomicLoadU32 as memLdU32,
     atomicLoadU64 as memLdU64,
     atomicCasValU32 as memCasU32,
@@ -69,7 +70,9 @@ const PD_INLINE = 4u32
 const PD_COOKIE = 24u64
 const PD_SOCKET_TAG = 2u64
 public const SCHDFD_POLL_OFF = 160u64
-public const SCHDFD_ENTRY_BYTES = SCHDFD_POLL_OFF + 32u64
+public const SCHDFD_READ_TIMER = SCHDFD_POLL_OFF + 32u64
+public const SCHDFD_WRITE_TIMER = SCHDFD_READ_TIMER + TN_SIZE
+public const SCHDFD_ENTRY_BYTES = SCHDFD_WRITE_TIMER + TN_SIZE
 public const SCHDFD_L2_BITS = 10u64
 
 const SCHDPOLL_READ: Int32 = 0i32
@@ -89,7 +92,8 @@ const NETPOLL_ADDED: Int32 = 1i32
 const POLL_EVENTS = 256i32
 const POLL_READY_MAX = 512u32
 const NP_DIRECTORY = 16u64
-const NP_EVENTS = 24u64
+const NP_POLL_UNTIL = 24u64
+const NP_EVENTS = 32u64
 const NP_BREAK_FD = 4u64
 const NP_CONSUMER = 8u64
 const NP_BLOCKING = 1u32
@@ -364,9 +368,14 @@ public func schedLiveSchdpollDel(schArg: UInt64, fd: Int32, pd: UInt64, netpollS
 @C
 func schedTrampPollWaitPark(waiterAddr: UInt64, cjt: UInt64): UInt64 {
     let p = u64ToU64Ptr(waiterAddr)
+    // Charge before publishing the pointer. A concurrent ready/close can
+    // own the task (and even resume it) as soon as the CAS succeeds.
+    let waiters = u64ToU32Ptr(rawReadU64(cjt + CJT_OFF_SCHEDULE) + SCH_WAITERS)
+    let _ = atomicFetchAddU32(waiters, 1u32)
     if (memCasU64(p, PD_WAIT, cjt) == PD_WAIT) {
         return 0u64
     }
+    let _ = atomicFetchSubU32(waiters, 1u32)
     return 0xFFFF_FFFF_FFFF_FFFFu64
 }
 
@@ -449,6 +458,7 @@ func pollUnblock(pd: UInt64, ev: Int32, ioReady: Bool): UInt64 {
         if (old == PD_READY || old == next) { return 0u64 }
         if (memCasU64(p, old, next) == old) {
             if (old <= PD_WAIT) { return 0u64 }
+            let _ = atomicFetchSubU32(u64ToU32Ptr(rawReadU64(old + CJT_OFF_SCHEDULE) + SCH_WAITERS), 1u32)
             let state = u64ToU32Ptr(old + CJT_OFF_STATE)
             if (memCasU32(state, CJTHREAD_STATE_PENDING, CJTHREAD_STATE_READY) == CJTHREAD_STATE_PENDING) {
                 return old
@@ -615,6 +625,8 @@ public func schedLiveSchdpollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, 
         schedFree(info)
         return 0u64
     }
+    let _ = atomicFetchAddU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32)
+    let _ = schedLiveProcessorWake(sch, 0u64)
     return pd
 }
 
@@ -622,7 +634,9 @@ public func schedLiveSchdpollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, 
 public func schedLiveSchdpollNotifyDel(fd: Int32, pd: UInt64): Int32 {
     let sch = g_schedManagerAbi.words[1]
     if (pd == 0u64 || sch == 0u64) { return ERRNO_SCHD_INVALID }
-    return schedLiveSchdpollDel(sch, fd, pd, NETPOLL_ADDED)
+    let result = schedLiveSchdpollDel(sch, fd, pd, NETPOLL_ADDED)
+    if (result == 0i32) { let _ = atomicFetchSubU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32) }
+    return result
 }
 
 // =============================================================================
@@ -722,23 +736,48 @@ public func schedLiveNetpollBreak(sch: UInt64): Unit {
     }
 }
 
-// Reserve a single blocking poller. Publish before rechecking queues and
-// deadlines, so an enqueue either participates in that check or writes the fd.
+// Only a deadline earlier than the published sleep can require a break.
+// Zero also covers the interval between claiming the poller and scanning
+// timers. The publisher and poller both fence before checking the other.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func pollIdle(sch: UInt64, out: UInt64): Bool {
-    let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
-    if (np == 0u64 || Int32(rawReadU32(np + NP_BREAK_FD)) < 0i32) { return false }
-    let owner = u64ToU32Ptr(np + NP_CONSUMER)
-    if (memLdU32(owner, MEMORY_ORDER_RELAXED) != 0u32 || memCasU32(owner, 0u32, NP_BLOCKING) != 0u32) { return false }
+func wakeTimerPoller(sch: UInt64, when: UInt64): Unit {
     atomicFenceSeqCst()
-    var n = 0i32
-    if (!scheduleHasAnyWork(sch)) {
-        let timeout = timerNextMs(sch)
-        if (timeout != 0i32) {
-            n = pollOwned(sch, np, out, POLL_READY_MAX, timeout)
-        }
+    let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
+    if (np != 0u64 && memLdU32(u64ToU32Ptr(np + NP_CONSUMER), MEMORY_ORDER_SEQ_CST) == NP_BLOCKING) {
+        let until = memLdU64(u64ToU64Ptr(np + NP_POLL_UNTIL), MEMORY_ORDER_ACQUIRE)
+        if (until == 0u64 || when < until) { schedLiveNetpollBreak(sch) }
+    } else {
+        wakeSchmon(sch)
+        if (curProcessor() == 0u64) { let _ = schedLiveProcessorWake(sch, 0u64) }
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netpollAnyWaiters(sch: UInt64): Bool {
+    return memLdU32(u64ToU32Ptr(sch + SCH_WAITERS), MEMORY_ORDER_ACQUIRE) != 0u32
+}
+
+// Called after pidleput and the last work check, with no P and no
+// search reservation. -1 means another M owns the poll or none is needed.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pollIdle(sch: UInt64, out: UInt64): Int32 {
+    if (!netpollAnyWaiters(sch) && !timerAnyExistenceInSchedule(sch)) { return -1i32 }
+    let np = ensureSchNetpoll(sch)
+    if (np == 0u64 || Int32(rawReadU32(np + NP_BREAK_FD)) < 0i32) { return -1i32 }
+    let owner = u64ToU32Ptr(np + NP_CONSUMER)
+    if (memLdU32(owner, MEMORY_ORDER_RELAXED) != 0u32 || memCasU32(owner, 0u32, NP_BLOCKING) != 0u32) {
+        return -1i32
+    }
+    atomicFenceSeqCst()
+    let until = timerEarliest(sch)
+    atomicStoreReleaseU64(u64ToU64Ptr(np + NP_POLL_UNTIL), until)
+    var n = 0i32
+    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_RUNNING &&
+        (until != 0u64 || netpollAnyWaiters(sch))) {
+        let timeout = timerDelayMs(until)
+        if (timeout != 0i32) { n = pollOwned(sch, np, out, POLL_READY_MAX, timeout) }
+    }
+    atomicStoreReleaseU64(u64ToU64Ptr(np + NP_POLL_UNTIL), 0u64)
     atomicStoreReleaseU32(owner, 0u32)
-    if (n > 0i32) { let _ = schedLiveCJThreadAddBatch(out, UInt32(n)) }
-    return true
+    return if (n < 0i32) { 0i32 } else { n }
 }

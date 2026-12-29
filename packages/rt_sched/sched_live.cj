@@ -56,6 +56,7 @@ import rt_mem.{
     atomicLoadU32 as memLdU32,
     atomicStoreU32 as memStU32,
     atomicCasValU32 as memCasU32,
+    atomicFetchOrU32, atomicFetchAndU32,
     atomicFetchAddU32 as memAddU32,
     atomicFetchSubU32 as memSubU32,
     atomicLoadU64 as memLdU64,
@@ -191,7 +192,6 @@ public var g_logFunc: UInt64 = 0u64
 public var g_logEnable: UInt64 = 0u64
 public var g_logLevel: UInt64 = 3u64
 public var g_tryExitFlag: UInt64 = 0u64
-public var g_randSeed: UInt64 = 0x9E3779B97F4A7C15u64
 
 // Heap-less control state pointers (lazily initialized on first ScheduleNew / init)
 public var g_schedLiveActive: UInt64 = 0u64
@@ -441,13 +441,11 @@ const THR_IO_STATE = THR_IO_FN + 8u64
 // Keep the ready batch on its issuer until publication. Clearing 4 KiB on
 // every nextRunnable call is expensive even on the no-I/O fast path.
 const THR_POLL_READY = THR_IO_STATE + 8u64
-const THR_TOTAL_ALLOC: UInt64 = THR_POLL_READY + 512u64 * 8u64
+const THR_RAND = THR_POLL_READY + 512u64 * 8u64
+const THR_TOTAL_ALLOC: UInt64 = THR_RAND + 8u64
 
-// `Processor` offsets (contains Chase-Lev `WorkStealDeque` + `ProcessorCarrierCache`).
-// The pure-Cangjie scheduler owns this processor record.  Its single-slot LIFO
-// handoff is deliberately kept separate from the C++ reference Processor ABI;
-// the reference layout is checked by static_assert in the legacy C++ header.
-// Publishing a new task displaces the previous task into the Chase-Lev deque.
+// Private Processor layout. Publishing into the single runnext slot
+// displaces its previous task into the FIFO ring shared with thieves.
 const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
 const PROC_OFF_STATE: UInt64 = 4u64               // UInt32 atomic
 const PROC_OFF_HANDOFFS: UInt64 = 8u64            // UInt64 atomic
@@ -464,17 +462,20 @@ const PROC_OFF_PARRAY0: UInt64 = 80u64            // KEY_TIMER = 0
 const PROC_OFF_PARRAY1: UInt64 = 88u64
 const PROC_OFF_PARRAY2: UInt64 = 96u64
 const PROC_OFF_PARRAY3: UInt64 = 104u64
-const PROC_OFF_FLOCK: UInt64 = 112u64             // UInt32 spinlock
 const PROC_OFF_FNUM: UInt64 = 116u64              // UInt32
 const PROC_OFF_FHEAD_PREV: UInt64 = 120u64
 const PROC_OFF_FHEAD_NEXT: UInt64 = 128u64
 const PROC_OFF_STEAL_CUR: UInt64 = 136u64         // UInt32
-const PROC_OFF_CARRIER_CACHE: UInt64 = 144u64     // 32B: ProcessorCarrierCache (recent + spare[3])
 const PROC_OFF_SLAB_LOCK = 192u64
 const PROC_OFF_SLAB_LIST = 200u64
+const PROC_OFF_IDLE_NEXT = 216u64
+const PROC_OFF_INDEX = 224u64 // schedule-relative, unlike the global processor id
+const PROC_OFF_SPARES = 228u64
+const PROC_OFF_CACHE_SLABS = 232u64
 const PROC_OFF_DEQUE: UInt64 = 256u64             // 384B: WorkStealDeque (128B aligned blocks)
-const PROC_OFF_DEQUE_BUF: UInt64 = 640u64         // 128 * 8 = 1024B inline backing buffer
-const PROC_TOTAL_SIZE: UInt64 = 1664u64
+const PROC_OFF_DEQUE_BUF: UInt64 = 640u64         // holds a full two-direction epoll batch
+const PROC_RUNQ_CAP = 512u64
+const PROC_TOTAL_SIZE = PROC_OFF_DEQUE_BUF + PROC_RUNQ_CAP * 8u64
 
 // `Schedule` offsets:
 const SCH_OFF_STATE: UInt64 = 0u64                // UInt32 atomic
@@ -524,7 +525,13 @@ const SCH_OFF_NOWAIT_NPINIT: UInt64 = 236u64      // UInt32
 const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 240u64
 const SCH_OFF_NOWAIT_START: UInt64 = 248u64
 const SCH_OFF_WORKERS = 264u64
-const SCH_TOTAL_ALLOC: UInt64 = 272u64
+const SCH_IDLE_LOCK = 268u64
+const SCH_IDLE_HEAD = 272u64
+const SCH_MON_WAIT = 280u64
+const SCH_WAITERS = 284u64
+const SCH_MASKS = 288u64 // pairs of idle/timer words per 32 processors
+const IDLE_MASK = 0u64
+const TIMER_MASK = 4u64
 
 // Internal `SchedManagerState` (referenced via `g_schedMgrPtr`):
 const MGR_OFF_INIT: UInt64 = 0u64                 // UInt32
@@ -759,6 +766,7 @@ const SLAB_OWNER = 16u64 // preceded by links on the P's non-full slab list
 const SLAB_USED = 24u64
 const SLAB_LIVE = 32u64
 const SLAB_FREE = 40u64
+const SLAB_CACHEABLE = 48u64
 const SLAB_HEADER = 65536u64
 const SLOT_BYTES = 2048u64
 const STACK_AREA = SLAB_HEADER + SLAB_SLOTS * SLOT_BYTES
@@ -785,7 +793,16 @@ func allocSlabTask(sch: UInt64): UInt64 {
         slab = m.valU64()
         let _ = sysMadvise(slab, SLAB_BYTES, VMEM_MADV_NOHUGEPAGE)
         rawWriteU64(slab + SLAB_OWNER, p)
+        // Limit cached stacks to two slabs per allocating P. Otherwise
+        // a migrated task could pin a different 516 MiB mapping per slot.
+        let cached = rawReadU32(p + PROC_OFF_CACHE_SLABS)
+        if (cached < 2u32) {
+            rawWriteU32(slab + SLAB_CACHEABLE, 1u32)
+            rawWriteU32(p + PROC_OFF_CACHE_SLABS, cached + 1u32)
+        }
         dlPushHead(head, slab)
+    } else if (rawReadU64(slab + SLAB_LIVE) == 0u64) {
+        rawWriteU32(p + PROC_OFF_SPARES, rawReadU32(p + PROC_OFF_SPARES) - 1u32)
     }
     var cjt = rawReadU64(slab + SLAB_FREE)
     if (cjt != 0u64) {
@@ -816,9 +833,35 @@ func freeSlabTask(cjt: UInt64, slab: UInt64): Unit {
     rawWriteU64(slab + SLAB_LIVE, live - 1u64)
     rawWriteU64(cjt, rawReadU64(slab + SLAB_FREE))
     rawWriteU64(slab + SLAB_FREE, cjt)
-    if (live == 1u64) { dlRemove(slab) }
+    var release = false
+    if (live == 1u64) {
+        dlRemove(slab)
+        let sch = rawReadU64(p + PROC_OFF_SCHEDULE)
+        if (rawReadU32(p + PROC_OFF_SPARES) == 0u32 &&
+            memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_RUNNING) {
+            // Prefer partially occupied slabs before reusing this spare.
+            rawWriteU32(p + PROC_OFF_SPARES, 1u32)
+            dlPushTail(p + PROC_OFF_SLAB_LIST, slab)
+        } else {
+            release = true
+            if (rawReadU32(slab + SLAB_CACHEABLE) != 0u32) {
+                rawWriteU32(p + PROC_OFF_CACHE_SLABS, rawReadU32(p + PROC_OFF_CACHE_SLABS) - 1u32)
+            }
+        }
+    }
     spinUnlockAddr(p + PROC_OFF_SLAB_LOCK)
-    if (live == 1u64) { let _ = sysMunmap(slab, SLAB_BYTES) }
+    if (release) { let _ = sysMunmap(slab, SLAB_BYTES) }
+}
+
+// Called after workers have joined, before the group can be freed.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func releaseSpareSlab(p: UInt64): Unit {
+    if (rawReadU32(p + PROC_OFF_SPARES) != 0u32) {
+        let slab = rawReadU64(p + PROC_OFF_SLAB_LIST)
+        dlRemove(slab)
+        rawWriteU32(p + PROC_OFF_SPARES, 0u32)
+        let _ = sysMunmap(slab, SLAB_BYTES)
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1304,7 +1347,6 @@ func schGlobalQueuePushList(sch: UInt64, listPtr: UInt64, num: UInt32): Int32 {
     let cur = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
     memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), cur + UInt64(num), MEMORY_ORDER_RELEASE)
     spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
-    schedLiveNetpollBreak(sch)
     return 0i32
 }
 
@@ -1360,14 +1402,8 @@ func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
     spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
     if (extra > 0u64 && proc != 0u64) {
         let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
-        var i: UInt64 = 0u64
-        while (i < extra) {
-            let item = rawReadU64(batchBase + i * 8u64)
-            if (!pushBottom(dq, item)) {
-                let _ = schGlobalQueuePushOne(sch, item)
-            }
-            i = i + 1u64
-        }
+        let n = runqPutBatch(dq, u64ToU64Ptr(batchBase), extra)
+        if (n < extra) { let _ = schGlobalQueuePushList(sch, batchBase + n * 8u64, UInt32(extra - n)) }
     }
     return firstCjt
 }
@@ -1385,20 +1421,11 @@ func procEnqueue(proc: UInt64, cjt: UInt64, isResched: Bool): Int32 {
     if (pushBottom(dq, task)) {
         return if (displaced) { 1i32 } else { 0i32 }
     }
-    // Spill 1/4 of local deque + overflow task to global queue
+    // Claim a single batch before publishing the overflow task.
     let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
     var spill: VArray<UInt64, $33> = VArray<UInt64, $33>(repeat: 0u64)
     let spillBase = UInt64(unsafe { CPointer<UInt8>(inout spill).toUIntNative() })
-    var cnt: UInt64 = 0u64
-    while (cnt < 32u64) {
-        let sr = stealTop(dq)
-        if (sr.status == DEQUE_STEAL_SUCCESS) {
-            rawWriteU64(spillBase + cnt * 8u64, sr.item)
-            cnt = cnt + 1u64
-        } else if (sr.status == DEQUE_STEAL_EMPTY) {
-            break
-        }
-    }
+    var cnt = runqGrab(dq, u64ToU64Ptr(spillBase), 32u64)
     rawWriteU64(spillBase + cnt * 8u64, task)
     cnt = cnt + 1u64
     let err = schGlobalQueuePushList(sch, spillBase, UInt32(cnt))
@@ -1414,35 +1441,34 @@ public func schedLiveProcessorLocalWrite(cjt: UInt64, isResched: Bool): Int32 {
         return schGlobalQueuePushOne(sch, cjt)
     }
     let rc = procEnqueue(proc, cjt, isResched)
-    schedLiveNetpollBreak(rawReadU64(proc + PROC_OFF_SCHEDULE))
     return if (rc < 0i32) { -rc } else { 0i32 }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func procStealFrom(localProc: UInt64, victimProc: UInt64): UInt64 {
+func procStealFrom(localProc: UInt64, victimProc: UInt64, lastPass: Bool, bufBase: UInt64): UInt64 {
     let vdq = CPointer<WorkStealDeque>(u64ToU8Ptr(victimProc + PROC_OFF_DEQUE))
-    var buf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
-    let n = stealHalfBatch(vdq, unsafe { CPointer<UInt64>(inout buf) }, 64u64)
+    // Polling and stealing never overlap on this M. Reuse its ready
+    // buffer even on an empty probe, without clearing a stack array.
+    let n = runqGrab(vdq, u64ToU64Ptr(bufBase), PROC_RUNQ_CAP / 2u64)
     if (n == 0u64) {
-        // Also try stealing victim's cjthreadNext if handoffs stalled
+        if (!lastPass) { return 0u64 }
         let cand = memLdU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE)
-        if (cand != 0u64 && memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), cand, 0u64) == cand) {
+        if (cand == 0u64) { return 0u64 }
+        if (memLdU32(u64ToU32Ptr(victimProc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE) == PROC_STATE_RUNNING) {
+            schedSleepNanos(3000i64)
+        }
+        if (memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), cand, 0u64) == cand) {
             return cand
         }
         return 0u64
     }
     let ldq = CPointer<WorkStealDeque>(u64ToU8Ptr(localProc + PROC_OFF_DEQUE))
     let sch = rawReadU64(localProc + PROC_OFF_SCHEDULE)
-    let bufBase = UInt64(unsafe { CPointer<UInt8>(inout buf).toUIntNative() })
-    var i: UInt64 = 1u64
-    while (i < n) {
-        let item = rawReadU64(bufBase + i * 8u64)
-        if (!pushBottom(ldq, item)) {
-            let _ = schGlobalQueuePushOne(sch, item)
-        }
-        i = i + 1u64
+    let copied = runqPutBatch(ldq, u64ToU64Ptr(bufBase), n - 1u64)
+    if (copied < n - 1u64) {
+        let _ = schGlobalQueuePushList(sch, bufBase + copied * 8u64, UInt32(n - 1u64 - copied))
     }
-    return rawReadU64(bufBase)
+    return rawReadU64(bufBase + (n - 1u64) * 8u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1455,56 +1481,55 @@ func procFreelistPut(proc: UInt64, cjt: UInt64): Unit {
         spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
         return
     }
-    let cc = CPointer<ProcessorCarrierCache>(u64ToU8Ptr(proc + PROC_OFF_CARRIER_CACHE))
-    let displaced = carrierCachePutRetired(cc, cjt)
-    if (displaced == 0u64) { return }
-    // Keep only the small lock-free per-P cache for slab tasks. An unbounded
-    // global cache would pin every stack and descriptor after a fan-out.
-    if (rawReadU64(displaced + CJT_OFF_STK_SLAB) != 0u64) {
-        allCJThreadRemove(displaced)
-        cjthreadMemFree(displaced)
+    let slab = rawReadU64(cjt + CJT_OFF_STK_SLAB)
+    if (slab != 0u64 && rawReadU32(slab + SLAB_CACHEABLE) == 0u32) {
+        allCJThreadRemove(cjt)
+        cjthreadMemFree(cjt)
         return
     }
-    spinLockAddr(proc + PROC_OFF_FLOCK)
-    let fnum = rawReadU32(proc + PROC_OFF_FNUM)
-    if (fnum >= 128u32) {
-        // Move half to global freelist
-        let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
-        var moved: UInt32 = 0u32
-        spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
-        while (moved < 64u32 && !dlIsEmpty(proc + PROC_OFF_FHEAD_PREV)) {
-            let nd = rawReadU64(proc + PROC_OFF_FHEAD_NEXT)
-            dlRemove(nd)
-            dlPushHead(sch + SCH_OFF_GFREE_PREV, nd)
-            moved = moved + 1u32
-        }
-        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), moved)
-        spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
-        rawWriteU32(proc + PROC_OFF_FNUM, fnum - moved)
+    // Only the P owner touches the local list. Transfer the oldest half
+    // under one global lock once the cache reaches 64 entries.
+    let head = proc + PROC_OFF_FHEAD_PREV
+    dlPushHead(head, cjt + CJT_OFF_SCHD_PREV)
+    let count = rawReadU32(proc + PROC_OFF_FNUM) + 1u32
+    rawWriteU32(proc + PROC_OFF_FNUM, count)
+    if (count < 64u32) { return }
+    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+    spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
+    var moved = 0u32
+    while (moved < 32u32) {
+        let nd = rawReadU64(head)
+        dlRemove(nd)
+        dlPushHead(sch + SCH_OFF_GFREE_PREV, nd)
+        moved += 1u32
     }
-    dlPushHead(proc + PROC_OFF_FHEAD_PREV, displaced + CJT_OFF_SCHD_PREV)
-    rawWriteU32(proc + PROC_OFF_FNUM, rawReadU32(proc + PROC_OFF_FNUM) + 1u32)
-    spinUnlockAddr(proc + PROC_OFF_FLOCK)
+    let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM), moved)
+    spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+    rawWriteU32(proc + PROC_OFF_FNUM, count - moved)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func procFreelistGet(proc: UInt64): UInt64 {
-    if (proc == 0u64) { return 0u64 }
-    let cc = CPointer<ProcessorCarrierCache>(u64ToU8Ptr(proc + PROC_OFF_CARRIER_CACHE))
-    let fast = carrierCacheTakeOwner(cc)
-    if (fast != 0u64) { return fast }
-    spinLockAddr(proc + PROC_OFF_FLOCK)
-    if (!dlIsEmpty(proc + PROC_OFF_FHEAD_PREV)) {
-        let nd = rawReadU64(proc + PROC_OFF_FHEAD_NEXT)
-        dlRemove(nd)
-        rawWriteU32(proc + PROC_OFF_FNUM, rawReadU32(proc + PROC_OFF_FNUM) - 1u32)
-        spinUnlockAddr(proc + PROC_OFF_FLOCK)
-        return nd - CJT_OFF_SCHD_PREV
+    var count = rawReadU32(proc + PROC_OFF_FNUM)
+    if (count == 0u32) {
+        let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
+        let available = u64ToU32Ptr(sch + SCH_OFF_GFREE_NUM)
+        if (memLdU32(available, MEMORY_ORDER_ACQUIRE) == 0u32) { return 0u64 }
+        spinLockAddr(sch + SCH_OFF_GFREE_LOCK)
+        while (count < 32u32 && !dlIsEmpty(sch + SCH_OFF_GFREE_PREV)) {
+            let nd = rawReadU64(sch + SCH_OFF_GFREE_NEXT)
+            dlRemove(nd)
+            dlPushHead(proc + PROC_OFF_FHEAD_PREV, nd)
+            count += 1u32
+        }
+        let _ = memSubU32(available, count)
+        spinUnlockAddr(sch + SCH_OFF_GFREE_LOCK)
+        if (count == 0u32) { return 0u64 }
     }
-    spinUnlockAddr(proc + PROC_OFF_FLOCK)
-    // Try global freelist
-    let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
-    return schGfreelistGet(sch)
+    let nd = rawReadU64(proc + PROC_OFF_FHEAD_NEXT)
+    dlRemove(nd)
+    rawWriteU32(proc + PROC_OFF_FNUM, count - 1u32)
+    return nd - CJT_OFF_SCHD_PREV
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -1976,7 +2001,6 @@ public func schedLiveCJThreadAttrSpecificSet(attr: UInt64, num: UInt32, dataPtr:
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func wakeAfterEnqueue(sch: UInt64): Unit {
-    schedLiveNetpollBreak(sch)
     let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
     if (schType != SCHD_TYPE_DEFAULT ||
         memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
@@ -2010,15 +2034,8 @@ public func schedLiveCJThreadNewCore(
     var cjt = 0u64
     let curSch = tlsGetSchedule()
     if (stkAlign == defStkSize && schType == SCHD_TYPE_DEFAULT) {
-        if (curSch == sch) {
-            let p = curProcessor()
-            if (p != 0u64) {
-                cjt = procFreelistGet(p)
-            }
-        }
-        if (cjt == 0u64) {
-            cjt = schGfreelistGet(sch)
-        }
+        let p = if (curSch == sch) { curProcessor() } else { 0u64 }
+        cjt = if (p != 0u64) { procFreelistGet(p) } else { schGfreelistGet(sch) }
         if (cjt != 0u64 && !resetCachedStack(cjt)) {
             allCJThreadRemove(cjt)
             cjthreadMemFree(cjt)
@@ -2219,12 +2236,34 @@ public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
         let _ = schedLiveProcessorWake(sch, 0u64)
         return 0i32
     }
-    let _ = schGlobalQueuePushList(sch, listPtr, num)
-    var i: UInt32 = 0u32
-    while (i < num) {
-        let _ = schedLiveProcessorWake(sch, 0u64)
-        i = i + 1u32
+    let proc = curProcessor()
+    let local = proc != 0u64 && rawReadU64(proc + PROC_OFF_SCHEDULE) == sch
+    let idle = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
+    let globalCount = if (local && idle < num) { idle } else { num }
+    if (globalCount != 0u32) {
+        let _ = schGlobalQueuePushList(sch, listPtr, globalCount)
+        // Known work, not speculative searchers. Reserve up to one P per task.
+        if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT) {
+            let _ = schedLiveProcessorWake(sch, 0u64)
+            return 0i32
+        }
+        var started = 0u32
+        while (started < globalCount) {
+            let p = procAlloc(sch, 0u64)
+            if (p == 0u64 || !threadAllocBindProcessor(p, false)) { break }
+            started += 1u32
+        }
     }
+    if (globalCount < num) {
+        let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+        let rest = listPtr + UInt64(globalCount) * 8u64
+        let n = UInt64(num - globalCount)
+        let copied = runqPutBatch(dq, u64ToU64Ptr(rest), n)
+        if (copied < n) {
+            let _ = schGlobalQueuePushList(sch, rest + copied * 8u64, UInt32(n - copied))
+        }
+    }
+    wakeAfterEnqueue(sch)
     return 0i32
 }
 
@@ -2313,42 +2352,64 @@ func procRelease(proc: UInt64): Unit {
         let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schedExitEpoch) }, 1u32)
         let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schedExitEpoch).toUIntNative() }), 0x7FFF_FFFFi32)
     } else {
-        memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELEASE)
-        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+        procFreeBack(sch, proc)
     }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func procAlloc(sch: UInt64, hint: UInt64): UInt64 {
-    if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
+func maskWord(sch: UInt64, index: UInt64, kind: UInt64): CPointer<UInt32> {
+    return u64ToU32Ptr(sch + SCH_MASKS + (index >> 5u64) * 8u64 + kind)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func maskHas(sch: UInt64, index: UInt64, kind: UInt64): Bool {
+    let word = memLdU32(maskWord(sch, index, kind), MEMORY_ORDER_ACQUIRE)
+    return (word & (1u32 << UInt32(index & 31u64))) != 0u32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func maskSet(sch: UInt64, proc: UInt64, kind: UInt64, value: Bool): Unit {
+    let index = UInt64(rawReadU32(proc + PROC_OFF_INDEX))
+    let bit = 1u32 << UInt32(index & 31u64)
+    let word = maskWord(sch, index, kind)
+    if (value) { let _ = atomicFetchOrU32(word, bit) }
+    else { let _ = atomicFetchAndU32(word, !bit) }
+}
+
+// Caller holds SCH_IDLE_LOCK or is initializing the group.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func idlePush(sch: UInt64, proc: UInt64): Unit {
+    rawWriteU64(proc + PROC_OFF_IDLE_NEXT, rawReadU64(sch + SCH_IDLE_HEAD))
+    rawWriteU64(sch + SCH_IDLE_HEAD, proc)
+    maskSet(sch, proc, IDLE_MASK, true)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func procAlloc(sch: UInt64, _: UInt64): UInt64 {
+    let free = u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM)
+    if (memLdU32(free, MEMORY_ORDER_ACQUIRE) == 0u32) { return 0u64 }
+    spinLockAddr(sch + SCH_IDLE_LOCK)
+    let p = rawReadU64(sch + SCH_IDLE_HEAD)
+    if (p == 0u64 || memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) != PROC_STATE_IDLE) {
+        spinUnlockAddr(sch + SCH_IDLE_LOCK)
         return 0u64
     }
-    if (hint != 0u64) {
-        if (memCasU32(u64ToU32Ptr(hint + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) == PROC_STATE_IDLE) {
-            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
-            return hint
-        }
-    }
-    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
-    var i: UInt64 = 0u64
-    while (i < pnum) {
-        let p = procAt(sch, i)
-        if (memLdU32(u64ToU32Ptr(p + PROC_OFF_STATE), MEMORY_ORDER_RELAXED) == PROC_STATE_IDLE) {
-            if (memCasU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, PROC_STATE_RUNNING) == PROC_STATE_IDLE) {
-                let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
-                return p
-            }
-        }
-        i = i + 1u64
-    }
-    return 0u64
+    rawWriteU64(sch + SCH_IDLE_HEAD, rawReadU64(p + PROC_OFF_IDLE_NEXT))
+    maskSet(sch, p, IDLE_MASK, false)
+    let _ = memSubU32(free, 1u32)
+    spinUnlockAddr(sch + SCH_IDLE_LOCK)
+    wakeSchmon(sch)
+    return p
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func procFreeBack(sch: UInt64, proc: UInt64): Unit {
     rawWriteU64(proc + PROC_OFF_THREAD, 0u64)
+    spinLockAddr(sch + SCH_IDLE_LOCK)
+    idlePush(sch, proc)
     memStU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELEASE)
     let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), 1u32)
+    spinUnlockAddr(sch + SCH_IDLE_LOCK)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -2464,7 +2525,8 @@ func threadAlloc(sch: UInt64): UInt64 {
     // procRelease can precede publication to the idle list. Reserve a
     // physical worker separately so this gap cannot grow the pool.
     let count = u64ToU32Ptr(sch + SCH_OFF_WORKERS)
-    let limit = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    // One additional M can be blocked in epoll without a P.
+    let limit = rawReadU32(sch + SCH_OFF_PROC_NUM) + 1u32
     if (memAddU32(count, 1u32) >= limit) {
         let _ = memSubU32(count, 1u32)
         return 0u64
@@ -2537,6 +2599,7 @@ func scheduleHasAnyWork(sch: UInt64): Bool {
     let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
     var i: UInt64 = 0u64
     while (i < pnum) {
+        if (maskHas(sch, i, IDLE_MASK)) { i += 1u64; continue }
         let p = procAt(sch, i)
         if (memLdU64(u64ToU64Ptr(p + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE) != 0u64) {
             return true
@@ -2571,9 +2634,8 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
         return 0u64
     }
-    // Match C++ TryReserveSearcher: one searching carrier is sufficient to
-    // drain published work, and admitting more searchers creates a wake/futex
-    // storm under 1:1 mutex and future handoff workloads.
+    // Reserve one speculative searcher. Known batches use startm-style
+    // non-searching wakes in schedLiveCJThreadAddBatch.
     if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 0u32, 1u32) != 0u32) {
         return 0u64
     }
@@ -2589,29 +2651,80 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func procStopWithLastCheck(oldProc: UInt64): Unit {
+func procStopWithLastCheck(oldProc: UInt64, thr: UInt64, buf: UInt64): UInt64 {
     let sch = rawReadU64(oldProc + PROC_OFF_SCHEDULE)
-    let thr = curThread()
     procRelease(oldProc)
-    let wasSearching = rawReadU32(thr + THR_OFF_SEARCHING) != 0u32
-    if (wasSearching) {
+    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
         rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
         let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
     }
     atomicFence(MEMORY_ORDER_SEQ_CST)
     let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
-    if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
-        procThreadExit()
+    if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) { procThreadExit() }
+    var n = 0i32
+    let searching = memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE)
+    if ((searching != 0u32 || !scheduleHasAnyWork(sch)) && !timerAnyReadyInSchedule(sch)) {
+        n = if (g_workerHook != 0u64) { pollIdle(sch, buf) } else { -1i32 }
     }
-    if (scheduleHasAnyWork(sch) || timerAnyReadyInSchedule(sch)) {
-        let newP = procAlloc(sch, oldProc)
-        if (newP != 0u64) {
-            rawWriteU64(thr + THR_OFF_PROCESSOR, newP)
-            rawWriteU64(newP + PROC_OFF_THREAD, thr)
-            return
+    if (n >= 0i32) {
+        let p = procAlloc(sch, oldProc)
+        if (p != 0u64) {
+            rawWriteU64(thr + THR_OFF_PROCESSOR, p)
+            rawWriteU64(p + PROC_OFF_THREAD, thr)
+            if (n > 0i32) { return dispatchPollBatch(p, buf, n) }
+            return 0u64
         }
+        // We lost the last P while sleeping. Publish even the first task.
+        if (n > 0i32) { let _ = schedLiveCJThreadAddBatch(buf, UInt32(n)) }
     }
     threadStop(sch)
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dispatchPollBatch(proc: UInt64, buf: UInt64, n: Int32): UInt64 {
+    let first = rawReadU64(buf)
+    if (n > 1i32) { let _ = schedLiveCJThreadAddBatch(buf + 8u64, UInt32(n - 1i32)) }
+    rawWriteU64(proc + PROC_OFF_SCHED_CNT, rawReadU64(proc + PROC_OFF_SCHED_CNT) + 1u64)
+    return first
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func beginSearch(sch: UInt64, thr: UInt64): Bool {
+    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) { return true }
+    let count = u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM)
+    let spinning = memLdU32(count, MEMORY_ORDER_ACQUIRE)
+    let busy = rawReadU32(sch + SCH_OFF_PROC_NUM) -
+        memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
+    if (2u32 * spinning >= busy || memCasU32(count, spinning, spinning + 1u32) != spinning) { return false }
+    rawWriteU32(thr + THR_OFF_SEARCHING, 1u32)
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func workerRandom(thr: UInt64): UInt64 {
+    var seed = rawReadU64(thr + THR_RAND)
+    if (seed == 0u64) { seed = thr ^ asmCpuTicks() }
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    rawWriteU64(thr + THR_RAND, seed)
+    return seed >> 16u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func stealStride(seed: UInt64, n: UInt64): UInt64 {
+    var stride = 1u64 + seed % (n - 1u64)
+    while (stride > 1u64) {
+        var x = n
+        var y = stride
+        while (y != 0u64) {
+            let rem = x % y
+            x = y
+            y = rem
+        }
+        if (x == 1u64) { break }
+        stride -= 1u64
+    }
+    return stride
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -2646,99 +2759,78 @@ func nextRunnable(procArg: UInt64): UInt64 {
             procThreadExit()
         }
         let _ = workerIO(thr, WORKER_IO_POLL)
-        // 1. Check local timers
+        // Check local timers
         var now: UInt64 = 0u64
         timerTriggerProc(proc, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
 
         let schedCnt = rawReadU64(proc + PROC_OFF_SCHED_CNT)
-        // With sustained runnable work, drain edge-triggered events before
-        // the monitor's next tick. Stagger this with the global queue check.
-        if (g_workerHook != 0u64 && (schedCnt & 15u64) == 7u64) {
-            let count = schedLiveSchdpollAcquire(sch, buf, POLL_READY_MAX, 0i32)
-            if (count > 0i32) { let _ = schedLiveCJThreadAddBatch(buf, UInt32(count)) }
-        }
-        // 2. Periodically sample global queue (every 32 dispatches) for fairness
-        if ((schedCnt & 31u64) == 0u64) {
+        // A prime interval avoids synchronizing with short local cycles.
+        if (schedCnt % 61u64 == 0u64) {
             let g = procGlobalRead(sch, proc, false)
             if (g != 0u64) {
                 rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
                 return g
             }
         }
-        // 3. Local priority LIFO slot `runnext`.  The exchange is both the
-        // empty check and the consume, avoiding a redundant cache-line read.
-        let hit = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), 0u64)
-        if (hit != 0u64) {
+        let next = u64ToU64Ptr(proc + PROC_OFF_RUNNEXT)
+        let hit = memLdU64(next, MEMORY_ORDER_ACQUIRE)
+        if (hit != 0u64 && memCasU64(next, hit, 0u64) == hit) {
             let h = memLdU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), MEMORY_ORDER_RELAXED)
             memStU64(u64ToU64Ptr(proc + PROC_OFF_HANDOFFS), h + 1u64, MEMORY_ORDER_RELAXED)
             rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
             return hit
         }
-        // 4. Local Chase-Lev WorkStealDeque
-        let pr = popBottom(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))
-        if (pr.ok && pr.item != 0u64) {
+        var local = 0u64
+        let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
+        if (runqGrab(dq, unsafe { CPointer<UInt64>(inout local) }, 1u64) != 0u64) {
             rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
-            return pr.item
+            return local
         }
-        // 5. Scheduler `lastCJThread` slot
+        // Scheduler `lastCJThread` slot
         let last = memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_ACQUIRE)
         if (last != 0u64 && memCasU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), last, 0u64) == last) {
             rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
             return last
         }
-        // 6. Global runqueue (batch read)
+        // Global runqueue (batch read)
         let gb = procGlobalRead(sch, proc, true)
         if (gb != 0u64) {
             rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
             return gb
         }
-        // 7. Non-blocking Netpoll (epoll_pwait timeout=0)
-        if (rawReadU64(sch + SCH_OFF_NP_FD) != 0u64) {
-            let nReady = schedLiveSchdpollAcquire(sch, buf, POLL_READY_MAX, 0i32)
-            if (nReady > 0i32) {
-                if (nReady > 1i32) {
-                    let _ = schedLiveCJThreadAddBatch(
-                        buf + 8u64,
-                        UInt32(nReady - 1i32)
-                    )
-                }
-                rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
-                return rawReadU64(buf)
-            }
+        if (netpollAnyWaiters(sch)) {
+            let n = schedLiveSchdpollAcquire(sch, buf, POLL_READY_MAX, 0i32)
+            if (n > 0i32) { return dispatchPollBatch(proc, buf, n) }
         }
-        // 8. Work stealing + timer stealing across sibling processors
         let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
         if (schType == SCHD_TYPE_DEFAULT) {
             let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
-            if (pnum > 1u64) {
-                var round: UInt32 = 0u32
-                var stolen = 0u64
-                while (round < 2u32 && stolen == 0u64) {
-                    let seed = g_randSeed * 6364136223846793005u64 + 1442695040888963407u64
-                    g_randSeed = seed
-                    let start = (seed >> 32u64) % pnum
-                    var k: UInt64 = 0u64
+            if (pnum > 1u64 && beginSearch(sch, thr)) {
+                var round = 0u32
+                while (round < 4u32) {
+                    let seed = workerRandom(thr)
+                    var index = seed % pnum
+                    let stride = stealStride(seed >> 24u64, pnum)
+                    var k = 0u64
                     while (k < pnum) {
-                        let victim = procAt(sch, (start + k) % pnum)
+                        let victim = procAt(sch, index)
                         if (victim != proc) {
-                            stolen = procStealFrom(proc, victim)
-                            if (stolen != 0u64) { break }
-                            timerTriggerProc(victim, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
+                            if (round == 3u32 && maskHas(sch, index, TIMER_MASK)) {
+                                timerTriggerProc(victim, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
+                            }
+                            if (!maskHas(sch, index, IDLE_MASK)) {
+                                let stolen = procStealFrom(proc, victim, round == 3u32, buf)
+                                if (stolen != 0u64) {
+                                    rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
+                                    return stolen
+                                }
+                            }
                         }
-                        k = k + 1u64
+                        index += stride
+                        if (index >= pnum) { index -= pnum }
+                        k += 1u64
                     }
-                    round = round + 1u32
-                }
-                if (stolen != 0u64) {
-                    if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
-                        rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-                        let prevS = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-                        if (prevS == 1u32) {
-                            let _ = schedLiveProcessorWake(sch, 0u64)
-                        }
-                    }
-                    rawWriteU64(proc + PROC_OFF_SCHED_CNT, schedCnt + 1u64)
-                    return stolen
+                    round += 1u32
                 }
             }
             // Check again after timer stealing may have woken a task
@@ -2749,18 +2841,15 @@ func nextRunnable(procArg: UInt64): UInt64 {
             }
             if (g_workerHook != 0u64) {
                 let _ = workerCall(MN_POLL, 0u64, 0u64)
-                if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
-                    rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-                    let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-                }
                 // Never park this issuer on a futex or the shared epoll fd
                 // with pending operations. Other workers cannot pump it.
                 if (workerIO(thr, WORKER_IO_IDLE)) { continue }
-                if (pollIdle(sch, buf)) {
-                    continue
-                }
             }
-            procStopWithLastCheck(proc)
+            // A timer or worker callback may have enqueued locally. An idle
+            // P must never carry runnable tasks hidden by its mask bit.
+            if (!dequeIsEmpty(dq) || memLdU64(next, MEMORY_ORDER_ACQUIRE) != 0u64) { continue }
+            let ready = procStopWithLastCheck(proc, thr, buf)
+            if (ready != 0u64) { return ready }
         } else {
             nonDefaultWaitWithLastCheck(sch)
         }
@@ -2807,9 +2896,11 @@ func processorScheduleLoop(): Unit {
         let nextCjt = nextRunnable(proc)
         if (rawReadU32(thr + THR_OFF_SEARCHING) != 0u32) {
             rawWriteU32(thr + THR_OFF_SEARCHING, 0u32)
-            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-        }
-        if (g_workerHook != 0u64 && memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64) {
+            if (memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32) == 1u32) {
+                // A producer may have skipped wakep while we were searching.
+                let _ = schedLiveProcessorWake(sch, 0u64)
+            }
+        } else if (g_workerHook != 0u64 && memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64) {
             wakeAfterEnqueue(sch)
         }
         let flg = rawReadU32(nextCjt + CJT_OFF_FLAGS)
@@ -2855,17 +2946,68 @@ public func schedLiveProcessorSchedule(): UInt64 {
 // =============================================================================
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wakeSchmon(sch: UInt64): Unit {
+    let waiting = u64ToU32Ptr(sch + SCH_MON_WAIT)
+    if (memLdU32(waiting, MEMORY_ORDER_SEQ_CST) != 0u32 &&
+        memCasU32(waiting, 1u32, 0u32) == 1u32) {
+        let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
+        let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), 1i32)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonDelay(sch: UInt64, delay: UInt64): UInt64 {
+    let idle = u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM)
+    let count = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    if (memLdU32(idle, MEMORY_ORDER_ACQUIRE) != count) { return delay }
+    // Publish the futex wait before rechecking activity and deadlines.
+    memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 1u32, MEMORY_ORDER_SEQ_CST)
+    if (memLdU32(idle, MEMORY_ORDER_SEQ_CST) != count) { return delay }
+    if (netpollAnyWaiters(sch)) {
+        let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
+        if (np == 0u64 || memLdU32(u64ToU32Ptr(np + NP_CONSUMER), MEMORY_ORDER_ACQUIRE) != NP_BLOCKING) {
+            return delay
+        }
+    }
+    let mgr = g_schedMgrPtr
+    if (mgr == 0u64) { return delay }
+    spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
+    let head = mgr + MGR_OFF_ALL_SCH_PREV
+    let single = rawReadU64(head + 8u64) == sch + SCH_OFF_ALL_PREV && rawReadU64(head) == sch + SCH_OFF_ALL_PREV
+    spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
+    if (!single) { return delay }
+    let until = timerEarliest(sch)
+    let now = UInt64(schedMonotonicNanos())
+    if (until != 0u64 && until <= now) { return delay }
+    if (until != 0u64 && until - now < 1_000_000_000u64) { return until - now }
+    return 1_000_000_000u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @C
 func schedTrampSchmonEntry(sch: UInt64): UInt64 {
     var pollBuf = VArray<UInt64, $512>(repeat: 0u64)
+    var delay = 20_000u64
+    var idle = 0u32
+    var lastPoll = 0u64
     while (true) {
+        let curW = memLdU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, MEMORY_ORDER_ACQUIRE)
         let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
         if (st == SCHD_STATE_EXITING || st == SCHD_STATE_EXITED) {
             break
         }
-        let curW = memLdU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, MEMORY_ORDER_ACQUIRE)
+        if (idle == 0u32) { delay = 20_000u64 }
+        else if (idle > 50u32 && delay < 10_000_000u64) {
+            delay = if (delay > 5_000_000u64) { 10_000_000u64 } else { delay * 2u64 }
+        }
+        let sleep = schmonDelay(sch, delay)
         let token = workerCall(MN_ENTER_SAFE, 0u64, 0u64)
-        let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), curW, 10_000_000u64)
+        let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), curW, sleep)
+        memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 0u32, MEMORY_ORDER_RELEASE)
+        idle += 1u32
+        if (memLdU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, MEMORY_ORDER_ACQUIRE) != curW) {
+            idle = 0u32
+        }
         let _ = workerCall(MN_LEAVE_SAFE, token, 0u64)
         let st2 = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
         if (st2 == SCHD_STATE_EXITING || st2 == SCHD_STATE_EXITED) {
@@ -2873,9 +3015,11 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
         }
         let now = UInt64(schedMonotonicNanos())
         // 1. Poll netpoll (non-blocking) and dispatch ready cjthreads
-        if (rawReadU64(sch + SCH_OFF_NP_FD) != 0u64) {
+        if (netpollAnyWaiters(sch) && now >= lastPoll + 10_000_000u64) {
+            lastPoll = now
             let nReady = schedLiveSchdpollAcquire(sch, UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }), POLL_READY_MAX, 0i32)
             if (nReady > 0i32) {
+                idle = 0u32
                 let _ = schedLiveCJThreadAddBatch(UInt64(unsafe { CPointer<UInt8>(inout pollBuf).toUIntNative() }), UInt32(nReady))
             }
         }
@@ -2892,9 +3036,9 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
                 var i: UInt64 = 0u64
                 while (i < pnum) {
                     let p = procAt(s, i)
-                    timerSchmonCheckProc(p, now)
+                    if (maskHas(s, i, TIMER_MASK)) { timerSchmonCheckProc(p, now) }
                     if (sType == SCHD_TYPE_DEFAULT) {
-                        schmonCheckProcPreempt(p, now, s)
+                        if (schmonCheckProcPreempt(p, now, s)) { idle = 0u32 }
                     }
                     i = i + 1u64
                 }
@@ -2907,32 +3051,33 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Unit {
+func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Bool {
     let pState = memLdU32(u64ToU32Ptr(proc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE)
-    if (pState == PROC_STATE_IDLE || pState == PROC_STATE_EXITING) { return }
+    if (pState == PROC_STATE_IDLE || pState == PROC_STATE_EXITING) { return false }
     let sc = rawReadU64(proc + PROC_OFF_SCHED_CNT)
     let lastSc = rawReadU64(proc + PROC_OFF_LAST_SCHED_CNT)
     if (sc != lastSc) {
         rawWriteU64(proc + PROC_OFF_LAST_SCHED_CNT, sc)
         rawWriteU64(proc + PROC_OFF_LAST_TIME, now)
-        return
+        return false
     }
     let lastT = rawReadU64(proc + PROC_OFF_LAST_TIME)
-    if (now < lastT + 10_000_000u64) { return }
+    if (now < lastT + 10_000_000u64) { return false }
     if (pState == PROC_STATE_SYSCALL) {
         if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
             if (scheduleHasAnyWork(sch) || timerCheckReadyProc(proc)) {
                 if (memCasU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_SYSCALL, PROC_STATE_RUNNING) == PROC_STATE_SYSCALL) {
-                    let _ = threadAllocBindProcessor(proc, false)
+                    if (!threadAllocBindProcessor(proc, false)) { return false }
                     let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_PREEMPT_SYS_CNT), 1u64)
+                    return true
                 }
             }
         }
-        return
+        return false
     }
     if (pState == PROC_STATE_RUNNING) {
         let thr = rawReadU64(proc + PROC_OFF_THREAD)
-        if (thr == 0u64) { return }
+        if (thr == 0u64) { return false }
         let pFlagAddr = rawReadU64(thr + THR_OFF_PREEMPT_FLAG)
         if (pFlagAddr != 0u64) {
             memStU64(u64ToU64Ptr(pFlagAddr), PREEMPT_DO_FLAG, MEMORY_ORDER_RELEASE)
@@ -2947,6 +3092,7 @@ func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Unit {
             }
         }
     }
+    return false
 }
 
 // =============================================================================
@@ -3017,7 +3163,7 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     }
     if (schType != SCHD_TYPE_DEFAULT) { pnum = 1u32 }
 
-    let sch = schedCalloc(SCH_TOTAL_ALLOC)
+    let sch = schedCalloc(SCH_MASKS + ((UInt64(pnum) + 31u64) / 32u64) * 8u64)
     if (sch == 0u64) { return 0u64 }
     memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, MEMORY_ORDER_RELAXED)
     rawWriteU32(sch + SCH_OFF_TYPE, UInt32(schType))
@@ -3091,6 +3237,8 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
         let p = pGroup + UInt64(i) * PROC_TOTAL_SIZE
         let pid = memAddU32(u64ToU32Ptr(mgr + MGR_OFF_PROC_ID_GEN), 1u32)
         rawWriteU32(p + PROC_OFF_ID, pid)
+        rawWriteU32(p + PROC_OFF_INDEX, i)
+        if (i != 0u32) { idlePush(sch, p) }
         memStU32(u64ToU32Ptr(p + PROC_OFF_STATE), PROC_STATE_IDLE, MEMORY_ORDER_RELAXED)
         rawWriteU64(p + PROC_OFF_SCHEDULE, sch)
         dlInit(p + PROC_OFF_FHEAD_PREV)
@@ -3098,7 +3246,7 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
         let _ = dequeInit(
             CPointer<WorkStealDeque>(u64ToU8Ptr(p + PROC_OFF_DEQUE)),
             u64ToU64Ptr(p + PROC_OFF_DEQUE_BUF),
-            PROCESSOR_DEQUE_DEFAULT_CAPACITY
+            PROC_RUNQ_CAP
         )
         i = i + 1u32
     }
@@ -3114,6 +3262,8 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
 
     spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
     dlPushTail(mgr + MGR_OFF_ALL_SCH_PREV, sch + SCH_OFF_ALL_PREV)
+    let defSch = rawReadU64(mgr + MGR_OFF_DEFAULT_SCH)
+    if (defSch != 0u64 && sch != defSch) { wakeSchmon(defSch) }
     spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
     return sch
 }
@@ -3268,6 +3418,7 @@ func scheduleStopMode(sch: UInt64, threadExit: UInt32): Int32 {
         if (tlsGetSchedule() == sch && curThread() != 0u64) {
             let _ = workerIO(curThread(), WORKER_IO_EXIT)
         }
+        schedLiveNetpollBreak(sch)
         // Wake and join schmon
         let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
         let _ = sysFutexWakeAddr(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), 0x7FFF_FFFFi32)
@@ -3335,7 +3486,8 @@ public func schedLiveScheduleNonDefaultFree(sch: UInt64): UInt64 {
     let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
     var i: UInt64 = 0u64
     while (i < pnum) {
-        timerExitProc(procAt(sch, i))
+        releaseSpareSlab(procAt(sch, i))
+        scheduleTimerExitProc(procAt(sch, i))
         i = i + 1u64
     }
     let pGroupBase = rawReadU64(sch + SCH_OFF_PROC_GROUP_BASE)
@@ -3700,7 +3852,6 @@ public func schedLiveWaitqueueWakeAll(wq: UInt64, cbFn: UInt64, arg: UInt64): In
             nd = next
         }
         if (wakeLocal) {
-            schedLiveNetpollBreak(local)
             let _ = schedLiveProcessorWake(local, 0u64)
         }
         return 0i32
@@ -3728,7 +3879,6 @@ public func schedLiveWaitqueueWakeAll(wq: UInt64, cbFn: UInt64, arg: UInt64): In
     }
     spinUnlockAddr(wq + WQ_OFF_LOCK)
     if (wakeLocal) {
-        schedLiveNetpollBreak(local)
         let _ = schedLiveProcessorWake(local, 0u64)
     }
     return 0i32
@@ -4227,21 +4377,18 @@ func scheduleTimerExitProc(proc: UInt64): Unit {
     if (heap == 0u64) { return }
     let buf = rawReadU64(heap + TH_OFF_BUF)
     let num = rawReadU64(heap + TH_OFF_NUM)
-    var i: UInt64 = 0u64
+    var i = 0u64
     while (i < num) {
-        let node = rawReadU64(buf + i * 8u64)
-        if (node != 0u64) { schedFree(node) }
-        i = i + 1u64
-    }
-    if (num != 0u64) {
-        let active = memLdU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, MEMORY_ORDER_ACQUIRE)
-        if (active >= num) {
-            let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, num)
+        let node = rawReadU64(buf + i * TW_SIZE)
+        if (rawReadU32(node + TN_OFF_AUTO_REL) == TN_EMBEDDED) {
+            rawMemZero(node, TN_SIZE)
         } else {
-            memStU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 0u64, MEMORY_ORDER_RELEASE)
+            schedFree(node)
+            let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 1u64)
         }
+        i += 1u64
     }
-    if (buf != 0u64) { schedFree(buf) }
+    timerBufferFree(buf)
     schedFree(heap)
 }
 
@@ -4374,6 +4521,7 @@ public func schedLiveScheduleExitMode(sch: UInt64): UInt64 {
     memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_EXITING, MEMORY_ORDER_RELEASE)
 
     if (schType == SCHD_TYPE_DEFAULT) {
+        schedLiveNetpollBreak(sch)
         let _ = memAddU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, 1u32)
         let _ = sysFutexWakeAddr(
             UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }),
@@ -4410,6 +4558,7 @@ public func schedLiveScheduleExitMode(sch: UInt64): UInt64 {
     let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
     var i: UInt64 = 0u64
     while (i < pnum) {
+        releaseSpareSlab(procAt(sch, i))
         scheduleTimerExitProc(procAt(sch, i))
         i = i + 1u64
     }
