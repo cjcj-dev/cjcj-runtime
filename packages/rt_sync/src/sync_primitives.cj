@@ -11,7 +11,11 @@
 
 package rt_sync
 
-import rt_sched.schedCarrierWait
+import rt_sched.{
+    schedCarrierWait, schedOnWorker, schedLiveThreadId, schedLiveTimerSleep,
+    schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne, schedLiveWaitqueueWakeAll,
+    schedLiveIsActive, WAIT_QUEUE_TIMEOUT_ERR
+}
 import rt_sys.{
     KernelTimespec,
     osAddrWait32,
@@ -98,6 +102,7 @@ public const CJ_MCM_BYTES: UInt64 = 16u64
 @NoWriteBarrierRec
 @Frozen
 func currentTidU64(): UInt64 {
+    if (schedOnWorker()) { return schedLiveThreadId() }
     return syncCurrentTid()
 }
 
@@ -116,6 +121,13 @@ func semAcquire(node: UInt64, tid: UInt64): Unit {
     // posts the permit before checking sleepers (SeqCst RMW on each side).
     if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 ||
         atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
+        if (schedOnWorker()) {
+            while (atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
+                let _ = parkOnSequence(semPtr, 0u32, 0)
+            }
+            let _ = atomicFetchSubU32(wPtr, 1u32)
+            return
+        }
         let srTok = srEnter(tid)
         if (g_nativeCarriers) { schedCarrierWait(true) }
         while (true) {
@@ -142,7 +154,7 @@ func semRelease(node: UInt64): Unit {
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(semPtr, 1u32)
     if (atomicLoadU32(wPtr, MEMORY_ORDER_SEQ_CST) > 0u32) {
-        let _ = osAddrWakeOne32(semPtr)
+        wakeSequence(semPtr, false)
     }
 }
 
@@ -150,6 +162,7 @@ func semRelease(node: UInt64): Unit {
 // throughout this NoStackGrow call, including the saferegion transition.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: Int64): Bool {
+    if (schedOnWorker()) { return parkOnSequence(uaddr, expected, timeoutNs) }
     if (atomicLoadU32(uaddr, MEMORY_ORDER_SEQ_CST) != expected) { return true }
     let srTok = syncEnterSaferegion()
     if (g_nativeCarriers) { schedCarrierWait(true) }
@@ -180,6 +193,10 @@ public func syncSleepNanos(nanos: Int64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSleepNanosUnsigned(nanos: UInt64): Unit {
+    if (schedOnWorker()) {
+        let _ = schedLiveTimerSleep(Int64(nanos))
+        return
+    }
     let srTok = syncEnterSaferegion()
     if (nanos == 0u64) {
         sysSchedYield()
@@ -548,7 +565,7 @@ public func syncFutureNotifyAll(futureAddr: UInt64): Unit {
         // waiter checks it after registering and never sleeps on the old one.
         let _ = atomicFetchAddU32(seqPtr, 1u32)
         if (atomicLoadU32(syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS), MEMORY_ORDER_SEQ_CST) != 0u32) {
-            let _ = osAddrWakeAll32(seqPtr)
+            wakeSequence(seqPtr, true)
         }
     }
 }
@@ -640,9 +657,9 @@ func condNotifyNode(waitNode: UInt64, wakeAll: Bool): Unit {
     let _ = atomicFetchAddU32(seqPtr, 1u32)
     if (atomicLoadU32(wPtr, MEMORY_ORDER_ACQUIRE) > 0u32) {
         if (wakeAll) {
-            let _ = osAddrWakeAll32(seqPtr)
+            wakeSequence(seqPtr, true)
         } else {
-            let _ = osAddrWakeOne32(seqPtr)
+            wakeSequence(seqPtr, false)
         }
     }
 }
@@ -1050,4 +1067,38 @@ public func syncMultiConditionMonitorNotifySafe(mcmHandleSlot: UInt64, wqHandleS
 @NoWriteBarrierRec
 public func syncMultiConditionMonitorNotifyAllSafe(mcmHandleSlot: UInt64, wqHandleSlot: UInt64): Unit {
     syncMultiConditionMonitorNotifyAll(syncResolveObjHandle(mcmHandleSlot), syncResolveObjHandle(wqHandleSlot))
+}
+
+// The unused timespec area in a standalone node holds a 32-byte scheduler
+// queue. Recheck the generation under its lock to close notify-before-park.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sequenceChanged(args: UInt64): UInt64 {
+    let value = atomicLoadU32(syncAddrToU32Ptr(rawReadU64(args)), MEMORY_ORDER_SEQ_CST)
+    return if (value == UInt32(rawReadU64(args + 8u64))) { 0u64 } else { 1u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func parkOnSequence(word: CPointer<UInt32>, expected: UInt32, ns: Int64): Bool {
+    let node = UInt64(word.toUIntNative())
+    var args: VArray<UInt64, $2> = [node, UInt64(expected)]
+    let ptr = UInt64(unsafe { CPointer<UInt64>(inout args).toUIntNative() })
+    let check: CFunc<(UInt64) -> UInt64> = sequenceChanged
+    let timeout = if (ns <= 0) { 0x7fff_ffff_ffff_ffffi64 } else { ns }
+    return schedLiveWaitqueuePark(node + SYNC_NODE_OFF_TS, timeout,
+        UInt64(CPointer<Unit>(check).toUIntNative()), ptr, false) != WAIT_QUEUE_TIMEOUT_ERR
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wakeSequence(word: CPointer<UInt32>, all: Bool): Unit {
+    if (schedLiveIsActive()) {
+        let queue = UInt64(word.toUIntNative()) + SYNC_NODE_OFF_TS
+        if (all) {
+            let _ = schedLiveWaitqueueWakeAll(queue, 0u64, 0u64)
+        } else if (schedLiveWaitqueueWakeOne(queue, 0u64, 0u64) == 0i32) {
+            return
+        }
+    }
+    if (all) { let _ = osAddrWakeAll32(word) }
+    else { let _ = osAddrWakeOne32(word) }
 }

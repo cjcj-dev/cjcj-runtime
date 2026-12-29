@@ -1,0 +1,164 @@
+package rt_api
+
+import rt_asm.{asmCallFn3, asmCallFn3WithTls}
+import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
+import rt_obj.stateWordBitsTypeInfoAddr
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSuspendSafe, syncReleaseCarrier}
+import rt_sched.{
+    MN_DISPATCH, MN_RETURN, MN_ENTER_SAFE, MN_LEAVE_SAFE, MN_SUSPEND_SAFE,
+    MN_RESTORE_SAFE, MN_RUN_TASK, MN_POLL, LWT_DATA_OFF_FN, LWT_DATA_OFF_OBJ,
+    LWT_DATA_OFF_FUTURE_TI, LWT_DATA_BYTES, schedInstallWorkers, schedIsMonitor, schedDetachCarrier, schedLiveStackReversedSet,
+    schedLiveSetActive, schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew,
+    schedLiveCJThreadNew, schedLiveScheduleStart, schedLiveSchdpollInit,
+    SCHD_TYPE_DEFAULT, TLS_DISARMED_POLL_WORD
+}
+import rt_loader.{loaderFindFunc, loaderImageForPC, funcDescStackMap, cjHeaderGcFlags}
+import rt_zgc_cycle.{zInstallFrameLookup, zSwitchStack, zRuntimeDetach, zMutatorPoll}
+
+const TASK_WORKER = 112u64
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtWorkerStart(tls: UInt64): UInt64 {
+    let entry = rawReadU64(tls + CARRIER_FN)
+    let arg = rawReadU64(tls + CARRIER_OBJ)
+    rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
+    rawWriteU64(tls + 56u64, UInt64(sysGetTid()))
+    // The monitor only publishes ready work. It never runs managed code.
+    if (!rtSetCarrier(tls) || (!schedIsMonitor(entry) && !rtBindMutator(tls))) { unsafe { abort() } }
+    let m = rawReadU64(tls + 8u64)
+    if (m != 0u64) { zSwitchStack(m, 0u64, tls + 48u64) }
+    let _ = asmCallFn3(entry, arg, 0u64, 0u64)
+    syncReleaseCarrier()
+    if (m != 0u64) { zRuntimeDetach(m) }
+    let _ = rtSetCarrier(0u64)
+    let _ = vmemRelease(tls, CARRIER_BYTES)
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtCreateWorker(id: UInt64, entry: UInt64, arg: UInt64): UInt64 {
+    let tls = vmemCommitAnon(CARRIER_BYTES)
+    if (tls == 0u64) { return 1u64 }
+    rawWriteU64(tls + CARRIER_FN, entry)
+    rawWriteU64(tls + CARRIER_OBJ, arg)
+    let rc = unsafe { pthread_create(RawAddr.make(id).toU64Ptr(), 0u64, rtWorkerStart, tls) }
+    if (rc != 0i32) { let _ = vmemRelease(tls, CARRIER_BYTES) }
+    return UInt64(rc)
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
+    let tls = unsafe { rtCarrierTls() }
+    if (op == MN_ENTER_SAFE) { return syncEnterSaferegion() }
+    if (op == MN_LEAVE_SAFE) { syncLeaveSaferegion(arg) }
+    if (op == MN_SUSPEND_SAFE) { return syncSuspendSafe() }
+    if (op == MN_RESTORE_SAFE) {
+        var depth = arg
+        while (depth != 0u64) {
+            let _ = syncEnterSaferegion()
+            depth -= 1u64
+        }
+    }
+    if (op == MN_DISPATCH) {
+        rawWriteU64(arg + TASK_WORKER, tls)
+        rawWriteU64(arg, rawReadU64(tls))
+        rawWriteU64(arg + 8u64, rawReadU64(tls + 8u64))
+        rawWriteU64(arg + 56u64, rawReadU64(tls + 56u64))
+        rawWriteU64(arg + 80u64, arg + 512u64)
+        rawWriteU64(arg + 96u64, rawReadU64(tls + 96u64))
+        rawWriteU64(arg + CARRIER_STACK_GUARD, rawReadU64(arg + 40u64))
+        zSwitchStack(rawReadU64(tls + 8u64), base, arg + 48u64)
+        if (!rtSetCarrier(arg)) { unsafe { abort() } }
+    }
+    if (op == MN_RETURN) {
+        let worker = rawReadU64(tls + TASK_WORKER)
+        zSwitchStack(rawReadU64(tls + 8u64), 0u64, worker + 48u64)
+        if (!rtSetCarrier(worker)) { unsafe { abort() } }
+    }
+    if (op == MN_POLL) { zMutatorPoll(rawReadU64(tls + 8u64)) }
+    if (op == MN_RUN_TASK) {
+        let obj = rawReadU64(arg + LWT_DATA_OFF_OBJ)
+        var ti = rawReadU64(arg + LWT_DATA_OFF_FUTURE_TI)
+        if (ti == 0u64) { ti = stateWordBitsTypeInfoAddr(rawReadU64(obj)) }
+        var result = 0u64
+        let out = UInt64(unsafe { CPointer<UInt64>(inout result).toUIntNative() })
+        rtExecuteTask(rawReadU64(arg + LWT_DATA_OFF_FN), out, obj, ti, tls)
+    }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtManagedMain(args: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let tls = unsafe { rtCarrierTls() }
+    let result = Int32(asmCallFn3WithTls(rawReadU64(args + LWT_DATA_OFF_FN), 0u64, 0u64, 0u64, tls))
+    unsafe { exit(if (result >= 0i32 && result <= 255i32) { result } else { -1i32 }) }
+    return 0u64
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtUseMn(): Bool {
+    // CJCJ_SCHED_MODE=carrier
+    var key: VArray<UInt8, $16> = [67,74,67,74,95,83,67,72,69,68,95,77,79,68,69,0]
+    var carrier: VArray<UInt8, $8> = [99,97,114,114,105,101,114,0]
+    let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
+    let name = UInt64(unsafe { CPointer<UInt8>(inout carrier).toUIntNative() })
+    return val == 0u64 || rtApiCStrLen(val) != 7u64 || rtApiCStrFindSubstr(val, 7u64, name, 0u64) != 0
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtUseMn(): Bool { return false }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtStartMn(execute: UInt64): Int32 {
+    var key: VArray<UInt8, $15> = [99,106,80,114,111,99,101,115,115,111,114,78,117,109,0]
+    let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
+    var n = if (val == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(val) }
+    if (n == 0u64) { n = UInt64(rtApiOsInitProcessorCount()) }
+    if (n > 256u64) { n = 256u64 }
+    let tls = g_rtBootstrapTlsAddr
+    let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtLookupFrame
+    zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
+    schedDetachCarrier()
+    zSwitchStack(rawReadU64(tls + 8u64), 0u64, tls + 48u64)
+    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtWorkerHook
+    let create: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtCreateWorker
+    schedInstallWorkers(UInt64(CPointer<Unit>(hook).toUIntNative()), UInt64(CPointer<Unit>(create).toUIntNative()))
+    let _ = schedLiveStackReversedSet(64u64 * 1024u64)
+    var attr = VArray<UInt64, $3>(repeat: 0u64)
+    let ap = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
+    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, 256u64, UInt32(n), false, true)
+    let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ap)
+    if (sch == 0u64) { return RT_E_FAILED }
+    let _ = schedLiveSchdpollInit()
+    let _ = schedLiveSetActive(1u64)
+    var args = VArray<UInt64, $5>(repeat: 0u64)
+    let lwt = UInt64(unsafe { CPointer<UInt64>(inout args).toUIntNative() })
+    rawWriteU64(lwt + LWT_DATA_OFF_FN, execute)
+    let start: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtManagedMain
+    let fn = UInt64(CPointer<Unit>(start).toUIntNative())
+    if (schedLiveCJThreadNew(sch, 0u64, fn, lwt, UInt32(LWT_DATA_BYTES), 0u32, 0u64) == 0u64) {
+        return RT_E_FAILED
+    }
+    return schedLiveScheduleStart()
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtLookupFrame(pc: UInt64, start: UInt64, _: UInt64): UInt64 {
+    let (begin, desc) = loaderFindFunc(pc)
+    if (desc == 0u64) { return 0u64 }
+    let map = funcDescStackMap(desc)
+    if (map == 0u64) { return 0u64 }
+    let hdr = loaderImageForPC(pc)
+    if (hdr == 0u64) { return 0u64 }
+    rawWriteU64(start, begin)
+    rawWriteU64(start + 8u64, UInt64(cjHeaderGcFlags(hdr).hasStackPointerMap))
+    return map
+}

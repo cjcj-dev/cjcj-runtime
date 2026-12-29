@@ -66,8 +66,8 @@ func zDescFree(h: UInt64, d: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zExtentMapSet(h: UInt64, map: UInt64, d: UInt64, value: UInt64): Unit {
-    let first = zLd(d + ZP_START) >> Z_GRANULE_SIZE_SHIFT
-    let last = first + (zLd(d + ZP_SIZE) >> Z_GRANULE_SIZE_SHIFT) - 1u64
+    let first = zLd(d + ZP_START) >> (zGranuleShift(h) & 63u64)
+    let last = first + (zLd(d + ZP_SIZE) >> (zGranuleShift(h) & 63u64)) - 1u64
     let table = zLd(h + map)
     zSt(table + (first << 3u64), value)
     zSt(table + (last << 3u64), value)
@@ -91,7 +91,7 @@ func zExtentInsert(h: UInt64, list: UInt64, map: UInt64, start: UInt64, size: UI
     let table = zLd(h + map)
     var s = start
     var sz = size
-    let index = start >> Z_GRANULE_SIZE_SHIFT
+    let index = start >> (zGranuleShift(h) & 63u64)
     if (index > 0u64) {
         let left = zLd(table + ((index - 1u64) << 3u64))
         if (left != 0u64) {
@@ -101,7 +101,7 @@ func zExtentInsert(h: UInt64, list: UInt64, map: UInt64, start: UInt64, size: UI
             zAdd(h + ZH_STAT_COALESCES, 1u64)
         }
     }
-    let after = (start + size) >> Z_GRANULE_SIZE_SHIFT
+    let after = (start + size) >> (zGranuleShift(h) & 63u64)
     if (after < zLd(h + ZH_SLOTS)) {
         let right = zLd(table + (after << 3u64))
         if (right != 0u64) {
@@ -588,4 +588,14 @@ public func zPartitionLiveReleaseUsed(used: UInt64, size: UInt64): UInt64 {
 public func zPageAllocatorLivePartitionIndex(next: UInt64, visited: UInt64, count: UInt64): UInt64 {
     let sum = next + visited
     return if (sum >= count) { sum - count } else { sum }
+}
+
+
+// Keep larger small objects in their original size class and use as
+// many contiguous granules as necessary to hold the complete object.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCyclePageSize(h: UInt64, kind: UInt8, bytes: UInt64): UInt64 {
+    if (kind != Z_PAGE_TYPE_SMALL) { return zPageSizeFor(kind, bytes) }
+    let granule = 1u64 << (zGranuleShift(h) & 63u64)
+    return if (bytes <= granule) { granule } else { zAlign(bytes, granule) }
 }

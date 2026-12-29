@@ -19,6 +19,18 @@ cmake --build build --parallel
 cmake --install build --prefix dist
 ```
 
+### Linux scheduling
+
+The standalone Linux runtime runs main and spawned tasks on a shared set of OS workers. It uses the process CPU count by default. Set `cjProcessorNum` to a positive worker limit (maximum 256). The monitor, GC driver and GC helpers are separate from this limit. Each managed worker owns one mutator and allocation buffer.
+
+Set `CJCJ_SCHED_MODE=carrier` before startup to use the pthread carrier path. Unset it or set it to `mn` to use the default. Android, OHOS, Darwin and Windows keep their existing startup paths.
+
+Run the [scheduler and GC checks](docs/linux_mn.md) against a standalone installation with the compiler SDK on the path.
+
+```bash
+bash tests/standalone/run_mn.sh "dist/runtime/lib/linux_$(uname -m)_cjnative"
+```
+
 ### Assembly
 
 The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `cmake/GlobalAsm.cmake` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It passes only the LLVM `module asm` block to the target backend. This keeps host package metadata and initialization out of startup objects. Linux LTO links the runtime assembly into the package bitcode before prelink and optimization.

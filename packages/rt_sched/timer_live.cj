@@ -62,6 +62,7 @@ const TH_OFF_CAP: UInt64 = 24u64         // UInt64
 const TH_OFF_DDL0: UInt64 = 32u64        // UInt64 atomic (earliest deadline or 0)
 const TH_OFF_STOPPED: UInt64 = 40u64     // UInt64 atomic
 const TH_OFF_ADJUST: UInt64 = 48u64      // UInt64 atomic
+const TH_OFF_SCHEDULE = 56u64
 const TH_SIZE: UInt64 = 64u64
 
 public var g_timerActiveCount: UInt64 = 0u64
@@ -202,6 +203,7 @@ func getOrCreateProcTimerHeap(proc: UInt64): UInt64 {
     if (heap != 0u64) { return heap }
     let fresh = timerHeapCreate()
     if (fresh == 0u64) { return 0u64 }
+    rawWriteU64(fresh + TH_OFF_SCHEDULE, rawReadU64(proc + PROC_OFF_SCHEDULE))
     if (memCasU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), 0u64, fresh) == 0u64) {
         return fresh
     }
@@ -272,12 +274,14 @@ public func schedLiveTimerNew(dur: UInt64, period: UInt64, fnPtr: UInt64, args: 
     spinLockAddr(heap + TH_OFF_LOCK)
     timerHeapTopAdjust(heap)
     let ok = timerHeapDoAdd(heap, node)
+    let earliest = ok && rawReadU64(rawReadU64(heap + TH_OFF_BUF)) == node
     spinUnlockAddr(heap + TH_OFF_LOCK)
     if (!ok) {
         schedFree(node)
         return 0u64
     }
     let _ = memAddU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 1u64)
+    if (earliest) { schedLiveNetpollBreak(rawReadU64(proc + PROC_OFF_SCHEDULE)) }
     return node
 }
 
@@ -320,6 +324,18 @@ public func schedLiveTimerStop(handle: UInt64): Int32 {
     return schedLiveTimerTryStop(handle)
 }
 
+// Schdfd owns its one-shot timer until release. Wait for an in-flight
+// callback before recycling the fd or starting another operation.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedDrainDeadline(handle: UInt64): Unit {
+    if (schedLiveTimerTryStop(handle) != 0i32) {
+        while (memLdU32(u64ToU32Ptr(handle + TN_OFF_STATUS), MEMORY_ORDER_ACQUIRE) == TIMER_RUNNING) {
+            asmCpuPause()
+        }
+    }
+    let _ = schedLiveTimerRelease(handle)
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveTimerReset(handle: UInt64, dur: UInt64, period: UInt64, fnPtr: UInt64, args: UInt64): Int32 {
     if (handle == 0u64) { return ERROR_TIMER_STOP_FAILED }
@@ -327,46 +343,46 @@ public func schedLiveTimerReset(handle: UInt64, dur: UInt64, period: UInt64, fnP
     let stPtr = u64ToU32Ptr(handle + TN_OFF_STATUS)
     let now = UInt64(schedMonotonicNanos())
     let newDdl = timerCalcDeadline(now, dur)
-    while (true) {
-        let st = memLdU32(stPtr, MEMORY_ORDER_ACQUIRE)
-        if (st == TIMER_WAITING || st == TIMER_STOPPED || st == TIMER_MODIFIED_AHEAD || st == TIMER_MODIFIED_DELAYED) {
-            if (memCasU32(stPtr, st, TIMER_MODIFYING) != st) { continue }
-            if (st == TIMER_STOPPED) {
-                let _ = memSubU64(u64ToU64Ptr(heap + TH_OFF_STOPPED), 1u64)
-            } else if (st == TIMER_MODIFIED_AHEAD) {
-                let _ = memSubU64(u64ToU64Ptr(heap + TH_OFF_ADJUST), 1u64)
-            }
-            rawWriteU64(handle + TN_OFF_NEW_DDL, newDdl)
-            rawWriteU64(handle + TN_OFF_PERIOD, period)
-            if (fnPtr != 0u64) {
-                rawWriteU64(handle + TN_OFF_FUNC, fnPtr)
-                rawWriteU64(handle + TN_OFF_ARGS, args)
-            }
-            let oldDdl = rawReadU64(handle + TN_OFF_DEADLINE)
-            if (newDdl < oldDdl) {
-                let _ = memAddU64(u64ToU64Ptr(heap + TH_OFF_ADJUST), 1u64)
-                memStU32(stPtr, TIMER_MODIFIED_AHEAD, MEMORY_ORDER_RELEASE)
-            } else {
-                memStU32(stPtr, TIMER_MODIFIED_DELAYED, MEMORY_ORDER_RELEASE)
-            }
-            return 0i32
-        } else if (st == TIMER_REMOVED) {
-            if (memCasU32(stPtr, TIMER_REMOVED, TIMER_MODIFYING) != TIMER_REMOVED) { continue }
-            rawWriteU64(handle + TN_OFF_DEADLINE, newDdl)
-            rawWriteU64(handle + TN_OFF_PERIOD, period)
-            if (fnPtr != 0u64) {
-                rawWriteU64(handle + TN_OFF_FUNC, fnPtr)
-                rawWriteU64(handle + TN_OFF_ARGS, args)
-            }
-            memStU32(stPtr, TIMER_WAITING, MEMORY_ORDER_RELEASE)
-            spinLockAddr(heap + TH_OFF_LOCK)
-            let _ = timerHeapDoAdd(heap, handle)
+    // A reset may promote a non-root timer ahead of the deadline used
+    // by epoll. Publish the new minimum before waking the poller.
+    spinLockAddr(heap + TH_OFF_LOCK)
+    let st = memLdU32(stPtr, MEMORY_ORDER_ACQUIRE)
+    if ((st != TIMER_WAITING && st != TIMER_STOPPED && st != TIMER_REMOVED) ||
+        memCasU32(stPtr, st, TIMER_MODIFYING) != st) {
+        spinUnlockAddr(heap + TH_OFF_LOCK)
+        return ERROR_TIMER_STOP_FAILED
+    }
+    if (st == TIMER_STOPPED) {
+        let _ = memSubU64(u64ToU64Ptr(heap + TH_OFF_STOPPED), 1u64)
+    }
+    let oldDdl = rawReadU64(handle + TN_OFF_DEADLINE)
+    rawWriteU64(handle + TN_OFF_DEADLINE, newDdl)
+    rawWriteU64(handle + TN_OFF_PERIOD, period)
+    if (fnPtr != 0u64) {
+        rawWriteU64(handle + TN_OFF_FUNC, fnPtr)
+        rawWriteU64(handle + TN_OFF_ARGS, args)
+    }
+    if (st == TIMER_REMOVED) {
+        if (!timerHeapDoAdd(heap, handle)) {
+            memStU32(stPtr, TIMER_REMOVED, MEMORY_ORDER_RELEASE)
             spinUnlockAddr(heap + TH_OFF_LOCK)
-            return 0i32
-        } else {
-            asmCpuPause()
+            return ERROR_TIMER_STOP_FAILED
+        }
+    } else {
+        let buf = rawReadU64(heap + TH_OFF_BUF)
+        var idx = 0u64
+        while (idx < rawReadU64(heap + TH_OFF_NUM) && rawReadU64(buf + idx * 8u64) != handle) {
+            idx += 1u64
+        }
+        if (idx < rawReadU64(heap + TH_OFF_NUM)) {
+            if (newDdl < oldDdl) { timerSiftUp(heap, idx) } else { timerSiftDown(heap, idx) }
+            timerHeapUpdateDdl0(heap)
         }
     }
+    memStU32(stPtr, TIMER_WAITING, MEMORY_ORDER_RELEASE)
+    let earliest = rawReadU64(rawReadU64(heap + TH_OFF_BUF)) == handle
+    spinUnlockAddr(heap + TH_OFF_LOCK)
+    if (earliest) { schedLiveNetpollBreak(rawReadU64(heap + TH_OFF_SCHEDULE)) }
     return 0i32
 }
 
@@ -375,6 +391,10 @@ public func schedLiveTimerRelease(handle: UInt64): Int32 {
     if (handle == 0u64) { return 0i32 }
     let stPtr = u64ToU32Ptr(handle + TN_OFF_STATUS)
     let relPtr = u64ToU32Ptr(handle + TN_OFF_AUTO_REL)
+    // Serialize release with the heap dropping its reference. Neither
+    // side may inspect a node after the other side has freed it.
+    let heap = rawReadU64(handle + TN_OFF_HEAP)
+    spinLockAddr(heap + TH_OFF_LOCK)
     memStU32(relPtr, 1u32, MEMORY_ORDER_RELEASE)
     let st = memLdU32(stPtr, MEMORY_ORDER_ACQUIRE)
     if (st == TIMER_REMOVED) {
@@ -383,6 +403,7 @@ public func schedLiveTimerRelease(handle: UInt64): Int32 {
             let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 1u64)
         }
     }
+    spinUnlockAddr(heap + TH_OFF_LOCK)
     return 0i32
 }
 
@@ -440,22 +461,13 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
             timerHeapRemoveAt(heap, 0u64)
             spinUnlockAddr(heap + TH_OFF_LOCK)
             let _ = asmCallFn3(fnPtr, args, 0u64, 0u64)
-            let autoRel = memLdU32(u64ToU32Ptr(node + TN_OFF_AUTO_REL), MEMORY_ORDER_ACQUIRE)
-            if (autoRel != 0u32) {
-                memStU32(stPtr, TIMER_NO_STATUS, MEMORY_ORDER_RELEASE)
+            spinLockAddr(heap + TH_OFF_LOCK)
+            if (memLdU32(u64ToU32Ptr(node + TN_OFF_AUTO_REL), MEMORY_ORDER_ACQUIRE) != 0u32) {
                 schedFree(node)
                 let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 1u64)
             } else {
                 memStU32(stPtr, TIMER_REMOVED, MEMORY_ORDER_RELEASE)
-                // Re-check race with concurrent TimerRelease
-                if (memLdU32(u64ToU32Ptr(node + TN_OFF_AUTO_REL), MEMORY_ORDER_ACQUIRE) != 0u32) {
-                    if (memCasU32(stPtr, TIMER_REMOVED, TIMER_NO_STATUS) == TIMER_REMOVED) {
-                        schedFree(node)
-                        let _ = memSubU64(unsafe { CPointer<UInt64>(inout g_timerActiveCount) }, 1u64)
-                    }
-                }
             }
-            spinLockAddr(heap + TH_OFF_LOCK)
         }
     }
     spinUnlockAddr(heap + TH_OFF_LOCK)
@@ -567,4 +579,23 @@ public func schedLiveTimerSleep(durationNs: Int64): Int32 {
         0u32,
         UInt64(unsafe { CPointer<UInt8>(inout dur).toUIntNative() })
     )
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timerNextMs(sch: UInt64): Int32 {
+    var earliest = 0u64
+    var i = 0u64
+    while (i < UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))) {
+        let heap = memLdU64(u64ToU64Ptr(procAt(sch, i) + PROC_OFF_PARRAY0), MEMORY_ORDER_ACQUIRE)
+        if (heap != 0u64) {
+            let deadline = memLdU64(u64ToU64Ptr(heap + TH_OFF_DDL0), MEMORY_ORDER_ACQUIRE)
+            if (deadline != 0u64 && (earliest == 0u64 || deadline < earliest)) { earliest = deadline }
+        }
+        i += 1u64
+    }
+    if (earliest == 0u64) { return -1i32 }
+    let now = UInt64(schedMonotonicNanos())
+    if (earliest <= now) { return 0i32 }
+    let ms = (earliest - now + 999999u64) / 1000000u64
+    return if (ms > 2147483647u64) { 2147483647i32 } else { Int32(ms) }
 }

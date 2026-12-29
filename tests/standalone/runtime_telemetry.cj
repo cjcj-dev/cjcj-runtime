@@ -1,5 +1,6 @@
 // Check live carrier accounting and sample both sides of TLAB refills.
 import std.runtime.*
+import std.env.*
 import std.sync.*
 
 var last = Array<UInt8>()
@@ -11,6 +12,7 @@ func churn(count: Int64): Unit {
 }
 
 main(): Int64 {
+    let carrier = getVariable("CJCJ_SCHED_MODE").getOrDefault({ => "" }) == "carrier"
     let threads = getThreadCount()
     let native = getNativeThreadCount()
     if (threads < 1 || native < 1 || getBlockingThreadCount() != 0) { return 1 }
@@ -28,7 +30,7 @@ main(): Int64 {
         sleep(Duration.millisecond)
     }
     let waiting = getThreadCount() == threads + 1 && getBlockingThreadCount() == 1 &&
-        getNativeThreadCount() == native + 1
+        (if (carrier) { getNativeThreadCount() == native + 1 } else { getNativeThreadCount() >= 1 })
     let count = getGCCount()
     var previous = getAllocatedHeapSize()
     var drops = 0
@@ -37,6 +39,7 @@ main(): Int64 {
         let current = getAllocatedHeapSize()
         if (current < previous) { drops++ }
         previous = current
+        if (!carrier) { sleep(Duration.millisecond) }
     }
     task.get()
     if (!waiting || last[0] != 99) { return 2 }
@@ -45,7 +48,7 @@ main(): Int64 {
         if (getThreadCount() == threads) { break }
         sleep(Duration.millisecond)
     }
-    if (getThreadCount() != threads || getBlockingThreadCount() != 0 || getNativeThreadCount() != native) { return 4 }
+    if (getThreadCount() != threads || getBlockingThreadCount() != 0 || (carrier && getNativeThreadCount() != native)) { return 4 }
 
     gc(heavy: true)
     gc(heavy: true)

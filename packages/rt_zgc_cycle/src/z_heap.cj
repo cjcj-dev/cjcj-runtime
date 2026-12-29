@@ -137,11 +137,15 @@ public const ZH_HS_DRIVER: UInt64 = 2752u64
 public const ZH_HS_DRIVER_POLL: UInt64 = 2880u64
 public const ZH_HS_POLL_SLOTS: UInt64 = 3072u64
 // One entry per mutator in each array. The last poll slot belongs to the driver.
-public const Z_MAX_MUTATORS: UInt64 = 1024u64
+public const Z_MAX_MUTATORS: UInt64 = 2048u64
 public const ZH_HS_STATES: UInt64 = ZH_HS_POLL_SLOTS + Z_MAX_MUTATORS * 8u64
 public const ZH_HS_SCRATCH: UInt64 = ZH_HS_STATES + Z_MAX_MUTATORS * 8u64
 public const ZH_MUTATORS: UInt64 = ZH_HS_SCRATCH + Z_MAX_MUTATORS * 8u64
-public const ZH_BLOCK_BYTES: UInt64 = (ZH_MUTATORS + Z_MAX_MUTATORS * 8u64 + 4095u64) & (!4095u64)
+const Z_STRIPES = 8u64
+const ZW_SIZE = 64u64
+const ZH_WORKERS = ZH_MUTATORS + Z_MAX_MUTATORS * 8u64
+const ZH_WORKER_TARGETS = ZH_WORKERS + Z_STRIPES * ZW_SIZE
+public const ZH_BLOCK_BYTES: UInt64 = (ZH_WORKER_TARGETS + Z_STRIPES * 128u64 + 4095u64) & (!4095u64)
 
 // Generation phases (zGeneration.hpp `Phase`)
 public const Z_PHASE_IDLE: UInt64 = 0u64
@@ -354,7 +358,9 @@ func zSetColor(h: UInt64, cfg: ZColorState): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func zPageTableOf(h: UInt64): ZPageTable {
-    return ZPageTable.fromBuffer(zU64ToU64Ptr(zLd(h + ZH_PAGE_TABLE)), zLd(h + ZH_SLOTS))
+    var table = ZPageTable.fromBuffer(zU64ToU64Ptr(zLd(h + ZH_PAGE_TABLE)), zLd(h + ZH_SLOTS))
+    table.map.shift = UInt8(zGranuleShift(h))
+    return table
 }
 
 // `which` is ZH_YOUNG_FWD or ZH_OLD_FWD.
@@ -365,6 +371,7 @@ func zPageTableOf(h: UInt64): ZPageTable {
 func zFwdTableOf(h: UInt64, which: UInt64): ZForwardingTable {
     var table = ZForwardingTable()
     table.map = ZGranuleMap.fromBuffer(zU64ToU64Ptr(zLd(h + which)), zLd(h + ZH_SLOTS))
+    table.map.shift = UInt8(zGranuleShift(h))
     return table
 }
 
@@ -396,7 +403,7 @@ public func zPageOf(h: UInt64, addr: UInt64): UInt64 {
     if (off >= zLd(h + ZH_VIRTUAL_SIZE)) {
         return 0u64
     }
-    return zLdAcq(zLd(h + ZH_PAGE_TABLE) + ((off >> Z_GRANULE_SIZE_SHIFT) << 3u64))
+    return zLdAcq(zLd(h + ZH_PAGE_TABLE) + ((off >> (zGranuleShift(h) & 63u64)) << 3u64))
 }
 
 @OverflowWrapping
@@ -458,7 +465,7 @@ public func zAlign(value: UInt64, align: UInt64): UInt64 {
 @NoWriteBarrierRec
 func zPageStartingAt(h: UInt64, index: UInt64): UInt64 {
     let d = zLdAcq(zLd(h + ZH_PAGE_TABLE) + (index << 3u64))
-    if (d == 0u64 || zLd(d + ZP_START) != (index << Z_GRANULE_SIZE_SHIFT)) {
+    if (d == 0u64 || zLd(d + ZP_START) != (index << (zGranuleShift(h) & 63u64))) {
         return 0u64
     }
     return d
@@ -469,7 +476,7 @@ func zPageStartingAt(h: UInt64, index: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zGranulesInUse(h: UInt64): UInt64 {
-    return zLdAcq(h + ZH_VIRTUAL_TOP) >> Z_GRANULE_SIZE_SHIFT
+    return zLdAcq(h + ZH_VIRTUAL_TOP) >> (zGranuleShift(h) & 63u64)
 }
 
 // Creates a heap of at most `maxCapacity` committed bytes inside `virtualSize` reserved
@@ -479,6 +486,18 @@ func zGranulesInUse(h: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThreshold: UInt64): UInt64 {
+    return zCreateWithGranules(maxCapacity, virtualSize, tenuringThreshold, Z_GRANULE_SIZE_SHIFT)
+}
+
+// A single ambiguous native root vetoes evacuation of its whole page.
+// Bound this cost on small runtime heaps. Page and forwarding tables,
+// extent coalescing, write barriers and worker scans share this shift.
+const ZH_GRANULE_SHIFT = 1304u64
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func zGranuleShift(h: UInt64): UInt64 { return zLd(h + ZH_GRANULE_SHIFT) }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThreshold: UInt64, shift: UInt64): UInt64 {
     let vsize = zAlign(virtualSize, Z_GRANULE_SIZE)
     let h = vmemCommitAnon(ZH_BLOCK_BYTES)
     if (h == 0u64) {
@@ -504,7 +523,8 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
         let _ = vmemRelease(h, ZH_BLOCK_BYTES)
         return 0u64
     }
-    let slots = vsize >> Z_GRANULE_SIZE_SHIFT
+    zSt(h + ZH_GRANULE_SHIFT, shift)
+    let slots = vsize >> (shift & 63u64)
     zSt(h + ZH_HEAP_BASE, base)
     zSt(h + ZH_VIRTUAL_SIZE, vsize)
     zSt(h + ZH_MAX_CAPACITY, zAlign(maxCapacity, Z_GRANULE_SIZE))
@@ -517,7 +537,9 @@ public func zHeapCreate(maxCapacity: UInt64, virtualSize: UInt64, tenuringThresh
     // Start with a modest nursery. Concurrent allocation during the
     // first cycle determines how much more space to budget for refills.
     let initial = (capacity >> 3u64) + (capacity >> 5u64)
-    let baseline = if (initial < 67108864u64) { 67108864u64 } else { initial }
+    let baseline = if (initial < 67108864u64) { 67108864u64 } else if (initial > 134217728u64) {
+        134217728u64
+    } else { initial }
     let ceiling = capacity - (capacity >> 2u64)
     let threshold = if (baseline < ceiling) { baseline } else { ceiling }
     zSt(h + ZH_MIN_THRESHOLD, threshold)

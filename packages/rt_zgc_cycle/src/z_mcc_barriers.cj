@@ -513,7 +513,7 @@ func zTryCopyRef(h: UInt64, dst: UInt64, src: UInt64, off: UInt64, pos: UInt64,
         let prev = zLdAcq(dst + pos)
         if (prev == 0u64) {
             // Index the slot itself when the payload straddles granules.
-            let index = (off + pos) >> Z_GRANULE_SIZE_SHIFT
+            let index = (off + pos) >> (zGranuleShift(h) & 63u64)
             if (!zIsYoungPage(zLdAcq(zLd(h + ZH_PAGE_TABLE) + (index << 3u64)))) { return false }
         } else if ((prev & zLd(h + ZH_STORE_BAD)) != 0u64) {
             return false
@@ -617,7 +617,7 @@ func zCopyHeapInline(h: UInt64, dst: UInt64, src: UInt64, len: UInt64, mask: UIn
     let storeBad = zLd(h + ZH_STORE_BAD)
     let storeGood = zLd(h + ZH_STORE_GOOD)
     let colorNull = zLd(h + ZH_COLOR_NULL)
-    let onePage = ((dst ^ (dst + len - 1u64)) & !(Z_GRANULE_SIZE - 1u64)) == 0u64
+    let onePage = ((dst ^ (dst + len - 1u64)) & !((1u64 << (zGranuleShift(h) & 63u64)) - 1u64)) == 0u64
     var checkedPage = false
     var dstIsYoung = false
     var bits = mask

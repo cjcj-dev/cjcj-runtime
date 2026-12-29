@@ -21,7 +21,7 @@ import rt_eh.{ehDetachCarrier}
 import rt_loader.{loaderVisitStaticRootsAddr, loaderSetRuntimeHook, LOADER_HOOK_UNREGISTER_ROOTS}
 import rt_obj.{stateWordBitsTypeInfoAddr, rtObjHasWrappedEnv}
 import rt_sched.{
-    schedInstallCarrierIO, schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
+    schedInstallCarrierIO, schedLiveSchdpollWait, schedLiveIsActive, schedLiveGetTlsHookRegister,
     schedAttachCarrier, schedDetachCarrier, schedCarrierWait, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
     schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD
 }
@@ -495,14 +495,14 @@ func rtStopFinalizerCarrier(): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func rtSpawn(fn: UInt64, obj: UInt64, scheduler: UInt64): UInt64 {
-    if (scheduler != 0u64) { return schedLiveMccNewCJThread(fn, obj, scheduler) }
+    if (scheduler != 0u64 || schedLiveIsActive()) { return schedLiveMccNewCJThread(fn, obj, scheduler) }
     if (obj == 0u64) { return 0u64 }
     return rtSpawnCarrier(fn, obj, stateWordBitsTypeInfoAddr(rawReadU64(obj)))
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func rtSpawnClosure(fn: UInt64, obj: UInt64, scheduler: UInt64, ti: UInt64): UInt64 {
-    if (scheduler != 0u64) { return schedLiveMccNewCJThreadNoReturn(fn, obj, scheduler, ti) }
+    if (scheduler != 0u64 || schedLiveIsActive()) { return schedLiveMccNewCJThreadNoReturn(fn, obj, scheduler, ti) }
     return rtSpawnCarrier(fn, obj, ti)
 }
 
@@ -736,6 +736,7 @@ func rtDetachForeign(): UInt64 {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtWaitIO(pd: UInt64, event: Int32): Bool {
+    if (schedLiveIsActive()) { return schedLiveSchdpollWait(pd, event) }
     let token = syncEnterSaferegion()
     schedCarrierWait(true)
     let ready = schedLiveSchdpollWait(pd, event)

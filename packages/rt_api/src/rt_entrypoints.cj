@@ -933,6 +933,7 @@ public func CJ_MRT_CjRuntimeStart(executePtr: UInt64): Int32 {
         return RT_E_OK
     }
     if (!rtPrepareMain()) { return RT_E_FAILED }
+    if (rtUseMn()) { return rtStartMn(executePtr) }
     let result = Int32(asmCallFn3WithTls(executePtr, 0u64, 0u64, 0u64, g_rtBootstrapTlsAddr))
     let _ = rtStopCarrierPool(true)
     // CjScheduler::WrapperOfMain accepts only process statuses in [0,255].

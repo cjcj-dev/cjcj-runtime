@@ -388,6 +388,20 @@ const EH_TLD_SAVED_GUARD: UInt64 = 464u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
+    return ehImplicitObject(tls, 1u64)
+}
+
+// The std.core raiser's kind 2 uses the preallocated global error. Run it
+// within the initializer boundary, then throw at the managed allocation PC.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehAllocationFailure(): UInt64 {
+    let ex = ehImplicitObject(sysCarrierTls(), 2u64)
+    if (ex != 0u64) { ehClearWrapper(ehGetThreadWrapper()) }
+    return ex
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehImplicitObject(tls: UInt64, kind: UInt64): UInt64 {
     let raiser = ehGetImplicitExceptionRaiser()
     let wrapper = ehGetThreadWrapper()
     let boundary = ehInitReturnPc()
@@ -396,7 +410,7 @@ public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
     let prevEx = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
     rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, 0u64)
     rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, boundary)
-    let _ = asmCallFn3WithTls(raiser, 1u64, 0u64, 0u64, tls)
+    let _ = asmCallFn3WithTls(raiser, kind, 0u64, 0u64, tls)
     rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, prevInit)
     let ex = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
     if (ex == 0u64) {

@@ -747,7 +747,7 @@ CJ_MCC_I2NStubEnd:
     .equ .LC2R_STUB_FRAME_SIZE, (8 * 8)
     .equ .LAPPLYCJ_STUB_FRAME_SIZE, (8 * 12)
 
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub
+    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0
     .p2align 4
     .global \funcNameStub
     .type   \funcNameStub, @function
@@ -790,6 +790,20 @@ CJ_MCC_I2NStubEnd:
 
     popq    %rbp
     .cfi_def_cfa %rsp, 8
+    .ifdef .Ldirect_throw
+    .if \allocation
+    testq   %rax, %rax
+    jne     9f
+    pushq   %rbp
+    .cfi_adjust_cfa_offset 8
+    callq   _CN5rt_eh19ehAllocationFailureHv@PLT
+    popq    %rbp
+    .cfi_adjust_cfa_offset -8
+    movq    %rax, %rdi
+    jmp     CJ_MCC_ThrowException@PLT
+9:
+    .endif
+    .endif
     retq
     .cfi_endproc
     .size   \funcNameStub, .-\funcNameStub
@@ -929,14 +943,14 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub .LMCC_PackageInitComplete CJ_MCC_PackageInitComplete
     CalleeSavedRegistersStub .LMCC_PackageInitFail CJ_MCC_PackageInitFail
     CalleeSavedRegistersStub .LMCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject
-    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject
-    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray
-    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray
-    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8
-    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16
-    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32
-    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64
+    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject 1
+    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject 1
+    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray 1
+    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray 1
+    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8 1
+    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16 1
+    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32 1
+    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64 1
     CalleeSavedRegistersStub .LMCC_InvokeGCImpl CJ_MCC_InvokeGC
     CalleeSavedRegistersStub .LMCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
     CalleeSavedRegistersStub .LMCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
@@ -960,7 +974,7 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
     CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
     CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
-    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject
+    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject 1
     CalleeSavedRegistersStub .LMCC_NewCJThread CJ_MCC_NewCJThread
     CalleeSavedRegistersStub .LMCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
     ApplyCJRegistersStub .LMCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod 1
@@ -974,9 +988,9 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub .LMCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
     CalleeSavedRegistersStub .LMCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
     CalleeSavedRegistersStub .LMCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
-    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric
+    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric 1
     CalleeSavedRegistersStub .LMCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
-    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
+    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject 1
     CalleeSavedRegistersStub .LMCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
     LocalRegionStub .LMCC_StartLocalRegion CJ_MCC_StartLocalRegion
     LocalRegionStub .LMCC_EndLocalRegion CJ_MCC_EndLocalRegion
@@ -1346,7 +1360,7 @@ unwindPCForExclusiveStubStart:
     movq    $0, %rdx               // futureTi = 0
     callq   .LMCC_NewExclusiveCJThread@PLT
     testq   %rax, %rax
-    jz      .L_exc_cleanup
+    jz      .L_exc_no_thread
     movq    %rax, -160(%rbp)       // newCJThread
 
     movq    %rbp, %rsi

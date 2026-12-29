@@ -14,6 +14,7 @@
 // 100% `@NoHeapAlloc` & `--freestanding -O2` clean.
 
 package rt_sync
+import rt_sched.schedOnWorker
 
 import rt_asm.{asmCallFn3}
 import rt_sched.schedCarrierId
@@ -61,7 +62,7 @@ public type SyncSaferegionHookFn = CFunc<(UInt64, UInt64) -> UInt64>
 
 // One cache line per carrier. Keep room for the full ZGC registry.
 const SR_RETIRED: UInt64 = 0xffff_ffff_ffff_ffffu64
-const SR_MAX_THREADS: UInt64 = 1024u64
+const SR_MAX_THREADS: UInt64 = 2048u64
 const SR_THREAD_STRIDE: UInt64 = 64u64
 const SR_TABLE_OFFSET: UInt64 = 128u64
 const SR_REGION_BYTES: UInt64 = (SR_TABLE_OFFSET + SR_MAX_THREADS * SR_THREAD_STRIDE + 4095u64) & (!4095u64)
@@ -163,7 +164,7 @@ func syncSaferegionCtrlPeek(): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func srHashTid(tid: UInt64): UInt64 {
-    return ((tid * 0x9E3779B97F4A7C15u64) >> 54u64) & (SR_MAX_THREADS - 1u64)
+    return ((tid * 0x9E3779B97F4A7C15u64) >> 53u64) & (SR_MAX_THREADS - 1u64)
 }
 
 @OverflowWrapping
@@ -314,7 +315,7 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
     }
     let index = (token >> 8u64) - 1u64
     var slot = 0u64
-    if (index < SR_MAX_THREADS && (token & 255u64) == 1u64) {
+    if (!schedOnWorker() && index < SR_MAX_THREADS && (token & 255u64) == 1u64) {
         slot = ctrl + SR_TABLE_OFFSET + index * SR_THREAD_STRIDE
         // A table-overflow hook token may have the same bit pattern.
         if (atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_OVERFLOW_ACTIVE_IN_SAFE)) != 0u32 &&
@@ -687,4 +688,15 @@ public func syncReleaseCarrier(): Unit {
     atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_BASE),
         atomicLoadAcquireU64(syncAddrToU64Ptr(slot + SR_THR_OFF_ENTERS)))
     atomicStoreReleaseU64(syncAddrToU64Ptr(slot + SR_THR_OFF_TID), SR_RETIRED)
+}
+
+// C2N callers may already be in nested safe regions. Leave the old OS
+// worker active before saving SP, then rebuild nesting on the new worker.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func syncSuspendSafe(): UInt64 {
+    let slot = srFindThreadSlot(syncSaferegionCtrlPeek(), syncCurrentTid())
+    if (slot == 0u64) { return 0u64 }
+    let depth = atomicLoadAcquireU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH))
+    if (depth != 0u32) { syncLeaveSaferegion(1u64) }
+    return UInt64(depth)
 }

@@ -23,7 +23,7 @@ import rt_mem.{
     rawMemZero
 }
 
-public const EH_MAX_THREADS: Int64 = 256
+public const EH_MAX_THREADS: Int64 = 2048
 public const EH_MAX_TRACE_FRAMES: Int64 = 64
 
 // Per-thread `ExceptionWrapper` slot layout (640 bytes = 128B header + 64 * 8B trace PCs):

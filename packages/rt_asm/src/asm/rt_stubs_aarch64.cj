@@ -888,7 +888,7 @@ CalleeSavedStubFrameSize:
     .quad .LC2R_STUB_FRAME_SIZE
     .endif
 
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub
+    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0
     .p2align 2
     .global \funcNameStub
     .type   \funcNameStub, %function
@@ -956,6 +956,18 @@ CalleeSavedStubFrameSize:
     .cfi_restore x30
     .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     autiasp
+    .endif
+    .ifdef .Ldirect_throw
+    .if \allocation
+    cbnz    x0, 9f
+    stp     x29, x30, [sp, #-16]!
+    .cfi_adjust_cfa_offset 16
+    bl      _CN5rt_eh19ehAllocationFailureHv
+    ldp     x29, x30, [sp], #16
+    .cfi_adjust_cfa_offset -16
+    b       CJ_MCC_ThrowException
+9:
+    .endif
     .endif
     ret
     .cfi_endproc
@@ -1034,14 +1046,14 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub .LMCC_PackageInitComplete CJ_MCC_PackageInitComplete
     CalleeSavedRegistersStub .LMCC_PackageInitFail CJ_MCC_PackageInitFail
     CalleeSavedRegistersStub .LMCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject
-    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject
-    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray
-    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray
-    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8
-    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16
-    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32
-    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64
+    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject 1
+    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject 1
+    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray 1
+    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray 1
+    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8 1
+    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16 1
+    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32 1
+    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64 1
     CalleeSavedRegistersStub .LMCC_InvokeGCImpl CJ_MCC_InvokeGC
     CalleeSavedRegistersStub .LMCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
     CalleeSavedRegistersStub .LMCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
@@ -1066,7 +1078,7 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
     CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
     CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
-    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject
+    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject 1
     CalleeSavedRegistersStub .LMCC_NewCJThread CJ_MCC_NewCJThread
     CalleeSavedRegistersStub .LMCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
     CalleeSavedRegistersStub .LMCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod
@@ -1080,9 +1092,9 @@ unwindPCForC2RStubStart:
     CalleeSavedRegistersStub .LMCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
     CalleeSavedRegistersStub .LMCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
     CalleeSavedRegistersStub .LMCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
-    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric
+    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric 1
     CalleeSavedRegistersStub .LMCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
-    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
+    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject 1
     CalleeSavedRegistersStub .LMCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
     .ifndef .Ldirect_throw
     CalleeSavedRegistersStub .LMCC_ThrowException CJ_MCC_ThrowException
@@ -1470,7 +1482,7 @@ unwindPCForExclusiveStubStart:
     mov     x1, x20
     mov     x2, xzr
     bl      .LMCC_NewExclusiveCJThread
-    cbz     x0, .L_exc_cleanup
+    cbz     x0, .L_exc_no_thread
     str     x0, [x29, #0xe0]       // newCJThread
 
     .global unwindPCForExclusiveStub

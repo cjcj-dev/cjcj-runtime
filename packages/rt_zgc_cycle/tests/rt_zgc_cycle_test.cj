@@ -132,7 +132,7 @@ func testSharedEden(): Unit {
         zMutatorPark(m)
         zBindCarrierStack(m, 0u64, 0u64, 0u64)
     }
-    eq(zLd(h + ZH_USED), 8u64 * MIB, "128 carriers share four eden pages")
+    eq(zLd(h + ZH_USED), 2u64 * MIB, "128 carriers share one eden page in 16 KiB slices")
     check(zDriverCollectMinor(h), "retire and collect shared slices")
     var intact = true
     for (i in 0u64..128u64) {
@@ -371,8 +371,8 @@ func testGCHeadroom(): Unit {
     eq(zLd(h + ZH_ALLOC_HEADROOM), 0u64, "initial headroom")
     let _ = zMccInvokeGC(true)
     eq(zDriverStat(h, ZH_STAT_ALLOCATED_BYTES), 32u64, "one object allocated during marking")
-    eq(zLd(h + ZH_USED), 2u64 * MIB, "one new eden page")
-    eq(zLd(h + ZH_ALLOC_HEADROOM), 2u64 * MIB, "reserve covers the entire new page")
+    eq(zLd(h + ZH_USED), 64u64 * 1024u64, "one new eden page")
+    eq(zLd(h + ZH_ALLOC_HEADROOM), 64u64 * 1024u64, "reserve covers the entire new page")
     unbindTestCarrier()
     let _ = zRuntimeHeapShutdown()
 }
@@ -388,12 +388,13 @@ func testGCTight(): Unit {
     let _ = zMccInvokeGC(true)
     eq(zLd(h + ZH_USED), 60u64 * MIB, "93.75% live after collection")
     let before = zMccGetGCCount()
-    // Fill one eden page. Its 2 MiB exceeds half the room above the
-    // threshold, but is less than the unclamped threshold / 16.
-    for (_ in 0..8) {
+    // The threshold is 60.5 MiB. Seven 256 KiB allocations reach
+    // half the remaining 3.5 MiB exactly. Each requires a refill with
+    // compact granules, so the following refill should collect.
+    for (_ in 0..7) {
         check(zMccNewArray8(t.bytes, 256 * 1024 - 16) != 0u64, "fill eden")
     }
-    eq(zLd(h + ZH_USED), 62u64 * MIB, "one page still free")
+    eq(zLd(h + ZH_USED), 60u64 * MIB + 7u64 * 256u64 * 1024u64, "1.75 MiB of eden")
     eq(zMccGetGCCount(), before, "no premature collection")
     check(zMccNewObject(t.node, 32u32) != 0u64, "refill succeeds")
     eq(zMccGetGCCount(), before + 1u64, "proactive collection on refill")

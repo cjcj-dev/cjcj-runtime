@@ -1,0 +1,97 @@
+// Standalone bridge. rt_sync and rt_zgc_cycle both depend on rt_sched.
+// Install the reverse calls once, before publishing the first worker.
+package rt_sched
+
+import rt_asm.asmCallFn3
+import rt_mem.{rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32}
+
+public const MN_DISPATCH = 1u64
+public const MN_RETURN = 2u64
+public const MN_ENTER_SAFE = 3u64
+public const MN_LEAVE_SAFE = 4u64
+public const MN_SUSPEND_SAFE = 5u64
+public const MN_RESTORE_SAFE = 6u64
+public const MN_RUN_TASK = 7u64
+public const MN_POLL = 8u64
+var g_workerHook = 0u64
+var g_createWorker = 0u64
+
+// Managed frames can spill their TLS register across a context switch.
+// Keep its address stable and rebind the worker-owned fields on dispatch.
+const CJT_TLS = CJT_OFF_ARG_BUF + COARGS_SIZE_MAX
+const TASK_TLS_BYTES = 512u64 + 896u64 // ThreadLocalData, unwind context, exception wrapper
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedInstallWorkers(hook: UInt64, create: UInt64): Unit {
+    g_workerHook = hook
+    g_createWorker = create
+    tlsSetCJThread(0u64)
+    tlsSetSchedule(0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func workerCall(op: UInt64, a: UInt64, b: UInt64): UInt64 {
+    if (g_workerHook == 0u64) { return 0u64 }
+    return asmCallFn3(g_workerHook, op, a, b)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
+    if (g_workerHook == 0u64) { return tls + UInt64(TLD_CJTHREAD_OFFSET) }
+    let task = cjt + CJT_TLS
+    rawWriteU64(task + UInt64(TLD_CJTHREAD_OFFSET), rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET)))
+    rawWriteU64(task + UInt64(TLD_SCHEDULE_OFFSET), rawReadU64(cjt + CJT_OFF_SCHEDULE))
+    rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(cjt + CJT_OFF_STK_GUARD))
+    let _ = workerCall(MN_DISPATCH, task, rawReadU64(cjt + CJT_OFF_STK_BASE))
+    rawWriteU32(cjt + CJT_OFF_STATE, CJTHREAD_STATE_RUNNING)
+    return task + UInt64(TLD_CJTHREAD_OFFSET)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedOnWorker(): Bool {
+    return g_workerHook != 0u64 && tlsGetSchedule() != 0u64
+}
+
+@When[arch == "x86_64"]
+const CJT_SP = CJT_OFF_CONTEXT
+@When[arch == "aarch64"]
+const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedIsMonitor(entry: UInt64): Bool {
+    let fn: CFunc<(UInt64) -> UInt64> = schedTrampSchmonEntry
+    return entry == UInt64(CPointer<Unit>(fn).toUIntNative())
+}
+
+// Called only with the mutators stopped. Active stacks use the worker's
+// captured SP and register set. Ready and pending stacks use Mcall's image.
+// Cached descriptors have no live stack, including after stack decommit.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64) -> UInt64>, ctx: UInt64): Unit {
+    let mgr = g_schedMgrPtr
+    if (g_workerHook == 0u64 || mgr == 0u64) { return }
+    spinLockAddr(mgr + MGR_OFF_CJT_LOCK)
+    let head = mgr + MGR_OFF_ALL_CJT_PREV
+    var nd = rawReadU64(head + 8u64)
+    while (nd != head) {
+        let cjt = nd - CJT_OFF_ALL_PREV
+        nd = rawReadU64(nd + 8u64)
+        let state = atomicLoadAcquireU32(u64ToU32Ptr(cjt + CJT_OFF_STATE))
+        if (state == CJTHREAD_STATE_IDLE) { continue }
+        let args = rawReadU64(cjt + CJT_OFF_ARG_START)
+        if (args != 0u64 && UInt64(rawReadU32(cjt + CJT_OFF_ARG_SIZE)) == LWT_DATA_BYTES) {
+            let _ = unsafe { visit(ctx, args, args + LWT_DATA_BYTES, 0u64) }
+        }
+        let ex = cjt + CJT_TLS + 512u64 + 8u64
+        let _ = unsafe { visit(ctx, ex, ex + 8u64, 0u64) }
+        if (state == CJTHREAD_STATE_PENDING || state == CJTHREAD_STATE_READY) {
+            let sp = rawReadU64(cjt + CJT_SP)
+            let high = rawReadU64(cjt + CJT_OFF_STK_BASE)
+            if (sp >= rawReadU64(cjt + CJT_OFF_STK_TOP) && sp < high) {
+                let _ = unsafe { visit(ctx, cjt + CJT_OFF_CONTEXT, cjt + CJT_BASE, 0u64) }
+                let _ = unsafe { visit(ctx, sp, high, rawReadU64(cjt + CJT_CTX_FP_OFF)) }
+            }
+        }
+    }
+    spinUnlockAddr(mgr + MGR_OFF_CJT_LOCK)
+}

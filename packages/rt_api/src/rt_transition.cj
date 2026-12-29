@@ -6,7 +6,8 @@ import rt_eh.{ehContextEnterNative, ehContextEnterManaged, ehUpdateContext, ehEx
 import rt_mem.{rawReadU64, rawWriteU64}
 import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_asm.{asmReadSp}
-import rt_sched.{schedLiveHasStableStack, schedLiveSetStackGrow, schedLiveStackBaseAddrGet, schedLiveStackGrow}
+import rt_sched.{schedLiveHasStableStack, schedLiveSetStackGrow, schedLiveStackBaseAddrGet, schedLiveStackGrow,
+    schedLiveStackSizeGet, schedLiveStackSizeForLow, schedLiveStackReversedGet}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncIsCurrentThreadInSaferegion}
 
 const CARRIER_CONTEXT: UInt64 = 352u64
@@ -83,9 +84,22 @@ func rtPinNativeStack(enable: Bool): UInt64 {
 foreign func abort(): Unit
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtExtendStack(low: UInt64): Bool {
+    if (!schedLiveHasStableStack()) { return false }
+    // Keep the overflow handler's margin committed after every growth.
+    var target = 0u64
+    let out = UInt64(unsafe { CPointer<UInt64>(inout target).toUIntNative() })
+    if (!schedLiveStackSizeForLow(schedLiveStackSizeGet(), schedLiveStackBaseAddrGet(),
+        low, schedLiveStackReversedGet(), out) || target > 8u64 * 1024u64 * 1024u64 ||
+        schedLiveStackGrow(target) != 0) { return false }
+    let tls = unsafe { rtCarrierTls() }
+    rawWriteU64(tls + CARRIER_STACK_GUARD, rawReadU64(tls + 40u64))
+    return true
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtGrowTo(low: UInt64): UInt64 {
-    let base = schedLiveStackBaseAddrGet()
-    if (base <= low || !schedLiveHasStableStack() || schedLiveStackGrow(base - low) != 0) {
+    if (!rtExtendStack(low)) {
         unsafe { abort() }
     }
     return 0u64
@@ -96,8 +110,7 @@ func rtGrowTo(low: UInt64): UInt64 {
 func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
     let top = if (frame != 0u64) { frame } else { asmReadSp() }
     let low = top - UInt64(size)
-    let base = schedLiveStackBaseAddrGet()
-    if (base > low && schedLiveHasStableStack() && schedLiveStackGrow(base - low) == 0) {
+    if (rtExtendStack(low)) {
         return 0u64
     }
     let tls = unsafe { rtCarrierTls() }

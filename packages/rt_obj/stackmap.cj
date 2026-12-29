@@ -845,6 +845,9 @@ public struct StackSlotStream {
     public var onesCursor: UIntNative = 0
     public var pendingOnesCount: UIntNative = 0
 
+    @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+    public init() {}
+
     @Frozen
     @NoHeapAlloc
     @NoStackGrow

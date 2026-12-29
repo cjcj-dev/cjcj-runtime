@@ -5,13 +5,13 @@
 
 package rt_zgc_cycle
 
-import rt_asm.{asmReadSp, asmReadFp}
+import rt_asm.{asmReadSp, asmReadFp, asmCallFn3}
 import rt_sys.{TLD_OFFSET_BUFFER, TLD_OFFSET_POLLING_WORD, vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWait32}
 import rt_mem.{
     rawMemSet, atomicStoreReleaseU64, atomicFenceSeqCst, atomicFenceAcquire, atomicFenceRelease, cpuPause, atomicLoadU32, atomicFetchOrU32, atomicFetchAndU32
 }
 import rt_obj.{
-    initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
+    decodeFrameEntryInPlace, BorrowedSlotRow, initObjectHeaderRelease, TYPE_KIND_RAWARRAY, OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE,
     TI64_INSTANCE_SIZE_OFFSET
 }
 import rt_zgc.{
@@ -23,7 +23,7 @@ import rt_zgc.{
 import rt_sched.{
     HandshakeTargetMutator, HandshakeState, HandshakeQueueNode, targetMutatorInit,
     handshakeStateInit, handshakeHasOperation, handshakeProcessBySelf, handshakeEnterSafe,
-    handshakeObservedSafe, handshakeLeaveSafe
+    handshakeObservedSafe, handshakeLeaveSafe, schedVisitStoppedStacks, TLS_DISARMED_POLL_WORD
 }
 
 const ZH_SHARED_EDEN = 1264u64
@@ -31,7 +31,9 @@ const ZH_SHARED_OVERFLOW = 1272u64
 const ZH_SHARED_INITIAL = 1296u64
 // Fixed-size slices let many carriers share one eden page. Objects larger
 // than a slice use a separate, densely packed page under the same lock.
-const Z_SHARED_SLICE = 65536u64
+// Two parse checkpoint buckets. Limit tail waste when thousands of
+// carriers retain partly filled slices until the next collection.
+const Z_SHARED_SLICE = 16384u64
 const ZP_SHARED_EDEN = 5u64 // descriptor padding, cleared on page initialization
 const ZM_HEAP: UInt64 = 0u64
 const ZM_EDEN: UInt64 = 8u64          // private small eden page
@@ -45,6 +47,8 @@ const ZM_CARRIER_POLL: UInt64 = 72u64
 const ZM_ALLOCATED: UInt64 = 80u64   // cumulative, including previous owners
 const ZM_TLAB: UInt64 = 88u64        // carrier-owned ZAllocBuffer*, cleared on detach
 const ZM_TLAB_SEQ: UInt64 = 96u64    // even outside retirement and slice publication
+const ZM_DISPATCH_LOCK = 104u64
+const ZM_STACK_FP = 112u64
 const ZH_CARRIER_PAUSE: UInt64 = 2368u64
 const ZM_MASKS: UInt64 = 128u64       // ThreadGCDataMasks, shared with generated code
 const ZM_TARGET: UInt64 = 256u64      // HandshakeTargetMutator
@@ -226,6 +230,7 @@ public func zMutatorPark(m: UInt64): Unit {
         if (bytes > ZM_REGISTERS - ZM_PARK_FRAME) { bytes = ZM_REGISTERS - ZM_PARK_FRAME }
         zCopyUp(sp, m + ZM_PARK_FRAME, bytes)
         zSt(m + ZM_STACK_LOW, sp)
+        zSt(m + ZM_STACK_FP, if (fp >= sp && fp + 16u64 <= zLd(m + ZM_STACK_BASE)) { zLd(fp) } else { 0u64 })
     }
     let _ = handshakeEnterSafe(zMutatorState(m))
 }
@@ -466,7 +471,7 @@ func zReserveSharedTLAB(h: UInt64, m: UInt64, proactive: Bool): UInt64 {
     zLock(h, ZH_MEDIUM_LOCK)
     var d = zLd(slot)
     if (d == 0u64 || zLd(d + ZP_TOP) == zLd(d + ZP_START) + zLd(d + ZP_SIZE)) {
-        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zPageSizeFor(Z_PAGE_TYPE_SMALL, 0u64), 0u8)
+        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zCyclePageSize(h, Z_PAGE_TYPE_SMALL, 0u64), 0u8)
         if (d == 0u64) {
             d = zLd(h + (if (initial) { ZH_SHARED_EDEN } else { ZH_SHARED_INITIAL }))
             if (d == 0u64 || zLd(d + ZP_TOP) == zLd(d + ZP_START) + zLd(d + ZP_SIZE)) {
@@ -511,7 +516,7 @@ func zRefillTLAB(h: UInt64, m: UInt64, buf: UInt64, bytes: UInt64, proactive: Bo
     var d = zLd(m + ZM_EDEN)
     if (d == 0u64 || zLd(d + ZP_START) + zLd(d + ZP_SIZE) - zLd(d + ZP_TOP) < bytes) {
         if (proactive && zDeferRefill(h)) { return 0u64 }
-        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zPageSizeFor(Z_PAGE_TYPE_SMALL, bytes), 0u8)
+        d = zAllocRegularPage(h, Z_PAGE_TYPE_SMALL, zCyclePageSize(h, Z_PAGE_TYPE_SMALL, bytes), 0u8)
         // A partial shared page can still satisfy this request at capacity.
         if (d == 0u64) { return zRefillShared(h, m, buf, bytes, false) }
         zSt(m + ZM_EDEN, d)
@@ -643,7 +648,7 @@ func zAllocRawSlow(m: UInt64, bytes: UInt64, proactive: Bool): UInt64 {
         return addr
     }
     if (proactive && zDeferRefill(h)) { return 0u64 }
-    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    let d = zAllocRegularPage(h, kind, zCyclePageSize(h, kind, bytes), 0u8)
     return if (d == 0u64) { 0u64 } else { zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base) }
 }
 
@@ -697,7 +702,7 @@ func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proacti
         }
     }
     if (proactive && zDeferRefill(h)) { return 0u64 }
-    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+    let d = zAllocRegularPage(h, kind, zCyclePageSize(h, kind, bytes), 0u8)
     if (d == 0u64) {
         return 0u64
     }
@@ -853,7 +858,11 @@ func zVerifiedRoot(h: UInt64, d: UInt64, off: UInt64): Bool {
         bucket -= 1u64
     }
     while (pos < off) {
+        let previous = pos
         pos += zAlign(zObjectSize(zAddressOf(h, pos)), align)
+        if ((pos >> 13u64) != (previous >> 13u64) && pos < zLd(d + ZP_TOP)) {
+            zRecordCheckpoint(h, pos)
+        }
     }
     return pos == off
 }
@@ -915,7 +924,10 @@ func zMarkCarrierStack(h: UInt64, m: UInt64): Unit {
     if (threadSlot != 0u64) { zPinRoot(h, zLdAcq(threadSlot)) }
     zScanWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64)
     let low = zLd(m + ZM_STACK_LOW)
-    if (low != 0u64) { zScanWords(h, low, base) }
+    if (low != 0u64) {
+        zScanFrames(h, low, base, zLd(m + ZM_STACK_FP))
+        zScanWords(h, low, base)
+    }
 }
 
 // A mutator may have loaded a raw base or derived pointer since mark start.
@@ -950,5 +962,89 @@ func zPinCarrierStacks(h: UInt64, old: UInt64): Unit {
         zRepinWords(h, m + ZM_PARK_FRAME, m + ZM_REGISTERS + 160u64, old)
         let low = zLd(m + ZM_STACK_LOW)
         if (low != 0u64) { zRepinWords(h, low, base, old) }
+    }
+}
+
+// Synchronize the driver's poll write with handoff and descriptor reuse.
+// The scheduler stack contains no managed roots. While it owns the worker,
+// every suspended task is covered by schedVisitStoppedStacks.
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zSwitchStack(m: UInt64, base: UInt64, poll: UInt64): Unit {
+    zSt(m + ZM_THREAD_SLOT, 0u64)
+    zSt(m + ZM_STACK_LOW, 0u64)
+    zSt(m + ZM_STACK_BASE, 0u64)
+    zLock(m, ZM_DISPATCH_LOCK)
+    zStRel(poll, TLS_DISARMED_POLL_WORD)
+    zStRel(m + ZM_CARRIER_POLL, poll)
+    zUnlock(m, ZM_DISPATCH_LOCK)
+    if (base != 0u64) {
+        // If arming targeted the previous word, observe that pause before
+        // making the ready stack active. No safepoints until Execute.
+        zMutatorPoll(m)
+        zSt(m + ZM_STACK_BASE, base)
+    }
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zScanSuspended(ctx: UInt64, low: UInt64, high: UInt64, fp: UInt64): UInt64 {
+    let h = ctx & (!3u64)
+    if (ctx == h) {
+        zScanFrames(h, low, high, fp)
+        zScanWords(h, low, high)
+    } else {
+        zRepinWords(h, low, high, ctx - h - 1u64)
+    }
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitSuspended(ctx: UInt64): Unit {
+    schedVisitStoppedStacks(zScanSuspended, ctx)
+}
+
+var g_frameLookup = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zInstallFrameLookup(lookup: UInt64): Unit {
+    g_frameLookup = lookup
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitMappedSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, high: UInt64): Unit {
+    var stream = row.stream(UIntNative(fp), 8)
+    while (true) {
+        let slot = UInt64(unsafe { stream.nextSlotAddr() })
+        if (slot == 0u64) { break }
+        if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
+            zScanWords(h, slot, slot + 8u64)
+        }
+    }
+}
+
+// The saved PC belongs to the caller of each frame record. A native
+// transition can spill managed registers outside its caller's map, so
+// always retain the conservative pass and the relocation-time interior pin.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zScanFrames(h: UInt64, low: UInt64, high: UInt64, first: UInt64): Unit {
+    if (g_frameLookup == 0u64 || first == 0u64) { return }
+    var fp = first
+    var meta = VArray<UInt64, $2>(repeat: 0u64)
+    let out = UInt64(unsafe { CPointer<UInt64>(inout meta).toUIntNative() })
+    while (fp >= low && fp <= high - 16u64 && (fp & 7u64) == 0u64) {
+        let caller = zLd(fp)
+        let pc = zLd(fp + 8u64)
+        if (caller <= fp || caller > high - 16u64 || pc == 0u64) { break }
+        let map = asmCallFn3(g_frameLookup, pc - 1u64, out, 0u64)
+        if (map != 0u64) {
+            let entry = unsafe { decodeFrameEntryInPlace(zU64ToBytePtr(map),
+                UIntNative(meta[0]), UIntNative(pc), meta[1] != 0u64, false) }
+            if (entry.isValid()) {
+                zVisitMappedSlots(h, entry.baseSlotRow, caller, low, high)
+                zVisitMappedSlots(h, entry.oopSlotRow, caller, low, high)
+            }
+        }
+        fp = caller
     }
 }

@@ -106,10 +106,9 @@ func zCpuCount(): UInt64 {
     return count
 }
 
-// Heap-owned driver and up to three helpers. The driver participates as worker zero.
+// Heap-owned driver and up to seven helpers. The driver participates as worker zero.
 // Only the driver issues jobs. A worker returns its mailbox to zero after publishing
 // all cross-generation mark work. The next job cannot start until every reply arrives.
-const Z_STRIPES = 4u64
 const ZH_REQUEST_LOCK = 1152u64
 const ZH_EXPLICIT_GC_LOCK = 1160u64
 const ZH_DRIVER = 1216u64
@@ -120,8 +119,6 @@ const ZH_HELPERS = 1248u64
 const ZH_LOCAL_REMAP = 1256u64
 const ZH_CURSOR = 1280u64
 const ZH_LIMIT = 1288u64
-const ZH_WORKERS = 1344u64
-const ZW_SIZE = 64u64
 const ZW_HEAP = 0u64
 const ZW_ID = 8u64
 const ZW_THREAD = 16u64
@@ -225,7 +222,7 @@ func zStartDriver(h: UInt64): Unit {
     let driver = zThreadStart(zDriverMain, h)
     if (driver == 0u64) { return }
     let n = zCpuCount() >> 2u64
-    let total = if (n < 2u64) { 2u64 } else if (n > 4u64) { 4u64 } else { n }
+    let total = if (n < 2u64) { 2u64 } else if (n > Z_STRIPES) { Z_STRIPES } else { n }
     var i = 1u64
     while (i < total) {
         let w = h + ZH_WORKERS + (i - 1u64) * ZW_SIZE
@@ -446,6 +443,7 @@ func zVisitRoots(h: UInt64, mark: Bool): Unit {
         }
         i = i + 1u64
     }
+    if (mark && h == zRuntimeBoundHeap()) { zVisitSuspended(h) }
     zVisitRuntimeRoots(h, mark)
 }
 
@@ -615,6 +613,7 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
     let block = if (old == 0u64) { ZH_YOUNG_FWD_BLOCK } else { ZH_OLD_FWD_BLOCK }
     if (zLd(h + block) != 0u64) {
         zPinCarrierStacks(h, old)
+        if (h == zRuntimeBoundHeap()) { zVisitSuspended(h + old + 1u64) }
         zPruneForwardings(h, old == 0u64)
     } else if (old == 0u64 && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
         zPruneForwardings(h, true)

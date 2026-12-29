@@ -236,7 +236,8 @@ public func zRuntimeHeapInit(maxCapacity: UInt64, virtualSize: UInt64, tenuringT
         futexMutexUnlock(zRegistryLock(s))
         return again
     }
-    let h = zHeapCreate(maxCapacity, virtualSize, tenuringThreshold)
+    let shift = if (maxCapacity <= 512u64 * 1024u64 * 1024u64) { 16u64 } else { 18u64 }
+    let h = zCreateWithGranules(maxCapacity, virtualSize, tenuringThreshold, shift)
     if (h == 0u64) {
         futexMutexUnlock(zRegistryLock(s))
         return 0u64
@@ -1431,7 +1432,7 @@ func zNanosToMicros(ns: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMccInvokeGC(_: Bool): UInt64 {
+public func zMccInvokeGC(heavy: Bool): UInt64 {
     let h = zRuntimeEnsureHeap()
     if (h == 0u64) {
         return 0u64
@@ -1444,7 +1445,7 @@ public func zMccInvokeGC(_: Bool): UInt64 {
     // overlapping calls can merge in the driver's single request word.
     // Serialize only parked callers, leaving allocation stalls coalescible.
     zLock(h, ZH_EXPLICIT_GC_LOCK)
-    zRuntimeCollect(h, true)
+    zRuntimeCollect(h, heavy)
     zUnlock(h, ZH_EXPLICIT_GC_LOCK)
     if (m != 0u64) {
         zMutatorResume(m)
@@ -1797,8 +1798,10 @@ func zCarrierPolls(h: UInt64, word: UInt64): Unit {
     var i = 0u64
     while (i < zLdAcq(h + ZH_MUTATOR_COUNT)) {
         let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        zLock(m, ZM_DISPATCH_LOCK)
         let poll = zLdAcq(m + ZM_CARRIER_POLL)
         if (poll != 0u64) { zStRel(poll, word) }
+        zUnlock(m, ZM_DISPATCH_LOCK)
         i += 1u64
     }
 }

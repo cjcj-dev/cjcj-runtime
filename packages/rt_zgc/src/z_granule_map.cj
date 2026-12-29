@@ -133,6 +133,8 @@ public struct ZGranuleMap {
     public var mapPtr: CPointer<UInt64> = CPointer<UInt64>()
     public var slotCount: UInt64 = 0u64
     public var ownsMemory: Bool = false
+    // Borrowed cycle tables can describe finer-grained pages on tight heaps.
+    public var shift: UInt8 = UInt8(Z_GRANULE_SIZE_SHIFT)
 
     // HotSpot zGranuleMap.inline.hpp:38-43
     @OverflowWrapping
@@ -203,7 +205,7 @@ public struct ZGranuleMap {
     @NoStackGrow
     @NoWriteBarrierRec
     public func indexForOffset(off: ZOffset): UInt64 {
-        return off.raw >> Z_GRANULE_SIZE_SHIFT
+        return off.raw >> (UInt64(shift) & 63u64)
     }
 
     @OverflowWrapping
@@ -272,11 +274,11 @@ public struct ZGranuleMap {
     @NoStackGrow
     @NoWriteBarrierRec
     public func putRange(off: ZOffset, byteSize: UInt64, value: UInt64): Bool {
-        if ((byteSize & Z_GRANULE_SIZE_MASK) != 0u64 || mapPtr.isNull()) {
+        if ((byteSize & ((1u64 << (UInt64(shift) & 63u64)) - 1u64)) != 0u64 || mapPtr.isNull()) {
             return false
         }
         let start = indexForOffset(off)
-        let count = byteSize >> Z_GRANULE_SIZE_SHIFT
+        let count = byteSize >> (UInt64(shift) & 63u64)
         if (start > slotCount || count > slotCount - start) {
             return false
         }

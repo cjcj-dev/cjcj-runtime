@@ -28,8 +28,7 @@ import rt_zgc.{
     Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_SMALL, Z_GRANULE_SIZE_SHIFT, Z_PAGE_AGE_OLD
 }
 
-// Four private sets of small relocation targets, indexed by worker and age.
-const ZH_WORKER_TARGETS = 1536u64
+// Private sets of small relocation targets, indexed by worker and age.
 const Z_FRAGMENTATION_LIMIT: UInt64 = 5u64
 const Z_YOUNG_COMPACTION_LIMIT: UInt64 = 25u64
 const Z_FWD_HEADER_BYTES: UInt64 = 128u64   // ZForwarding, entries follow
@@ -69,7 +68,7 @@ func zForwardingOf(h: UInt64, which: UInt64, addr: UInt64): UInt64 {
     if (off >= zLd(h + ZH_VIRTUAL_SIZE)) {
         return 0u64
     }
-    return zLdAcq(zLd(h + which) + ((off >> Z_GRANULE_SIZE_SHIFT) << 3u64))
+    return zLdAcq(zLd(h + which) + ((off >> (zGranuleShift(h) & 63u64)) << 3u64))
 }
 
 @OverflowWrapping
@@ -179,7 +178,7 @@ func zAllocTarget(h: UInt64, pageType: UInt64, age: UInt64, bytes: UInt64): UInt
     }
     if (addr == 0u64) {
         let kind = UInt8(pageType)
-        let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), UInt8(age))
+        let d = zAllocRegularPage(h, kind, zCyclePageSize(h, kind, bytes), UInt8(age))
         if (d != 0u64) {
             if (zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) { zSt8(d + ZP_REMAP, 1u64) }
             addr = zBumpPage(d, kind, bytes, base)
@@ -205,7 +204,7 @@ func zAllocWorkerTarget(h: UInt64, slot: UInt64, kind: UInt8, age: UInt8, bytes:
     if (zLdAcq(h + ZH_USED) >= max - (max >> 4u64)) {
         return zAllocTarget(h, UInt64(kind), UInt64(age), bytes)
     }
-    let d = zAllocRegularPage(h, kind, zPageSizeFor(kind, bytes), age)
+    let d = zAllocRegularPage(h, kind, zCyclePageSize(h, kind, bytes), age)
     if (d == 0u64) { return 0u64 }
     if (zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) { zSt8(d + ZP_REMAP, 1u64) }
     zSt(slot, d)
@@ -560,7 +559,7 @@ func zRelocateWorker(h: UInt64, young: Bool, id: UInt64): Unit {
         let index = zClaimPage(h)
         if (index >= zLd(h + ZH_LIMIT)) { break }
         let pos = zLdAcq(table + index * 8u64)
-        if (pos == 0u64 || zLd(pos) != (index << Z_GRANULE_SIZE_SHIFT) ||
+        if (pos == 0u64 || zLd(pos) != (index << (zGranuleShift(h) & 63u64)) ||
             zLdAcq(pos + Z_FWD_DONE) != 0u64) { continue }
         zRelocatePage(h, pos, unsafe { zU64ToForwardingPtr(pos).read() }, cfg, targets)
     }

@@ -25,7 +25,7 @@ import rt_mem.{
     atomicLoadAcquireU64,
     atomicStoreReleaseU64,
     atomicCasValU64,
-    atomicFetchSubU64,
+    atomicFetchSubU64, atomicFetchOrU32, atomicFetchAndU32,
     atomicExchangeU64
 }
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
@@ -37,10 +37,10 @@ import rt_sched.{
     schedLiveSchdpollDel,
     schedLiveSchdpollWait,
     schedLiveSchdpollReady,
-    schedLiveCJThreadReady,
+    schedLiveCJThreadAddBatch,
     schedLiveTimerNew,
-    schedLiveTimerStop,
-    schedLiveTimerRelease
+    schedDrainDeadline, schedOnWorker, schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne,
+    schedLiveWaitqueueGetWaitNum
 }
 
 // =============================================================================
@@ -71,7 +71,7 @@ const SCHDFD_L1_COUNT: UInt64 = 256u64
 const SCHDFD_L2_COUNT: UInt64 = 256u64
 public const SCHDFD_MAX_FD: Int32 = 65535i32
 
-// Per-fd `SchdfdEntry` (64 bytes, 8B-aligned):
+// Per-fd `SchdfdEntry` (128 bytes, 8B-aligned):
 //   refAndClosing@0 (UInt64 atomic: bit63=closing, bits0..62=refcnt)
 //   pd@8            (UInt64 atomic: SchdpollDesc*)
 //   readTimer@16    (UInt64 atomic: TimerHandle)
@@ -94,8 +94,10 @@ const FD_OFF_TMOMASK: UInt64 = 44u64
 const FD_OFF_FDVAL: UInt64 = 48u64
 const FD_OFF_ACTIVE: UInt64 = 52u64
 const FD_OFF_SCH: UInt64 = 56u64
-const FD_ENTRY_BYTES: UInt64 = 64u64
-const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * FD_ENTRY_BYTES // 16384B
+// One scheduler wait queue per direction. The futex remains the lock
+// shared by managed and foreign callers.
+const FD_ENTRY_BYTES: UInt64 = 128u64
+const FD_L2_PAGE_BYTES: UInt64 = SCHDFD_L2_COUNT * FD_ENTRY_BYTES
 
 // Global zero-initialized `.bss` L1 directory pointer (256 * 8B = 2048B -> 4096B page)
 public var g_schdfdL1Dir: UInt64 = 0u64
@@ -158,17 +160,25 @@ func getSchdfdEntry(fd: Int32, create: Bool): UInt64 {
 // 2. Timer Timeout Callback Trampolines (for live M:N scheduler mode)
 // =============================================================================
 
+// SchdpollReady has already claimed PENDING -> READY.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdWake(pd: UInt64, ev: Int32, ready: Bool): Unit {
+    var task = schedLiveSchdpollReady(pd, ev, ready)
+    if (task != 0u64) {
+        let ptr = UInt64(unsafe { CPointer<UInt64>(inout task).toUIntNative() })
+        let _ = schedLiveCJThreadAddBatch(ptr, 1u32)
+    }
+}
+
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func netTrampReadTimeout(entry: UInt64): UInt64 {
     if (entry == 0u64) { return 0u64 }
     let maskPtr = netU32Ptr(entry + FD_OFF_TMOMASK)
-    let old = atomicLoadAcquireU32(maskPtr)
-    atomicStoreReleaseU32(maskPtr, old | 1u32)
+    let _ = atomicFetchOrU32(maskPtr, 1u32)
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        let w = schedLiveSchdpollReady(pd, SCHDFD_EV_READ, true)
-        if (w != 0u64) { let _ = schedLiveCJThreadReady(w) }
+        schdfdWake(pd, SCHDFD_EV_READ, true)
     }
     return 0u64
 }
@@ -178,12 +188,10 @@ func netTrampReadTimeout(entry: UInt64): UInt64 {
 func netTrampWriteTimeout(entry: UInt64): UInt64 {
     if (entry == 0u64) { return 0u64 }
     let maskPtr = netU32Ptr(entry + FD_OFF_TMOMASK)
-    let old = atomicLoadAcquireU32(maskPtr)
-    atomicStoreReleaseU32(maskPtr, old | 2u32)
+    let _ = atomicFetchOrU32(maskPtr, 2u32)
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        let w = schedLiveSchdpollReady(pd, SCHDFD_EV_WRITE, true)
-        if (w != 0u64) { let _ = schedLiveCJThreadReady(w) }
+        schdfdWake(pd, SCHDFD_EV_WRITE, true)
     }
     return 0u64
 }
@@ -306,20 +314,16 @@ public func netSchdfdWakeAll(fd: Int32): UInt64 {
     // Cancel pending read/write timers
     let rt = atomicExchangeU64(netU64Ptr(entry + FD_OFF_RTIMER), SCHDFD_TIMER_CANCELLED)
     if (rt != SCHDFD_TIMER_NULL && rt != SCHDFD_TIMER_CANCELLED) {
-        let _ = schedLiveTimerStop(rt)
-        let _ = schedLiveTimerRelease(rt)
+        schedDrainDeadline(rt)
     }
     let wt = atomicExchangeU64(netU64Ptr(entry + FD_OFF_WTIMER), SCHDFD_TIMER_CANCELLED)
     if (wt != SCHDFD_TIMER_NULL && wt != SCHDFD_TIMER_CANCELLED) {
-        let _ = schedLiveTimerStop(wt)
-        let _ = schedLiveTimerRelease(wt)
+        schedDrainDeadline(wt)
     }
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
     if (pd != 0u64) {
-        let rw = schedLiveSchdpollReady(pd, SCHDFD_EV_READ, false)
-        if (rw != 0u64) { let _ = schedLiveCJThreadReady(rw) }
-        let ww = schedLiveSchdpollReady(pd, SCHDFD_EV_WRITE, false)
-        if (ww != 0u64) { let _ = schedLiveCJThreadReady(ww) }
+        schdfdWake(pd, SCHDFD_EV_READ, false)
+        schdfdWake(pd, SCHDFD_EV_WRITE, false)
     }
     return 0u64
 }
@@ -344,6 +348,26 @@ public func netSchdfdDeregister(fd: Int32): Int32 {
     return 0i32
 }
 
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdUnlocked(addr: UInt64): UInt64 {
+    return if (atomicLoadAcquireU32(netU32Ptr(addr)) == 0u32) { 1u64 } else { 0u64 }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func fdWaitQueue(entry: UInt64, off: UInt64): UInt64 {
+    return entry + (if (off == FD_OFF_RLOCK) { 64u64 } else { 96u64 })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func releaseFdLock(entry: UInt64, off: UInt64): Unit {
+    futexMutexUnlock(netMutexPtr(entry + off))
+    let queue = fdWaitQueue(entry, off)
+    if (schedLiveWaitqueueGetWaitNum(queue) != 0u32) {
+        let _ = schedLiveWaitqueueWakeOne(queue, 0u64, 0u64)
+    }
+}
+
 // `CJ_SchdfdLock`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdLock(fd: Int32, evType: Int32): Int32 {
@@ -366,12 +390,21 @@ func schdfdLockEntry(entry: UInt64, evType: Int32): Int32 {
     let lockOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RLOCK } else { FD_OFF_WLOCK }
     let lock = netMutexPtr(entry + lockOff)
     if (!futexMutexTryLock(lock)) {
-        let tok = syncEnterSaferegion()
-        futexMutexLock(lock)
-        syncLeaveSaferegion(tok)
+        if (schedOnWorker()) {
+            let check: CFunc<(UInt64) -> UInt64> = schdfdUnlocked
+            let fn = UInt64(CPointer<Unit>(check).toUIntNative())
+            while (!futexMutexTryLock(lock)) {
+                let _ = schedLiveWaitqueuePark(fdWaitQueue(entry, lockOff),
+                    0x7fff_ffff_ffff_ffffi64, fn, entry + lockOff, false)
+            }
+        } else {
+            let tok = syncEnterSaferegion()
+            futexMutexLock(lock)
+            syncLeaveSaferegion(tok)
+        }
     }
     if ((atomicLoadAcquireU64(refPtr) & SCHDFD_CLOSING_BIT) != 0u64) {
-        futexMutexUnlock(netMutexPtr(entry + lockOff))
+        releaseFdLock(entry, lockOff)
         let _ = atomicFetchSubU64(refPtr, 1u64)
         return ERRNO_SCHDFD_FD_CLOSING
     }
@@ -388,7 +421,7 @@ public func netSchdfdUnlock(fd: Int32, evType: Int32): Int32 {
 func schdfdUnlockEntry(entry: UInt64, evType: Int32): Int32 {
     if (entry == 0u64) { return ERRNO_SCHDFD_MISUSED }
     let lockOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RLOCK } else { FD_OFF_WLOCK }
-    futexMutexUnlock(netMutexPtr(entry + lockOff))
+    releaseFdLock(entry, lockOff)
     let refPtr = netU64Ptr(entry + FD_OFF_REF)
     let cur = atomicLoadAcquireU64(refPtr)
     if ((cur & (!SCHDFD_CLOSING_BIT)) > 0u64) {
@@ -412,7 +445,7 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
         let timerOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RTIMER } else { FD_OFF_WTIMER }
         let maskBit: UInt32 = if (evType == SCHDFD_EV_READ) { 1u32 } else { 2u32 }
         let maskPtr = netU32Ptr(entry + FD_OFF_TMOMASK)
-        atomicStoreReleaseU32(maskPtr, atomicLoadAcquireU32(maskPtr) & (!maskBit))
+        let _ = atomicFetchAndU32(maskPtr, !maskBit)
         var th: UInt64 = SCHDFD_TIMER_NULL
         if (timeoutNs != 0xFFFF_FFFF_FFFF_FFFFu64) {
             let cbAddr = if (evType == SCHDFD_EV_READ) {
@@ -425,14 +458,11 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
             th = schedLiveTimerNew(timeoutNs, 0u64, cbAddr, entry)
             atomicStoreReleaseU64(netU64Ptr(entry + timerOff), th)
         }
-        let tok = syncEnterSaferegion()
         let ok = schedLiveSchdpollWait(pd, evType)
-        syncLeaveSaferegion(tok)
         if (th != SCHDFD_TIMER_NULL) {
             let prev = atomicExchangeU64(netU64Ptr(entry + timerOff), SCHDFD_TIMER_NULL)
             if (prev == th) {
-                let _ = schedLiveTimerStop(th)
-                let _ = schedLiveTimerRelease(th)
+                schedDrainDeadline(th)
             }
         }
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {

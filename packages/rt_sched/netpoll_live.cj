@@ -16,6 +16,10 @@ package rt_sched
 import rt_sys.{WinPollFd, sysWsaPoll}
 
 import rt_asm.{asmCallFn3}
+@When[os == "Linux"]
+import rt_sys.{sysEventfd2, EFD_CLOEXEC, EFD_NONBLOCK}
+import rt_sys.{sysRead, sysWrite}
+import rt_mem.{atomicStoreReleaseU32, atomicFenceSeqCst}
 import rt_sys.{
     EPOLL_CLOEXEC,
     EPOLL_CTL_ADD,
@@ -68,8 +72,12 @@ const SCHDPOLL_TYPE_CALLBACK_FD_OUTSIDE: UInt32 = 3u32
 
 const NETPOLL_ADDED: Int32 = 1i32
 
-// NetpollMetaData: epfd@0 (Int32) — 8B
-const NP_META_SIZE: UInt64 = 8u64
+// NetpollMetaData: epfd, break fd, sleeping flag and pending flag.
+const NP_META_SIZE: UInt64 = 16u64
+const NP_BREAK_FD = 4u64
+const NP_SLEEPING = 8u64
+const NP_BREAK_PENDING = 12u64
+const PD_NETPOLL_BREAK = 1u64
 
 // SchdpollDesc (56B, matching schdpoll.h):
 // next@0, readWaiter@8 (atomic u64), writeWaiter@16 (atomic u64),
@@ -145,6 +153,11 @@ public func schedLiveNetpollCreate(): UInt64 {
         return 0u64
     }
     rawWriteU32(meta, UInt32(res.valI32()))
+    rawWriteU32(meta + NP_BREAK_FD, 0xffff_ffffu32)
+    if (!installBreakFd(meta)) {
+        let _ = schedLiveNetpollExit(meta)
+        return 0u64
+    }
     return meta
 }
 
@@ -155,6 +168,8 @@ public func schedLiveNetpollExit(npfd: UInt64): UInt64 {
     if (epfd >= 0i32) {
         let _ = sysClose(epfd)
     }
+    let wake = Int32(rawReadU32(npfd + NP_BREAK_FD))
+    if (wake >= 0i32) { let _ = sysClose(wake) }
     schedFree(npfd)
     return 0u64
 }
@@ -187,9 +202,11 @@ public func schedLiveNetpollWait(npfd: UInt64, eventsAddr: UInt64, maxEvents: In
     if (npfd == 0u64) { return -1i32 }
     let epfd = Int32(rawReadU32(npfd))
     while (true) {
+        let token = if (timeoutMs != 0i32) { workerCall(MN_ENTER_SAFE, 0u64, 0u64) } else { 0u64 }
         let res = sysEpollPwaitRaw(epfd, eventsAddr, maxEvents, timeoutMs)
+        if (timeoutMs != 0i32) { let _ = workerCall(MN_LEAVE_SAFE, token, 0u64) }
         if (res.isErr()) {
-            if (Int32(-res.raw) == SYS_EINTR) { continue }
+            if (Int32(-res.raw) == SYS_EINTR) { return 0i32 }
             return -1i32
         }
         return res.valI32()
@@ -374,6 +391,7 @@ public func schedLiveSchdpollAcquire(sch: UInt64, outBuf: UInt64, bufLen: UInt32
     let evBase = UInt64(unsafe { CPointer<UInt8>(inout evRaw).toUIntNative() })
     let nEvents = schedLiveNetpollWait(npfd, evBase, maxEv, timeoutMs)
     if (nEvents <= 0i32) {
+        if (rawReadU64(sch + SCH_OFF_NP_CLOSING_PD) != 0u64) { schdpollFreeClosingPds(sch) }
         spinUnlockAddr(sch + SCH_OFF_NP_LOCK)
         return nEvents
     }
@@ -383,7 +401,10 @@ public func schedLiveSchdpollAcquire(sch: UInt64, outBuf: UInt64, bufLen: UInt32
         let evAddr = evBase + UInt64(i) * EPOLL_EV_SIZE
         let events = rawReadU32(evAddr)
         let pd = epollEventReadData(evAddr)
-        if (pd != 0u64) {
+        if (pd == PD_NETPOLL_BREAK) {
+            transferBreak(npfd, false)
+            atomicStoreReleaseU32(u64ToU32Ptr(npfd + NP_BREAK_PENDING), 0u32)
+        } else if (pd != 0u64) {
             let cbFn = rawReadU64(pd + PD_OFF_CB_FUNC)
             if (cbFn != 0u64) {
                 let pdType = rawReadU32(pd + PD_OFF_TYPE)
@@ -553,4 +574,59 @@ public func schedInstallCarrierIO(): Bool {
         g_schedManagerAbi.words[52] = schedLiveSchdfdManagerInit()
     }
     return g_schedManagerAbi.words[52] != 0u64
+}
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func installBreakFd(meta: UInt64): Bool {
+    let fd = sysEventfd2(0u32, EFD_CLOEXEC | EFD_NONBLOCK)
+    if (fd.isErr()) { return false }
+    rawWriteU32(meta + NP_BREAK_FD, UInt32(fd.valI32()))
+    return schedLiveNetpollAdd(meta, fd.valI32(), PD_NETPOLL_BREAK, EPOLLIN) == 0i32
+}
+
+@When[os != "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func installBreakFd(_: UInt64): Bool { return true }
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func transferBreak(np: UInt64, write: Bool): Unit {
+    var one = 1u64
+    let buf = unsafe { CPointer<UInt8>(inout one) }
+    let fd = Int32(rawReadU32(np + NP_BREAK_FD))
+    while (true) {
+        let rc = if (write) { sysWrite(fd, buf, 8u64) } else { sysRead(fd, buf, 8u64) }
+        if (!rc.isErr() || rc.errno() != SYS_EINTR) { return }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveNetpollBreak(sch: UInt64): Unit {
+    if (sch == 0u64) { return }
+    let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
+    if (np == 0u64 || memLdU32(u64ToU32Ptr(np + NP_SLEEPING), MEMORY_ORDER_SEQ_CST) == 0u32) { return }
+    if (memCasU32(u64ToU32Ptr(np + NP_BREAK_PENDING), 0u32, 1u32) == 0u32) {
+        transferBreak(np, true)
+    }
+}
+
+// Reserve a single blocking poller. Publish before rechecking queues and
+// deadlines, so an enqueue either participates in that check or writes the fd.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func pollIdle(sch: UInt64, out: UInt64): Bool {
+    let np = rawReadU64(sch + SCH_OFF_NP_FD)
+    if (np == 0u64 || Int32(rawReadU32(np + NP_BREAK_FD)) < 0i32) { return false }
+    let sleeping = u64ToU32Ptr(np + NP_SLEEPING)
+    if (memCasU32(sleeping, 0u32, 1u32) != 0u32) { return false }
+    atomicFenceSeqCst()
+    var n = 0i32
+    if (!scheduleHasAnyWork(sch)) {
+        let timeout = timerNextMs(sch)
+        if (timeout != 0i32) {
+            n = schedLiveSchdpollAcquire(sch, out, 64u32, timeout)
+        }
+    }
+    atomicStoreReleaseU32(sleeping, 0u32)
+    if (n > 0i32) { let _ = schedLiveCJThreadAddBatch(out, UInt32(n)) }
+    return true
 }
