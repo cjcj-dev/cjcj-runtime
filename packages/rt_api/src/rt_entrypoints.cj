@@ -861,7 +861,8 @@ func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, req
     let argAddr = UInt64(unsafe { CPointer<UInt64>(inout argBuf).toUIntNative() })
     let entry: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtRunTaskEntry
     if (schedLiveCJThreadNew(targetSch, 0u64, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, UInt32(LWT_DATA_BYTES), 0u32, 0u64) == 0u64) {
-        let _ = rtApiLiveReleaseHandle(slot)
+        // No task was published, so no completion can recycle a released handle.
+        taskSlotRecycle(apiLiveSlab(), slot)
         return 0u64
     }
     return slot

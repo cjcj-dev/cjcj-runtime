@@ -461,9 +461,11 @@ func pollUnblock(pd: UInt64, ev: Int32, ioReady: Bool): UInt64 {
     return 0u64
 }
 
-@When[os != "macOS" && os != "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
-func freePollDesc(pd: UInt64): Unit { schedFree(pd) }
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func freePollDesc(pd: UInt64): Unit {
+    if (rawReadU32(pd + PD_OFF_TYPE) == SCHDPOLL_TYPE_CALLBACK) { schedFree(rawReadU64(pd + PD_OFF_CB_ARG)) }
+    schedFree(pd)
+}
 
 @When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
@@ -606,6 +608,15 @@ func schedTrampNotifyCb(fd: UInt64, events: UInt64, infoPtr: UInt64): UInt64 {
     return 0u64
 }
 
+// IOCP dispatches tagged socket operations only. Reject readiness callbacks
+// before associating the handle with a port or charging a waiter.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSchdpollNotifyAdd(_: Int32, _: Int32, _: UInt64, _: UInt64): UInt64 {
+    return 0u64
+}
+
+@When[os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSchdpollNotifyAdd(fd: Int32, events: Int32, fnPtr: UInt64, arg: UInt64): UInt64 {
     let sch = g_schedManagerAbi.words[1]
@@ -756,8 +767,10 @@ func pollIdle(sch: UInt64, out: UInt64): Int32 {
     let until = timerEarliest(sch)
     atomicStoreReleaseU64(u64ToU64Ptr(np + NP_POLL_UNTIL), until)
     var n = 0i32
+    // A failed worker handoff may have tried to break the poll just before
+    // we claimed it. Recheck the queues after publishing NP_BLOCKING.
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) == SCHD_STATE_RUNNING &&
-        (until != 0u64 || netpollAnyWaiters(sch))) {
+        (until != 0u64 || netpollAnyWaiters(sch)) && !scheduleHasAnyWork(sch)) {
         let timeout = timerDelayMs(until)
         if (timeout != 0i32) { n = pollOwned(sch, np, out, POLL_READY_MAX, timeout) }
     }

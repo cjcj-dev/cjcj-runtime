@@ -587,7 +587,7 @@ const SCH_OFF_NOWAIT_FLAG: UInt64 = 232u64        // UInt32
 const SCH_OFF_NOWAIT_NPINIT: UInt64 = 236u64      // UInt32
 const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 240u64
 const SCH_OFF_NOWAIT_START: UInt64 = 248u64
-const SCH_OFF_WORKERS = 264u64
+const SCH_OFF_UNBOUND_WORKERS = 264u64
 const SCH_IDLE_LOCK = 268u64
 const SCH_IDLE_HEAD = 272u64
 const SCH_MON_WAIT = 280u64
@@ -1886,6 +1886,7 @@ func schedTrampMexit(delCjt: UInt64): UInt64 {
     memStU64(u64ToU64Ptr(delCjt + CJT_OFF_ROOT_COLOR), 0u64, MEMORY_ORDER_RELEASE)
     spinUnlockAddr(delCjt + CJT_OFF_ROOT_LOCK)
     memStU32(u64ToU32Ptr(delCjt + CJT_OFF_STATE), CJTHREAD_STATE_IDLE, MEMORY_ORDER_RELAXED)
+    if (rawReadU64(delCjt + CJT_OFF_BOUND_THR) != 0u64) { unbindWorker(delCjt) }
     cleanCJThreadKeys(delCjt)
     cjthreadFree(delCjt, true)
     if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT) {
@@ -2385,11 +2386,11 @@ public func schedLiveCJThreadReadyForBroadcast(cjt: UInt64, deferWakeSch: UInt64
     if (local != 0u64 && rawReadU64(local + PROC_OFF_SCHEDULE) == sch) {
         let enq = procEnqueue(local, cjt, false)
         if (enq < 0i32) { return false }
+        // Only a P owner can dispatch a single completion itself. A detached
+        // ring issuer still has scheduler TLS but must wake a dispatcher.
+        if (sch == deferWakeSch) { return true }
     } else {
         let _ = schGlobalQueuePushOne(sch, cjt)
-    }
-    if (sch == deferWakeSch && deferWakeSch != 0u64) {
-        return true
     }
     wakeAfterEnqueue(sch)
     return false
@@ -2684,22 +2685,27 @@ func threadCreate(sch: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func takeIdleThreadLocked(sch: UInt64): UInt64 {
+    if (dlIsEmpty(sch + SCH_OFF_THR_HEAD_PREV)) { return 0u64 }
+    let nd = rawReadU64(sch + SCH_OFF_THR_HEAD_NEXT)
+    dlRemove(nd)
+    let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), 1u32)
+    return nd - THR_OFF_LINK_PREV
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func threadAlloc(sch: UInt64): UInt64 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), MEMORY_ORDER_ACQUIRE) > 0u32) {
         spinLockAddr(sch + SCH_OFF_THR_LOCK)
-        if (!dlIsEmpty(sch + SCH_OFF_THR_HEAD_PREV)) {
-            let nd = rawReadU64(sch + SCH_OFF_THR_HEAD_NEXT)
-            dlRemove(nd)
-            let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_FREE_NUM), 1u32)
-            spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
-            return nd - THR_OFF_LINK_PREV
-        }
+        let idle = takeIdleThreadLocked(sch)
         spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
+        if (idle != 0u64) { return idle }
     }
     if (g_workerHook == 0u64) { return threadCreate(sch) }
     // procRelease can precede publication to the idle list. Reserve a
-    // physical worker separately so this gap cannot grow the pool.
-    let count = u64ToU32Ptr(sch + SCH_OFF_WORKERS)
+    // worker separately so this gap cannot grow the pool. Bound workers
+    // cannot dispatch other tasks and are excluded until they unbind.
+    let count = u64ToU32Ptr(sch + SCH_OFF_UNBOUND_WORKERS)
     // One additional M can be blocked in epoll without a P.
     let limit = rawReadU32(sch + SCH_OFF_PROC_NUM) + 1u32
     if (memAddU32(count, 1u32) >= limit) {
@@ -2714,10 +2720,22 @@ func threadAlloc(sch: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
     let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
-    let thr = threadAlloc(sch)
+    var thr = threadAlloc(sch)
     if (thr == 0u64) {
-        procFreeBack(sch, proc)
-        return false
+        // An M may have joined the idle list while we held the last P.
+        // Either hand it this P or finish rollback before the next M can
+        // publish itself and perform threadStop's final work check.
+        spinLockAddr(sch + SCH_OFF_THR_LOCK)
+        thr = takeIdleThreadLocked(sch)
+        if (thr == 0u64) {
+            procFreeBack(sch, proc)
+            if (searching) { let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32) }
+        }
+        spinUnlockAddr(sch + SCH_OFF_THR_LOCK)
+        if (thr == 0u64) {
+            schedLiveNetpollBreak(sch)
+            return false
+        }
     }
     rawWriteU64(thr + THR_OFF_PROCESSOR, proc)
     rawWriteU32(thr + THR_OFF_SEARCHING, if (searching) { 1u32 } else { 0u32 })
@@ -2819,9 +2837,8 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
         let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
         return 0u64
     }
-    if (!threadAllocBindProcessor(proc, true)) {
-        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 1u32)
-    }
+    // The handoff owns both the P and the search reservation.
+    let _ = threadAllocBindProcessor(proc, true)
     return 0u64
 }
 
@@ -3403,7 +3420,7 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
         schedFree(sch)
         return 0u64
     }
-    rawWriteU32(sch + SCH_OFF_WORKERS, 1u32)
+    rawWriteU32(sch + SCH_OFF_UNBOUND_WORKERS, 1u32)
     rawWriteU32(sch + SCH_OFF_PROC_NUM, pnum)
     rawWriteU64(sch + SCH_OFF_PROC_GROUP, pGroup)
     rawWriteU64(sch + SCH_OFF_PROC_GROUP_BASE, pGroupBase)
@@ -4782,20 +4799,32 @@ public func schedLiveBindOSThread(): Int32 {
     let cjt = tlsGetCJThread()
     if (cjt == 0u64) { return -1i32 }
     let thr = curThread()
-    if (rawReadU64(cjt + CJT_OFF_BOUND_THR) != 0u64) { return -1i32 }
+    if (thr == 0u64 || rawReadU64(cjt + CJT_OFF_BOUND_THR) != 0u64) { return -1i32 }
     rawWriteU64(cjt + CJT_OFF_BOUND_THR, thr)
     rawWriteU64(thr + THR_OFF_BOUND_CJT, cjt)
+    if (g_workerHook != 0u64) {
+        let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+        let _ = memSubU32(u64ToU32Ptr(sch + SCH_OFF_UNBOUND_WORKERS), 1u32)
+    }
     return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func unbindWorker(cjt: UInt64): Unit {
+    let thr = rawReadU64(cjt + CJT_OFF_BOUND_THR)
+    rawWriteU64(cjt + CJT_OFF_BOUND_THR, 0u64)
+    rawWriteU64(thr + THR_OFF_BOUND_CJT, 0u64)
+    if (g_workerHook != 0u64) {
+        let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+        let _ = memAddU32(u64ToU32Ptr(sch + SCH_OFF_UNBOUND_WORKERS), 1u32)
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveUnbindOSThread(): Int32 {
     let cjt = tlsGetCJThread()
-    if (cjt == 0u64) { return -1i32 }
-    let thr = curThread()
-    if (rawReadU64(cjt + CJT_OFF_BOUND_THR) == 0u64) { return -1i32 }
-    rawWriteU64(cjt + CJT_OFF_BOUND_THR, 0u64)
-    rawWriteU64(thr + THR_OFF_BOUND_CJT, 0u64)
+    if (cjt == 0u64 || rawReadU64(cjt + CJT_OFF_BOUND_THR) == 0u64) { return -1i32 }
+    unbindWorker(cjt)
     return 0i32
 }
 

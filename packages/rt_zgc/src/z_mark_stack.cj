@@ -966,9 +966,13 @@ public func zMarkTlsPush(
 
     // Slow path: publish full previous chunk & allocate fresh chunk (zMarkStack.inline.hpp:109-125)
     let isFirst = curPtr.isNull()
-    if (!isFirst && !stripesPtr.isNull()) {
-        let _ = zMarkStripeSetPublish(stripesPtr, stripeId, curPtr, isPublish)
-        unsafe { slots.write(idx, 0u64) }
+    if (!isFirst) {
+        // Ownership transfers only after the list node is linked.
+        if (!zMarkStripeSetPublish(stripesPtr, stripeId, curPtr, isPublish)) { return false }
+        unsafe {
+            slots.write(idx, 0u64)
+            maskPtr.write(maskPtr.read() & (!(1u64 << stripeId)))
+        }
     }
     let fresh = zMarkStackCreate(isFirst)
     if (fresh.isNull()) { return false }
@@ -1032,7 +1036,7 @@ public func zMarkTlsFlush(
     if (tlsPtr.isNull() || stripesPtr.isNull()) { return false }
     let baseBytes = CPointer<UInt8>(tlsPtr)
     let maskPtr = CPointer<UInt64>(unsafe { baseBytes + Z_MARK_TLS_ACTIVE_MASK_OFFSET })
-    let mask = unsafe { maskPtr.read() }
+    var mask = unsafe { maskPtr.read() }
     if (mask == 0u64) { return false }
 
     let count = unsafe { CPointer<UInt64>(baseBytes + Z_MARK_TLS_STRIPE_COUNT_OFFSET).read() }
@@ -1044,17 +1048,23 @@ public func zMarkTlsFlush(
             let ptr = zU64ToMarkStackPtr(unsafe { slots.read(Int64(i)) })
             if (!ptr.isNull()) {
                 if (!zMarkStackIsEmpty(ptr)) {
-                    let _ = zMarkStripeSetPublish(stripesPtr, i, ptr, true)
+                    if (!zMarkStripeSetPublish(stripesPtr, i, ptr, true)) {
+                        // Earlier stripes transferred ownership. Retain this and
+                        // all later chunks so failure is distinguishable from empty.
+                        unsafe { maskPtr.write(mask) }
+                        return false
+                    }
                     flushedAny = true
                 } else {
                     zMarkStackDestroy(ptr)
                 }
                 unsafe { slots.write(Int64(i), 0u64) }
             }
+            mask = mask & (!(1u64 << i))
         }
         i = i + 1u64
     }
-    unsafe { maskPtr.write(0u64) }
+    unsafe { maskPtr.write(mask) }
     return flushedAny
 }
 

@@ -174,10 +174,3 @@ func pollDecode(addr: UInt64): (UInt32, UInt64) {
 func pollAddFailed(sch: UInt64, fd: Int32, pd: UInt64, _: Bool, _: UInt64): Unit {
     let _ = schedLiveSchdpollDel(sch, fd, pd, 0i32)
 }
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func freePollDesc(pd: UInt64): Unit {
-    if (rawReadU32(pd + PD_OFF_TYPE) == SCHDPOLL_TYPE_CALLBACK) { schedFree(rawReadU64(pd + PD_OFF_CB_ARG)) }
-    schedFree(pd)
-}

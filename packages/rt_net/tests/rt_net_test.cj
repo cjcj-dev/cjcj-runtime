@@ -381,7 +381,7 @@ func testDarwinAbiConversions(): Unit {
     let (l5, o5) = netDarwinSockOptFromLinux(1i32, 7i32)
     check("sockopt SOL_SOCKET/SO_SNDBUF", l5 == 0xFFFFi32 && o5 == 0x1001i32)
     let (l6, o6) = netDarwinSockOptFromLinux(1i32, 13i32)
-    check("sockopt SOL_SOCKET/SO_LINGER", l6 == 0xFFFFi32 && o6 == 0x0080i32)
+    check("sockopt SOL_SOCKET/SO_LINGER", l6 == 0xFFFFi32 && o6 == 0x1080i32)
     let (l7, o7) = netDarwinSockOptFromLinux(6i32, 1i32)
     check("sockopt IPPROTO_TCP/TCP_NODELAY", l7 == 6i32 && o7 == 0x01i32)
     let (l8, o8) = netDarwinSockOptFromLinux(6i32, 4i32)

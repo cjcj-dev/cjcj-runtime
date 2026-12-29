@@ -38,6 +38,7 @@ public const DARWIN_SOL_SOCKET: Int32 = 0xFFFFi32
 public const DARWIN_SO_REUSEADDR: Int32 = 0x0004i32
 public const DARWIN_SO_KEEPALIVE: Int32 = 0x0008i32
 public const DARWIN_SO_LINGER: Int32 = 0x0080i32
+public const DARWIN_SO_LINGER_SEC: Int32 = 0x1080i32
 public const DARWIN_SO_REUSEPORT: Int32 = 0x0200i32
 public const DARWIN_SO_SNDBUF: Int32 = 0x1001i32
 public const DARWIN_SO_RCVBUF: Int32 = 0x1002i32
@@ -139,7 +140,7 @@ public func netDarwinSockOptFromLinux(level: Int32, optname: Int32): (Int32, Int
             else if (optname == 7i32) { DARWIN_SO_SNDBUF }
             else if (optname == 8i32) { DARWIN_SO_RCVBUF }
             else if (optname == 9i32) { DARWIN_SO_KEEPALIVE }
-            else if (optname == 13i32) { DARWIN_SO_LINGER }
+            else if (optname == 13i32) { DARWIN_SO_LINGER_SEC }
             else if (optname == 15i32) { DARWIN_SO_REUSEPORT }
             else { optname }
         return (DARWIN_SOL_SOCKET, opt)
@@ -432,6 +433,15 @@ public func netPalClose(fd: Int32): SysResult {
     return sysClose(fd)
 }
 
+// std.net uses the native option number but reads and writes whole seconds.
+// XNU's SO_LINGER uses ticks, so use the seconds variant in both directions.
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func darwinSockOptName(level: Int32, optname: Int32): Int32 {
+    if (level == DARWIN_SOL_SOCKET && optname == DARWIN_SO_LINGER) { return DARWIN_SO_LINGER_SEC }
+    return optname
+}
+
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalSetSockOpt(
@@ -441,7 +451,7 @@ public func netPalSetSockOpt(
     optval: UInt64,
     optlen: UInt32
 ): SysResult {
-    let r = unsafe { setsockopt(fd, level, optname, darwinU8Ptr(optval), optlen) }
+    let r = unsafe { setsockopt(fd, level, darwinSockOptName(level, optname), darwinU8Ptr(optval), optlen) }
     return if (r == 0i32) { SysResult.make(0i64) } else { darwinSockErrno() }
 }
 
@@ -454,7 +464,7 @@ public func netPalGetSockOpt(
     optval: UInt64,
     optlenPtr: UInt64
 ): SysResult {
-    let r = unsafe { getsockopt(fd, level, optname, darwinU8Ptr(optval), darwinU32Ptr(optlenPtr)) }
+    let r = unsafe { getsockopt(fd, level, darwinSockOptName(level, optname), darwinU8Ptr(optval), darwinU32Ptr(optlenPtr)) }
     return if (r == 0i32) { SysResult.make(0i64) } else { darwinSockErrno() }
 }
 

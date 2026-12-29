@@ -29,7 +29,7 @@ import rt_mem.{atomicFenceSeqCst, cpuPause}
 import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET, isRefTypeKind}
 import rt_zgc.{
     Z_PAGE_TYPE_SMALL, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
-    zMarkTlsPop, zMarkTlsFlush, zMarkStripeSetIsEmpty, zMarkPrefetchRingSwap, zMarkPrefetchRingTake,
+    zMarkTlsPop, zMarkTlsFlush, zMarkTlsIsEmpty, zMarkStripeSetIsEmpty, zMarkPrefetchRingSwap, zMarkPrefetchRingTake,
     zMarkStackCreate, zMarkStackPush, zMarkStripeSetPublish, Z_MARK_ARRAY_CONTIGUOUS, Z_MARK_ENTRY_PARR_OFF_MASK,
     zU64ToBytePtr
 }
@@ -330,8 +330,13 @@ func zMarkSetOf(h: UInt64, old: UInt64): CPointer<ZMarkStripeSet> {
 @NoStackGrow
 @NoWriteBarrierRec
 func zFlushMarkStacks(h: UInt64, pair: UInt64): Unit {
-    let young = zMarkTlsFlush(zTlsOf(pair, 0u64), zMarkSetOf(h, 0u64))
-    let old = zMarkTlsFlush(zTlsOf(pair, 1u64), zMarkSetOf(h, 1u64))
+    let youngTls = zTlsOf(pair, 0u64)
+    let oldTls = zTlsOf(pair, 1u64)
+    let young = zMarkTlsFlush(youngTls, zMarkSetOf(h, 0u64))
+    let old = zMarkTlsFlush(oldTls, zMarkSetOf(h, 1u64))
+    // A failed publication leaves marked but untraced work local. As for a
+    // failed push, stop before empty shared stripes can terminate marking.
+    if (!zMarkTlsIsEmpty(youngTls) || !zMarkTlsIsEmpty(oldTls)) { unsafe { abort() } }
     // Mutators can flush short stacks while a peer is still tracing.
     if (young || old) { zWakeMarkers(h) }
 }

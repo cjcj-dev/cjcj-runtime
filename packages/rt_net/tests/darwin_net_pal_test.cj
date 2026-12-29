@@ -439,6 +439,15 @@ public func cjDarwinNetPalTest(): Int32 {
         return 30i32
     }
 
+    // std.net passes seconds under the Darwin SOCK_LINGER option number.
+    let (level, linger) = netDarwinSockOptFromLinux(1i32, 13i32)
+    if (level != DARWIN_SOL_SOCKET || linger != 0x1080i32) { return 51i32 }
+    if (netPalSetSockOpt(40i32, NET_SOL_SOCKET, NET_SO_LINGER, saPtr, 8u32).isErr() ||
+        g_lastOptName != 0x1080i32) { return 52i32 }
+    g_lastOptName = 0i32
+    if (netPalGetSockOpt(40i32, NET_SOL_SOCKET, NET_SO_LINGER, saPtr, lenPtr).isErr() ||
+        g_lastOptName != 0x1080i32) { return 53i32 }
+
     // 8. getsockopt(SO_ERROR), getsockname, getpeername, shutdown, close
     var soErr = 0i32
     var soLen = 4u32
