@@ -291,13 +291,34 @@ func schedInvokeClosure(
     unsafe { cj_stack_pivot_call(pivotSp, fn, target, ctx) }
 }
 
-// Direct kernel `CLOCK_MONOTONIC` nanosecond timestamp via inline `asmSyscall6`.
+@When[os == "Linux"]
+var g_vdsoClock = 0u64
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedSetVdsoClock(fn: UInt64): UInt64 {
+    atomicStoreU64(unsafe { CPointer<UInt64>(inout g_vdsoClock) }, fn, MEMORY_ORDER_RELEASE)
+    return fn
+}
+
+// A missing vDSO, early startup or a failed clock call falls back to the PAL.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func schedMonotonicNanos(): Int64 {
     var ts = KernelTimespec()
+    @When[os == "Linux"]
+    let fn = atomicLoadU64(unsafe { CPointer<UInt64>(inout g_vdsoClock) }, MEMORY_ORDER_ACQUIRE)
+    @When[os != "Linux"]
+    let fn = 0u64
+    if (fn != 0u64) {
+        let clock = CFunc<(Int32, CPointer<KernelTimespec>) -> Int32>(
+            unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(fn)) })
+        if (unsafe { clock(Int32(SYS_CLOCK_MONOTONIC), CPointer<KernelTimespec>(inout ts)) } == 0i32) {
+            return ts.tvSec * 1000000000 + ts.tvNsec
+        }
+    }
     let nullTs = CPointer<KernelTimespec>()
     let raw = unsafe {
         asmSyscall6(

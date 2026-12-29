@@ -718,22 +718,26 @@ func winWaitReady(fd: Int32, ev: Int32, ns: UInt64): Int32 {
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
             return -ERRNO_SCHDFD_FD_CLOSING
         }
-        // A zero-length datagram is real data. Peek without consuming
-        // on read (WSAEMSGSIZE also indicates data), never send on write.
-        if (stream || ev == SCHDFD_EV_READ) {
+        if (stream) {
             var byte = 0u8
             let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
-            let r = winTransfer(fd, ev, buf, if (stream) { 0u64 } else { 1u64 },
-                if (stream) { 0i32 } else { 2i32 }, 0u64, 0u64, left)
+            let r = winTransfer(fd, ev, buf, 0u64, 0i32, 0u64, 0u64, left)
             if (r.isErr()) {
-                if (!stream && r.errno() == 90i32) { return 0i32 }
                 return if (r.errno() == SYS_ETIMEDOUT) { -ERRNO_SCHDFD_TIMEOUT } else { -r.errno() }
             }
+            if (ev == SCHDFD_EV_READ) { return 0i32 }
         }
-        // Some providers complete empty sends even with a full send
-        // queue. Do not spin or report a false writable edge in that case.
-        if (ev == SCHDFD_EV_READ || netPalPoll(fd, true, 0u64) != 0i32) { return 0i32 }
-        let _ = schedLiveTimerSleep(1000000)
+        // WSAPoll leaves even empty datagrams queued. Also verify empty
+        // stream sends, which can succeed despite a full send queue.
+        let res = netPalPoll(fd, ev == SCHDFD_EV_WRITE, 0u64)
+        if (res < 0i32) { return res }
+        if (res > 0i32) { return 0i32 }
+        if (ns != !0u64) {
+            let elapsed = UInt64(schedMonotonicNanos()) - start
+            if (elapsed >= ns) { return -ERRNO_SCHDFD_TIMEOUT }
+            left = ns - elapsed
+        }
+        let _ = schedLiveTimerSleep(if (left < 1000000u64) { Int64(left) } else { 1000000i64 })
         if (ns != !0u64) {
             let elapsed = UInt64(schedMonotonicNanos()) - start
             if (elapsed >= ns) { return -ERRNO_SCHDFD_TIMEOUT }

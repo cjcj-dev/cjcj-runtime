@@ -20,7 +20,7 @@ import rt_sys.{
     sysSyscall6
 }
 @When[os == "Windows"]
-import rt_sys.{WinPollFd, sysWsaPoll, sysSchedYield, SYS_EAGAIN, SYS_ETIMEDOUT, SYS_EIO}
+import rt_sys.{WinPollFd, sysWsaPoll, sysWsaError, sysWsaMessageCode, sysSchedYield, SYS_EAGAIN, SYS_ETIMEDOUT, SYS_EIO}
 @When[os == "Windows"]
 import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU32}
 @When[os == "Windows"]
@@ -509,22 +509,13 @@ public func netSockWinInit(): UInt64 {
     return 0u64
 }
 
-// SysResult reserves only -4095..-1 for errors. Normalize WSA values
-// before constructing one, including the nonblocking retry sentinel.
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func winError(e: Int32): SysResult {
-    if (e == 10035i32) { return SysResult.make(-Int64(SYS_EAGAIN)) }
-    if (e == 10060i32) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
-    if (e == 10061i32) { return SysResult.make(-Int64(NET_ECONNREFUSED)) }
-    if (e == 10054i32 || e == 64i32) { return SysResult.make(-104) }
-    if (e == 10053i32 || e == 995i32) { return SysResult.make(-103) }
-    if (e == 10048i32) { return SysResult.make(-98) }
-    if (e == 10049i32) { return SysResult.make(-99) }
-    if (e == 10040i32) { return SysResult.make(-90) }
-    if (e == 10038i32) { return SysResult.make(-88) }
-    if (e > 10000i32 && e < 11000i32) { return SysResult.make(-Int64(e - 10000i32)) }
-    return SysResult.make(-Int64(SYS_EIO))
+    // ConnectEx completion can also report ERROR_CONNECTION_REFUSED.
+    if (e == 1225i32 || e == 10061i32) { return SysResult.make(-Int64(NET_ECONNREFUSED)) }
+    if (e == 10047i32) { return SysResult.make(-Int64(NET_EAFNOSUPPORT)) }
+    return sysWsaError(e)
 }
 
 @When[os == "Windows"]
@@ -646,7 +637,7 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     p.events = if (isWrite) { 0x10i16 } else { 0x100i16 }
     let ms = if (timeoutNs == !0u64) { -1i32 } else { Int32((timeoutNs + 999999u64) / 1000000u64) }
     let r = sysWsaPoll(unsafe { CPointer<WinPollFd>(inout p) }, 1u32, ms)
-    return r.valI32()
+    return if (r.isErr()) { -sysWsaMessageCode(r.errno()) } else { r.valI32() }
 }
 
 @When[os == "Windows"]
@@ -701,7 +692,10 @@ func winNonblockingIO(fd: Int32, ev: Int32, buf: UInt64, len: UInt64, flags: Int
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func winTransfer(fd: Int32, ev: Int32, buf: UInt64, len: UInt64, flags: Int32,
     addr: UInt64, addrLen: UInt64, ns: UInt64): SysResult {
-    let ov = winBegin(fd, ev, ns)
+    // MSG_PEEK requires a synchronous call. Sockets are nonblocking,
+    // so a miss follows the caller's normal EAGAIN readiness loop.
+    let peek = ev == IO_READ && (flags & 2i32) != 0i32
+    let ov = if (peek) { 0u64 } else { winBegin(fd, ev, ns) }
     var vec: VArray<UInt64, $2> = [len, buf]
     var bytes = 0u32
     var mode = flags & !(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)

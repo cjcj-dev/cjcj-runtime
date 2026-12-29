@@ -1563,12 +1563,26 @@ func darwinEpollCtlCompat(kq: Int32, op: Int32, fd: Int32, evAddr: UInt64): SysR
     if ((events & EPOLLONESHOT) != 0u32) {
         kflags = kflags | DARWIN_EV_ONESHOT
     }
+    let read = (events & (EPOLLIN | EPOLLRDHUP | EPOLLPRI)) != 0u32
+    let write = (events & EPOLLOUT) != 0u32
+    // kqueue keys each filter independently. Drop unrequested filters
+    // and their old cookies, allowing absent or expired one-shot filters.
+    if (op == EPOLL_CTL_MOD) {
+        if (!read) {
+            let del = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_READ)
+            if (del.isErr() && del.errno() != SYS_ENOENT) { return del }
+        }
+        if (!write) {
+            let del = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_WRITE)
+            if (del.isErr() && del.errno() != SYS_ENOENT) { return del }
+        }
+    }
     var res = SysResult.make(0i64)
-    if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLPRI)) != 0u32) {
+    if (read) {
         res = sysDarwinKqueueAdd(kq, fd, DARWIN_EVFILT_READ, kflags, udata)
         if (res.isErr()) { return res }
     }
-    if ((events & EPOLLOUT) != 0u32) {
+    if (write) {
         res = sysDarwinKqueueAdd(kq, fd, DARWIN_EVFILT_WRITE, kflags, udata)
     }
     return res

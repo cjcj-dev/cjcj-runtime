@@ -371,11 +371,21 @@ func spinUnlockAddr(lockAddr: UInt64): Unit {
     memStU32(u64ToU32Ptr(lockAddr), 0u32, MEMORY_ORDER_RELEASE)
 }
 
-// Counting semaphore backed by Linux FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE.
+// Each carrier has one waiter. Only an empty semaphore can be marked
+// sleeping. The first post replaces that marker with a durable permit.
+const SEM_SLEEPING: UInt32 = 0x8000_0000u32
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func futexSemPost(semAddr: UInt64): Unit {
-    let _ = memAddU32(u64ToU32Ptr(semAddr), 1u32)
-    let _ = sysFutexWakeAddr(semAddr, 1i32)
+    let p = u64ToU32Ptr(semAddr)
+    while (true) {
+        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
+        let next = if (cur == SEM_SLEEPING) { 1u32 } else { cur + 1u32 }
+        if (memCasU32(p, cur, next) == cur) {
+            if (cur == SEM_SLEEPING) { let _ = sysFutexWakeAddr(semAddr, 1i32) }
+            return
+        }
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -383,14 +393,16 @@ func futexSemWait(semAddr: UInt64): Unit {
     let p = u64ToU32Ptr(semAddr)
     while (true) {
         let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
-        if (cur > 0u32) {
-            if (memCasU32(p, cur, cur - 1u32) == cur) {
-                return
-            }
+        if (cur == 0u32) {
+            if (memCasU32(p, 0u32, SEM_SLEEPING) != 0u32) { continue }
+        } else if (cur != SEM_SLEEPING) {
+            if (memCasU32(p, cur, cur - 1u32) == cur) { return }
             continue
         }
+        // A racing post changes the expected word before the kernel can
+        // park us. On EINTR/spurious return retry against the same marker.
         let token = workerCall(MN_ENTER_SAFE, 0u64, 0u64)
-        let _ = sysFutexWaitRelNanos(semAddr, 0u32, 0u64)
+        let _ = sysFutexWaitRelNanos(semAddr, SEM_SLEEPING, 0u64)
         let _ = workerCall(MN_LEAVE_SAFE, token, 0u64)
     }
 }
@@ -1567,7 +1579,9 @@ func procStealFrom(localProc: UInt64, victimProc: UInt64, lastPass: Bool, bufBas
         let cand = memLdU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE)
         if (cand == 0u64) { return 0u64 }
         if (memLdU32(u64ToU32Ptr(victimProc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE) == PROC_STATE_RUNNING) {
-            schedSleepNanos(3000i64)
+            // Give the owner a short head start without sleeping per victim.
+            var spins = 0u32
+            while (spins < 16u32) { asmCpuPause(); spins += 1u32 }
         }
         if (memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), cand, 0u64) == cand) {
             return cand
@@ -2418,17 +2432,6 @@ public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
     let globalCount = if (local && idle < num) { idle } else { num }
     if (globalCount != 0u32) {
         let _ = schGlobalQueuePushList(sch, listPtr, globalCount)
-        // Known work, not speculative searchers. Reserve up to one P per task.
-        if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) != SCHD_TYPE_DEFAULT) {
-            let _ = schedLiveProcessorWake(sch, 0u64)
-            return 0i32
-        }
-        var started = 0u32
-        while (started < globalCount) {
-            let p = procAlloc(sch, 0u64)
-            if (p == 0u64 || !threadAllocBindProcessor(p, false)) { break }
-            started += 1u32
-        }
     }
     if (globalCount < num) {
         let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
@@ -2439,7 +2442,8 @@ public func schedLiveCJThreadAddBatch(listPtr: UInt64, num: UInt32): Int32 {
             let _ = schGlobalQueuePushList(sch, rest + copied * 8u64, UInt32(n - copied))
         }
     }
-    wakeAfterEnqueue(sch)
+    // Publish the entire batch before starting one cascading searcher.
+    let _ = schedLiveProcessorWake(sch, 0u64)
     return 0i32
 }
 
@@ -2827,8 +2831,7 @@ public func schedLiveProcessorWake(sch: UInt64, hintProc: UInt64): UInt64 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_SEQ_CST) == 0u32) {
         return 0u64
     }
-    // Reserve one speculative searcher. Known batches use startm-style
-    // non-searching wakes in schedLiveCJThreadAddBatch.
+    // The last searcher to find work passes the reservation on at dispatch.
     if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), 0u32, 1u32) != 0u32) {
         return 0u64
     }
@@ -2956,6 +2959,11 @@ func nextRunnable(procArg: UInt64): UInt64 {
         timerTriggerProc(proc, UInt64(unsafe { CPointer<UInt8>(inout now).toUIntNative() }))
 
         let schedCnt = rawReadU64(proc + PROC_OFF_SCHED_CNT)
+        // Drain readiness even when local handoffs keep this P busy.
+        if ((schedCnt & 15u64) == 7u64 && netpollAnyWaiters(sch)) {
+            let n = schedLiveSchdpollAcquire(sch, buf, POLL_READY_MAX, 0i32)
+            if (n > 0i32) { let _ = schedLiveCJThreadAddBatch(buf, UInt32(n)) }
+        }
         // A prime interval avoids synchronizing with short local cycles.
         if (schedCnt % 61u64 == 0u64) {
             let g = procGlobalRead(sch, proc, false)
@@ -3257,7 +3265,8 @@ func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Bool {
     if (now < lastT + 10_000_000u64) { return false }
     if (pState == PROC_STATE_SYSCALL) {
         if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE) == 0u32) {
-            if (scheduleHasAnyWork(sch) || timerCheckReadyProc(proc)) {
+            if (scheduleHasAnyWork(sch) ||
+                (maskHas(sch, UInt64(rawReadU32(proc + PROC_OFF_INDEX)), TIMER_MASK) && timerCheckReadyProc(proc, now))) {
                 if (memCasU32(u64ToU32Ptr(proc + PROC_OFF_STATE), PROC_STATE_SYSCALL, PROC_STATE_RUNNING) == PROC_STATE_SYSCALL) {
                     if (!threadAllocBindProcessor(proc, false)) { return false }
                     let _ = memAddU64(u64ToU64Ptr(sch + SCH_OFF_PREEMPT_SYS_CNT), 1u64)

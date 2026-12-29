@@ -80,6 +80,10 @@ import rt_sched.{
     processorRunQueueInit
 }
 import rt_loader.{loaderRegistry}
+@When[os == "Linux"]
+import rt_loader.elfVdsoClockGettime
+@When[os == "Linux"]
+import rt_sched.schedSetVdsoClock
 import rt_eh.{safepointPageInit, safepointPageDestroy}
 
 // Default Stage-B PoC heap arena: 2 x 2 MiB ZGC small pages (Page 0 = Eden, Page 1 = Survivor).
@@ -384,6 +388,9 @@ func rtBuildState(heapBytes: UInt64): Bool {
     if (slab == 0u64) {
         return false
     }
+    // Borrow the unpublished slab as auxv scratch before initializing it.
+    @When[os == "Linux"]
+    let _ = schedSetVdsoClock(elfVdsoClockGettime(slab))
     rawMemZero(slab, RT_CTRL_SLAB_BYTES)
     g_ctrlSlabAddr = slab
 

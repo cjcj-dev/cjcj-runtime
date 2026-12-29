@@ -28,7 +28,7 @@ import rt_obj.{
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
     zBarrierSelfHealLoadGood, Z_POINTER_FIXED_ADDRESS_SHIFT,
-    zGlobalsIsHeapAddress
+    zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapStart, g_cjHeapEnd
 }
 
 // =============================================================================
@@ -261,10 +261,24 @@ func zStoreNativeSlot(h: UInt64, slot: UInt64, ref: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMccReadRefField(obj: UInt64, field: UInt64): UInt64 {
-    if (field == 0u64) {
-        return 0u64
-    }
     let h = zRuntimeBoundHeap()
+    if (field != 0u64 && h != 0u64 && g_cjHeapRangeCount == 1u64 &&
+        field - g_cjHeapStart < g_cjHeapEnd - g_cjHeapStart) {
+        let raw = zLdAcq(field)
+        if ((raw & zLd(h + ZH_LOAD_BAD)) == 0u64) { return raw >> 16u64 }
+        // Resolve and heal the observed value, never a second load.
+        return zMccReadRefFieldSlow(obj, field, h, raw)
+    }
+    return zMccReadRefFieldSlow(obj, field, h, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zMccReadRefFieldSlow(obj: UInt64, field: UInt64, h: UInt64, bad: UInt64): UInt64 {
+    if (bad != 0u64) {
+        if (bad >> 16u64 == 0u64) { return 0u64 }
+        return zLoadBarrierSlow(h, field, bad)
+    }
+    if (field == 0u64) { return 0u64 }
     if (zGlobalsIsHeapAddress(field)) {
         return if (h != 0u64) { zLoadBarrier(h, field) } else { zLdAcq(field) }
     }

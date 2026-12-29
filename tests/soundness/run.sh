@@ -18,7 +18,7 @@ cmake --build "$build/out" --target cjcj-runtime-merged --parallel
     python3 "$root/tests/soundness/aliases.py"
 # Give each case a fresh process and a fresh scheduler.
 failed=0
-for name in heapLayout threadLayout threadStateAbi shutdownRace closeRace workerCap idleHandoff boundCarriers detachedCompletion callbackReap handleRecycle stripeFlush stripeRollover; do
+for name in heapLayout threadLayout threadStateAbi shutdownRace closeRace workerCap idleHandoff boundCarriers detachedCompletion callbackReap handleRecycle stripeFlush stripeRollover carrierPermits schedulerClock; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

@@ -123,3 +123,14 @@ public func reapCallback(sch: UInt64): Unit {
     let out = UInt64(unsafe { CPointer<UInt64>(inout buf).toUIntNative() })
     let _ = schedLiveSchdpollAcquire(sch, out, 2u32, 0i32)
 }
+
+public func exchangePermits(incoming: UInt64, outgoing: UInt64): Unit {
+    var i = 0u32
+    while (i < 10000u32) {
+        futexSemWait(incoming)
+        futexSemWait(incoming)
+        futexSemPost(outgoing)
+        futexSemPost(outgoing)
+        i++
+    }
+}

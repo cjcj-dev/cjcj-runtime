@@ -141,6 +141,7 @@ foreign {
         fAlertable: Int32): Int32
     func PostQueuedCompletionStatus(completionPort: UInt64, dwNumberOfBytesTransferred: UInt32,
         dwCompletionKey: UInt64, lpOverlapped: UInt64): Int32
+    func WSAGetLastError(): Int32
     func WSAPoll(fds: CPointer<WinPollFd>, count: UInt32, timeoutMs: Int32): Int32
 
     // Vectored Exception Handling (Kernel32)
@@ -890,6 +891,25 @@ public func sysPollPost(iocpHandle: UInt64, bytes: UInt32, completionKey: UInt64
     return unsafe { PostQueuedCompletionStatus(iocpHandle, bytes, completionKey, overlapped) } != 0i32
 }
 
+// SysResult only recognizes -4095..-1. Keep retry and timeout codes
+// comparable inside the PAL and transport other WSA codes reversibly.
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysWsaError(e: Int32): SysResult {
+    if (e == 10004i32) { return SysResult.make(-Int64(SYS_EINTR)) }
+    if (e == 10035i32) { return SysResult.make(-Int64(SYS_EAGAIN)) }
+    if (e == 10060i32) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
+    if (e >= 10000i32 && e < 12000i32) { return SysResult.make(-Int64(e - 8000i32)) }
+    if (e > 0i32 && e < 2000i32) { return SysResult.make(-Int64(e)) }
+    return SysResult.make(-Int64(SYS_EIO))
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysWsaMessageCode(e: Int32): Int32 {
+    return if (e >= 2000i32 && e < 4000i32) { e + 8000i32 } else { e }
+}
+
 @When[os == "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
@@ -897,7 +917,8 @@ public func sysPollPost(iocpHandle: UInt64, bytes: UInt32, completionKey: UInt64
 @NoWriteBarrierRec
 public func sysWsaPoll(fds: CPointer<WinPollFd>, count: UInt32, timeoutMs: Int32): SysResult {
     let r = unsafe { WSAPoll(fds, count, timeoutMs) }
-    return if (r >= 0i32) { SysResult.make(Int64(r)) } else { sysWindowsError() }
+    if (r < 0i32) { return sysWsaError(unsafe { WSAGetLastError() }) }
+    return SysResult.make(Int64(r))
 }
 
 // Cross-OS epoll compatibility shims so `rt_sched/netpoll_live.cj` compiles cleanly on Win64.

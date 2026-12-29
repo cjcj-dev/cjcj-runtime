@@ -121,7 +121,11 @@ if (_target_kind STREQUAL "elf")
             # removes loaderSetRuntimeHook before its definition is visible.
             COMMAND "${_cjcj_opt}" "-load-pass-plugin=${_cjcj_passes}" -passes=cangjie-lto-prelink
                 --cj-disable-lto-reflection --cangjie-lto "${_bc}" -o "${_prelink_bc}"
-            COMMAND "${_cjcj_opt}" -O3 -inline-threshold=450 "${_prelink_bc}" -o "${_opt_bc}"
+            # This freestanding frontend has no @NoInline annotation. Keep the
+            # relocation frame out of the leaf even at the runtime's LTO threshold.
+            COMMAND "${_cjcj_opt}" -O3 -inline-threshold=450
+                -force-attribute=_CN12rt_zgc_cycle20zMccReadRefFieldSlowHmmmm:noinline
+                "${_prelink_bc}" -o "${_opt_bc}"
             COMMAND "${_cjcj_llc}" -O3 -frame-pointer=all -relocation-model=pic -filetype=obj "${_opt_bc}" -o "${_lto_obj}"
             DEPENDS ${_all_pkg_archives} ${_asm_ir} "${_cjcj_passes}" VERBATIM)
         set(_package_inputs "${_lto_obj}")

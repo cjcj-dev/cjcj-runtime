@@ -18,7 +18,7 @@
 package rt_net
 
 @When[os == "Windows"]
-import rt_sys.SYS_ETIMEDOUT
+import rt_sys.{SYS_ETIMEDOUT, sysWsaMessageCode}
 import rt_sys.{SYS_EINTR, SYS_EAGAIN, SYS_ENOENT}
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_mem.{
@@ -81,7 +81,10 @@ public var g_netProtoInitMask: UInt32 = 0xFu32
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSockErrnoSet(err: Int32): UInt64 {
     @When[os == "Windows"]
-    let code = if (err == SYS_ETIMEDOUT) { ERRNO_SOCK_TIMEOUT } else { err }
+    let code = if (err == SYS_ETIMEDOUT) { ERRNO_SOCK_TIMEOUT }
+        else if (err == NET_ECONNREFUSED) { 10061i32 }
+        else if (err == NET_EAFNOSUPPORT) { 10047i32 }
+        else { sysWsaMessageCode(err) }
     @When[os != "Windows"]
     let code = err
     return schedLiveCJThreadErrnoSet(code)

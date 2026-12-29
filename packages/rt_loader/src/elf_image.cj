@@ -441,3 +441,39 @@ public func elfFindSymbolAddr(m: ElfMapping, bias: UInt64, symName: UInt64): UIn
     }
     return 0u64
 }
+
+// The kernel supplies an in-memory ELF image at AT_SYSINFO_EHDR. Only use
+// a zero-based executable PT_LOAD and the section table inside its mapped
+// pages. A stripped or unfamiliar image simply leaves the syscall in use.
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func elfVdsoClockGettime(scratch: UInt64): UInt64 {
+    var m = ElfMapping()
+    m.base = procAuxvGet(scratch, 33u64) // AT_SYSINFO_EHDR
+    if (m.base == 0u64) { return 0u64 }
+    let page = procAuxvGet(scratch, 6u64) // AT_PAGESZ
+    if (page < 4096u64 || (page & (page - 1u64)) != 0u64) { return 0u64 }
+    m.size = page
+    if (!elfIsValid64(m)) { return 0u64 }
+    let ph = rawReadU64(m.base + 32u64)
+    let stride = readU16(m.base + 54u64)
+    let count = readU16(m.base + 56u64)
+    if (stride != 56u64 || ph >= page || count * stride > page - ph) { return 0u64 }
+    var i = 0u64
+    while (i < count) {
+        let p = m.base + ph + i * stride
+        i += 1u64
+        if (rawReadU32(p) != ELF_PT_LOAD || (rawReadU32(p + 4u64) & 1u32) == 0u32 ||
+            rawReadU64(p + 8u64) != 0u64 || rawReadU64(p + 16u64) != 0u64) { continue }
+        let size = rawReadU64(p + 32u64)
+        m.size = (size + page - 1u64) & !(page - 1u64)
+        // x86-64 exports __vdso_clock_gettime, arm64 __kernel_clock_gettime.
+        @When[arch == "x86_64"]
+        var name: VArray<UInt8, $21> = [95,95,118,100,115,111,95,99,108,111,99,107,95,103,101,116,116,105,109,101,0]
+        @When[arch == "aarch64"]
+        var name: VArray<UInt8, $23> = [95,95,107,101,114,110,101,108,95,99,108,111,99,107,95,103,101,116,116,105,109,101,0]
+        let sym = elfFindSymbolAddr(m, m.base, UInt64(unsafe { CPointer<UInt8>(inout name).toUIntNative() }))
+        if (sym > m.base && sym - m.base < size) { return sym }
+    }
+    return 0u64
+}

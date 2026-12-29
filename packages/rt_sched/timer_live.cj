@@ -564,23 +564,20 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timerCheckReadyProc(proc: UInt64): Bool {
+func timerCheckReadyProc(proc: UInt64, now: UInt64): Bool {
     let heap = memLdU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), MEMORY_ORDER_ACQUIRE)
     if (heap == 0u64) { return false }
     let ddl0 = timerWakeTime(heap)
     if (ddl0 == 0u64) { return false }
-    return ddl0 <= UInt64(schedMonotonicNanos())
+    return ddl0 <= now
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timerAnyReadyInSchedule(sch: UInt64): Bool {
-    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
-    var i: UInt64 = 0u64
-    while (i < pnum) {
-        if (maskHas(sch, i, TIMER_MASK) && timerCheckReadyProc(procAt(sch, i))) { return true }
-        i = i + 1u64
-    }
-    return false
+    // Scan masked heaps first. Read the clock once, only for a live
+    // deadline. pollIdle re-scans and samples afresh after claiming the poll.
+    let earliest = timerEarliest(sch)
+    return earliest != 0u64 && earliest <= UInt64(schedMonotonicNanos())
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -595,10 +592,7 @@ func timerAnyExistenceInSchedule(sch: UInt64): Bool {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timerSchmonCheckProc(proc: UInt64, now: UInt64): Unit {
-    let heap = memLdU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), MEMORY_ORDER_ACQUIRE)
-    if (heap == 0u64) { return }
-    let ddl0 = timerWakeTime(heap)
-    if (ddl0 == 0u64 || ddl0 > now) { return }
+    if (!timerCheckReadyProc(proc, now)) { return }
     let sch = rawReadU64(proc + PROC_OFF_SCHEDULE)
     let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
     if (schType == SCHD_TYPE_FOREIGN || schType == SCHD_TYPE_EXCLUSIVE) {

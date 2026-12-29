@@ -1,6 +1,8 @@
 package rt_api
 
-import rt_sched.{testSchedule, checkCallback, reapCallback}
+import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock}
+import rt_loader.elfVdsoClockGettime
+import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_mem.rawReadU64
 import rt_sys.vmemCommitAnon
 import rt_zgc.{zMarkStripeSetCreate, zMarkTlsCreate, zMarkTlsPop, zMarkTlsPush, zMarkTlsFlush,
@@ -109,4 +111,47 @@ func callbackReap(): Int32 {
     frees = 0u32
     reapCallback(sch)
     return if (frees == 3u32) { 0i32 } else { 2i32 }
+}
+
+@C
+func exchangeWorker(pair: UInt64): UInt64 {
+    exchangePermits(pair + 4u64, pair)
+    return 0u64
+}
+
+@C
+func carrierPermits(): Int32 {
+    // Start with two permits before either side waits. Repeatedly race
+    // the second post against consumption and re-parking on the first.
+    var permits = 2u64
+    let pair = UInt64(unsafe { CPointer<UInt64>(inout permits).toUIntNative() })
+    var id = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, exchangeWorker, pair) } != 0i32) { return 1 }
+    exchangePermits(pair, pair + 4u64)
+    if (unsafe { pthread_join(id, 0u64) } != 0i32 || rawReadU64(pair) != 2u64) { return 2 }
+    return 0
+}
+
+@C
+func failedClock(_: Int32, _: CPointer<KernelTimespec>): Int32 { return -1i32 }
+
+@C
+func schedulerClock(): Int32 {
+    var scratch = VArray<UInt64, $512>(repeat: 0u64)
+    var ts = KernelTimespec()
+    let ptr = unsafe { CPointer<KernelTimespec>(inout ts) }
+    let fail: CFunc<(Int32, CPointer<KernelTimespec>) -> Int32> = failedClock
+    failAllocation = 1i32
+    let vdso = elfVdsoClockGettime(UInt64(unsafe { CPointer<UInt64>(inout scratch).toUIntNative() }))
+    var i = 0u32
+    while (i < 10002u32) {
+        if (i == 1u32) { let _ = schedSetVdsoClock(UInt64(CPointer<Unit>(fail).toUIntNative())) }
+        if (i == 2u32) { let _ = schedSetVdsoClock(vdso) }
+        let before = sysClockMonotonicNanos(ptr)
+        let now = UInt64(schedMonotonicNanos())
+        if (now == 0u64 || now < before || now > sysClockMonotonicNanos(ptr)) { return 1 }
+        i++
+    }
+    if (failAllocation != 1i32) { return 2 }
+    return 0
 }

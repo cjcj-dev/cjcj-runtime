@@ -1594,7 +1594,15 @@ func testPackageInitStateMachine(): Unit {
     let _ = sysMunmap(page, 4096u64)
 }
 
+// The isolated loader has no installed runtime hooks. As in rtLoaderThread,
+// identify the task across sleep and carrier migration during this test.
+@C
+func testTaskId(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return UInt64(Thread.currentThread.id) + 1u64
+}
+
 func testPackageInitConcurrencyAndCycle(): Unit {
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_CURRENT_THREAD, fnAddrOf(testTaskId))
     let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap pkg init concurrency page", r.isOk())
     let page = r.valU64()
@@ -1643,6 +1651,7 @@ func testPackageInitConcurrencyAndCycle(): Unit {
     let (wE, wD) = fCycle.get()
     check("worker owned E (EXECUTE)", wE == PKG_INIT_EXECUTE)
     check("worker woke on D (READY)", wD == PKG_INIT_READY)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_CURRENT_THREAD, 0u64)
 
     let _ = sysMunmap(page, 4096u64)
 }
@@ -1894,6 +1903,53 @@ func lookupWorker(tt: UInt64, args: UInt64, ti: UInt64, itf: UInt64, other: UInt
         }
     }
     return first
+}
+
+func testOuterIndexOrder(): Unit {
+    let region = sysMmap(0u64, 16384u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+    check("map extension fixtures", region.isOk())
+    if (region.isErr()) { return }
+    let page = region.valU64()
+    let ti = page + 128u64
+    let alias = page + 256u64
+    let itf = page + 384u64
+    let collision = page + 512u64
+    rawWriteU8(ti + TI_OFF_TYPE, 128u8)
+    rawWriteU8(itf + TI_OFF_TYPE, 129u8)
+    rawWriteU32(itf + TI_OFF_UUID, 9321u32)
+    rawWriteU32(alias + TI_OFF_UUID, 9322u32)
+    rawWriteU32(collision + TI_OFF_UUID, 9578u32)
+    let first = page + 1024u64
+    let last = first + 128u64 * 64u64
+    // The first entry has no UUID yet. Fill two words with colliding
+    // targets before publishing the concrete alias.
+    for (i in 0..129) {
+        let ed = first + UInt64(i) * 64u64
+        rawWriteU8(ed + 4u64, 1u8)
+        rawWriteU8(ed + 5u64, 6u8)
+        rawWriteU8(ed + 6u64, 1u8)
+        rawWriteU64(ed + 8u64, if (i == 0) { ti } else if (i == 128) { alias } else { collision })
+        rawWriteU64(ed + 16u64, itf)
+        if (i == 0) { rawWriteU64(ed + 24u64, fnAddrOf(testWhereFn)) }
+        rawWriteU64(ed + 32u64, ed + 48u64)
+        checkEqU64("register indexed extension", loaderTimRegisterOuterExtension(
+            if (i == 0) { page } else { page + 8u64 }, ed), 1u64)
+    }
+    rawWriteU32(ti + TI_OFF_UUID, 9322u32)
+    g_testWhereResult = 1u64
+    checkEqU64("earlier fallback wins", loaderGetMTable(ti, itf), first + 48u64)
+    g_testWhereResult = 0u64
+    checkEqU64("later UUID alias wins", loaderGetMTable(ti, itf), last + 48u64)
+    g_testWhereResult = 1u64
+    checkEqU64("predicate rechecked after alias hit", loaderGetMTable(ti, itf), first + 48u64)
+    let _ = loaderPurgeImageMetadata(page)
+    checkEqU64("removed fallback skipped", loaderGetMTable(ti, itf), last + 48u64)
+    let _ = loaderTimRegisterOuterExtension(page, first)
+    checkEqU64("reused slot takes precedence", loaderGetMTable(ti, itf), first + 48u64)
+    let _ = loaderPurgeImageMetadata(page)
+    let _ = loaderPurgeImageMetadata(page + 8u64)
+    checkEqU64("buckets empty after purge", loaderGetMTable(ti, itf), 0u64)
+    let _ = sysMunmap(page, 16384u64)
 }
 
 // A loadable macro can add an interface to a receiver in a different,
@@ -2591,6 +2647,7 @@ main(): Int64 {
     testPackageInitConcurrencyAndCycle()
     testDynamicImageAndPackageLifecycle()
     testMacroLookupCache()
+    testOuterIndexOrder()
     testCacheCollisions()
     testTypeInfoManagerAndVmt()
     testReflectRuntimeAndRawData()
