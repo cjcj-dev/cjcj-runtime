@@ -310,7 +310,9 @@ func rtStopCarrierPool(exiting: Bool): Bool {
         let next = rawReadU64(tls + CARRIER_NEXT)
         let id = rawReadU64(tls + CARRIER_NATIVE)
         rtSignalStart(RawAddr.make(tls + CARRIER_COMMAND).toU32Ptr(), CARRIER_STOP)
+        let token = syncEnterSaferegion()
         let _ = unsafe { pthread_join(id, 0u64) }
+        syncLeaveSaferegion(token)
         let _ = vmemRelease(tls, CARRIER_BYTES)
         tls = next
     }
@@ -614,6 +616,9 @@ func rtPark(_: UInt64, _: UInt64): UInt64 {
     let tls = unsafe { rtCarrierTls() }
     if (tls == 0u64) { return 0u64 }
     let m = rawReadU64(tls + 8u64)
+    // Until rtBindMutator runs the bootstrap slot holds a scheduler
+    // handshake target, which has no ZGC mutator state.
+    if (tls == g_rtBootstrapTlsAddr && m == UInt64(rtApiMutatorPtr(0u64).toUIntNative())) { return 0u64 }
     if (m != 0u64) { zMutatorPark(m) }
     return m
 }

@@ -12,16 +12,13 @@
 package rt_api
 
 import rt_asm.{RT_ROOT_SLOT_CORE_API, asmRtRootSlot}
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSleepNanosUnsigned, syncMonotonicNanos}
 import rt_sys.{
     KernelTimespec,
-    SYS_EINTR,
     sysGetPid,
     sysSchedGetAffinity,
     sysSysinfo,
     sysGetTid,
-    sysClockMonotonicNanos,
-    sysNanosleep,
-    sysSchedYield,
     osAddrWait32,
     osAddrWakeAll32,
     sysWrite,
@@ -317,7 +314,10 @@ public func rtApiOsFutex(uaddr: UInt64, op: Int32, val: Int32): Int32 {
     // private/shared flags are intentionally ignored here.
     let baseOp = op & 0x7Fi32
     if (baseOp == 0i32) {
-        return osAddrWait32(liveU32Ptr(uaddr), UInt32(val), 0u64)
+        let tok = syncEnterSaferegion()
+        let rc = osAddrWait32(liveU32Ptr(uaddr), UInt32(val), 0u64)
+        syncLeaveSaferegion(tok)
+        return rc
     }
     if (baseOp == 1i32) {
         return osAddrWakeAll32(liveU32Ptr(uaddr))
@@ -330,14 +330,7 @@ public func rtApiOsFutex(uaddr: UInt64, op: Int32, val: Int32): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiTimeMonoNanos(): UInt64 {
-    let slab = apiLiveSlab()
-    let scratch = apiScratchAcquire(slab)
-    if (scratch == 0u64) {
-        return 0u64
-    }
-    let ns = sysClockMonotonicNanos(liveTsPtr(scratch))
-    apiScratchRelease(slab, scratch)
-    return ns
+    return syncMonotonicNanos()
 }
 
 @OverflowWrapping
@@ -363,31 +356,7 @@ public func rtApiTimeMonoMillis(): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiTimeSleepNano(ns: UInt64): UInt64 {
-    if (ns == 0u64) {
-        sysSchedYield()
-        return 0u64
-    }
-    let slab = apiLiveSlab()
-    let scratch = apiScratchAcquire(slab)
-    if (scratch == 0u64) {
-        sysSchedYield()
-        return 0u64
-    }
-    rawWriteU64(scratch, ns / 1000000000u64)
-    rawWriteU64(scratch + 8u64, ns % 1000000000u64)
-    rawWriteU64(scratch + 16u64, 0u64)
-    rawWriteU64(scratch + 24u64, 0u64)
-    let reqPtr = liveTsPtr(scratch)
-    let remPtr = liveTsPtr(scratch + 16u64)
-    while (true) {
-        let res = sysNanosleep(reqPtr, remPtr)
-        if (res.isOk() || res.errno() != SYS_EINTR) {
-            break
-        }
-        rawWriteU64(scratch, rawReadU64(scratch + 16u64))
-        rawWriteU64(scratch + 8u64, rawReadU64(scratch + 24u64))
-    }
-    apiScratchRelease(slab, scratch)
+    syncSleepNanosUnsigned(ns)
     return 0u64
 }
 

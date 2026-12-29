@@ -137,11 +137,11 @@ public const ZH_HS_DRIVER: UInt64 = 2752u64
 public const ZH_HS_DRIVER_POLL: UInt64 = 2880u64
 public const ZH_HS_POLL_SLOTS: UInt64 = 3072u64
 // One entry per mutator in each array. The last poll slot belongs to the driver.
-public const Z_MAX_MUTATORS: UInt64 = 256u64
+public const Z_MAX_MUTATORS: UInt64 = 1024u64
 public const ZH_HS_STATES: UInt64 = ZH_HS_POLL_SLOTS + Z_MAX_MUTATORS * 8u64
 public const ZH_HS_SCRATCH: UInt64 = ZH_HS_STATES + Z_MAX_MUTATORS * 8u64
 public const ZH_MUTATORS: UInt64 = ZH_HS_SCRATCH + Z_MAX_MUTATORS * 8u64
-public const ZH_BLOCK_BYTES: UInt64 = 12288u64
+public const ZH_BLOCK_BYTES: UInt64 = (ZH_MUTATORS + Z_MAX_MUTATORS * 8u64 + 4095u64) & (!4095u64)
 
 // Generation phases (zGeneration.hpp `Phase`)
 public const Z_PHASE_IDLE: UInt64 = 0u64

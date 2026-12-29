@@ -552,6 +552,7 @@ func zRetireEdens(h: UInt64): Unit {
     // Retire allocation pages: new objects must land on pages of the new sequence.
     zSt(h + ZH_EDEN_MEDIUM, 0u64)
     zSt(h + ZH_SHARED_EDEN, 0u64)
+    zSt(h + ZH_SHARED_INITIAL, 0u64)
     zSt(h + ZH_SHARED_OVERFLOW, 0u64)
     // Pinned affects relocation only. Newly initialized pinned objects must
     // still be young, since initialization stores can elide the barrier.

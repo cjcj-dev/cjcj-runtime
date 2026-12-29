@@ -17,7 +17,8 @@ package rt_net_test
 
 import rt_net.*
 import rt_mem.{rawReadU8, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero}
-import rt_sys.{sysGetPid, vmemCommitAnon, vmemRelease}
+import rt_sys.{sysGetPid, vmemCommitAnon, vmemRelease, SYS_EBADF}
+import rt_sync.{syncCurrentTid, syncThreadSaferegionEnters, syncThreadSaferegionLeaves}
 
 var g_passed: Int64 = 0
 var g_failed: Int64 = 0
@@ -140,9 +141,15 @@ func testTcpLoopbackAndOptionsAndBuffer(): Unit {
     check("tcp ephemeral port > 0", port > 0u16)
 
     // Real timeout check on idle listener: AcceptTimeout(15ms) must fail with ERRNO_SOCK_TIMEOUT
+    let tid = syncCurrentTid()
+    let enters = syncThreadSaferegionEnters(tid)
+    let leaves = syncThreadSaferegionLeaves(tid)
     let tmoConn = netSockAcceptTimeout(srv, 0u64, 15_000_000u64)
     check("tcp AcceptTimeout fires ERRNO_SOCK_TIMEOUT",
         tmoConn == -1 && netSockErrnoGet() == ERRNO_SOCK_TIMEOUT)
+
+    check("accept parks and resumes once, uncontended fd lock stays active",
+        syncThreadSaferegionEnters(tid) == enters + 1u32 && syncThreadSaferegionLeaves(tid) == leaves + 1u32)
 
     // Spawn client connecting to server
     let peerSa = page + 640u64
@@ -163,6 +170,12 @@ func testTcpLoopbackAndOptionsAndBuffer(): Unit {
     rawWriteU32(accPeerWrap + 8u64, 128u32)
     let acc = netSockAcceptTimeout(srv, accPeerWrap, 2_000_000_000u64)
     check("tcp server SockAcceptTimeout >= 0", acc >= 0 && netSockHandleTypeGet(acc) == SOCK_HANDLE_CONNECTION)
+
+    let accFd = netSockFdGet(acc)
+    check("idle socket read probe", netPalWaitFdReady(accFd, false, 0u64) == 0i32)
+    check("writable socket probe", netPalWaitFdReady(accFd, true, 0u64) == 1i32)
+    check("negative fd fails immediately", netPalWaitFdReady(-1i32, false, !0u64) == -SYS_EBADF)
+    check("POLLNVAL maps to EBADF", netPalWaitFdReady(0x7FFF_FFFFi32, false, 0u64) == -SYS_EBADF)
 
     // PeerAddrGet on accepted connection
     let gotPeerSa = page + 1152u64
@@ -231,6 +244,7 @@ func testTcpLoopbackAndOptionsAndBuffer(): Unit {
     // Mismatched knownHandle must NOT close buffer
     check("SocketBufferClose mismatch returns -1", netSocketBufferClose(cliSb, cli + 1) == -1i32)
     check("SocketShutdown client == 0", netSockShutdown(cli) == 0i32)
+    check("peer shutdown wakes reader", netPalWaitFdReady(accFd, false, 100_000_000u64) == 1i32)
     check("SocketBufferClose matching cli == 0", netSocketBufferClose(cliSb, cli) == 0i32)
     check("SocketBufferClose matching acc == 0", netSocketBufferClose(accSb, acc) == 0i32)
     check("SockClose server == 0", netSockClose(srv) == 0i32)

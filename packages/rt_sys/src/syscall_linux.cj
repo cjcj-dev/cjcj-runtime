@@ -79,6 +79,8 @@ public const SYS_NR_EPOLL_CTL: Int64 = 233
 @When[arch == "x86_64"]
 public const SYS_NR_TGKILL: Int64 = 234
 @When[arch == "x86_64"]
+public const SYS_NR_PPOLL: Int64 = 271
+@When[arch == "x86_64"]
 public const SYS_NR_EPOLL_PWAIT: Int64 = 281
 @When[arch == "x86_64"]
 public const SYS_NR_FALLOCATE: Int64 = 285
@@ -105,6 +107,8 @@ public const SYS_NR_CLOSE: Int64 = 57
 public const SYS_NR_READ: Int64 = 63
 @When[arch == "aarch64"]
 public const SYS_NR_WRITE: Int64 = 64
+@When[arch == "aarch64"]
+public const SYS_NR_PPOLL: Int64 = 73
 @When[arch == "aarch64"]
 public const SYS_NR_FUTEX: Int64 = 98
 @When[arch == "aarch64"]

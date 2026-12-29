@@ -12,27 +12,17 @@ import rt_sys.{
     SysResult,
     SYS_EINTR,
     SYS_EINVAL,
-    EPOLL_CLOEXEC,
-    EPOLL_CTL_ADD,
-    EPOLLIN,
-    EPOLLOUT,
-    EPOLLERR,
-    EPOLLHUP,
-    EPOLLRDHUP,
     sysClose,
-    sysEpollCreate1,
-    sysEpollCtlRaw,
-    sysEpollPwaitRaw,
     sysSyscall2,
     sysSyscall3,
     sysSyscall4,
     sysSyscall5,
     sysSyscall6
 }
-import rt_mem.{
-    rawReadU32,
-    rawWriteU32
-}
+import rt_mem.rawReadU32
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
+@When[os == "Linux" || env == "ohos"]
+import rt_sys.{sysPoll1, POLLIN, POLLOUT, POLLRDHUP, POLLERR, POLLHUP}
 
 // =============================================================================
 // 1. Common POSIX / Linux Socket Constants & ABI Structs
@@ -156,23 +146,6 @@ const SYS_NR_FCNTL: Int64 = 25
 // =============================================================================
 // 3. Linux Direct-Syscall Socket PAL (`x86_64` & `aarch64`)
 // =============================================================================
-
-@When[arch == "x86_64" && (os == "Linux" || env == "ohos")]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
-func netPalWriteEpollEvent(buf: UInt64, events: UInt32, data: UInt64): Unit {
-    rawWriteU32(buf, events)
-    rawWriteU32(buf + 4u64, UInt32(data & 0xFFFF_FFFFu64))
-    rawWriteU32(buf + 8u64, UInt32(data >> 32u64))
-}
-
-@When[arch == "aarch64" && (os == "Linux" || env == "ohos")]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
-func netPalWriteEpollEvent(buf: UInt64, events: UInt32, data: UInt64): Unit {
-    rawWriteU32(buf, events)
-    rawWriteU32(buf + 4u64, 0u32)
-    rawWriteU32(buf + 8u64, UInt32(data & 0xFFFF_FFFFu64))
-    rawWriteU32(buf + 12u64, UInt32(data >> 32u64))
-}
 
 @When[os == "Linux" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -342,54 +315,21 @@ public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
     return 0i32
 }
 
-// Standalone Linux `epoll_pwait` readiness waiter used when no M:N carrier is active.
-// Returns: 1 = ready, 0 = timed out, -errno = error.
-@When[os == "Linux" || env == "ohos"]
+// Standalone readiness waits may block while the caller owns an fd lock.
+// Only the PAL touches the stack-resident wait arguments while parked.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalWaitFdReady(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
-    let epRes = sysEpollCreate1(EPOLL_CLOEXEC)
-    if (epRes.isErr()) { return -epRes.errno() }
-    let epfd = epRes.valI32()
-    var evBuf: VArray<UInt64, $2> = VArray<UInt64, $2>(repeat: 0u64)
-    let evAddr = UInt64(unsafe { CPointer<UInt8>(inout evBuf).toUIntNative() })
-    let evMask = if (isWrite) {
-        EPOLLOUT | EPOLLERR | EPOLLHUP
-    } else {
-        EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP
-    }
-    netPalWriteEpollEvent(evAddr, evMask, UInt64(Int64(fd)))
-    let addRes = sysEpollCtlRaw(epfd, EPOLL_CTL_ADD, fd, evAddr)
-    if (addRes.isErr()) {
-        let _ = sysClose(epfd)
-        return -addRes.errno()
-    }
+    let tok = syncEnterSaferegion()
+    let rc = netPalPoll(fd, isWrite, timeoutNs)
+    syncLeaveSaferegion(tok)
+    return rc
+}
 
-    var timeoutMs: Int32 = -1i32
-    if (timeoutNs != 0xFFFF_FFFF_FFFF_FFFFu64) {
-        if (timeoutNs == 0u64) {
-            timeoutMs = 0i32
-        } else {
-            let ms = (timeoutNs + 999999u64) / 1000000u64
-            timeoutMs = if (ms > 0x7FFF_FFFFu64) { 0x7FFF_FFFFi32 } else { Int32(ms) }
-        }
-    }
-
-    var outBuf: VArray<UInt64, $2> = VArray<UInt64, $2>(repeat: 0u64)
-    let outAddr = UInt64(unsafe { CPointer<UInt8>(inout outBuf).toUIntNative() })
-    while (true) {
-        let wRes = sysEpollPwaitRaw(epfd, outAddr, 1i32, timeoutMs)
-        if (wRes.isErr()) {
-            let e = wRes.errno()
-            if (e == SYS_EINTR) { continue }
-            let _ = sysClose(epfd)
-            return -e
-        }
-        let n = wRes.valI32()
-        let _ = sysClose(epfd)
-        return if (n > 0i32) { 1i32 } else { 0i32 }
-    }
-    let _ = sysClose(epfd)
-    return 0i32
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
+    let events = if (isWrite) { POLLOUT } else { POLLIN | POLLRDHUP }
+    return sysPoll1(fd, events | POLLERR | POLLHUP, timeoutNs)
 }
 
 // =============================================================================
@@ -497,7 +437,7 @@ public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
 
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalWaitFdReady(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
+func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     let _ = fd; let _ = isWrite; let _ = timeoutNs
     return -SYS_EINVAL
 }
@@ -605,7 +545,7 @@ public func netPalKeepAliveSet(fd: Int32, cfgPtr: UInt64): Int32 {
 
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalWaitFdReady(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
+func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     let _ = fd; let _ = isWrite; let _ = timeoutNs
     return -SYS_EINVAL
 }

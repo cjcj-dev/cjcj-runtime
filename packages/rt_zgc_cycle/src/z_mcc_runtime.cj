@@ -40,10 +40,6 @@ import rt_zgc.{
 const ZRT_DEFAULT_MAX_CAPACITY: UInt64 = 256u64 * 1024u64 * 1024u64
 public const ZRT_DEFAULT_TENURING: UInt64 = 2u64
 
-// Off-heap runtime state slab (16 KiB) holding locks, thread-mutator map,
-// reference callbacks, finalizer/weakref/export/static-root/dedup table pointers.
-const ZRT_STATE_BYTES: UInt64 = 16384u64
-
 // Offsets inside the global runtime state slab:
 const ZRS_INIT_LOCK: UInt64 = 0u64            // FutexMutex
 const ZRS_EXPORT_LOCK: UInt64 = 64u64         // SpinLock
@@ -80,6 +76,7 @@ const ZRS_DEDUP_TABLE: UInt64 = 496u64        // DedupEntry[ZRT_DEDUP_CAP]
 // Per-TID -> Mutator mapping table inside state slab (ZRT_TID_SLOTS x 16 bytes @ 1024)
 const ZRS_TID_MAP: UInt64 = 1024u64
 const ZRT_TID_SLOTS: UInt64 = Z_MAX_MUTATORS - 1u64
+const ZRT_STATE_BYTES: UInt64 = (ZRS_TID_MAP + ZRT_TID_SLOTS * 16u64 + 4095u64) & (!4095u64)
 
 // Capacities (all powers of two)
 const ZRT_EXPORT_ENTRY_BYTES: UInt64 = 32u64

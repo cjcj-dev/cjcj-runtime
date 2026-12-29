@@ -18,6 +18,7 @@
 package rt_net
 
 import rt_sys.{SYS_EINTR, SYS_EAGAIN}
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_mem.{
     rawReadU8,
     rawReadU32,
@@ -1181,7 +1182,11 @@ public func netPollDel(npfd: UInt64, fd: Int32): Int32 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPollWait(npfd: UInt64, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): Int32 {
-    return schedLiveNetpollWait(npfd, eventsAddr, maxEvents, timeoutMs)
+    if (timeoutMs == 0i32) { return schedLiveNetpollWait(npfd, eventsAddr, maxEvents, timeoutMs) }
+    let tok = syncEnterSaferegion()
+    let rc = schedLiveNetpollWait(npfd, eventsAddr, maxEvents, timeoutMs)
+    syncLeaveSaferegion(tok)
+    return rc
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

@@ -15,6 +15,7 @@
 
 package rt_api
 
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_zgc_cycle.zRuntimeSetGCThreshold
 import rt_loader.{
     loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
@@ -717,7 +718,9 @@ public func rtApiLiveInitCJRuntime(paramPtr: UInt64): Int32 {
         return startRc
     }
     while (atomicLoadAcquireU32(readyPtr) == 0u32) {
+        let tok = syncEnterSaferegion()
         let _ = osAddrWait32(readyPtr, 0u32, 0u64)
+        syncLeaveSaferegion(tok)
     }
     let _ = apiHook(API_HOOK_INIT_FINISH, 0u64, 0u64, 0u64, 0u64)
     let _ = vmemRelease(cfgBuf, 4096u64)
@@ -895,7 +898,8 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
     }
     futexMutexUnlock(slotLock)
 
-    // Enter GC saferegion + CJThread syscall wait scope BEFORE blocking in futex.
+    // Task hooks are optional. Park around each kernel wait even when no
+    // hooks are installed, and resume before accessing the caller's output.
     let waitTok = apiHook(API_HOOK_TASK_WAIT_ENTER, 0u64, 0u64, 0u64, 0u64)
     var rc: Int32 = RT_E_TIMEOUT
     if (timeoutNs <= 0) {
@@ -910,7 +914,9 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
                 rc = RT_E_ARGS
                 break
             }
+            let tok = syncEnterSaferegion()
             let _ = osAddrWait32(statePtr, TASK_STATE_WAITING, 0u64)
+            syncLeaveSaferegion(tok)
         }
     } else {
         let startNs = rtApiTimeMonoNanos()
@@ -936,7 +942,9 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
             if (tsBuf != 0u64) {
                 rawWriteU64(tsBuf, remNs / ONE_SECOND_NS)
                 rawWriteU64(tsBuf + 8u64, remNs % ONE_SECOND_NS)
+                let tok = syncEnterSaferegion()
                 let w = osAddrWaitTimed32(statePtr, TASK_STATE_WAITING, liveTsPtr(tsBuf))
+                syncLeaveSaferegion(tok)
                 if (w == -SYS_ETIMEDOUT) {
                     if (atomicLoadAcquireU32(statePtr) == TASK_STATE_DONE) {
                         rawWriteU64(retOutPtr, rawReadU64(handle + TSOFF_RES))

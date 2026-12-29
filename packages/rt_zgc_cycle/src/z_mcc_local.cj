@@ -25,7 +25,6 @@ import rt_zgc.{zU64ToU64Ptr, zU64ToBytePtr, zGlobalsIsHeapAddress}
 
 const ZLOC_DEFAULT_BUDGET: UInt64 = 256u64 * 1024u64 * 1024u64 // 256 MiB
 const ZLOC_DEFAULT_CHUNK_SIZE: UInt64 = 4096u64
-const ZLOC_STATE_BYTES: UInt64 = 20480u64
 const ZLOC_MAX_THREADS: UInt64 = Z_MAX_MUTATORS
 const ZLOC_MAX_FRAMES_PER_THREAD: UInt64 = 128u64
 const ZLOC_MAX_FIN_NODES: UInt64 = 4096u64
@@ -48,6 +47,7 @@ const ZLS_THREAD_TABLE: UInt64 = 128u64 // ZLOC_MAX_THREADS x ZLT_SIZE
 //   +48 finalizerCount (UInt64)
 //   +56 rootPool (UInt64) -> points to { count @+0, cap @+8, entries[cap] @+16 }
 const ZLT_SIZE: UInt64 = 64u64
+const ZLOC_STATE_BYTES: UInt64 = (ZLS_THREAD_TABLE + ZLOC_MAX_THREADS * ZLT_SIZE + 4095u64) & (!4095u64)
 const ZLT_TID: UInt64 = 0u64
 const ZLT_HEAD_CHUNK: UInt64 = 8u64
 const ZLT_CUR_CHUNK: UInt64 = 16u64

@@ -15,6 +15,49 @@
 
 package rt_sys
 
+// Single-fd Linux poll. These masks fit in the signed short fields of pollfd.
+public const POLLIN: Int16 = 0x001i16
+public const POLLOUT: Int16 = 0x004i16
+public const POLLERR: Int16 = 0x008i16
+public const POLLHUP: Int16 = 0x010i16
+const POLLNVAL: Int16 = 0x020i16
+public const POLLRDHUP: Int16 = 0x2000i16
+
+@When[os == "Linux" || env == "ohos"]
+@C
+struct KernelPollFd {
+    var fd: Int32 = 0i32
+    var events: Int16 = 0i16
+    var revents: Int16 = 0i16
+}
+
+// Return 1 for readiness, 0 for timeout, or a negative errno. The raw
+// Linux ppoll syscall writes the remaining interval back on EINTR. Reuse
+// that same timespec on retry so a signal cannot restart the full timeout.
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysPoll1(fd: Int32, events: Int16, timeoutNs: UInt64): Int32 {
+    if (fd < 0i32) { return -SYS_EBADF }
+    var pfd = KernelPollFd()
+    pfd.fd = fd
+    pfd.events = events
+    let ptr = unsafe { Int64(CPointer<KernelPollFd>(inout pfd).toUIntNative()) }
+    var ts = KernelTimespec.fromNanos(timeoutNs)
+    let timeout = if (timeoutNs == !0u64) { 0 } else {
+        unsafe { Int64(CPointer<KernelTimespec>(inout ts).toUIntNative()) }
+    }
+    while (true) {
+        let r = sysSyscall5(SYS_NR_PPOLL, ptr, 1, timeout, 0, 8)
+        if (r.isErr()) {
+            if (r.errno() == SYS_EINTR) { continue }
+            return -r.errno()
+        }
+        if ((pfd.revents & POLLNVAL) != 0i16) { return -SYS_EBADF }
+        return r.valI32()
+    }
+    return 0i32
+}
+
 // Linux `epoll` & `eventfd2` constants
 public const EPOLL_CLOEXEC: Int32 = 0x80000i32
 public const EPOLL_CTL_ADD: Int32 = 1i32

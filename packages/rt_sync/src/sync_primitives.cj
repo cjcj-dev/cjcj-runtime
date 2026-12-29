@@ -21,7 +21,7 @@ import rt_sys.{
     sysClockMonotonicNanos,
     sysNanosleep,
     sysSchedYield,
-    SYS_ETIMEDOUT
+    SYS_EINTR, SYS_ETIMEDOUT
 }
 import rt_mem.{
     cpuPause,
@@ -175,14 +175,23 @@ public func syncMonotonicNanos(): UInt64 {
 // Even a voluntary yield can deschedule this carrier through a GC pause.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSleepNanos(nanos: Int64): Unit {
+    syncSleepNanosUnsigned(if (nanos <= 0) { 0u64 } else { UInt64(nanos) })
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func syncSleepNanosUnsigned(nanos: UInt64): Unit {
     let srTok = syncEnterSaferegion()
-    if (nanos <= 0) {
+    if (nanos == 0u64) {
         sysSchedYield()
     } else {
-        var req = KernelTimespec.fromNanos(UInt64(nanos))
+        var req = KernelTimespec.fromNanos(nanos)
         var rem = KernelTimespec()
         if (g_nativeCarriers) { schedCarrierWait(true) }
-        let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout req), CPointer<KernelTimespec>(inout rem)) }
+        while (true) {
+            let r = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout req), CPointer<KernelTimespec>(inout rem)) }
+            if (r.isOk() || r.errno() != SYS_EINTR) { break }
+            req = rem
+        }
         if (g_nativeCarriers) { schedCarrierWait(false) }
     }
     syncLeaveSaferegion(srTok)

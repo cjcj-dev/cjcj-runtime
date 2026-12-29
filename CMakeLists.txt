@@ -416,7 +416,7 @@ if (CJCJ_BUILD_NATIVE)
             "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_net/src/*.cj"
             "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_net/*.cj")
         _cjcj_add_package(rt_net SOURCES ${_rt_net_srcs}
-            DEPS "${CJCJ_PKG_rt_sched_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}")
+            DEPS "${CJCJ_PKG_rt_sched_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_sync_CJO}")
         set(_have_rt_net TRUE)
     endif()
 
@@ -755,7 +755,7 @@ if (CJCJ_BUILD_NATIVE)
         "CJ_NetpollCreate=_CN8rt_sched22schedLiveNetpollCreateHv"
         "CJ_NetpollDel=_CN8rt_sched19schedLiveNetpollDelHmi"
         "CJ_NetpollExit=_CN8rt_sched20schedLiveNetpollExitHm"
-        "CJ_NetpollWait=_CN8rt_sched20schedLiveNetpollWaitHmmii"
+        "CJ_NetpollWait=_CN6rt_net11netPollWaitHmmii"
         "CJ_SchdfdDeregister=_CN6rt_net19netSchdfdDeregisterHi"
         "CJ_SchdfdInit=_CN6rt_net13netSchdfdInitHv"
         "CJ_SchdfdLock=_CN6rt_net13netSchdfdLockHii"

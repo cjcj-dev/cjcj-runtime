@@ -9,7 +9,7 @@
 
 package rt_zgc_cycle
 
-import rt_mem.{rawMemCopy, atomicCasValU64}
+import rt_mem.rawMemCopy
 import rt_obj.{
     initObjectHeaderRelease, StateWord, isRefTypeKind,
     OBJECT_HEADER_SIZE, ARRAY_HEADER_SIZE, MAX_MANAGED_ARRAY_BYTES,
@@ -26,7 +26,7 @@ import rt_obj.{
     TYPE_KIND_VARRAY, TYPE_KIND_TUPLE, TYPE_KIND_STRUCT, TYPE_KIND_ENUM
 }
 import rt_zgc.{
-    zU64ToPagePtr, zU64ToU64Ptr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE
+    zU64ToPagePtr, zPageAllocObjectAtomic, Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE
 }
 
 // =============================================================================
@@ -92,40 +92,12 @@ func zAllocHeapBytesRetry(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
     if (h == 0u64 || m == 0u64 || bytes == 0u64) {
         return 0u64
     }
-    var addr = zAllocRaw(m, bytes, true)
-    if (addr == 0u64) { addr = zAllocRefill(h, m, bytes) }
+    let addr = zAllocRaw(m, bytes, true)
     // TLAB bytes (including inline bumps) are counted together at retirement.
     if (addr != 0u64 && (zPageTypeFor(bytes) != Z_PAGE_TYPE_SMALL || zLd(m + ZM_TLAB) == 0u64)) {
         zStRel(m + ZM_ALLOCATED, zLd(m + ZM_ALLOCATED) + bytes)
     }
     return addr
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zAllocRefill(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
-    // All allocation locks are released before parking.
-    var addr = 0u64
-    if (zCollectionDue(h)) {
-        zMutatorPark(m)
-        zCollectIfDue(h)
-        zMutatorResume(m)
-        addr = zAllocRaw(m, bytes, false)
-    }
-    if (addr != 0u64) {
-        return addr
-    }
-    // Allocation stall: park mutator, collect minor, retry; then major, retry.
-    zMutatorPark(m)
-    zRuntimeCollect(h, false)
-    zMutatorResume(m)
-    addr = zAllocRaw(m, bytes, false)
-    if (addr != 0u64) {
-        return addr
-    }
-    zMutatorPark(m)
-    zRuntimeCollect(h, true)
-    zMutatorResume(m)
-    return zAllocRaw(m, bytes, false)
 }
 
 // Allocates from a pinned page (ZP_PINNED = 1), guaranteed never to relocate.
@@ -155,6 +127,20 @@ func zAllocPinnedBytes(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
         }
         return addr
     }
+    var addr = zTryPinnedPage(h, kind, bytes, base)
+    if (addr == 0u64 && m != 0u64) {
+        zMutatorPark(m)
+        zRuntimeCollect(h, true)
+        zMutatorResume(m)
+        // Another waiter may already have installed a new pinned page.
+        addr = zTryPinnedPage(h, kind, bytes, base)
+    }
+    if (addr != 0u64) { zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes) }
+    return addr
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zTryPinnedPage(h: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64 {
     zLock(h, ZH_PINNED_LOCK)
     var d = zLd(h + ZH_PINNED_PAGE)
     var addr: UInt64 = 0u64
@@ -172,24 +158,6 @@ func zAllocPinnedBytes(h: UInt64, m: UInt64, bytes: UInt64): UInt64 {
         }
     }
     zUnlock(h, ZH_PINNED_LOCK)
-    if (addr == 0u64 && m != 0u64) {
-        zMutatorPark(m)
-        zRuntimeCollect(h, true)
-        zMutatorResume(m)
-        zLock(h, ZH_PINNED_LOCK)
-        d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
-        if (d != 0u64) {
-            zSt(d + ZP_PINNED, 1u64)
-            if (kind == Z_PAGE_TYPE_SMALL) {
-                zSt(h + ZH_PINNED_PAGE, d)
-            }
-            addr = zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
-        }
-        zUnlock(h, ZH_PINNED_LOCK)
-    }
-    if (addr != 0u64) {
-        zAdd(h + ZH_STAT_ALLOCATED_BYTES, bytes)
-    }
     return addr
 }
 
@@ -475,13 +443,9 @@ public func zRuntimePinArray(array: UInt64, enter: Bool): Unit {
     if (page == 0u64) { return }
     if (enter) {
         zAdd(page + ZP_PINNED, 2u64)
-    } else {
-        let slot = zU64ToU64Ptr(page + ZP_PINNED)
-        var pins = zLdAcq(page + ZP_PINNED)
-        while (pins >= 2u64) {
-            let old = atomicCasValU64(slot, pins, pins - 2u64)
-            if (old == pins) { return }
-            pins = old
-        }
+    } else if (zLdAcq(page + ZP_PINNED) >= 2u64) {
+        // Each outstanding borrow owns two units until its matching
+        // release. Concurrent releases preserve the permanent low bit.
+        zSub(page + ZP_PINNED, 2u64)
     }
 }

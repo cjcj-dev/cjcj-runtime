@@ -12,6 +12,7 @@ import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_mem.{
     FutexMutex,
     futexMutexInit,
+    futexMutexTryLock,
     futexMutexLock,
     futexMutexUnlock,
     rawWriteU32,
@@ -27,6 +28,7 @@ import rt_mem.{
     atomicFetchSubU64,
     atomicExchangeU64
 }
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_sched.{
     schedLiveIsActive,
     schedLiveCJThreadGetHandle,
@@ -345,7 +347,11 @@ public func netSchdfdDeregister(fd: Int32): Int32 {
 // `CJ_SchdfdLock`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdLock(fd: Int32, evType: Int32): Int32 {
-    let entry = getSchdfdEntry(fd, false)
+    return schdfdLockEntry(getSchdfdEntry(fd, false), evType)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdLockEntry(entry: UInt64, evType: Int32): Int32 {
     if (entry == 0u64 || atomicLoadAcquireU32(netU32Ptr(entry + FD_OFF_ACTIVE)) == 0u32) {
         return ERRNO_SCHDFD_MISUSED
     }
@@ -358,7 +364,12 @@ public func netSchdfdLock(fd: Int32, evType: Int32): Int32 {
         if (atomicCasValU64(refPtr, old, old + 1u64) == old) { break }
     }
     let lockOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RLOCK } else { FD_OFF_WLOCK }
-    futexMutexLock(netMutexPtr(entry + lockOff))
+    let lock = netMutexPtr(entry + lockOff)
+    if (!futexMutexTryLock(lock)) {
+        let tok = syncEnterSaferegion()
+        futexMutexLock(lock)
+        syncLeaveSaferegion(tok)
+    }
     if ((atomicLoadAcquireU64(refPtr) & SCHDFD_CLOSING_BIT) != 0u64) {
         futexMutexUnlock(netMutexPtr(entry + lockOff))
         let _ = atomicFetchSubU64(refPtr, 1u64)
@@ -370,7 +381,11 @@ public func netSchdfdLock(fd: Int32, evType: Int32): Int32 {
 // `CJ_SchdfdUnlock`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdUnlock(fd: Int32, evType: Int32): Int32 {
-    let entry = getSchdfdEntry(fd, false)
+    return schdfdUnlockEntry(getSchdfdEntry(fd, false), evType)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schdfdUnlockEntry(entry: UInt64, evType: Int32): Int32 {
     if (entry == 0u64) { return ERRNO_SCHDFD_MISUSED }
     let lockOff = if (evType == SCHDFD_EV_READ) { FD_OFF_RLOCK } else { FD_OFF_WLOCK }
     futexMutexUnlock(netMutexPtr(entry + lockOff))
@@ -383,7 +398,7 @@ public func netSchdfdUnlock(fd: Int32, evType: Int32): Int32 {
 }
 
 // Internal wait helper supporting both live M:N `SchdpollWait` + `TimerNew` and
-// standalone `netPalWaitFdReady` (`epoll_pwait` on Linux).
+// standalone `netPalWaitFdReady` (`ppoll` on Linux).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
     if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
@@ -410,7 +425,9 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
             th = schedLiveTimerNew(timeoutNs, 0u64, cbAddr, entry)
             atomicStoreReleaseU64(netU64Ptr(entry + timerOff), th)
         }
+        let tok = syncEnterSaferegion()
         let ok = schedLiveSchdpollWait(pd, evType)
+        syncLeaveSaferegion(tok)
         if (th != SCHDFD_TIMER_NULL) {
             let prev = atomicExchangeU64(netU64Ptr(entry + timerOff), SCHDFD_TIMER_NULL)
             if (prev == th) {
@@ -427,7 +444,7 @@ func schdfdWaitCore(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64):
         return if (ok) { 0i32 } else { ERRNO_SCHDFD_FD_CLOSING }
     }
 
-    // Standalone PAL readiness wait (`epoll_pwait` on Linux)
+    // Standalone PAL readiness wait (`ppoll` on Linux)
     let rc = netPalWaitFdReady(fd, evType == SCHDFD_EV_WRITE, timeoutNs)
     if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
         return ERRNO_SCHDFD_FD_CLOSING
@@ -460,19 +477,17 @@ public func netSchdfdWaitInlockTimeout(fd: Int32, evType: Int32, timeoutNs: UInt
 // `CJ_SchdfdWait`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWait(fd: Int32, evType: Int32): Int32 {
-    let rc = netSchdfdLock(fd, evType)
-    if (rc != 0i32) { return rc }
-    let w = netSchdfdWaitInlock(fd, evType)
-    let _ = netSchdfdUnlock(fd, evType)
-    return w
+    return netSchdfdWaitTimeout(fd, evType, !0u64)
 }
 
 // `CJ_SchdfdWaitTimeout`
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netSchdfdWaitTimeout(fd: Int32, evType: Int32, timeoutNs: UInt64): Int32 {
-    let rc = netSchdfdLock(fd, evType)
+    // The paged table never moves. Reuse the entry across lock, poll and release.
+    let entry = getSchdfdEntry(fd, false)
+    let rc = schdfdLockEntry(entry, evType)
     if (rc != 0i32) { return rc }
-    let w = netSchdfdWaitInlockTimeout(fd, evType, timeoutNs)
-    let _ = netSchdfdUnlock(fd, evType)
+    let w = schdfdWaitCore(entry, fd, evType, timeoutNs)
+    let _ = schdfdUnlockEntry(entry, evType)
     return w
 }

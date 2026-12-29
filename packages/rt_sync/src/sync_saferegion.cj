@@ -59,13 +59,12 @@ public const SYNC_SAFEREGION_TRUE: UInt32 = 0x17161514u32
 //   - resolveHook(handleSlotAddr, ctx) -> currentObjAddr
 public type SyncSaferegionHookFn = CFunc<(UInt64, UInt64) -> UInt64>
 
-// Off-heap saferegion region: 128B header + 512 x 64B cache-line-padded thread slots
-// = 32,896 bytes (allocated as 9 * 4096 = 36,864 bytes anonymous mmap).
-const SR_REGION_BYTES: UInt64 = 36864u64
+// One cache line per carrier. Keep room for the full ZGC registry.
 const SR_RETIRED: UInt64 = 0xffff_ffff_ffff_ffffu64
-const SR_MAX_THREADS: UInt64 = 512u64
+const SR_MAX_THREADS: UInt64 = 1024u64
 const SR_THREAD_STRIDE: UInt64 = 64u64
 const SR_TABLE_OFFSET: UInt64 = 128u64
+const SR_REGION_BYTES: UInt64 = (SR_TABLE_OFFSET + SR_MAX_THREADS * SR_THREAD_STRIDE + 4095u64) & (!4095u64)
 
 // Control header offsets (at `ctrl + off`):
 const SR_CTRL_OFF_ENTER_HOOK: UInt64 = 0u64
@@ -164,7 +163,7 @@ func syncSaferegionCtrlPeek(): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func srHashTid(tid: UInt64): UInt64 {
-    return ((tid * 0x9E3779B97F4A7C15u64) >> 55u64) & (SR_MAX_THREADS - 1u64)
+    return ((tid * 0x9E3779B97F4A7C15u64) >> 54u64) & (SR_MAX_THREADS - 1u64)
 }
 
 @OverflowWrapping

@@ -1,7 +1,7 @@
 // Executable suite for rt_zgc_cycle. Usage: rt_zgc_cycle_test <test-name>
 // Each test builds its own heap; run_tests.sh runs every test in a separate process.
 
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2, TLD_OFFSET_MUTATOR, TLD_OFFSET_TID}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, sysClose, sysSyscall2, TLD_OFFSET_MUTATOR, TLD_OFFSET_TID, TLD_OFFSET_POLLING_WORD}
 import rt_zgc.{
     Z_STORE_BARRIER_BUFFER_CURRENT_OFFSET, zU64ToU64Ptr, zGlobalsIsHeapAddress, g_cjLoadGoodMask, g_cjStoreGoodMask,
     g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, zGlobalsPublishHeapRange,
@@ -111,7 +111,43 @@ func testEdenZeroing(): Unit {
     let _ = vmemRelease(t.node, 4096u64)
 }
 
+// Simulate carrier allocation buffers without needing 128 OS threads.
+func testSharedEden(): Unit {
+    let h = zHeapCreate(256u64 * MIB, 512u64 * MIB, 2u64)
+    let t = Types()
+    let tls = vmemCommitAnon(128u64 * 4096u64)
+    for (_ in 0..128) { check(zMutatorCreate(h, 1u64) != 0u64, "register carrier") }
+    for (i in 0u64..128u64) {
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        let slot = tls + i * 4096u64
+        zSt(slot, slot + 128u64)
+        zBindCarrierStack(m, slot + 4096u64, 0u64, slot + TLD_OFFSET_POLLING_WORD)
+        zMutatorResume(m)
+        let obj = zMutatorAlloc(m, t.bytes, 16u64)
+        check(obj != 0u64, "carrier gets an eden slice")
+        if (obj != 0u64) {
+            zSt(obj + 16u64, i)
+            zRootSet(m, 0u64, obj)
+        }
+        zMutatorPark(m)
+        zBindCarrierStack(m, 0u64, 0u64, 0u64)
+    }
+    eq(zLd(h + ZH_USED), 8u64 * MIB, "128 carriers share four eden pages")
+    check(zDriverCollectMinor(h), "retire and collect shared slices")
+    var intact = true
+    for (i in 0u64..128u64) {
+        let m = zLd(h + ZH_MUTATORS + i * 8u64)
+        let obj = zRootGet(m, 0u64)
+        if (obj == 0u64 || zLd(obj + 16u64) != i) { intact = false }
+    }
+    check(intact, "all shared slice roots survive retirement")
+    zHeapDestroy(h)
+    let _ = vmemRelease(tls, 128u64 * 4096u64)
+    let _ = vmemRelease(t.node, 4096u64)
+}
+
 func testPages(): Unit {
+    testSharedEden()
     testEdenZeroing()
     let h = zHeapCreate(128u64 * MIB, 512u64 * MIB, 1u64)
     check(h != 0u64, "heap created")
@@ -1182,6 +1218,15 @@ func testMccAlloc(): Unit {
     let pinned = zMccNewPinnedObject(nodeClass, 32u32)
     check(pinned != 0u64 && zGlobalsIsHeapAddress(pinned), "NewPinnedObject allocates in heap")
     eq(zMccGetAllocatedHeapSize(), 64u64, "pinned allocation counts once")
+    let pins = zPageOf(h, pinned) + ZP_PINNED
+    zRuntimePinArray(pinned, true)
+    zRuntimePinArray(pinned, true)
+    eq(zLd(pins), 5u64, "two outstanding borrows plus permanent pin")
+    zRuntimePinArray(pinned, false)
+    eq(zLd(pins), 3u64, "one borrow still active")
+    zRuntimePinArray(pinned, false)
+    zRuntimePinArray(pinned, false)
+    eq(zLd(pins), 1u64, "unmatched release preserves permanent pin")
     zSt(pinned + 24u64, 0xBEEFu64)
 
     // Keep both obj & pinned rooted across GC, allocate garbage to force evacuation.
