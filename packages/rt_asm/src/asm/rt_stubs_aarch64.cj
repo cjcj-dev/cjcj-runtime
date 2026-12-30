@@ -906,7 +906,7 @@ CalleeSavedStubFrameSize:
     .quad .LC2R_STUB_FRAME_SIZE
     .endif
 
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0
+    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0, throwRet=0
     .p2align 2
     .global \funcNameStub
     .type   \funcNameStub, %function
@@ -983,6 +983,11 @@ CalleeSavedStubFrameSize:
     bl      _CN5rt_eh19ehAllocationFailureHv
     ldp     x29, x30, [sp], #16
     .cfi_adjust_cfa_offset -16
+    b       CJ_MCC_ThrowException
+9:
+    .endif
+    .if \throwRet
+    cbz     x0, 9f
     b       CJ_MCC_ThrowException
 9:
     .endif
@@ -1117,7 +1122,7 @@ unwindPCForC2RStubStart:
     .ifndef .Ldirect_throw
     CalleeSavedRegistersStub .LMCC_ThrowException CJ_MCC_ThrowException
     .endif
-    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
+    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError 0 1
     LocalRegionStub .LMCC_StartLocalRegion CJ_MCC_StartLocalRegion
     LocalRegionStub .LMCC_EndLocalRegion CJ_MCC_EndLocalRegion
     CalleeSavedRegistersStub .LMCC_NewLocalObject CJ_MCC_NewLocalObject

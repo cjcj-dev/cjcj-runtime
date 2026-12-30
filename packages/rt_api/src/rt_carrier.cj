@@ -12,6 +12,8 @@ import rt_mem.{
     atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
 }
 import rt_sys.{TLD_OFFSET_EH_WRAPPER, TLD_OFFSET_SCHEDULE, sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.sysThreadCreate
 import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
@@ -278,6 +280,27 @@ func rtEnsureFinalizerCarrier(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     return result
 }
 
+@When[os == "macOS" || os == "iOS"]
+const DARWIN_FINALIZER_STACK_BYTES: UInt64 = 2u64 * 1024u64 * 1024u64
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnFinalizerThread(idPtr: CPointer<UInt64>, tls: UInt64): Int32 {
+    let r = sysThreadCreate(
+        idPtr,
+        DARWIN_FINALIZER_STACK_BYTES,
+        UInt64(CPointer<Unit>(rtFinalizerCarrierMain).toUIntNative()),
+        tls
+    )
+    return if (r.isOk()) { 0i32 } else { r.errno() }
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnFinalizerThread(idPtr: CPointer<UInt64>, tls: UInt64): Int32 {
+    return unsafe { pthread_create(idPtr, 0u64, rtFinalizerCarrierMain, tls) }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartFinalizerCarrier(startedPtr: CPointer<UInt32>): UInt64 {
     if (atomicCasValU32(startedPtr, 0u32, 1u32) != 0u32) { return 0u64 }
@@ -290,7 +313,7 @@ func rtStartFinalizerCarrier(startedPtr: CPointer<UInt32>): UInt64 {
     let ready = unsafe { CPointer<UInt32>(inout started) }
     rawWriteU64(tls + CARRIER_READY, UInt64(ready.toUIntNative()))
     var id = 0u64
-    if (unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, rtFinalizerCarrierMain, tls) } != 0i32) {
+    if (rtSpawnFinalizerThread(unsafe { CPointer<UInt64>(inout id) }, tls) != 0i32) {
         let _ = vmemRelease(tls, CARRIER_BYTES)
         atomicStoreReleaseU32(startedPtr, 0u32)
         return 0u64
@@ -333,7 +356,7 @@ public func rtSpawnClosure(fn: UInt64, obj: UInt64, scheduler: UInt64, ti: UInt6
 
 // The binding frame returns before managed execution. Its FP can be
 // below live caller frames, especially on callbacks from a native host.
-@When[os == "Linux" && env != "android" && env != "ohos"]
+@When[os == "Linux"]
 foreign {
     @FastNative
     func pthread_getattr_np(thread: UInt64, attr: UInt64): Int32
@@ -343,7 +366,7 @@ foreign {
     func pthread_attr_destroy(attr: UInt64): Int32
 }
 
-@When[os == "Linux" && env != "android" && env != "ohos"]
+@When[os == "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCarrierStackBounds(): (UInt64, UInt64) {
     var attr = VArray<UInt64, $16>(repeat: 0u64)
@@ -406,7 +429,7 @@ func rtCarrierStackBounds(): (UInt64, UInt64) {
     return (0u64, fp)
 }
 
-@When[(os != "Linux" || env == "android" || env == "ohos") && os != "macOS" && os != "iOS" && os != "Windows"]
+@When[os != "Linux" && os != "macOS" && os != "iOS" && os != "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCarrierStackBounds(): (UInt64, UInt64) { return (0u64, asmReadFp()) }
 

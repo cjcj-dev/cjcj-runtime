@@ -1012,7 +1012,7 @@ func allocCJThreadStack(sch: UInt64, cjt: UInt64, stackSizeAlign: UInt64, stackG
             let index = (cjt - slab - SLAB_HEADER) / SLOT_BYTES
             mapping = slab + STACK_AREA + index * STACK_SLOT_STRIDE + SLOT_MARGIN
         } else {
-            let m = sysMmap(0u64, length, VMEM_PROT_NONE, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
+            let m = sysMmap(0u64, length, VMEM_PROT_NONE, SLAB_FLAGS, -1i32, 0u64)
             if (m.isErr()) { return false }
             mapping = m.valU64()
             if (sysMprotect(mapping + length - stackSizeAlign, stackSizeAlign, VMEM_PROT_RW).isErr()) {
@@ -1253,7 +1253,7 @@ public func schedLiveStackGuardExpand(): UInt64 {
     let expanded = guard - reserved
     let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
     if (prot != 0u64) {
-        if (sysMprotect(prot, g_pageSize, VMEM_PROT_RW).isErr()) {
+        if (rawReadU64(cjt + CJT_OFF_STK_SLAB) == 0u64 && sysMprotect(prot, g_pageSize, VMEM_PROT_RW).isErr()) {
             return 0u64
         }
         @When[os == "Windows"]
@@ -1280,7 +1280,7 @@ func schedLiveStackGuardRecoverFor(cjt: UInt64, curSp: UInt64): UInt64 {
     }
     let prot = rawReadU64(cjt + CJT_OFF_STK_PROTECT)
     if (prot != 0u64) {
-        if (sysMprotect(prot, g_pageSize, VMEM_PROT_NONE).isErr()) {
+        if (rawReadU64(cjt + CJT_OFF_STK_SLAB) == 0u64 && sysMprotect(prot, g_pageSize, VMEM_PROT_NONE).isErr()) {
             return 0u64
         }
         @When[os == "Windows"]

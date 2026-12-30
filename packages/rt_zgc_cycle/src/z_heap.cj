@@ -566,19 +566,38 @@ func zCreateWithGranules(maxCapacity: UInt64, virtualSize: UInt64, tenuringThres
         return 0u64
     }
     // The heap base must be a single address bit above every offset; probe 2^42..2^45
-    // because the host process may already have mapped the lowest candidate.
+    // first, then fall back downward 2^41..2^36 for 39-bit Android arm64 and iOS VA spaces.
     var bits: UInt64 = 42u64
     var base: UInt64 = 0u64
     while (bits <= 45u64 && base == 0u64) {
         let hint = 1u64 << (bits & 63u64)
-        let got = vmemReserve(hint, vsize)
-        if (got == hint) {
-            base = got
-        } else {
-            if (got != 0u64) {
+        if (vsize <= hint) {
+            let got = vmemReserve(hint, vsize)
+            if (got == hint) {
+                base = got
+            } else if (got != 0u64) {
                 let _ = vmemRelease(got, vsize)
             }
+        }
+        if (base == 0u64) {
             bits = bits + 1u64
+        }
+    }
+    if (base == 0u64) {
+        bits = 41u64
+        while (bits >= 36u64 && base == 0u64) {
+            let hint = 1u64 << (bits & 63u64)
+            if (vsize <= hint) {
+                let got = vmemReserve(hint, vsize)
+                if (got == hint) {
+                    base = got
+                } else if (got != 0u64) {
+                    let _ = vmemRelease(got, vsize)
+                }
+            }
+            if (base == 0u64) {
+                bits = bits - 1u64
+            }
         }
     }
     if (base == 0u64) {

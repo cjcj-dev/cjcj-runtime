@@ -793,7 +793,7 @@ CJ_MCC_I2NStubEnd:
     .equ .LC2R_STUB_FRAME_SIZE, (8 * 8)
     .equ .LAPPLYCJ_STUB_FRAME_SIZE, (8 * 12)
 
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0
+    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0, throwRet=0
     .p2align 4
     .global \funcNameStub
     .type   \funcNameStub, @function
@@ -845,6 +845,13 @@ CJ_MCC_I2NStubEnd:
     callq   _CN5rt_eh19ehAllocationFailureHv@PLT
     popq    %rbp
     .cfi_adjust_cfa_offset -8
+    movq    %rax, %rdi
+    jmp     CJ_MCC_ThrowException@PLT
+9:
+    .endif
+    .if \throwRet
+    testq   %rax, %rax
+    jz      9f
     movq    %rax, %rdi
     jmp     CJ_MCC_ThrowException@PLT
 9:
@@ -1057,7 +1064,7 @@ unwindPCForC2RStubStart:
     .ifndef .Ldirect_throw
     CalleeSavedRegistersStub .LMCC_ThrowException CJ_MCC_ThrowException
     .endif
-    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError
+    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError 0 1
     CalleeSavedRegistersStub .LMCC_LoadPackage CJ_MCC_LoadPackage
     CalleeSavedRegistersStub .LMCC_GetSubPackages CJ_MCC_GetSubPackages
     CalleeSavedRegistersStub .LMCC_StartCpuProfiling CJ_MCC_StartCpuProfiling

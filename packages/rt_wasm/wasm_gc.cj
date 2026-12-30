@@ -676,7 +676,9 @@ func drainLocked(): Unit {
                 cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
                 return
             }
+            if (WASM_THREADS) { cjw_heap_unlock() }
             cjw_selfhost_invoke_finalizer(obj, method)
+            if (WASM_THREADS) { cjw_heap_lock() }
             g_drainingObj = 0u32
             // A finalizer can leave a new exclusive fiber suspended; keep the rest queued.
             if (g_pendingHead < g_npending && cjw_in_exclusive_scope()) {

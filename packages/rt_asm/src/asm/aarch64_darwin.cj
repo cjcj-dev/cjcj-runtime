@@ -1527,7 +1527,7 @@ L_unwindPCForExclusiveStubStart:
     mov  x1, x20
     mov  x2, xzr
     bl   _MCC_NewExclusiveCJThread
-    cbz  x0, L_unwindPCForExclusiveStubEnd
+    cbz  x0, L_exc_direct
     str  x0, [x29, #0xe0]
 L_unwindPCForExclusiveStub:
     adr  x0, L_unwindPCForExclusiveStub
@@ -1733,7 +1733,7 @@ _RestoreContextForEH:
     .cfi_endproc
 
 // 9h. CalleeSavedStub family (`_unwindPCForC2RStubStart` .. `_unwindPCForC2RStubEnd`)
-.macro CalleeSavedStubA64 pubSym, targetSym
+.macro CalleeSavedStubA64 pubSym, targetSym, allocation=0, throwRet=0
     .p2align 2
     .globl _\pubSym
 _\pubSym:
@@ -1760,6 +1760,21 @@ _\pubSym:
     ldr  x0,  [sp, #0x68]
     ldp  x29, x30, [sp], #112
     .cfi_adjust_cfa_offset -112
+    .if \allocation
+    cbnz x0, 9f
+    stp  x29, x30, [sp, #-16]!
+    .cfi_adjust_cfa_offset 16
+    bl   __CN5rt_eh19ehAllocationFailureHv
+    ldp  x29, x30, [sp], #16
+    .cfi_adjust_cfa_offset -16
+    b    _CJ_MCC_ThrowException
+9:
+    .endif
+    .if \throwRet
+    cbz  x0, 9f
+    b    _CJ_MCC_ThrowException
+9:
+    .endif
     ret
     .cfi_endproc
 .endm
@@ -1800,14 +1815,14 @@ _unwindPCForC2RStubStart:
     CalleeSavedStubA64 CJ_MCC_PackageInitComplete,           MCC_PackageInitComplete
     CalleeSavedStubA64 CJ_MCC_PackageInitFail,               MCC_PackageInitFail
     CalleeSavedStubA64 CJ_MCC_PackageInitAbort,              MCC_PackageInitAbort
-    CalleeSavedStubA64 CJ_MCC_NewObject,                     MCC_NewObject
-    CalleeSavedStubA64 CJ_MCC_NewWeakRefObject,              MCC_NewWeakRefObject
-    CalleeSavedStubA64 CJ_MCC_NewObjArray,                   MCC_NewObjArray
-    CalleeSavedStubA64 CJ_MCC_NewArray,                      MCC_NewArray
-    CalleeSavedStubA64 CJ_MCC_NewArray8,                     MCC_NewArray8
-    CalleeSavedStubA64 CJ_MCC_NewArray16,                    MCC_NewArray16
-    CalleeSavedStubA64 CJ_MCC_NewArray32,                    MCC_NewArray32
-    CalleeSavedStubA64 CJ_MCC_NewArray64,                    MCC_NewArray64
+    CalleeSavedStubA64 CJ_MCC_NewObject,                     MCC_NewObject, 1
+    CalleeSavedStubA64 CJ_MCC_NewWeakRefObject,              MCC_NewWeakRefObject, 1
+    CalleeSavedStubA64 CJ_MCC_NewObjArray,                   MCC_NewObjArray, 1
+    CalleeSavedStubA64 CJ_MCC_NewArray,                      MCC_NewArray, 1
+    CalleeSavedStubA64 CJ_MCC_NewArray8,                     MCC_NewArray8, 1
+    CalleeSavedStubA64 CJ_MCC_NewArray16,                    MCC_NewArray16, 1
+    CalleeSavedStubA64 CJ_MCC_NewArray32,                    MCC_NewArray32, 1
+    CalleeSavedStubA64 CJ_MCC_NewArray64,                    MCC_NewArray64, 1
     CalleeSavedStubA64 CJ_MCC_InvokeGC,                      MCC_InvokeGCImpl
     CalleeSavedStubA64 CJ_MCC_ReferenceInvokeFinalize,       MCC_ReferenceInvokeFinalize
     CalleeSavedStubA64 CJ_MCC_ReferenceWaitPending,          MCC_ReferenceWaitPending
@@ -1832,7 +1847,7 @@ _unwindPCForC2RStubStart:
     CalleeSavedStubA64 CJ_MRT_ThreadWait,                    MRT_ThreadWait
     CalleeSavedStubA64 CJ_MRT_ThreadResumeAndWait,           MRT_ThreadResumeAndWait
     CalleeSavedStubA64 CJ_MRT_ThreadReady,                   MRT_ThreadReady
-    CalleeSavedStubA64 CJ_MCC_NewPinnedObject,               MCC_NewPinnedObject
+    CalleeSavedStubA64 CJ_MCC_NewPinnedObject,               MCC_NewPinnedObject, 1
     CalleeSavedStubA64 CJ_MCC_NewCJThread,                   MCC_NewCJThread
     CalleeSavedStubA64 CJ_MCC_NewCJThreadNoReturn,           MCC_NewCJThreadNoReturn
     CalleeSavedStubA64 CJ_MCC_ApplyCJInstanceMethod,         MCC_ApplyCJInstanceMethod
@@ -1846,9 +1861,9 @@ _unwindPCForC2RStubStart:
     CalleeSavedStubA64 CJ_MCC_GetTypeInfoAnnotations,        MCC_GetTypeInfoAnnotations
     CalleeSavedStubA64 CJ_MCC_GetInstanceFieldValue,         MCC_GetInstanceFieldValue
     CalleeSavedStubA64 CJ_MCC_GetStaticFieldValue,           MCC_GetStaticFieldValue
-    CalleeSavedStubA64 CJ_MCC_NewArrayGeneric,               MCC_NewArrayGeneric
+    CalleeSavedStubA64 CJ_MCC_NewArrayGeneric,               MCC_NewArrayGeneric, 1
     CalleeSavedStubA64 CJ_MCC_DumpCJHeapData,                MCC_DumpCJHeapData
-    CalleeSavedStubA64 CJ_MCC_NewAndInitEnumTupleObject,     MCC_NewAndInitEnumTupleObject
+    CalleeSavedStubA64 CJ_MCC_NewAndInitEnumTupleObject,     MCC_NewAndInitEnumTupleObject, 1
     CalleeSavedStubA64 CJ_MCC_GetAssociatedValues,           MCC_GetAssociatedValues
     LocalRegionStubA64 CJ_MCC_StartLocalRegion,              MCC_StartLocalRegion
     LocalRegionStubA64 CJ_MCC_EndLocalRegion,                MCC_EndLocalRegion
@@ -1902,7 +1917,7 @@ _CJ_MCC_ThrowException:
 L_darwin_a64_throw_abort:
     brk #1
     .cfi_endproc
-    CalleeSavedStubA64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError
+    CalleeSavedStubA64 CJ_MCC_ThrowStackOverflowError,       MCC_ThrowStackOverflowError, 0, 1
     CalleeSavedStubA64 CJ_MCC_LoadPackage,                   MCC_LoadPackage
     CalleeSavedStubA64 CJ_MCC_GetSubPackages,                MCC_GetSubPackages
     CalleeSavedStubA64 CJ_MCC_StartCpuProfiling,             MCC_StartCpuProfiling

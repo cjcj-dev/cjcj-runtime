@@ -3,6 +3,8 @@ package rt_api
 import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.sysThreadCreate
 @When[os == "Windows"]
 import rt_sys.winInstallSchedulerPal
 import rt_obj.stateWordBitsTypeInfoAddr
@@ -39,6 +41,27 @@ func rtWorkerStart(tls: UInt64): UInt64 {
     return 0u64
 }
 
+@When[os == "macOS" || os == "iOS"]
+const DARWIN_WORKER_STACK_BYTES: UInt64 = 2u64 * 1024u64 * 1024u64
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnWorkerThread(id: UInt64, tls: UInt64): Int32 {
+    let r = sysThreadCreate(
+        RawAddr.make(id).toU64Ptr(),
+        DARWIN_WORKER_STACK_BYTES,
+        UInt64(CPointer<Unit>(rtWorkerStart).toUIntNative()),
+        tls
+    )
+    return if (r.isOk()) { 0i32 } else { r.errno() }
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnWorkerThread(id: UInt64, tls: UInt64): Int32 {
+    return unsafe { pthread_create(RawAddr.make(id).toU64Ptr(), 0u64, rtWorkerStart, tls) }
+}
+
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtCreateWorker(id: UInt64, entry: UInt64, arg: UInt64): UInt64 {
@@ -46,7 +69,7 @@ func rtCreateWorker(id: UInt64, entry: UInt64, arg: UInt64): UInt64 {
     if (tls == 0u64) { return 1u64 }
     rawWriteU64(tls + CARRIER_FN, entry)
     rawWriteU64(tls + CARRIER_OBJ, arg)
-    let rc = unsafe { pthread_create(RawAddr.make(id).toU64Ptr(), 0u64, rtWorkerStart, tls) }
+    let rc = rtSpawnWorkerThread(id, tls)
     if (rc != 0i32) { let _ = vmemRelease(tls, CARRIER_BYTES) }
     return UInt64(rc)
 }

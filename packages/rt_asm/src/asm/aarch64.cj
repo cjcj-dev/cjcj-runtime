@@ -6,8 +6,8 @@ package rt_asm
 @When[asm_os == "linux"]
 globalAsm(".equ .Llinux, 1", options(att_syntax))
 
-@When[asm_os == "android"]
-globalAsm(".equ .Landroid, 1", options(att_syntax))
+@When[asm_os == "android" || asm_os == "ohos"]
+globalAsm(".equ .Lskip_x18, 1", options(att_syntax))
 
 @When[asm_arch == "aarch64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
 globalAsm(#"
@@ -39,7 +39,7 @@ cj_sys_syscall6:
     .size   cj_sys_syscall6, .-cj_sys_syscall6
 // 2. Cooperative context init & symmetric swap (192B CjContextA64 / CJThreadContext)
 .macro CjCtxSave c
-    .ifdef .Landroid
+    .ifdef .Lskip_x18
     str x19, [\c, #LA64_CTX_X19]
     stp x20, x21, [\c, #LA64_CTX_X20]
     stp x22, x23, [\c, #LA64_CTX_X22]
@@ -62,7 +62,7 @@ cj_sys_syscall6:
     str x17, [\c, #LA64_CTX_FPCR]
 .endm
 .macro CjCtxResume c
-    .ifdef .Landroid
+    .ifdef .Lskip_x18
     ldr x19, [\c, #LA64_CTX_X19]
     .else
     ldp x18, x19, [\c, #LA64_CTX_X18]

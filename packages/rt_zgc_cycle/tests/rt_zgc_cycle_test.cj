@@ -2174,15 +2174,17 @@ func writeTestVarInt(buf: UInt64, bitPos: UInt64, value: UInt64): UInt64 {
 }
 
 var g_testStackMapBuf: UInt64 = 0u64
+var g_testStackMapHasSp: UInt64 = 0u64
 const TEST_START_PC: UInt64 = 0x10000u64
 const TEST_MAPPED_PC: UInt64 = 0x10020u64
+const TEST_SPARG_PC: UInt64 = 0x10040u64
 const TEST_NATIVE_PC: UInt64 = 0x20020u64
 
 @C
 func testFrameLookup(pc: UInt64, out: UInt64, _: UInt64): UInt64 {
-    if (pc == TEST_MAPPED_PC - 1u64) {
+    if (pc == TEST_MAPPED_PC - 1u64 || pc == TEST_SPARG_PC - 1u64) {
         zSt(out, TEST_START_PC)
-        zSt(out + 8u64, 0u64) // hasStackPointerMap = false
+        zSt(out + 8u64, g_testStackMapHasSp)
         return g_testStackMapBuf
     }
     return 0u64
@@ -2459,10 +2461,108 @@ func testExactStackMap(): Unit {
 
     zInstallFrameLookup(0u64)
     g_testStackMapBuf = 0u64
+    g_testStackMapHasSp = 0u64
     zHeapDestroy(h)
     let _ = vmemRelease(stk, 4096u64)
     let _ = vmemRelease(sm, 4096u64)
     let _ = vmemRelease(t.node, 4096u64)
+
+    // Second check: `hasStackPointerMap = true` with `SPSlotIdx` (`entry.stackSlotRow`)
+    // holding incoming stack ref args at positive offsets `[caller+16, +24, +32, +40]`
+    // on a boundary frame (`prevMapped == false`, simulating `CJ_MCC_StackGrowStub`)
+    // whose caller IS mapped (`prevMapped == true` on the next frame, exact-scanned!).
+    let t2 = Types()
+    let h2 = zHeapCreate(128u64 * MIB, 512u64 * MIB, 2u64)
+    let d2 = ZDriver(h2)
+    let allocOnOwnPage = { v: UInt64 =>
+        let m = zMutatorCreate(h2, 2u64)
+        zMutatorResume(m)
+        let o = newNode(m, t2, v)
+        zMutatorPark(m)
+        return o
+    }
+    let objArg0 = allocOnOwnPage(201u64)
+    let objArg1 = allocOnOwnPage(202u64)
+    let objArg2 = allocOnOwnPage(203u64)
+    let objArg3 = allocOnOwnPage(204u64)
+
+    let sm2 = vmemCommitAnon(4096u64)
+    var bp2 = 0u64
+    bp2 = writeTestVarInt(sm2, bp2, 64u64) // frameSize
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)  // slotFormat = plain, no oop slot
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)  // calleeSavedBitmap = 0
+    // StackMapTable (hasStackPointerMap = true), 2 rows:
+    //   row 0 (pcOff=0x20): caller frame, no base/stack slots
+    //   row 1 (pcOff=0x40): StackGrowStub site, slotIdx=0, stackSlotIdx=1 ([+40,+32,+24,+16])
+    bp2 = writeTestVarInt(sm2, bp2, 2u64)  // recordNum = 2
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // regBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // slotBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // lineNumBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // derivePtrBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // stackRegBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)  // stackSlotBitsLen
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)  // padding
+    // row 0: pcOff=0x20, all indices 0
+    bp2 = writeTestBits(sm2, bp2, 0x20u64, 32u64)
+    bp2 = writeTestBits(sm2, bp2, 0u64, 6u64)
+    // row 1: pcOff=0x40, stackSlotIdx=1
+    bp2 = writeTestBits(sm2, bp2, 0x40u64, 32u64)
+    bp2 = writeTestBits(sm2, bp2, 0u64, 5u64)
+    bp2 = writeTestBits(sm2, bp2, 1u64, 1u64)
+    // RegTable: empty
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)
+    // SlotTable: 1 record, baseOffBitsLen=8, bitMapBitsLen=4, baseOffset=+40, bits=0b1111
+    bp2 = writeTestVarInt(sm2, bp2, 1u64)
+    bp2 = writeTestVarInt(sm2, bp2, 8u64)
+    bp2 = writeTestVarInt(sm2, bp2, 4u64)
+    bp2 = writeTestBits(sm2, bp2, 40u64, 8u64)
+    bp2 = writeTestBits(sm2, bp2, 0b1111u64, 4u64)
+    // LineNumTable + DerivedPtrTable: empty
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)
+    bp2 = writeTestVarInt(sm2, bp2, 0u64)
+    let _ = writeTestVarInt(sm2, bp2, 0u64)
+
+    g_testStackMapBuf = sm2
+    g_testStackMapHasSp = 1u64
+    zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
+
+    let stk2 = vmemCommitAnon(4096u64)
+    let low2 = stk2
+    let high2 = stk2 + 512u64
+    let sfp0 = stk2 + 64u64
+    let sfp1 = stk2 + 160u64
+    let sfp2 = stk2 + 320u64
+    // Frame 0 (StackGrowStub): fp=sfp0 -> caller=sfp1, pc=TEST_SPARG_PC (prevMapped=false)
+    // Incoming stack args sit at sfp1 + 16, +24, +32, +40 (ABOVE sfp1!).
+    // Frame 1 (mapped caller): fp=sfp1 -> caller=sfp2, pc=TEST_MAPPED_PC (prevMapped=true, exact-scanned with 0 slots!)
+    zSt(sfp0, sfp1); zSt(sfp0 + 8u64, TEST_SPARG_PC)
+    zSt(sfp1 + 16u64, objArg0)
+    zSt(sfp1 + 24u64, objArg1)
+    zSt(sfp1 + 32u64, objArg2)
+    zSt(sfp1 + 40u64, objArg3)
+    zSt(sfp1, sfp2); zSt(sfp1 + 8u64, TEST_MAPPED_PC)
+    zSt(sfp2, 0u64); zSt(sfp2 + 8u64, TEST_NATIVE_PC)
+
+    let mStack2 = zMutatorCreate(h2, 2u64)
+    zBindCarrierStack(mStack2, high2, 0u64, 0u64)
+    zSt(mStack2 + 56u64, low2)
+    zSt(mStack2 + 112u64, sfp0)
+
+    check(d2.collectMinor(), "stackSlotRow minor completes")
+    check(zPageOf(h2, objArg0) != 0u64 && zLd(objArg0 + 24u64) == 201u64, "SPSlotIdx +16 arg survived & pinned")
+    check(zPageOf(h2, objArg1) != 0u64 && zLd(objArg1 + 24u64) == 202u64, "SPSlotIdx +24 arg survived & pinned")
+    check(zPageOf(h2, objArg2) != 0u64 && zLd(objArg2 + 24u64) == 203u64, "SPSlotIdx +32 arg survived & pinned")
+    check(zPageOf(h2, objArg3) != 0u64 && zLd(objArg3 + 24u64) == 204u64, "SPSlotIdx +40 arg survived & pinned")
+    eq(d2.stat(ZH_STAT_BAD_REFS), 0u64, "zero bad refs after stackSlotRow scan")
+
+    zInstallFrameLookup(0u64)
+    g_testStackMapBuf = 0u64
+    g_testStackMapHasSp = 0u64
+    zHeapDestroy(h2)
+    let _ = vmemRelease(stk2, 4096u64)
+    let _ = vmemRelease(sm2, 4096u64)
+    let _ = vmemRelease(t2.node, 4096u64)
 }
 
 // Fragmented page-cache stress test for O(1) segregated size-class freelists:

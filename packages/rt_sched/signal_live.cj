@@ -168,6 +168,15 @@ func fillSignalMask(addr: UInt64): Unit {
     }
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetAddBit(setAddr: UInt64, sig: Int32): Unit {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return }
+    let mask = 1u32 << UInt32(sig - 1i32)
+    rawWriteU32(setAddr, rawReadU32(setAddr) | mask)
+}
+
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func sigSetAddBit(setAddr: UInt64, sig: Int32): Unit {
     if (sig <= 0i32 || sig >= SIG_NSIG) { return }
@@ -178,6 +187,15 @@ func sigSetAddBit(setAddr: UInt64, sig: Int32): Unit {
     rawWriteU64(wAddr, rawReadU64(wAddr) | mask)
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetDelBit(setAddr: UInt64, sig: Int32): Unit {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return }
+    let mask = 1u32 << UInt32(sig - 1i32)
+    rawWriteU32(setAddr, rawReadU32(setAddr) & (!mask))
+}
+
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func sigSetDelBit(setAddr: UInt64, sig: Int32): Unit {
     if (sig <= 0i32 || sig >= SIG_NSIG) { return }
@@ -188,6 +206,15 @@ func sigSetDelBit(setAddr: UInt64, sig: Int32): Unit {
     rawWriteU64(wAddr, rawReadU64(wAddr) & (!mask))
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigSetIsMember(setAddr: UInt64, sig: Int32): Bool {
+    if (sig <= 0i32 || sig >= SIG_NSIG) { return false }
+    let mask = 1u32 << UInt32(sig - 1i32)
+    return (rawReadU32(setAddr) & mask) != 0u32
+}
+
+@When[os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func sigSetIsMember(setAddr: UInt64, sig: Int32): Bool {
     if (sig <= 0i32 || sig >= SIG_NSIG) { return false }

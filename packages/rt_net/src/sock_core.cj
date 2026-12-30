@@ -52,6 +52,20 @@ public const ERRNO_SOCK_TIMEOUT: Int32 = 0x100C0005i32
 public const ERRNO_SOCK_CREATE: Int32 = 0x100C0006i32
 public const ERRNO_SOCK_EAGAIN: Int32 = 0x100C0007i32
 
+// Linux ENOTCONN (`<asm-generic/errno.h>`) for transient peer disconnect on io_uring multishot accept.
+const SOCK_LINUX_ENOTCONN: Int32 = 107i32
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func isWinTransientAcceptErr(e: Int32): Bool {
+    // WSAECONNRESET (2054), WSAECONNABORTED (2053), ERROR_NETNAME_DELETED (64), WSAENOTCONN (2057)
+    return e == 2054i32 || e == 2053i32 || e == 64i32 || e == 2057i32
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func isWinTransientAcceptErr(_: Int32): Bool { return false }
+
 public const NET_TYPE_TCP: UInt32 = 0u32
 public const NET_TYPE_UDP: UInt32 = 1u32
 public const NET_TYPE_DOMAIN: UInt32 = 2u32
@@ -411,6 +425,7 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
                     let peer = netPalGetPeerName(shot, saPtr, saLenPtr)
                     if (peer.isErr()) {
                         let _ = netPalClose(shot)
+                        if (peer.errno() == SOCK_LINUX_ENOTCONN) { continue }
                         let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
                         let _ = netSockErrnoSet(peer.errno())
                         return -1
@@ -434,6 +449,7 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
         }
         let e = r.errno()
         if (e != SYS_EAGAIN) {
+            if (isWinTransientAcceptErr(e)) { continue }
             let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
             let _ = netSockErrnoSet(e)
             return -1
@@ -444,6 +460,7 @@ public func netSockAcceptTimeout(sock: Int64, addrPtr: UInt64, timeoutNs: UInt64
         let result = socketCompletion(inFd, IO_ACCEPT, saPtr, saLenPtr, 0i32, timeoutNs)
         if (result != IO_FALLBACK) {
             if (result >= 0i32) { outFd = result; break }
+            if (isWinTransientAcceptErr(-result)) { continue }
             let _ = netSchdfdUnlock(inFd, SCHDFD_EV_READ)
             let _ = netSockErrnoSet(mapWaitErr(-result))
             return -1

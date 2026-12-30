@@ -1613,7 +1613,7 @@ ApplyCangjieMethodStubFloat64:
 // 9. CalleeSavedRegistersStub / LocalRegionStub (C2R Boundary Stubs)
 // =============================================================================
 
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub
+    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0
     .def \funcNameStub
     .scl 2
     .type 32
@@ -1651,6 +1651,10 @@ ApplyCangjieMethodStubFloat64:
     xorl    %edx, %edx
     callq   MRT_CompleteWindowsExceptionReturn
     movq    -64(%rbp), %rax
+    .if \allocation
+    testq   %rax, %rax
+    jz      9f
+    .endif
     movq    -16(%rbp), %r14
     movq    -24(%rbp), %r13
     movq    -32(%rbp), %r12
@@ -1660,10 +1664,24 @@ ApplyCangjieMethodStubFloat64:
     leaq    0(%rbp), %rsp
     popq    %rbp
     retq
+    .if \allocation
+9:
+    callq   _CN5rt_eh19ehAllocationFailureHv
+    movq    %rax, %rcx
+    movq    -16(%rbp), %r14
+    movq    -24(%rbp), %r13
+    movq    -32(%rbp), %r12
+    movq    -40(%rbp), %rdi
+    movq    -48(%rbp), %rsi
+    movq    -56(%rbp), %rbx
+    leaq    0(%rbp), %rsp
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException
+    .endif
     .seh_endproc
     .endm
 
-    .macro CalleeSavedRegistersStubWithMoreArgs, funcName, funcNameStub
+    .macro CalleeSavedRegistersStubWithMoreArgs, funcName, funcNameStub, allocation=0
     .def \funcNameStub
     .scl 2
     .type 32
@@ -1703,6 +1721,10 @@ ApplyCangjieMethodStubFloat64:
     xorl    %edx, %edx
     callq   MRT_CompleteWindowsExceptionReturn
     movq    -64(%rbp), %rax
+    .if \allocation
+    testq   %rax, %rax
+    jz      9f
+    .endif
     movq    -16(%rbp), %r14
     movq    -24(%rbp), %r13
     movq    -32(%rbp), %r12
@@ -1712,6 +1734,20 @@ ApplyCangjieMethodStubFloat64:
     leaq    0(%rbp), %rsp
     popq    %rbp
     retq
+    .if \allocation
+9:
+    callq   _CN5rt_eh19ehAllocationFailureHv
+    movq    %rax, %rcx
+    movq    -16(%rbp), %r14
+    movq    -24(%rbp), %r13
+    movq    -32(%rbp), %r12
+    movq    -40(%rbp), %rdi
+    movq    -48(%rbp), %rsi
+    movq    -56(%rbp), %rbx
+    leaq    0(%rbp), %rsp
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException
+    .endif
     .seh_endproc
     .endm
 
@@ -1832,14 +1868,14 @@ CJ_MCC_ThrowException:
     CalleeSavedRegistersStub MCC_PackageInitComplete CJ_MCC_PackageInitComplete
     CalleeSavedRegistersStub MCC_PackageInitFail CJ_MCC_PackageInitFail
     CalleeSavedRegistersStub MCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub MCC_NewObject CJ_MCC_NewObject
-    CalleeSavedRegistersStub MCC_NewWeakRefObject CJ_MCC_NewWeakRefObject
-    CalleeSavedRegistersStub MCC_NewObjArray CJ_MCC_NewObjArray
-    CalleeSavedRegistersStub MCC_NewArray CJ_MCC_NewArray
-    CalleeSavedRegistersStub MCC_NewArray8 CJ_MCC_NewArray8
-    CalleeSavedRegistersStub MCC_NewArray16 CJ_MCC_NewArray16
-    CalleeSavedRegistersStub MCC_NewArray32 CJ_MCC_NewArray32
-    CalleeSavedRegistersStub MCC_NewArray64 CJ_MCC_NewArray64
+    CalleeSavedRegistersStub MCC_NewObject CJ_MCC_NewObject 1
+    CalleeSavedRegistersStub MCC_NewWeakRefObject CJ_MCC_NewWeakRefObject 1
+    CalleeSavedRegistersStub MCC_NewObjArray CJ_MCC_NewObjArray 1
+    CalleeSavedRegistersStub MCC_NewArray CJ_MCC_NewArray 1
+    CalleeSavedRegistersStub MCC_NewArray8 CJ_MCC_NewArray8 1
+    CalleeSavedRegistersStub MCC_NewArray16 CJ_MCC_NewArray16 1
+    CalleeSavedRegistersStub MCC_NewArray32 CJ_MCC_NewArray32 1
+    CalleeSavedRegistersStub MCC_NewArray64 CJ_MCC_NewArray64 1
     CalleeSavedRegistersStub MCC_InvokeGCImpl CJ_MCC_InvokeGC
     CalleeSavedRegistersStub MCC_FillInStackTraceImpl CJ_MCC_FillInStackTrace
     .globl CJ_MCC_FillInStackTraceImpl
@@ -1860,7 +1896,7 @@ CJ_MCC_ThrowException:
     CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
     CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
     CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
-    CalleeSavedRegistersStub MCC_NewPinnedObject CJ_MCC_NewPinnedObject
+    CalleeSavedRegistersStub MCC_NewPinnedObject CJ_MCC_NewPinnedObject 1
     CalleeSavedRegistersStub MCC_NewCJThread CJ_MCC_NewCJThread
     CalleeSavedRegistersStub MCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
     CalleeSavedRegistersStub MCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod
@@ -1874,8 +1910,8 @@ CJ_MCC_ThrowException:
     CalleeSavedRegistersStub MCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
     CalleeSavedRegistersStub MCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
     CalleeSavedRegistersStub MCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
-    CalleeSavedRegistersStub MCC_NewArrayGeneric CJ_MCC_NewArrayGeneric
-    CalleeSavedRegistersStub MCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject
+    CalleeSavedRegistersStub MCC_NewArrayGeneric CJ_MCC_NewArrayGeneric 1
+    CalleeSavedRegistersStub MCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject 1
     CalleeSavedRegistersStub MCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
     CalleeSavedRegistersStub MCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
     LocalRegionStub MCC_StartLocalRegion CJ_MCC_StartLocalRegion
@@ -2332,6 +2368,8 @@ CJ_MCC_ThrowStackOverflowError:
     .globl windowsStackOverflowBodyStart
 windowsStackOverflowBodyStart:
     callq   MCC_ThrowStackOverflowError
+    testq   %rax, %rax
+    jnz     .L_win_sof_throw
     movq    %rbp, %rcx
     xorl    %edx, %edx
     callq   MRT_CompleteWindowsExceptionReturn
@@ -2347,6 +2385,18 @@ windowsStackOverflowBodyEnd:
     leaq    0(%rbp), %rsp
     popq    %rbp
     retq
+.L_win_sof_throw:
+    movq    %rax, %rcx
+    movq     -8(%rbp), %r15
+    movq    -16(%rbp), %r14
+    movq    -24(%rbp), %r13
+    movq    -32(%rbp), %r12
+    movq    -40(%rbp), %rdi
+    movq    -48(%rbp), %rsi
+    movq    -56(%rbp), %rbx
+    leaq    0(%rbp), %rsp
+    popq    %rbp
+    jmp     CJ_MCC_ThrowException
     .seh_endproc
 
 // =============================================================================

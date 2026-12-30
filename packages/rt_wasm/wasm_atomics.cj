@@ -570,6 +570,15 @@ func invokeFinalizeThunk(data: CPointer<Unit>): Unit {
 }
 
 @C
+struct CjwFinalizerRootFrame {
+    var prev: UInt32 = 0u32
+    var ranges: UInt32 = 0u32
+    var nslots: UInt32 = 2u32
+    var obj: UInt32 = 0u32
+    var savedExc: UInt32 = 0u32
+}
+
+@C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
@@ -584,14 +593,22 @@ public func cjw_selfhost_invoke_finalizer(obj: UInt32, method: UInt32): Unit {
             ctx.write(0, cv)
         }
     }
+    var rootFrame = CjwFinalizerRootFrame()
+    rootFrame.prev = unsafe { cjw_get_root_top() }
+    rootFrame.ranges = 0u32
+    rootFrame.nslots = 2u32
+    rootFrame.obj = obj
+    rootFrame.savedExc = savedExc
+    unsafe { cjw_set_root_top(UInt32(CPointer<CjwFinalizerRootFrame>(inout rootFrame).toUIntNative())) }
     var call = CjwFinalizeCall()
     call.obj = obj
     call.method = method
     let _ = unsafe { cjw_call_catching(invokeFinalizeThunk, CPointer<Unit>(inout call)) }
+    unsafe { cjw_set_root_top(rootFrame.prev) }
     if (!ctx.isNull()) {
         unsafe {
             var cv = ctx.read(0)
-            cv.inFlightException = savedExc
+            cv.inFlightException = rootFrame.savedExc
             ctx.write(0, cv)
         }
     }

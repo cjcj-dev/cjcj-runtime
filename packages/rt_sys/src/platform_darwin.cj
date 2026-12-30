@@ -755,7 +755,9 @@ public func sysGetPid(): Int32 { return unsafe { getpid() } }
 public func sysGetTid(): Int32 {
     var tid = 0u64
     let r = unsafe { pthread_threadid_np(0u64, CPointer<UInt64>(inout tid)) }
-    return if (r == 0i32) { Int32(tid) } else { -1i32 }
+    if (r != 0i32) { return -1i32 }
+    let folded = UInt32((tid ^ (tid >> 31u64)) & 0x7FFF_FFFFu64)
+    return if (folded == 0u32) { 1i32 } else { Int32(folded) }
 }
 
 @When[os == "macOS" || os == "iOS"]
@@ -1599,8 +1601,9 @@ func darwinEpollPwaitCompat(kq: Int32, eventsAddr: UInt64, maxEvents: Int32, tim
     }
     // Only explicit sysEpollPwaitRaw callers need packed output. The
     // scheduler passes its native buffer straight to sysPollWait.
-    let cap = if (maxEvents > 256i32) { 256i32 } else { maxEvents }
-    var kevRaw = VArray<DarwinKevent, $256>(repeat: DarwinKevent())
+    // Keep the `@NoStackGrow` scratch array bounded to 1 KiB (32 * 32B).
+    let cap = if (maxEvents > 32i32) { 32i32 } else { maxEvents }
+    var kevRaw = VArray<DarwinKevent, $32>(repeat: DarwinKevent())
     let kevPtr = unsafe { CPointer<DarwinKevent>(inout kevRaw) }
     var ts = KernelTimespec()
     var tsPtr = CPointer<KernelTimespec>()

@@ -445,10 +445,18 @@ public func sysMunmap(addr: UInt64, length: UInt64): SysResult {
 @NoWriteBarrierRec
 public func sysMprotect(addr: UInt64, length: UInt64, prot: Int32): SysResult {
     var oldProt = 0u32
-    return if (unsafe { VirtualProtect(addr, UIntNative(length), winProtect(prot),
+    let winProt = winProtect(prot)
+    if (unsafe { VirtualProtect(addr, UIntNative(length), winProt,
         CPointer<UInt32>(inout oldProt)) } != 0i32) {
-        SysResult.make(0i64)
-    } else { sysWindowsError() }
+        return SysResult.make(0i64)
+    }
+    // Reserved-only regions (`MEM_RESERVE` via `VMEM_MAP_NORESERVE`) must be
+    // committed before protection changes succeed on Windows.
+    if (prot != VMEM_PROT_NONE) {
+        let p = unsafe { VirtualAlloc(addr, UIntNative(length), WIN_MEM_COMMIT, winProt) }
+        if (p != 0u64) { return SysResult.make(0i64) }
+    }
+    return sysWindowsError()
 }
 
 @When[os == "Windows"]

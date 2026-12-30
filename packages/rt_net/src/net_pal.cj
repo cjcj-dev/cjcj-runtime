@@ -541,7 +541,19 @@ func winNonblock(fd: UInt64): SysResult {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func netPalCreateSocket(domain: Int32, sockType: Int32, protocol: Int32): SysResult {
     if (netSockWinInit() != 0u64) { return SysResult.make(-Int64(SYS_EIO)) }
-    return winNonblock(unsafe { WSASocketW(domain, sockType, protocol, 0u64, 0u32, 1u32) })
+    let r = winNonblock(unsafe { WSASocketW(domain, sockType, protocol, 0u64, 0u32, 1u32) })
+    if (r.isOk() && sockType == NET_SOCK_DGRAM) {
+        // Disable SIO_UDP_CONNRESET (0x9800000C) so ICMP port-unreachable errors do not
+        // poison subsequent UDP recvfrom calls with WSAECONNRESET.
+        var enable: UInt32 = 0u32
+        var bytes: UInt32 = 0u32
+        let _ = unsafe {
+            WSAIoctl(UInt64(r.valI32()), 0x9800000Cu32,
+                UInt64(CPointer<UInt32>(inout enable).toUIntNative()), 4u32,
+                0u64, 0u32, CPointer<UInt32>(inout bytes), 0u64, 0u64)
+        }
+    }
+    return r
 }
 
 @When[os == "Windows"]

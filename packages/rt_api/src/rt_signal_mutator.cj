@@ -22,6 +22,8 @@ import rt_mem.{
     atomicLoadU64,
     atomicFenceSeqCst,
     rawReadU8,
+    rawReadU32,
+    rawWriteU32,
     rawReadU64,
     rawWriteU64,
     MEMORY_ORDER_SEQ_CST
@@ -126,6 +128,38 @@ public func rtSigPendingTake(table: UInt64, last: Int32): Int32 {
     return -1i32
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSigSetClearBit(set: UInt64, signal: UInt64): Unit {
+    if (signal == 0u64 || signal > 32u64) { return }
+    let mask = 1u32 << UInt32(signal - 1u64)
+    rawWriteU32(set, rawReadU32(set) & !mask)
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSigSetClearBit(set: UInt64, signal: UInt64): Unit {
+    let bit = signal - 1u64
+    let word = set + (bit >> 6u64) * 8u64
+    rawWriteU64(word, rawReadU64(word) & !(1u64 << (bit & 63u64)))
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSigSetAddBit(set: UInt64, signal: UInt64): Unit {
+    if (signal == 0u64 || signal > 32u64) { return }
+    let mask = 1u32 << UInt32(signal - 1u64)
+    rawWriteU32(set, rawReadU32(set) | mask)
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSigSetAddBit(set: UInt64, signal: UInt64): Unit {
+    let bit = signal - 1u64
+    let word = set + (bit >> 6u64) * 8u64
+    rawWriteU64(word, rawReadU64(word) | (1u64 << (bit & 63u64)))
+}
+
 // Drop every signal the runtime owns from a `sigset_t`. `marks` is the address of entry 0's
 // mark byte and `stride` the entry size of the handler table.
 @OverflowWrapping
@@ -140,9 +174,7 @@ public func rtSigMaskDropMarked(set: UInt64, marks: UInt64, stride: UInt64, nsig
     let end = UInt64(nsig)
     while (signal < end) {
         if (rawReadU8(marks + signal * stride) != 0u8) {
-            let bit = signal - 1u64
-            let word = set + (bit >> 6u64) * 8u64
-            rawWriteU64(word, rawReadU64(word) & !(1u64 << (bit & 63u64)))
+            rtSigSetClearBit(set, signal)
         }
         signal = signal + 1u64
     }
@@ -167,9 +199,7 @@ public func rtSigChainPlan(handler: UInt64, flags: UInt32, signal: Int32, mask: 
         return RT_SIG_CHAIN_NONE
     }
     if ((flags & RT_SA_NODEFER) == 0u32) {
-        let bit = UInt64(signal) - 1u64
-        let word = mask + (bit >> 6u64) * 8u64
-        rawWriteU64(word, rawReadU64(word) | (1u64 << (bit & 63u64)))
+        rtSigSetAddBit(mask, UInt64(signal))
     }
     var plan: Int32 = RT_SIG_CHAIN_CALL
     if ((flags & RT_SA_SIGINFO) != 0u32) {

@@ -21,6 +21,10 @@ import rt_sys.{
     VMEM_MAP_ANONYMOUS,
     SYS_DEFAULT_PAGE_SIZE
 }
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.sysDarwinPageSize
+@When[os == "Windows"]
+import rt_sys.sysWinPageSize
 
 // Linux `<asm-generic/siginfo.h>` `si_code` values for `SIGSEGV`.
 public const SIG_SEGV_MAPERR: Int32 = 1i32
@@ -37,10 +41,42 @@ public const FAULT_NON_CANONICAL: Int32 = 4i32
 // Null-deref guard window (first 64 KiB on Linux, `mmap_min_addr`).
 public const NULL_DEREF_GUARD_BYTES: UInt64 = 65536u64
 
+@When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
+const SAFEPOINT_PAGE_FALLBACK: UInt64 = 16384u64
+@When[(os != "macOS" && os != "iOS") || arch != "aarch64"]
+const SAFEPOINT_PAGE_FALLBACK: UInt64 = SYS_DEFAULT_PAGE_SIZE
+
 var g_safepointPage: UInt64 = 0u64
+var g_safepointPageSize: UInt64 = 0u64
 var g_safepointArmed: UInt32 = 0u32
 
-// Allocates the global 4 KiB safepoint polling page (initially `PROT_READ` = disarmed).
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func safepointQueryPageSize(): UInt64 {
+    let sz = sysDarwinPageSize()
+    return if (sz >= 4096u64 && (sz & (sz - 1u64)) == 0u64) { sz } else { SAFEPOINT_PAGE_FALLBACK }
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func safepointQueryPageSize(): UInt64 {
+    let sz = UInt64(sysWinPageSize())
+    return if (sz >= 4096u64 && (sz & (sz - 1u64)) == 0u64) { sz } else { SAFEPOINT_PAGE_FALLBACK }
+}
+
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func safepointQueryPageSize(): UInt64 {
+    return SAFEPOINT_PAGE_FALLBACK
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func safepointPageBytes(): UInt64 {
+    let sz = g_safepointPageSize
+    return if (sz != 0u64) { sz } else { SAFEPOINT_PAGE_FALLBACK }
+}
+
+// Allocates the global OS-page-sized safepoint polling page (initially `PROT_READ` = disarmed).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -49,9 +85,10 @@ public func safepointPageInit(): UInt64 {
     if (g_safepointPage != 0u64) {
         return g_safepointPage
     }
+    let pageSize = safepointQueryPageSize()
     let r = sysMmap(
         0u64,
-        SYS_DEFAULT_PAGE_SIZE,
+        pageSize,
         VMEM_PROT_READ,
         VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS,
         -1i32,
@@ -60,6 +97,7 @@ public func safepointPageInit(): UInt64 {
     if (r.isErr()) {
         return 0u64
     }
+    g_safepointPageSize = pageSize
     g_safepointPage = r.valU64()
     g_safepointArmed = 0u32
     return g_safepointPage
@@ -93,7 +131,7 @@ public func safepointPageArm(): Bool {
     if (page == 0u64) {
         return false
     }
-    let r = sysMprotect(page, SYS_DEFAULT_PAGE_SIZE, VMEM_PROT_NONE)
+    let r = sysMprotect(page, safepointPageBytes(), VMEM_PROT_NONE)
     if (r.isErr()) {
         return false
     }
@@ -111,7 +149,7 @@ public func safepointPageDisarm(): Bool {
     if (page == 0u64) {
         return false
     }
-    let r = sysMprotect(page, SYS_DEFAULT_PAGE_SIZE, VMEM_PROT_READ)
+    let r = sysMprotect(page, safepointPageBytes(), VMEM_PROT_READ)
     if (r.isErr()) {
         return false
     }
@@ -127,9 +165,11 @@ public func safepointPageDisarm(): Bool {
 public func safepointPageDestroy(): Unit {
     let page = g_safepointPage
     if (page != 0u64) {
+        let pageSize = safepointPageBytes()
         g_safepointPage = 0u64
+        g_safepointPageSize = 0u64
         g_safepointArmed = 0u32
-        let _ = sysMunmap(page, SYS_DEFAULT_PAGE_SIZE)
+        let _ = sysMunmap(page, pageSize)
     }
 }
 
@@ -150,7 +190,7 @@ public func classifySegvFault(
         return FAULT_NON_CANONICAL
     }
     let spPage = g_safepointPage
-    if (spPage != 0u64 && siAddr >= spPage && siAddr < spPage + SYS_DEFAULT_PAGE_SIZE && siCode == SIG_SEGV_ACCERR) {
+    if (spPage != 0u64 && siAddr >= spPage && siAddr < spPage + safepointPageBytes() && siCode == SIG_SEGV_ACCERR) {
         return FAULT_SAFEPOINT_POLL
     }
     if (stackGuardBase != 0u64 && stackGuardSize != 0u64 &&

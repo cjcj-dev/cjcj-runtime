@@ -380,8 +380,10 @@ struct CjwP3TimedWait {
 @OverflowWrapping
 func p3WaitTimedThunk(data: CPointer<Unit>): Unit {
     let tp = CPointer<CjwP3TimedWait>(data)
+    let payload = p3Await(unsafe { tp.read(0).operation })
+    // Re-read after await so mutations made to `timer` (e.g. `timer.ready`) are preserved.
     var tv = unsafe { tp.read(0) }
-    tv.operation.payload = p3Await(tv.operation)
+    tv.operation.payload = payload
     unsafe { tp.write(0, tv) }
 }
 

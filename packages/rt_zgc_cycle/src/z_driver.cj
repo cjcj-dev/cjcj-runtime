@@ -42,7 +42,7 @@ import rt_sched.{
 @When[os == "Windows"]
 import rt_sys.{sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle, sysWinProcessorCount}
 @When[os == "macOS" || os == "iOS"]
-import rt_sys.{sysDarwinCpuCount}
+import rt_sys.{sysDarwinCpuCount, sysThreadCreate}
 import rt_sys.{osAddrWait32, osAddrWakeOne32, osAddrWakeAll32, sysSchedGetAffinity}
 import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU64, atomicCasValU64, futexMutexLock, futexMutexUnlock}
 import rt_zgc.{zMarkTlsCreate, zMarkTlsDestroy, zU64ToU64Ptr}
@@ -54,7 +54,23 @@ foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UI
 @FastNative
 foreign func pthread_join(id: UInt64, result: UInt64): Int32
 
-@When[os != "Windows"]
+@When[os == "macOS" || os == "iOS"]
+const DARWIN_ZTHREAD_STACK_BYTES: UInt64 = 2u64 * 1024u64 * 1024u64
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zThreadStart(fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): UInt64 {
+    var id = 0u64
+    let r = sysThreadCreate(
+        unsafe { CPointer<UInt64>(inout id) },
+        DARWIN_ZTHREAD_STACK_BYTES,
+        UInt64(CPointer<Unit>(fn).toUIntNative()),
+        arg
+    )
+    return if (r.isOk()) { id } else { 0u64 }
+}
+
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zThreadStart(fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): UInt64 {
     var id = 0u64

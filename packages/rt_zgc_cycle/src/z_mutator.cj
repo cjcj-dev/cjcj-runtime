@@ -1126,6 +1126,19 @@ func zVisitExactSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, 
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitStackSlots(h: UInt64, row: BorrowedSlotRow, fp: UInt64, low: UInt64, high: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
+    if (row.width == 0u32) { return }
+    var stream = row.stream(UIntNative(fp), 8)
+    while (true) {
+        let slot = UInt64(unsafe { stream.nextSlotAddr() })
+        if (slot == 0u64) { break }
+        if (slot >= low && slot <= high - 8u64 && (slot & 7u64) == 0u64) {
+            zScanWords(h, slot, slot + 8u64, pair, stats)
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zVisitPrologueSaves(h: UInt64, prologue: FramePrologueView, caller: UInt64, low: UInt64, high: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>): Unit {
     if (prologue.calleeSavedBitmap == 0u32) { return }
     var regs = prologue.regStream()
@@ -1205,9 +1218,18 @@ func zScanStack(h: UInt64, low: UInt64, high: UInt64, first: UInt64, pair: UInt6
                 if (prevMapped && canExact) {
                     zVisitExactSlots(h, entry.baseSlotRow, caller, low, high, pair, stats)
                     zVisitExactSlots(h, entry.oopSlotRow, caller, low, high, pair, stats)
+                    zVisitStackSlots(h, entry.stackSlotRow, caller, low, high, pair, stats)
                     zVisitPrologueSaves(h, entry.prologue, caller, low, high, pair, stats)
                 } else {
                     zScanWords(h, cursor, caller, pair, stats)
+                    if (canExact) {
+                        // Incoming stack args (`SPSlotIdx`) and ELF arm64 callee-saved
+                        // slots live at positive offsets above `caller`, outside `[cursor, caller)`.
+                        zVisitExactSlots(h, entry.baseSlotRow, caller, caller, high, pair, stats)
+                        zVisitExactSlots(h, entry.oopSlotRow, caller, caller, high, pair, stats)
+                        zVisitStackSlots(h, entry.stackSlotRow, caller, low, high, pair, stats)
+                        zVisitPrologueSaves(h, entry.prologue, caller, low, high, pair, stats)
+                    }
                 }
             }
         }
@@ -1248,9 +1270,16 @@ func zRepinStack(h: UInt64, low: UInt64, high: UInt64, first: UInt64, old: UInt6
                 if (prevMapped && canExact) {
                     zRepinExactSlots(h, entry.baseSlotRow, caller, low, high, old)
                     zRepinExactSlots(h, entry.oopSlotRow, caller, low, high, old)
+                    zRepinExactSlots(h, entry.stackSlotRow, caller, low, high, old)
                     zRepinPrologueSaves(h, entry.prologue, caller, low, high, old)
                 } else {
                     zRepinWords(h, cursor, caller, old)
+                    if (canExact) {
+                        zRepinExactSlots(h, entry.baseSlotRow, caller, caller, high, old)
+                        zRepinExactSlots(h, entry.oopSlotRow, caller, caller, high, old)
+                        zRepinExactSlots(h, entry.stackSlotRow, caller, low, high, old)
+                        zRepinPrologueSaves(h, entry.prologue, caller, low, high, old)
+                    }
                 }
             }
         }

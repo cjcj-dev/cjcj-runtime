@@ -660,8 +660,10 @@ public func schedLiveSchdpollNotifyDel(fd: Int32, pd: UInt64): Int32 {
 // =============================================================================
 // 4. `SchdfdManager` ABI Bridge for `libcangjie-std-net.so` (`external.cpp`)
 // =============================================================================
-// `sizeof(SchdfdManager) == 2088` (`pthread_mutex_t initLock` @ +0 [40B], `slots[256]` @ +40 [2048B]).
-
+// `sizeof(SchdfdManager)` = `sizeof(pthread_mutex_t)` (64B on Darwin, 40B on Linux) + `slots[256]` (2048B).
+@When[os == "macOS" || os == "iOS"]
+const SCHDFD_MGR_SIZE: UInt64 = 2112u64
+@When[os != "macOS" && os != "iOS"]
 const SCHDFD_MGR_SIZE: UInt64 = 2088u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

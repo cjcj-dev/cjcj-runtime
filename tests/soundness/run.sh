@@ -260,4 +260,18 @@ else
     echo "FAIL n2cStackGrow ($rc)"
     failed=1
 fi
+# Live managed test: >10 ref args surviving prologue CJ_MCC_StackGrowStub under GC stress.
+"$sdk/bin/cjc" "$root/tests/soundness/stack_slot_args.cj" -O2 \
+    -L "$build/out/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -o "$build/stack_slot_args"
+if CJCJ_COSTACK_KB=16 CJCJ_GC_STRESS=1 CJCJ_POISON_SLAB=1 cjHeapSize=64MB \
+    LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    timeout 30 "$build/stack_slot_args"; then
+    echo "PASS stackSlotArgs"
+else
+    rc=$?
+    echo "FAIL stackSlotArgs ($rc)"
+    failed=1
+fi
 exit "$failed"
