@@ -26,7 +26,8 @@ import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_zgc.zGlobalsIsHeapAddress
 import rt_zgc_cycle.{
     zMccNewObject, zMccReadRefField, zMccReadStructField, zMccWriteStructField, zRuntimePinArray,
-    zMccCreateExportHandle, zMccRemoveExportedRef, Z_INVALID_EXPORT_HANDLE
+    zMccCreateExportHandle, zMccRemoveExportedRef, Z_INVALID_EXPORT_HANDLE,
+    zRuntimeRegisterRootRange, zRuntimeUnregisterRootRange
 }
 
 @FastNative
@@ -328,9 +329,13 @@ func rtApply(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt64, 
     // frame[1]: pinned receiver / mutable struct copy / ctor object
     // frame[2]: sret slot (SRET1: ObjRef*; SRET3: ObjRef; SRET0/2/enum: pre-allocated box)
     // frame[3]: pinned sret object (always unpinned even if callee overwrites frame[2])
-    var roots = VArray<UInt64, $4>(repeat: 0u64)
+    // frame[4..7]: intrusive ZGC root-range node for off-heap ref-bearing sret buffer
+    var roots = VArray<UInt64, $8>(repeat: 0u64)
     let frame = UInt64(unsafe { CPointer<UInt64>(inout roots).toUIntNative() })
     let result = rtApplyImpl(method, receiver, generic, actual, thisTi, isStatic, frame)
+    if (rawReadU64(frame + 48u64) != 0u64) {
+        zRuntimeUnregisterRootRange(frame + 32u64)
+    }
     var block = rawReadU64(frame)
     while (block != 0u64) {
         var n = rawReadU64(block + 16u64)
@@ -435,12 +440,6 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
             if (!rtPutGpr(args, state, obj)) { return 0u64 }
         }
     } else if (sret0 || sret2) {
-        if (retSize <= APPLY_INLINE_SRET_BYTES) {
-            sretBuf = sretInlinePtr
-        } else {
-            sretBuf = rtAllocNativeBuf(frame, retSize)
-            if (sretBuf == 0u64) { return 0u64 }
-        }
         if (!isRefTypeKind(kind) && !(isClassCtor && kind == TYPE_KIND_UNIT)) {
             if (retSize > 0xffff_fff7u64) { return 0u64 }
             let box = zMccNewObject(resultTi, UInt32(retSize + 8u64))
@@ -448,6 +447,15 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
             rawWriteU64(frame + 16u64, box)
             rawWriteU64(frame + 24u64, box)
             zRuntimePinArray(box, true)
+        }
+        if (retSize <= APPLY_INLINE_SRET_BYTES) {
+            sretBuf = sretInlinePtr
+        } else {
+            sretBuf = rtAllocNativeBuf(frame, retSize)
+            if (sretBuf == 0u64) { return 0u64 }
+            if ((rawReadU8(resultTi + TI_OFF_FLAG) & TYPE_FLAG_HAS_REF_FIELD) != 0u8) {
+                zRuntimeRegisterRootRange(frame + 32u64, sretBuf, sretBuf + ((retSize + 7u64) & !7u64))
+            }
         }
         sretArg = sretBuf
         if (!APPLY_SRET_IN_X8) {
@@ -466,6 +474,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
 
     var structCtorBuf = 0u64
     var structCtorSize = 0u64
+    var structCtorDirect = false
     if (isClassCtor || (isStructCtor && unknownStructCtor)) {
         let size = rawReadU32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET))
         if (size > 0xffff_fff7u32) { return 0u64 }
@@ -481,8 +490,15 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         if (box == 0u64) { return 0u64 }
         rawWriteU64(frame + 8u64, box)
         zRuntimePinArray(box, true)
+        var structCtorBp = 0u64
         if (structCtorSize == 0u64) {
             structCtorBuf = 0u64
+        } else if ((rawReadU8(ti + TI_OFF_FLAG) & TYPE_FLAG_HAS_REF_FIELD) != 0u8) {
+            // Construct ref-bearing structs directly inside the pinned managed box
+            // so ZGC scans and updates references installed mid-constructor.
+            structCtorBuf = box + 8u64
+            structCtorBp = box
+            structCtorDirect = true
         } else if (!hasSret && structCtorSize <= APPLY_INLINE_SRET_BYTES) {
             structCtorBuf = sretInlinePtr
         } else {
@@ -490,7 +506,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
             if (structCtorBuf == 0u64) { return 0u64 }
         }
         if (!rtPutGpr(args, state, structCtorBuf)) { return 0u64 }
-        if (!rtPutGpr(args, state, 0u64)) { return 0u64 } // $BP
+        if (!rtPutGpr(args, state, structCtorBp)) { return 0u64 } // $BP
     } else if (!isStatic) {
         if (ti == 0u64) { return 0u64 }
         var word = receiver
@@ -613,7 +629,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
     }
     if (isStructCtor) {
         let box = rawReadU64(frame + 8u64)
-        if (!unknownStructCtor && structCtorSize > 0u64) {
+        if (!unknownStructCtor && !structCtorDirect && structCtorSize > 0u64) {
             rtCopyValueToBox(box, ti, structCtorBuf, structCtorSize)
         }
         return box

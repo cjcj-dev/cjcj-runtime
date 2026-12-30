@@ -29,15 +29,31 @@ for prefix in ("MRT_", "CJ_MRT_"):
     expected[prefix + "LibraryOnLoadRetainedV1"] = "void(i64,i1,i64)"
 
 signatures = {}
+in_timer_reset = False
+saw_timer_reset = False
+timer_reset_has_seq_cst_fence = False
 for line in sys.stdin:
-    if not line.startswith("define "):
+    if line.startswith("define "):
+        in_timer_reset = "timerResetAt" in line
+        if in_timer_reset:
+            saw_timer_reset = True
+        match = re.search(r"(\w+) @(\w+)\((.*)\) ", line)
+        if match:
+            result, symbol, params = match.groups()
+            args = re.findall(r"(?:^|, )(ptr|i\d+)\b", params)
+            suffix = " sret" if "sret(" in params else ""
+            signatures[symbol] = f"{result}({','.join(args)}){suffix}"
         continue
-    match = re.search(r"(\w+) @(\w+)\((.*)\) ", line)
-    if match:
-        result, symbol, params = match.groups()
-        args = re.findall(r"(?:^|, )(ptr|i\d+)\b", params)
-        suffix = " sret" if "sret(" in params else ""
-        signatures[symbol] = f"{result}({','.join(args)}){suffix}"
+    if in_timer_reset:
+        if line.startswith("}"):
+            in_timer_reset = False
+        elif "cj_atomic_fence_seqcst" in line or "fence seq_cst" in line:
+            timer_reset_has_seq_cst_fence = True
+
+if not saw_timer_reset:
+    sys.exit("Missing timerResetAt definition in runtime.prelink.bc")
+if not timer_reset_has_seq_cst_fence:
+    sys.exit("FAIL timerResetFence: timerResetAt missing seq_cst fence (Dekker StoreLoad barrier)")
 
 for name in expected:
     if name not in bindings:
@@ -47,4 +63,4 @@ for name, target in bindings.items():
     if name in expected or actual.endswith(" sret"):
         if actual != expected.get(name):
             sys.exit(f"{name} -> {target}: got {actual}, expected {expected.get(name, 'no sret')}")
-print("PASS nativeAliases")
+print("PASS nativeAliases + timerResetFence")

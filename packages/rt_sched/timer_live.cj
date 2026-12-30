@@ -476,6 +476,10 @@ func timerResetAt(handle: UInt64, deadline: UInt64, period: UInt64, fnPtr: UInt6
         rawWriteU64(handle + TN_OFF_NEW_DDL, ddl)
         memStU32(state, if (ahead) { TIMER_MODIFIED_AHEAD } else { TIMER_MODIFIED_DELAYED }, MEMORY_ORDER_RELEASE)
         if (ahead) {
+            // Dekker StoreLoad barrier: order state publication before reading
+            // TH_OFF_ADJUST so timerHeapAdjust cannot clear TH_OFF_ADJUST and
+            // miss TIMER_MODIFIED_AHEAD while we observe the pre-clear value.
+            atomicFence(MEMORY_ORDER_SEQ_CST)
             let modified = u64ToU64Ptr(heap + TH_OFF_ADJUST)
             while (true) {
                 let old = memLdU64(modified, MEMORY_ORDER_ACQUIRE)

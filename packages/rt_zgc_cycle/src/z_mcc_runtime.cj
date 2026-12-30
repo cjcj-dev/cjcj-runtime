@@ -87,6 +87,7 @@ const ZRS_FINALIZER_CAP: UInt64 = 520u64
 const ZRS_WEAKREF_CAP: UInt64 = 528u64
 const ZRS_PENDING_CAP: UInt64 = 536u64
 const ZRS_CONFIGURED_MAX: UInt64 = 544u64
+const ZRS_ROOT_RANGES: UInt64 = 552u64        // intrusive list of temporary off-heap root ranges
 const ZRT_INITIAL_CAP: UInt64 = 1024u64
 const ZRT_DEDUP_CAP: UInt64 = 4096u64
 const ZRT_DEDUP_MASK: UInt64 = ZRT_DEDUP_CAP - 1u64
@@ -385,10 +386,12 @@ public func zRuntimeSetFinalizerStarter(starter: UInt64): Unit {
 public func zRuntimeSignalReferenceStop(): Unit {
     let s = zRtStatePeek()
     if (s == 0u64) { return }
+    zRtLock(s, ZRS_REF_LOCK)
     atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
     let futexPtr = CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX))
     let cur = atomicLoadAcquireU32(futexPtr)
     atomicStoreReleaseU32(futexPtr, cur + 1u32)
+    zRtUnlock(s, ZRS_REF_LOCK)
     let _ = osAddrWakeAll32(futexPtr)
 }
 
@@ -483,8 +486,7 @@ public func zRuntimeHeapShutdown(): UInt64 {
     if (s == 0u64) {
         return 0u64
     }
-    atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
-    let _ = osAddrWakeAll32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX)))
+    zRuntimeSignalReferenceStop()
     let heap = zLdAcq(s + ZRS_HEAP)
     if (heap != 0u64 && zLdAcq(heap + ZH_DRIVER) != 0u64) {
         let m = zRuntimeCurrentMutator(heap)
@@ -1147,6 +1149,9 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
     let dataPtr = candidate + UInt64(ARRAY_HEADER_SIZE)
     let hash = zFnv1aBytes(dataPtr, len)
     let cfg = zColor(h)
+    // Resolve mutator before taking ZRS_DEDUP_LOCK to preserve lock order
+    // (zRegistryLock -> ZRS_DEDUP_LOCK) and prevent AB-BA deadlock with pauses.
+    let m = zRuntimeCurrentMutator(h)
     zRtLock(s, ZRS_DEDUP_LOCK)
     var tbl = zLd(s + ZRS_DEDUP_TABLE)
     if (tbl == 0u64) {
@@ -1177,7 +1182,6 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
         } else if (eHash == hash && zLd(eRef + 8u64) == len &&
                    zBytesEqual(eRef + UInt64(ARRAY_HEADER_SIZE), dataPtr, len)) {
             if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
-                let m = zRuntimeCurrentMutator(h)
                 if (m != 0u64) { zMarkObject(h, eRef, m + ZM_TLS) }
             }
             zRtUnlock(s, ZRS_DEDUP_LOCK)
@@ -1191,6 +1195,58 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
     }
     zRtUnlock(s, ZRS_DEDUP_LOCK)
     return candidate
+}
+
+// Registers a caller-owned 32-byte intrusive node `{prev, next, low, high}` so ZGC
+// conservatively scans and repins an off-heap uncolored buffer (e.g. >512B sret).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeRegisterRootRange(node: UInt64, low: UInt64, high: UInt64): Unit {
+    if (node == 0u64 || low == 0u64 || high <= low) { return }
+    let s = zRtState()
+    if (s == 0u64) { return }
+    zRtLock(s, ZRS_EXPORT_LOCK)
+    let head = zLd(s + ZRS_ROOT_RANGES)
+    zSt(node, 0u64)
+    zSt(node + 8u64, head)
+    zSt(node + 16u64, low)
+    zSt(node + 24u64, high)
+    if (head != 0u64) { zSt(head, node) }
+    zSt(s + ZRS_ROOT_RANGES, node)
+    zRtUnlock(s, ZRS_EXPORT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func zRuntimeUnregisterRootRange(node: UInt64): Unit {
+    if (node == 0u64) { return }
+    let s = zRtStatePeek()
+    if (s == 0u64) { return }
+    zRtLock(s, ZRS_EXPORT_LOCK)
+    let prev = zLd(node)
+    let next = zLd(node + 8u64)
+    if (prev != 0u64) {
+        zSt(prev + 8u64, next)
+    } else if (zLd(s + ZRS_ROOT_RANGES) == node) {
+        zSt(s + ZRS_ROOT_RANGES, next)
+    }
+    if (next != 0u64) { zSt(next, prev) }
+    zSt(node, 0u64)
+    zSt(node + 8u64, 0u64)
+    zSt(node + 16u64, 0u64)
+    zSt(node + 24u64, 0u64)
+    zRtUnlock(s, ZRS_EXPORT_LOCK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zRepinRuntimeRootRanges(h: UInt64, old: UInt64): Unit {
+    let s = zRtStatePeek()
+    if (s == 0u64 || zLdAcq(s + ZRS_HEAP) != h) { return }
+    zRtLock(s, ZRS_EXPORT_LOCK)
+    var rNode = zLd(s + ZRS_ROOT_RANGES)
+    while (rNode != 0u64) {
+        zRepinWords(h, zLd(rNode + 16u64), zLd(rNode + 24u64), old)
+        rNode = zLd(rNode + 8u64)
+    }
+    zRtUnlock(s, ZRS_EXPORT_LOCK)
 }
 
 // =============================================================================
@@ -1227,6 +1283,13 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
                 }
             }
             i = i + 1u64
+        }
+    }
+    if (mark) {
+        var rNode = zLd(s + ZRS_ROOT_RANGES)
+        while (rNode != 0u64) {
+            zScanWords(h, zLd(rNode + 16u64), zLd(rNode + 24u64), h + ZH_DRIVER_TLS, CPointer<ZMarkStats>())
+            rNode = zLd(rNode + 8u64)
         }
     }
 

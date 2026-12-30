@@ -194,7 +194,8 @@ public func syncSleepNanos(nanos: Int64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSleepNanosUnsigned(nanos: UInt64): Unit {
     if (schedOnWorker()) {
-        let _ = schedLiveTimerSleep(Int64(nanos))
+        let clamped = if (nanos > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFu64 } else { nanos }
+        let _ = schedLiveTimerSleep(Int64(clamped))
         return
     }
     let srTok = syncEnterSaferegion()

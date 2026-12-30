@@ -973,6 +973,7 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
         if (concurrent) {
             zVisitCarriers(h, if (old == 0u64) { Z_JOB_ROOT_REPIN_YOUNG } else { Z_JOB_ROOT_REPIN_OLD })
         }
+        zRepinRuntimeRootRanges(h, old)
         zPruneForwardings(h, old == 0u64)
     } else if (old == 0u64 && zLd(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
         zPruneForwardings(h, true)

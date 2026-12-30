@@ -464,16 +464,10 @@ func timPublishOuter(list: UInt64, idx: UInt64, hdr: UInt64, ed: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
+func timRecordOuterLocked(mgr: UInt64, hdr: UInt64, ed: UInt64): UInt64 {
     if (ed == 0u64) {
         return 0u64
     }
-    let mgr = timManager()
-    if (mgr == 0u64) {
-        return 0u64
-    }
-    let lock = timLockPtr(mgr)
-    futexMutexLock(lock)
     let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
     let count = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
     var i = 0u64
@@ -482,7 +476,6 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
         let e = list + i * OEXT_BYTES
         let cur = rawReadU64(e + OEXT_OFF_ED)
         if (cur == ed) {
-            futexMutexUnlock(lock)
             return 1u64
         }
         if (cur == 0u64 && freeIdx == TIM_MAX_OUTER_EXTS) {
@@ -493,16 +486,35 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
     var idx = freeIdx
     if (idx == TIM_MAX_OUTER_EXTS) {
         if (count >= TIM_MAX_OUTER_EXTS) {
-            futexMutexUnlock(lock)
             return 0u64
         }
         idx = count
     }
     timPublishOuter(list, idx, hdr, ed)
     if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT), count + 1u64) }
-    timInvalidate()
+    return 2u64
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
+    if (ed == 0u64) {
+        return 0u64
+    }
+    let mgr = timManager()
+    if (mgr == 0u64) {
+        return 0u64
+    }
+    let lock = timLockPtr(mgr)
+    futexMutexLock(lock)
+    let status = timRecordOuterLocked(mgr, hdr, ed)
+    if (status == 2u64) {
+        timInvalidate()
+    }
     futexMutexUnlock(lock)
-    return 1u64
+    return if (status != 0u64) { 1u64 } else { 0u64 }
 }
 
 // Indexes all static TypeInfos, TypeTemplates, and OuterTypeExtensions from a loaded image.
@@ -540,12 +552,7 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
         let rel = rawReadU32(slot)
         if (rel != 0u32) {
             let ed = extRelativeRef(slot)
-            let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
-            let cnt = atomicLoadAcquireU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT))
-            if (cnt < TIM_MAX_OUTER_EXTS) {
-                timPublishOuter(list, cnt, hdr, ed)
-                atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT), cnt + 1u64)
-            }
+            let _ = timRecordOuterLocked(mgr, hdr, ed)
         }
         i = i + 1u64
     }
