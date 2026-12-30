@@ -78,6 +78,35 @@ func ptrOf(addr: UInt64): CPointer<UInt8> {
     return unsafe { CPointer<UInt8>() + Int64(addr) }
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func elfRangeValid(off: UInt64, len: UInt64, total: UInt64): Bool {
+    return off <= total && len <= total - off
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func elfCStrEqualsBounded(lhs: UInt64, limit: UInt64, rhs: UInt64): Bool {
+    var i = 0u64
+    while (i < limit) {
+        let c = rawReadU8(lhs + i)
+        if (c != rawReadU8(rhs + i)) {
+            return false
+        }
+        if (c == 0u8) {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
 // Writes "/proc/self/exe\0" (which == 0) or "/proc/self/auxv\0" (which == 1) at `dst` (>= 16 B).
 @OverflowWrapping
 @NoHeapAlloc
@@ -196,27 +225,28 @@ public func elfEntry(m: ElfMapping): UInt64 {
 @NoWriteBarrierRec
 public func elfFindSection(m: ElfMapping, name: CPointer<UInt8>, nameLen: Int64): ElfSection {
     var res = ElfSection()
-    if (!elfIsValid64(m)) {
+    if (!elfIsValid64(m) || nameLen < 0) {
         return res
     }
+    let uNameLen = UInt64(nameLen)
     let shoff = rawReadU64(m.base + 40u64)
     let shentsize = readU16(m.base + 58u64)
     let shnum = readU16(m.base + 60u64)
     let shstrndx = readU16(m.base + 62u64)
-    if (shoff == 0u64 || shentsize < 64u64 || shstrndx >= shnum || shoff + shnum * shentsize > m.size) {
+    if (shoff == 0u64 || shentsize < 64u64 || shstrndx >= shnum || !elfRangeValid(shoff, shnum * shentsize, m.size)) {
         return res
     }
     let strHdr = m.base + shoff + shstrndx * shentsize
     let strOff = rawReadU64(strHdr + 24u64)
     let strSize = rawReadU64(strHdr + 32u64)
-    if (strOff + strSize > m.size) {
+    if (!elfRangeValid(strOff, strSize, m.size)) {
         return res
     }
     var i = 0u64
     while (i < shnum) {
         let sh = m.base + shoff + i * shentsize
         let nameOff = UInt64(rawReadU32(sh))
-        if (nameOff + UInt64(nameLen) < strSize) {
+        if (uNameLen < strSize && nameOff < strSize - uNameLen) {
             let p = m.base + strOff + nameOff
             var k: Int64 = 0
             var eq = true
@@ -227,7 +257,7 @@ public func elfFindSection(m: ElfMapping, name: CPointer<UInt8>, nameLen: Int64)
                 }
                 k = k + 1
             }
-            if (eq && rawReadU8(p + UInt64(nameLen)) == 0u8) {
+            if (eq && rawReadU8(p + uNameLen) == 0u8) {
                 res.addr = rawReadU64(sh + 16u64)
                 res.offset = rawReadU64(sh + 24u64)
                 res.size = rawReadU64(sh + 32u64)
@@ -288,18 +318,23 @@ public func procAuxvGet(_: UInt64, _: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func elfMainLoadBias(m: ElfMapping, scratch: UInt64): UInt64 {
+    if (!elfIsValid64(m)) {
+        return 0u64
+    }
     let atPhdr = procAuxvGet(scratch, ELF_AT_PHDR)
-    if (atPhdr != 0u64 && elfIsValid64(m)) {
+    if (atPhdr != 0u64) {
         let phoff = rawReadU64(m.base + 32u64)
         let phentsize = readU16(m.base + 54u64)
         let phnum = readU16(m.base + 56u64)
-        var i = 0u64
-        while (i < phnum && phoff + (i + 1u64) * phentsize <= m.size) {
-            let ph = m.base + phoff + i * phentsize
-            if (rawReadU32(ph) == ELF_PT_PHDR) {
-                return atPhdr - rawReadU64(ph + 16u64)
+        if (phentsize >= 56u64) {
+            var i = 0u64
+            while (i < phnum && elfRangeValid(phoff, (i + 1u64) * phentsize, m.size)) {
+                let ph = m.base + phoff + i * phentsize
+                if (rawReadU32(ph) == ELF_PT_PHDR) {
+                    return atPhdr - rawReadU64(ph + 16u64)
+                }
+                i = i + 1u64
             }
-            i = i + 1u64
         }
     }
     let atEntry = procAuxvGet(scratch, ELF_AT_ENTRY)
@@ -403,7 +438,7 @@ public func elfFindSymbolAddr(m: ElfMapping, bias: UInt64, symName: UInt64): UIn
     let shoff = rawReadU64(m.base + 40u64)
     let shentsize = readU16(m.base + 58u64)
     let shnum = readU16(m.base + 60u64)
-    if (shoff == 0u64 || shentsize < 64u64 || shoff + shnum * shentsize > m.size) {
+    if (shoff == 0u64 || shentsize < 64u64 || !elfRangeValid(shoff, shnum * shentsize, m.size)) {
         return 0u64
     }
     var i = 0u64
@@ -416,19 +451,19 @@ public func elfFindSymbolAddr(m: ElfMapping, bias: UInt64, symName: UInt64): UIn
             let strIdx = UInt64(rawReadU32(sh + 40u64)) // sh_link
             let entSize = rawReadU64(sh + 56u64)
             let stride = if (entSize >= ELF_SYM64_BYTES) { entSize } else { ELF_SYM64_BYTES }
-            if (strIdx < shnum && symOff + symSize <= m.size) {
+            if (strIdx < shnum && elfRangeValid(symOff, symSize, m.size)) {
                 let strSh = m.base + shoff + strIdx * shentsize
                 let strOff = rawReadU64(strSh + 24u64)
                 let strSize = rawReadU64(strSh + 32u64)
-                if (strOff + strSize <= m.size) {
+                if (elfRangeValid(strOff, strSize, m.size)) {
                     var off = 0u64
-                    while (off + stride <= symSize) {
+                    while (stride <= symSize && off <= symSize - stride) {
                         let sym = m.base + symOff + off
                         let stName = UInt64(rawReadU32(sym))
                         let stShndx = readU16(sym + 6u64)
                         let stVal = rawReadU64(sym + 8u64)
                         if (stShndx != 0u64 && stName < strSize) {
-                            if (omCStrEquals(m.base + strOff + stName, symName)) {
+                            if (elfCStrEqualsBounded(m.base + strOff + stName, strSize - stName, symName)) {
                                 return stVal + bias
                             }
                         }
@@ -466,6 +501,7 @@ public func elfVdsoClockGettime(scratch: UInt64): UInt64 {
         if (rawReadU32(p) != ELF_PT_LOAD || (rawReadU32(p + 4u64) & 1u32) == 0u32 ||
             rawReadU64(p + 8u64) != 0u64 || rawReadU64(p + 16u64) != 0u64) { continue }
         let size = rawReadU64(p + 32u64)
+        if (size == 0u64 || size > (!0u64) - page) { continue }
         m.size = (size + page - 1u64) & !(page - 1u64)
         // x86-64 exports __vdso_clock_gettime, arm64 __kernel_clock_gettime.
         @When[arch == "x86_64"]

@@ -349,7 +349,8 @@ func peMatchSectionName(img: PeImage, hdr: PeHeaderInfo, shAddr: UInt64,
         let strTabOff = hdr.symbolTableOffset + UInt64(hdr.numberOfSymbols) * PE_COFF_SYMBOL_SIZE
         if (strTabOff + 4u64 <= img.size) {
             let strTabSize = UInt64(rawReadU32(img.base + strTabOff))
-            if (strOff + UInt64(nameLen) < strTabSize && strTabOff + strOff + UInt64(nameLen) < img.size) {
+            let uNameLen = UInt64(nameLen)
+            if (uNameLen < strTabSize && strOff < strTabSize - uNameLen && strTabOff + strOff + uNameLen < img.size) {
                 let p = img.base + strTabOff + strOff
                 var k: Int64 = 0
                 while (k < nameLen) {
@@ -403,7 +404,10 @@ public func peFindSection(img: PeImage, name: CPointer<UInt8>, nameLen: Int64): 
             let rawSize = rawReadU32(sh + PE_SEC_OFF_RAW_SIZE)
             let rawPtr = rawReadU32(sh + PE_SEC_OFF_RAW_PTR)
             let chars = rawReadU32(sh + PE_SEC_OFF_CHAR)
-            let effSize = if (vsize != 0u32) { UInt64(vsize) } else { UInt64(rawSize) }
+            var effSize = if (vsize != 0u32) { UInt64(vsize) } else { UInt64(rawSize) }
+            if (!img.isMemoryMapped && effSize > UInt64(rawSize)) {
+                effSize = UInt64(rawSize)
+            }
 
             res.virtualAddress = vaddr
             res.virtualSize = vsize
@@ -438,7 +442,7 @@ public func peFindSection(img: PeImage, name: CPointer<UInt8>, nameLen: Int64): 
 public func peGetDataDirectory(img: PeImage, dirIndex: Int64): PeDataDirectory {
     var dd = PeDataDirectory()
     let hdr = peParseHeader(img)
-    if (!hdr.valid || dirIndex < 0 || UInt32(dirIndex) >= hdr.numDataDirectories) {
+    if (!hdr.valid || dirIndex < 0 || UInt64(dirIndex) >= UInt64(hdr.numDataDirectories)) {
         return dd
     }
     let off = hdr.dataDirectoryOffset + UInt64(dirIndex) * 8u64

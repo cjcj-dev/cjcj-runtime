@@ -201,7 +201,7 @@ public unsafe func findFuncRangeByPC(
     var lo: UInt32 = 0u32
     var hi: UInt32 = count
     while (lo + 1u32 < hi) {
-        let mid = (lo + hi) >> 1
+        let mid = lo + ((hi - lo) >> 1)
         let midEntry = ranges.read(Int64(mid))
         if (midEntry.startPC <= key) {
             lo = mid
@@ -236,6 +236,8 @@ public unsafe func findFuncRangeByPC(
 public const STACKMAP_FORMAT_PURE: UInt32 = 0u32
 public const STACKMAP_COMPRESSED_BIT: UInt32 = 1u32
 public const STACKMAP_OOP_SLOT_BIT: UInt32 = 2u32
+public const STACKMAP_MAX_ROW_BITS: UInt32 = 1024u32
+public const STACKMAP_MAX_SLOTS: UInt32 = 1048576u32
 
 public const VARINT_TAG_LEN: UInt32 = 4u32
 public const VARINT_MAX_INLINE_TAG: UInt32 = 11u32
@@ -290,6 +292,27 @@ public struct BitsCursor {
         return b0 | b1 | b2 | b3 | b4
     }
 
+    // Reads only the exact 1..5 bytes covering `[bitPos, bitPos + min(bitLen, 32))` so
+    // short reads near the end of a stackmap section never over-read past the record.
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public unsafe func readNeededBytesLE(bitLen: UInt32): UInt64 {
+        if (bitLen == 0u32 || addr.isNull()) {
+            return 0u64
+        }
+        let clamped = if (bitLen >= 32u32) { 32u32 } else { bitLen }
+        let needBytes = ((bitPos & 7u32) + clamped + 7u32) >> 3
+        var acc = UInt64(addr.read(0))
+        if (needBytes >= 2u32) { acc |= UInt64(addr.read(1)) << 8 }
+        if (needBytes >= 3u32) { acc |= UInt64(addr.read(2)) << 16 }
+        if (needBytes >= 4u32) { acc |= UInt64(addr.read(3)) << 24 }
+        if (needBytes >= 5u32) { acc |= UInt64(addr.read(4)) << 32 }
+        return acc
+    }
+
     // Reads `0..32` bits starting at `(addr, bitPos)` (`BitsManager::GetBits`, `StackMapTable.h:54-58`).
     @Frozen
     @NoHeapAlloc
@@ -300,7 +323,7 @@ public struct BitsCursor {
         if (bitLen == 0u32) {
             return 0u32
         }
-        let shifted = connect5BytesLE() >> UInt64(bitPos & 7u32)
+        let shifted = readNeededBytesLE(bitLen) >> UInt64(bitPos & 7u32)
         if (bitLen >= 32u32) {
             return UInt32(shifted & 0xFFFF_FFFFu64)
         }
@@ -325,15 +348,15 @@ public struct BitsCursor {
         return low | (high << 32)
     }
 
-    // Advances cursor by `bitsLen` bits (`BitsManager::GetNext`, `StackMapTable.h:59-71`).
+    // Advances cursor by a 64-bit bit offset without UInt32 wrap-around.
     @Frozen
     @NoHeapAlloc
     @NoStackGrow
     @NoWriteBarrierRec
     @OverflowWrapping
-    public func next(bitsLen: UInt32): BitsCursor {
+    public func nextU64(bitsLen: UInt64): BitsCursor {
         let addrStep = bitsLen >> 3
-        let bitStep = bitsLen & 7u32
+        let bitStep = UInt32(bitsLen & 7u64)
         var nextAddr = unsafe { addr + Int64(addrStep) }
         var nextBitPos = bitPos + bitStep
         if (nextBitPos >= 8u32) {
@@ -344,6 +367,16 @@ public struct BitsCursor {
         out.addr = nextAddr
         out.bitPos = nextBitPos
         return out
+    }
+
+    // Advances cursor by `bitsLen` bits (`BitsManager::GetNext`, `StackMapTable.h:59-71`).
+    @Frozen
+    @NoHeapAlloc
+    @NoStackGrow
+    @NoWriteBarrierRec
+    @OverflowWrapping
+    public func next(bitsLen: UInt32): BitsCursor {
+        return nextU64(UInt64(bitsLen))
     }
 }
 
@@ -594,23 +627,30 @@ public struct StackMapTableView {
         let c3 = decodeVarInt(cur); cur = cur.next(c3.bitLen); t.lineNumBitsLen = c3.value
         let c4 = decodeVarInt(cur); cur = cur.next(c4.bitLen); t.derivePtrBitsLen = c4.value
 
-        var rowBits = STACKMAP_PC_OFF_BITS + t.regBitsLen + t.slotBitsLen + t.lineNumBitsLen + t.derivePtrBitsLen
+        var rowBits: UInt64 = UInt64(STACKMAP_PC_OFF_BITS) + UInt64(t.regBitsLen) + UInt64(t.slotBitsLen) +
+            UInt64(t.lineNumBitsLen) + UInt64(t.derivePtrBitsLen)
 
         if (hasStackPointerMap) {
             let s0 = decodeVarInt(cur); cur = cur.next(s0.bitLen); t.stackRegBitsLen = s0.value
             let s1 = decodeVarInt(cur); cur = cur.next(s1.bitLen); t.stackSlotBitsLen = s1.value
-            rowBits += t.stackRegBitsLen + t.stackSlotBitsLen
+            rowBits += UInt64(t.stackRegBitsLen) + UInt64(t.stackSlotBitsLen)
         }
         if (stackMapHasOopSlot(format)) {
             let o0 = decodeVarInt(cur); cur = cur.next(o0.bitLen); t.oopRegBitsLen = o0.value
             let o1 = decodeVarInt(cur); cur = cur.next(o1.bitLen); t.oopSlotBitsLen = o1.value
-            rowBits += t.oopRegBitsLen + t.oopSlotBitsLen
+            rowBits += UInt64(t.oopRegBitsLen) + UInt64(t.oopSlotBitsLen)
         }
         let pad = decodeVarInt(cur); cur = cur.next(pad.bitLen); t.paddingBitsLen = pad.value
 
-        t.data = cur.next(t.paddingBitsLen)
-        t.rowBitsLen = rowBits
-        t.nextTable = t.data.next(rowBits * t.recordNum)
+        t.data = cur.nextU64(UInt64(t.paddingBitsLen))
+        if (rowBits > UInt64(STACKMAP_MAX_ROW_BITS)) {
+            t.recordNum = 0u32
+            t.rowBitsLen = 0u32
+            t.nextTable = t.data
+            return t
+        }
+        t.rowBitsLen = UInt32(rowBits)
+        t.nextTable = t.data.nextU64(rowBits * UInt64(t.recordNum))
         return t
     }
 
@@ -620,7 +660,7 @@ public struct StackMapTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func pcOffsetAt(row: UInt32): UInt32 {
-        return data.next(row * rowBitsLen).getBits(STACKMAP_PC_OFF_BITS)
+        return data.nextU64(UInt64(row) * UInt64(rowBitsLen)).getBits(STACKMAP_PC_OFF_BITS)
     }
 
     @Frozen
@@ -629,8 +669,9 @@ public struct StackMapTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func derivePtrIdxAt(row: UInt32): UInt32 {
-        let skip = row * rowBitsLen + STACKMAP_PC_OFF_BITS + regBitsLen + slotBitsLen + lineNumBitsLen
-        return data.next(skip).getBits(derivePtrBitsLen)
+        let skip = UInt64(row) * UInt64(rowBitsLen) + UInt64(STACKMAP_PC_OFF_BITS) +
+            UInt64(regBitsLen) + UInt64(slotBitsLen) + UInt64(lineNumBitsLen)
+        return data.nextU64(skip).getBits(derivePtrBitsLen)
     }
 
     // L7 Single-Pass Binary Search (`StackMapTable::FindRow`, `StackMapTable.h:532-567`,
@@ -644,7 +685,7 @@ public struct StackMapTableView {
         if (recordNum == 0u32) {
             return StackMapRow(STACKMAP_LOOKUP_ZERO_ENTRIES, 0u32)
         }
-        if (framePC < startPC) {
+        if (framePC < startPC || (framePC - startPC) > 0xFFFF_FFFF) {
             return StackMapRow(STACKMAP_LOOKUP_PC_MISS, 0u32)
         }
         let targetPCOff = UInt32(framePC - startPC)
@@ -662,7 +703,7 @@ public struct StackMapTableView {
             return StackMapRow(STACKMAP_LOOKUP_FOUND, right)
         }
         while (left <= right) {
-            let mid = (left + right) >> 1
+            let mid = left + ((right - left) >> 1)
             let midPCOff = pcOffsetAt(mid)
             if (midPCOff == targetPCOff) {
                 return StackMapRow(STACKMAP_LOOKUP_FOUND, mid)
@@ -687,7 +728,7 @@ public struct StackMapTableView {
     @OverflowWrapping
     public unsafe func getIdxSetAtRow(row: UInt32): StackMapIdxSet {
         var out = StackMapIdxSet()
-        var cur = data.next(row * rowBitsLen + STACKMAP_PC_OFF_BITS)
+        var cur = data.nextU64(UInt64(row) * UInt64(rowBitsLen) + UInt64(STACKMAP_PC_OFF_BITS))
         out.regIdx = cur.getBits(regBitsLen); cur = cur.next(regBitsLen)
         out.slotIdx = cur.getBits(slotBitsLen); cur = cur.next(slotBitsLen)
         out.lineNumIdx = cur.getBits(lineNumBitsLen); cur = cur.next(lineNumBitsLen)
@@ -710,7 +751,7 @@ public struct StackMapTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func getDerivedPtrRows(currentStart: UInt32, totalDerivedRows: UInt32): UInt32 {
-        if (currentStart == 0u32 || currentStart > totalDerivedRows) {
+        if (currentStart == 0u32 || currentStart > totalDerivedRows || totalDerivedRows == 0xFFFF_FFFFu32) {
             return 0u32
         }
         var nextStart = totalDerivedRows + 1u32
@@ -750,7 +791,7 @@ public struct RegTableView {
         let c0 = decodeVarInt(cur); cur = cur.next(c0.bitLen); t.recordNum = c0.value
         let c1 = decodeVarInt(cur); cur = cur.next(c1.bitLen); t.bitsLen = c1.value
         t.data = cur
-        t.nextTable = cur.next(t.bitsLen * t.recordNum)
+        t.nextTable = cur.nextU64(UInt64(t.bitsLen) * UInt64(t.recordNum))
         return t
     }
 
@@ -760,7 +801,7 @@ public struct RegTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func getActiveRegBits(row: UInt32): UInt64 {
-        return data.next(row * bitsLen).getBits64(bitsLen)
+        return data.nextU64(UInt64(row) * UInt64(bitsLen)).getBits64(bitsLen)
     }
 }
 
@@ -844,6 +885,7 @@ public struct StackSlotStream {
     // Active WAH all-ones run state (`pendingOnesCount` slots starting at `onesCursor`, stepping `-wordBytes`).
     public var onesCursor: UIntNative = 0
     public var pendingOnesCount: UIntNative = 0
+    public var budget: UInt32 = STACKMAP_MAX_SLOTS
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
     public init() {}
@@ -900,12 +942,17 @@ public struct StackSlotStream {
                         remaining = 0u32
                         return 0
                     }
-                    let count = UIntNative(run.value) * 31
+                    let count = UInt64(run.value) * 31u64
+                    if (count > UInt64(budget)) {
+                        remaining = 0u32
+                        return 0
+                    }
+                    budget -= UInt32(count)
                     if (ones) {
                         onesCursor = slotCursor
-                        pendingOnesCount = count
+                        pendingOnesCount = UIntNative(count)
                     }
-                    slotCursor = slotCursor - count * wordBytes
+                    slotCursor = slotCursor - UIntNative(count) * wordBytes
                     bits = bits.next(consumed)
                     remaining -= consumed
                     continue
@@ -947,9 +994,16 @@ public struct SlotTableView {
         let c0 = decodeVarInt(cur); cur = cur.next(c0.bitLen); t.recordNum = c0.value
         let c1 = decodeVarInt(cur); cur = cur.next(c1.bitLen); t.baseOffBitsLen = c1.value
         let c2 = decodeVarInt(cur); cur = cur.next(c2.bitLen); t.bitMapBitsLen = c2.value
-        t.rowBitsLen = t.baseOffBitsLen + t.bitMapBitsLen
+        let rowBits = UInt64(t.baseOffBitsLen) + UInt64(t.bitMapBitsLen)
         t.data = cur
-        t.nextTable = cur.next(t.recordNum * t.rowBitsLen)
+        if (rowBits > 0xFFFF_FFFFu64) {
+            t.recordNum = 0u32
+            t.rowBitsLen = 0u32
+            t.nextTable = cur
+            return t
+        }
+        t.rowBitsLen = UInt32(rowBits)
+        t.nextTable = cur.nextU64(UInt64(t.recordNum) * rowBits)
         return t
     }
 
@@ -960,7 +1014,7 @@ public struct SlotTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func getBaseOffset(row: UInt32): Int32 {
-        let raw = data.next(row * rowBitsLen).getBits(baseOffBitsLen)
+        let raw = data.nextU64(UInt64(row) * UInt64(rowBitsLen)).getBits(baseOffBitsLen)
         if (baseOffBitsLen == 8u32) {
             return Int32(Int8(UInt8(raw & 0xFFu32)))
         }
@@ -981,7 +1035,7 @@ public struct SlotTableView {
         if (row >= recordNum) {
             return r
         }
-        r.bitmap = data.next(row * rowBitsLen + baseOffBitsLen)
+        r.bitmap = data.nextU64(UInt64(row) * UInt64(rowBitsLen) + UInt64(baseOffBitsLen))
         r.width = bitMapBitsLen
         r.baseOffset = getBaseOffset(row)
         r.compressed = stackMapIsCompressed(slotFormat)
@@ -1005,7 +1059,7 @@ public struct LineNumTableView {
         let c0 = decodeVarInt(cur); cur = cur.next(c0.bitLen); t.recordNum = c0.value
         let c1 = decodeVarInt(cur); cur = cur.next(c1.bitLen); t.lineNumBitsLen = c1.value
         t.data = cur
-        t.nextTable = cur.next(t.lineNumBitsLen * t.recordNum)
+        t.nextTable = cur.nextU64(UInt64(t.lineNumBitsLen) * UInt64(t.recordNum))
         return t
     }
 
@@ -1015,7 +1069,7 @@ public struct LineNumTableView {
     @NoWriteBarrierRec
     @OverflowWrapping
     public unsafe func getLineNumber(row: UInt32): UInt32 {
-        return data.next(row * lineNumBitsLen).getBits(lineNumBitsLen)
+        return data.nextU64(UInt64(row) * UInt64(lineNumBitsLen)).getBits(lineNumBitsLen)
     }
 }
 
@@ -1053,7 +1107,7 @@ public struct DerivedPtrTableView {
     @OverflowWrapping
     public unsafe func getPair(row: UInt32): DerivedPtrPair {
         var p = DerivedPtrPair()
-        let rowBits = data.next(row * rowBitsLen)
+        let rowBits = data.nextU64(UInt64(row) * UInt64(rowBitsLen))
         p.regIdx = rowBits.getBits(regBitsLen)
         p.slotIdx = rowBits.next(regBitsLen).getBits(slotBitsLen)
         return p
@@ -1184,18 +1238,18 @@ public unsafe func decodeFrameEntryInPlace(
 @NoWriteBarrierRec
 @OverflowWrapping
 func smReadBits(base: CPointer<UInt8>, bitCursor: UInt64, bitLen: UInt32): UInt32 {
-    if (bitLen == 0u32) {
+    if (bitLen == 0u32 || base.isNull()) {
         return 0u32
     }
+    let clamped = if (bitLen >= 32u32) { 32u32 } else { bitLen }
     let p = unsafe { base + Int64(bitCursor >> 3) }
     let pos = bitCursor & 7u64
-    let pack = unsafe {
-        UInt64(p.read(0)) |
-        (UInt64(p.read(1)) << 8) |
-        (UInt64(p.read(2)) << 16) |
-        (UInt64(p.read(3)) << 24) |
-        (UInt64(p.read(4)) << 32)
-    }
+    let needBytes = (pos + UInt64(clamped) + 7u64) >> 3
+    var pack = unsafe { UInt64(p.read(0)) }
+    if (needBytes >= 2u64) { pack |= unsafe { UInt64(p.read(1)) << 8 } }
+    if (needBytes >= 3u64) { pack |= unsafe { UInt64(p.read(2)) << 16 } }
+    if (needBytes >= 4u64) { pack |= unsafe { UInt64(p.read(3)) << 24 } }
+    if (needBytes >= 5u64) { pack |= unsafe { UInt64(p.read(4)) << 32 } }
     let shifted = pack >> pos
     if (bitLen >= 32u32) {
         return UInt32(shifted & 0xFFFF_FFFFu64)
@@ -1320,7 +1374,7 @@ public unsafe func rtStackMapDecodeLineNum(
     framePC: UIntNative,
     hasStackPointerMap: Bool
 ): UInt32 {
-    if (stackMapPtr.isNull() || framePC < startPC) {
+    if (stackMapPtr.isNull() || framePC < startPC || (framePC - startPC) > 0xFFFF_FFFF) {
         return 0u32
     }
     var cur: UInt64 = 0u64
@@ -1359,6 +1413,9 @@ public unsafe func rtStackMapDecodeLineNum(
         rowBits += UInt64(o0) + UInt64(o1)
     }
     let padBits = smVarIntValue(stackMapPtr, cur); cur += smVarIntBitLen(stackMapPtr, cur)
+    if (rowBits > UInt64(STACKMAP_MAX_ROW_BITS)) {
+        return 0u32
+    }
     let framesData = cur + UInt64(padBits)
 
     // L7 single-pass binary search (`StackMapTable::FindRow`, `StackMapTable.h:532-567`)
@@ -1380,7 +1437,7 @@ public unsafe func rtStackMapDecodeLineNum(
         foundRow = right
     } else {
         while (left <= right) {
-            let mid = (left + right) >> 1
+            let mid = left + ((right - left) >> 1)
             let midOff = smReadBits(stackMapPtr, framesData + UInt64(mid) * rowBits, STACKMAP_PC_OFF_BITS)
             if (midOff == targetOff) {
                 found = true

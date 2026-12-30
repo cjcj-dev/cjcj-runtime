@@ -183,6 +183,9 @@ func dcGetNumber(cx: UInt64, s: UInt64): UInt64 {
         if (d == 62u64) {
             return DM_NPOS
         }
+        if (v > (DM_NPOS - 62u64) / 62u64) {
+            return DM_NPOS
+        }
         v = v * 62u64 + d
         i = i + 1u64
     }

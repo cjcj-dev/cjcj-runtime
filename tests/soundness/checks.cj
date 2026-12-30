@@ -12,13 +12,14 @@ import rt_mem.{
 }
 import rt_obj.{
     scanEhTable, TypeInfoRaw, TTYPE_ENC_ABS_PTR, TTYPE_ENC_OMIT, CALLSITE_ENC_ULEB128,
-    TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET
+    TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET,
+    BitsCursor, StackMapTableView, StackSlotStream, STACKMAP_FORMAT_PURE
 }
 import rt_sched.{MN_DISPATCH, MN_RETURN}
 import rt_zgc.{zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, g_cjStoreGoodMask, g_cjLoadBadMask}
 import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt, zMccInvokeGC, zMccNewObject,
     zRuntimeRegisterRootRange, zRuntimeUnregisterRootRange}
-import rt_sys.{vmemCommitAnon, vmemRelease}
+import rt_sys.{vmemCommitAnon, vmemGuardPages, vmemRelease}
 import rt_zgc.{zMarkStripeSetCreate, zMarkTlsCreate, zMarkTlsPop, zMarkTlsPush, zMarkTlsFlush,
     zMarkTlsIsEmpty, ZMarkStackEntry, Z_MARK_STACK_FIRST_CAPACITY}
 
@@ -603,5 +604,73 @@ func spawnTaskOverflowNoDrop(): Int32 {
         i += 1u64
     }
     if (!rtApiShutdown()) { return 9i32 }
+    return 0i32
+}
+
+// Regression test for lane21 CBMC stackmap findings:
+// 1. BitsCursor.getBits loads only needed bytes (1-byte record flush against PROT_NONE).
+// 2. StackMapTableView.decode computes rowBits * recordNum in UInt64 and caps rowBits.
+// 3. getDerivedPtrRows rejects totalDerivedRows == 0xFFFFFFFF without wrap.
+// 4. StackSlotStream bounds WAH run-length expansion by budget.
+@C
+func stackMapBoundsAndOverflow(): Int32 {
+    let mem = vmemCommitAnon(8192u64)
+    if (mem == 0u64) { return 1i32 }
+    if (!vmemGuardPages(mem + 4096u64, 4096u64)) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 2i32
+    }
+
+    // 1. 1-byte record 0x04 at mem+4095 flush against PROT_NONE guard page.
+    let lastByte = mem + 4095u64
+    rawWriteU8(lastByte, 0x04u8)
+    let cur1 = BitsCursor(unsafe { CPointer<UInt8>() + Int64(lastByte) }, 0u32)
+    if (unsafe { cur1.getBits(4u32) } != 4u32) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 3i32
+    }
+
+    // 2. u32 rowBits * recordNum overflow: recordNum = 0x10000000 (tag=15 + u32), all other fields = 0 (tag=0).
+    // Bits layout: [0..3]=15, [4..35]=0x10000000, [36..]=0 -> rowBits=32, 32 * 0x10000000 = 0x200000000 bits = 0x40000000 bytes.
+    let tblAddr = mem
+    rawWriteU64(tblAddr, 0u64)
+    rawWriteU64(tblAddr + 8u64, 0u64)
+    rawWriteU8(tblAddr, 0x0Fu8)        // tag=15 (bits 0..3), low 4 bits of recordNum = 0 (bits 4..7)
+    rawWriteU8(tblAddr + 4u64, 0x01u8) // bit 32 set => (0x10000000 << 4) = 0x1_0000_0000 -> byte 4 bit 0!
+    let tbl = unsafe {
+        StackMapTableView.decode(BitsCursor(CPointer<UInt8>() + Int64(tblAddr), 0u32), STACKMAP_FORMAT_PURE, false)
+    }
+    if (tbl.recordNum != 0x1000_0000u32 || tbl.rowBitsLen != 32u32) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 4i32
+    }
+    let deltaBytes = UInt64(tbl.nextTable.addr.toUIntNative()) - UInt64(tbl.data.addr.toUIntNative())
+    if (deltaBytes != 0x4000_0000u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 5i32
+    }
+
+    // 3. getDerivedPtrRows with totalDerivedRows == 0xFFFFFFFF must return 0 (no wrap).
+    var emptyTbl = StackMapTableView()
+    if (unsafe { emptyTbl.getDerivedPtrRows(1u32, 0xFFFF_FFFFu32) } != 0u32) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 6i32
+    }
+
+    // 4. WAH run-length bomb: isLiteral=0 (bit 0), ones=1 (bit 1), tag=15 (bits 2..5), run=0xFFFFFFFF (bits 6..37).
+    let wahAddr = mem + 64u64
+    rawWriteU64(wahAddr, 0x0000_003F_FFFF_FFFEu64)
+    var s = StackSlotStream()
+    s.bits = BitsCursor(unsafe { CPointer<UInt8>() + Int64(wahAddr) }, 0u32)
+    s.slotCursor = 0x1000_0000
+    s.wordBytes = 8
+    s.remaining = 38u32
+    s.compressed = true
+    if (unsafe { s.nextSlotAddr() } != 0) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 7i32
+    }
+
+    let _ = vmemRelease(mem, 8192u64)
     return 0i32
 }

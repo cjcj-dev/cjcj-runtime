@@ -249,7 +249,8 @@ for name in heapLayout threadLayout schedulerLayout \
     zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock \
     syncStarvingHandoffNoSteal timerPeriodicStopAndResetMoving \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
-    slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers; do
+    slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
+    binaryParserBoundsAndOverflow stackMapBoundsAndOverflow; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

@@ -496,6 +496,10 @@ public func machoFindCjMetadataHeader(m: MachoMapping): UInt64 {
         return 0u64
     }
     let hdr = sec.runtimeAddr
+    let last = hdr + (CJ_HDR_SIZE_V2 - 1u64)
+    if (last < hdr || !machoContainsAddr(m, hdr) || !machoContainsAddr(m, last)) {
+        return 0u64
+    }
     if (!cjHeaderIsValid(hdr)) {
         return 0u64
     }

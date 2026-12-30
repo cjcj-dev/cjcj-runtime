@@ -184,9 +184,10 @@ unwindPCForC2NStubStart:
 .L_c2n_stack_ok:
 
     movq    %rbp, %rsi             // fa = rbp
-    leaq    unwindPCForC2NStub(%rip), %rdi
+    leaq    .L_unwindPCForC2NStub(%rip), %rdi
     .global unwindPCForC2NStub
 unwindPCForC2NStub:
+.L_unwindPCForC2NStub:
     movq    %r15, %rdx             // threadLocalData
     callq   MRT_C2N_Enter@PLT      // merged: SaveC2NContext + EnterSaferegion
     // Preserve the full 64-bit saferegion token in a nonvolatile register.
@@ -352,6 +353,7 @@ unwindPCForC2NFailureEnd:
     .global CJ_MCC_N2CStub
     .type   CJ_MCC_N2CStub, @function
 CJ_MCC_N2CStub:
+.L_n2c_range_start:
     .cfi_startproc
     pushq   %rbp
     .cfi_def_cfa_offset 16
@@ -458,7 +460,7 @@ CJ_MCC_N2CStub:
     .global unwindPCForN2CStub
 unwindPCForN2CStub:
 
-    leaq    CJ_MCC_N2CStub(%rip), %r11
+    leaq    .L_n2c_range_start(%rip), %r11
     cmpq    %r11, %rax
     jb      .L_n2c_ret_ok
     leaq    .L_n2c_range_end(%rip), %r11
@@ -1112,13 +1114,14 @@ unwindPCForSafepointHandlerStubStart:
     movq    %rbp, %rsi
     movq    %r15, %rcx
     movq    $3,   %rdx
-    leaq    unwindPCForSafepointHandlerStub(%rip), %rdi
+    leaq    .L_unwindPCForSafepointHandlerStub(%rip), %rdi
     callq   MRT_UpdateUwContext@PLT
 
     movq    %r15, %rdi
     callq   HandleSafepoint@PLT
     .global unwindPCForSafepointHandlerStub
 unwindPCForSafepointHandlerStub:
+.L_unwindPCForSafepointHandlerStub:
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
     movq    %rax, %rdi
@@ -1197,13 +1200,14 @@ unwindPCForReturnSafepointHandlerStubStart:
     movq    %rbp, %rsi
     movq    %r15, %rcx
     movq    $3,   %rdx
-    leaq    unwindPCForReturnSafepointHandlerStub(%rip), %rdi
+    leaq    .L_unwindPCForReturnSafepointHandlerStub(%rip), %rdi
     callq   MRT_UpdateUwContext@PLT
 
     movq    %r15, %rdi
     callq   HandleReturnSafepoint@PLT
     .global unwindPCForReturnSafepointHandlerStub
 unwindPCForReturnSafepointHandlerStub:
+.L_unwindPCForReturnSafepointHandlerStub:
     callq   MRT_GetThreadLocalData@PLT
     movq    %rax, %r15
     movq    %rax, %rdi
@@ -1280,7 +1284,7 @@ unwindPCForStackGrowStubStart:
     movq    %rbp, %rsi
     movq    $1,   %rdx
     movq    %r15, %rcx
-    leaq    unwindPCForStackGrowStub(%rip), %rdi
+    leaq    .L_unwindPCForStackGrowStub(%rip), %rdi
     callq   MRT_UpdateUwContext@PLT
 
     movq    %rbp,    %rdi
@@ -1289,6 +1293,7 @@ unwindPCForStackGrowStubStart:
     callq   MRT_StackGrow@PLT
     .global unwindPCForStackGrowStub
 unwindPCForStackGrowStub:
+.L_unwindPCForStackGrowStub:
     cmpq    $-1, %rax
     je      .Lstack_grow_overflow
 

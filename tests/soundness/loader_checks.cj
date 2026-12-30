@@ -1,7 +1,7 @@
 package rt_loader
 
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero, futexMutexLock, futexMutexUnlock, atomicLoadAcquireU32, atomicFetchAddU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicStoreReleaseU64, cpuPause}
-import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield, osAddrWakeAll32}
+import rt_sys.{vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32}
 
 // Regression test for Bug 6: loaderIndexImageMetadata must reuse cleared
 // outer-extension slots after loaderPurgeImageMetadata instead of exhausting
@@ -1276,5 +1276,155 @@ func loaderFormalDlopenUnloadFixes(): Int32 {
         atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }) != 2u32) {
         return 34i32
     }
+    return 0i32
+}
+
+// Regression test for lane21 CBMC binary parser findings (ELF, PE, Mach-O)
+// backed by a real PROT_NONE guard page so any 1-byte over-read faults immediately.
+@C
+func binaryParserBoundsAndOverflow(): Int32 {
+    let mem = vmemCommitAnon(8192u64)
+    if (mem == 0u64) { return 1i32 }
+    if (!vmemGuardPages(mem + 4096u64, 4096u64)) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 2i32
+    }
+
+    // --- ELF64 tests ---
+    // Place a 386-byte ELF image flush against the guard page: [mem+3710, mem+4096).
+    let elfBase = mem + 4096u64 - 386u64
+    rawMemZero(elfBase, 386u64)
+    rawWriteU32(elfBase, 0x464c457fu32) // "\x7fELF"
+    rawWriteU8(elfBase + 4u64, 2u8)     // ELFCLASS64
+    rawWriteU8(elfBase + 5u64, 1u8)     // ELFDATA2LSB
+    rawWriteU64(elfBase + 24u64, 0x1000u64) // e_entry
+    rawWriteU64(elfBase + 32u64, 64u64)     // e_phoff
+    rawWriteU64(elfBase + 40u64, 192u64)    // e_shoff
+    rawWriteU8(elfBase + 54u64, 56u8)       // e_phentsize = 56
+    rawWriteU8(elfBase + 56u64, 1u8)        // e_phnum = 1
+    rawWriteU8(elfBase + 58u64, 64u8)       // e_shentsize = 64
+    rawWriteU8(elfBase + 60u64, 3u8)        // e_shnum = 3
+    rawWriteU8(elfBase + 62u64, 1u8)        // e_shstrndx = 1
+
+    // sh[1]: strtab at offset 384, size 2 (unterminated "sy" flush against guard page!)
+    rawWriteU32(elfBase + 192u64 + 64u64 + 4u64, 3u32)   // SHT_STRTAB
+    rawWriteU64(elfBase + 192u64 + 64u64 + 24u64, 384u64) // sh_offset
+    rawWriteU64(elfBase + 192u64 + 64u64 + 32u64, 2u64)   // sh_size
+    rawWriteU8(elfBase + 384u64, 115u8) // 's'
+    rawWriteU8(elfBase + 385u64, 121u8) // 'y'
+
+    // sh[2]: symtab at offset 160, size 24, link=1, entsize=24
+    rawWriteU32(elfBase + 192u64 + 128u64 + 4u64, 2u32)   // SHT_SYMTAB
+    rawWriteU64(elfBase + 192u64 + 128u64 + 24u64, 160u64)
+    rawWriteU64(elfBase + 192u64 + 128u64 + 32u64, 24u64)
+    rawWriteU32(elfBase + 192u64 + 128u64 + 40u64, 1u32)  // sh_link = 1
+    rawWriteU64(elfBase + 192u64 + 128u64 + 56u64, 24u64) // sh_entsize
+    rawWriteU32(elfBase + 160u64, 0u32)      // st_name = 0 ("sy" unterminated)
+    rawWriteU8(elfBase + 166u64, 1u8)        // st_shndx = 1
+    rawWriteU64(elfBase + 168u64, 0x77u64)   // st_value
+
+    var em = ElfMapping()
+    em.base = elfBase
+    em.size = 386u64
+    var symQuery: VArray<UInt8, $4> = [115u8, 121u8, 109u8, 0u8] // "sym\0"
+    let symAddr = UInt64(unsafe { CPointer<UInt8>(inout symQuery).toUIntNative() })
+    // Unterminated .strtab right before PROT_NONE must return 0 without faulting.
+    if (elfFindSymbolAddr(em, 1u64, symAddr) != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 3i32
+    }
+
+    // Wrap e_shoff + e_shnum*e_shentsize -> must return found=false without faulting.
+    rawWriteU64(elfBase + 40u64, 0xFFFF_FFFF_FFFF_FFC0u64)
+    rawWriteU8(elfBase + 60u64, 1u8)
+    rawWriteU8(elfBase + 62u64, 0u8)
+    if (elfFindSection(em, unsafe { CPointer<UInt8>(inout symQuery) }, 3).found) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 4i32
+    }
+    if (elfFindSymbolAddr(em, 1u64, symAddr) != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 5i32
+    }
+
+    // Wrap strtab sh_offset + sh_size -> must return found=false.
+    rawWriteU64(elfBase + 40u64, 192u64)
+    rawWriteU8(elfBase + 60u64, 3u8)
+    rawWriteU8(elfBase + 62u64, 1u8)
+    rawWriteU64(elfBase + 192u64 + 64u64 + 24u64, 64u64)
+    rawWriteU64(elfBase + 192u64 + 64u64 + 32u64, 0xFFFF_FFFF_FFFF_FFC0u64)
+    if (elfFindSection(em, unsafe { CPointer<UInt8>(inout symQuery) }, 3).found) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 6i32
+    }
+
+    // Wrap symtab sh_offset + sh_size -> must return 0.
+    rawWriteU64(elfBase + 192u64 + 128u64 + 24u64, 0xFFFF_FFFF_FFFF_FFE8u64)
+    if (elfFindSymbolAddr(em, 1u64, symAddr) != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 7i32
+    }
+
+    // --- PE32+ tests ---
+    let peBase = mem + 4096u64 - 664u64
+    rawMemZero(peBase, 664u64)
+    rawWriteU8(peBase, 0x4Du8); rawWriteU8(peBase + 1u64, 0x5Au8) // "MZ"
+    rawWriteU32(peBase + 0x3Cu64, 64u32)      // e_lfanew = 64
+    rawWriteU32(peBase + 64u64, 0x4550u32)    // "PE\0\0"
+    rawWriteU8(peBase + 70u64, 1u8)           // NumberOfSections = 1
+    rawWriteU8(peBase + 84u64, 128u8)         // SizeOfOptionalHeader = 128 (112 + 2*8)
+    rawWriteU8(peBase + 88u64, 0x0Bu8); rawWriteU8(peBase + 89u64, 0x02u8) // PE32+ magic 0x20B
+    rawWriteU32(peBase + 196u64, 2u32)        // NumberOfRvaAndSizes = 2
+    // Section 0 at offset 216: ".header", VirtualSize=336, SizeOfRawData=0, PointerToRawData=664
+    rawWriteU8(peBase + 216u64, 46u8); rawWriteU8(peBase + 217u64, 104u8)
+    rawWriteU8(peBase + 218u64, 101u8); rawWriteU8(peBase + 219u64, 97u8)
+    rawWriteU8(peBase + 220u64, 100u8); rawWriteU8(peBase + 221u64, 101u8)
+    rawWriteU8(peBase + 222u64, 114u8)
+    rawWriteU32(peBase + 224u64, 336u32)      // VirtualSize = 336
+    rawWriteU32(peBase + 232u64, 0u32)        // SizeOfRawData = 0
+    rawWriteU32(peBase + 236u64, 664u32)      // PointerToRawData = 664 (right at guard page)
+
+    let peImg = peImageFromFileBuffer(peBase, 664u64)
+    var hdrName: VArray<UInt8, $8> = [46u8, 104u8, 101u8, 97u8, 100u8, 101u8, 114u8, 0u8] // ".header"
+    let peSec = peFindSection(peImg, unsafe { CPointer<UInt8>(inout hdrName) }, 7)
+    // In file-buffer mode, effective size MUST be clamped to SizeOfRawData (0), never VirtualSize (336).
+    if (!peSec.found || peSec.size != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 8i32
+    }
+    // High-bit dirIndex 0x100000000 must not truncate to UInt32(0) and index 32 GiB out of bounds.
+    let badDd = peGetDataDirectory(peImg, 0x1_0000_0000i64)
+    if (badDd.valid) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 9i32
+    }
+
+    // --- Mach-O 64 test ---
+    let moBase = mem
+    rawMemZero(moBase, 288u64)
+    rawWriteU32(moBase, MACHO_MH_MAGIC_64)
+    rawWriteU32(moBase + 16u64, 1u32)   // ncmds = 1
+    rawWriteU32(moBase + 20u64, 152u32) // sizeofcmds = 72 + 80
+    rawWriteU32(moBase + 32u64, MACHO_LC_SEGMENT_64)
+    rawWriteU32(moBase + 36u64, 152u32) // cmdsize = 72 + 80
+    // segname "__DATA_CONST"
+    rawWriteU64(moBase + 40u64, 0x435f415441445f5fu64)
+    rawWriteU64(moBase + 48u64, 0x0000000054534e4fu64)
+    rawWriteU64(moBase + 56u64, 0x4000u64) // vmaddr
+    rawWriteU64(moBase + 64u64, 0x1000u64) // vmsize
+    rawWriteU32(moBase + 92u64, 3u32)      // initprot
+    rawWriteU32(moBase + 96u64, 1u32)      // nsects = 1
+    // section "__cjmetaheader" with corrupt addr=8 (outside __DATA_CONST [0x4000, 0x5000))
+    rawWriteU64(moBase + 104u64, 0x6174656d6a635f5fu64)
+    rawWriteU64(moBase + 112u64, 0x0000726564616568u64)
+    rawWriteU64(moBase + 136u64, 8u64)     // section_64.addr = 8 (unmapped!)
+    rawWriteU64(moBase + 144u64, 336u64)   // section_64.size = 336
+    let moMap = MachoMapping.make(moBase, 288u64, 0i64)
+    if (machoFindCjMetadataHeader(moMap) != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 10i32
+    }
+
+    let _ = vmemRelease(mem, 8192u64)
     return 0i32
 }

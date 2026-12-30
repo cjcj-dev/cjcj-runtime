@@ -408,7 +408,7 @@ if (CJCJ_BUILD_NATIVE)
     _cjcj_add_package(rt_sync SOURCES ${_rt_sync_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_sched_CJO}")
     _cjcj_add_package(rt_eh SOURCES ${_rt_eh_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_obj_CJO}" "${CJCJ_PKG_rt_loader_CJO}")
     _cjcj_add_package(rt_api SOURCES ${_rt_api_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_obj_CJO}" "${CJCJ_PKG_rt_loader_CJO}" "${CJCJ_PKG_rt_zgc_CJO}" "${CJCJ_PKG_rt_sched_CJO}" "${CJCJ_PKG_rt_zgc_cycle_CJO}" "${CJCJ_PKG_rt_sync_CJO}" "${CJCJ_PKG_rt_eh_CJO}")
-    _cjcj_add_package(rt_diag SOURCES ${_rt_diag_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}")
+    _cjcj_add_package(rt_diag SOURCES ${_rt_diag_srcs} DEPS "${CJCJ_PKG_rt_asm_CJO}" "${CJCJ_PKG_rt_sys_CJO}" "${CJCJ_PKG_rt_mem_CJO}" "${CJCJ_PKG_rt_sync_CJO}")
 
     set(_have_rt_net FALSE)
     if (IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_net")

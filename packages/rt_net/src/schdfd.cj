@@ -244,7 +244,10 @@ func registerEntry(fd: Int32, attach: Bool): Int32 {
     if (attach) {
         let rc = attachEntry(entry, fd)
         if (rc != 0i32) {
-            atomicStoreReleaseU32(actPtr, gen)
+            // Retire the generation on rollback so any kevent harvested before
+            // a partial EV_ADD failure (e.g. Darwin kqWatch) cannot match a
+            // subsequent registration on the same fd slot.
+            atomicStoreReleaseU32(actPtr, gen + 4u32)
             return rc
         }
     }
