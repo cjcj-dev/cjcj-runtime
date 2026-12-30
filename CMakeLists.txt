@@ -870,23 +870,27 @@ if (CJCJ_BUILD_WASM)
     set(_wasm_runtime_a "${_lib_out}/libcangjie-runtime.a")
     set(_worker "${_out}/wasm_worker.o")
     set(_wasm_start "${_out}/wasm_start.o")
+    set(_wasm_eh_jspi "${_out}/wasm_eh_jspi.o")
     set(_worker_flags)
     set(_worker_threads off)
     if (CJW_THREADS)
         set(_worker_threads on)
         list(APPEND _worker_flags -matomics -mbulk-memory)
     endif()
+    set(_eh_jspi_flags ${_worker_flags} -mexception-handling -mreference-types)
     _global_asm("${_worker}" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/asm/wasm_worker.cj"
         CFG ",cjw_threads=${_worker_threads}" FLAGS ${_worker_flags})
     _global_asm("${_wasm_start}" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/asm/wasm_start.cj"
         FLAGS ${_worker_flags})
+    _global_asm("${_wasm_eh_jspi}" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/asm/wasm_eh_jspi.cj"
+        CFG ",cjw_threads=${_worker_threads}" FLAGS ${_eh_jspi_flags})
     add_custom_command(
         OUTPUT "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
         COMMAND "${CMAKE_COMMAND}" -E copy "${CJCJ_PKG_rt_wasm_A}" "${_wasm_runtime_a}"
-        COMMAND "${_cjcj_ar}" rcs "${_wasm_runtime_a}" "${_worker}" "${_wasm_start}"
+        COMMAND "${_cjcj_ar}" rcs "${_wasm_runtime_a}" "${_worker}" "${_wasm_start}" "${_wasm_eh_jspi}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}" "${_wasm_start}"
+        DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}" "${_wasm_start}" "${_wasm_eh_jspi}"
         VERBATIM)
     add_custom_target(cjcj-runtime-wasm ALL DEPENDS "${_wasm_runtime_a}" "${CJCJ_PKG_rt_wasm_MODULE}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a")
     install(FILES "${_wasm_runtime_a}" DESTINATION "lib/${_tuple}")

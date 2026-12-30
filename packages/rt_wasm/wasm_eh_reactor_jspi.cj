@@ -24,12 +24,51 @@ public func cjw_set_eh_throw_hook(hook: CFunc<(UInt32) -> Unit>): Unit {
     g_hasEhThrowHook = if (CPointer<Unit>(hook).isNull()) { 0u8 } else { 1u8 }
 }
 
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_wasm_throw(exception: UInt32): Unit
+
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_wasm_sp(): UInt32
+
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_call_with_cleanup(
+    call: CFunc<(CPointer<Unit>) -> Unit>,
+    data: CPointer<Unit>,
+    cleanup: CFunc<(CPointer<Unit>, Bool) -> Unit>
+): Unit
+
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_call_catching(
+    call: CFunc<(CPointer<Unit>) -> Unit>,
+    data: CPointer<Unit>
+): Bool
+
+@When[arch != "wasm32"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func cjw_wasm_throw(_: UInt32): Unit {
+    if (workerGet(WORKER_CATCH_DEPTH) == 0u32 && g_abortOnError != 0u8) {
+        unsafe { _exit(CJW_RC_EXCEPTION) }
+    }
+}
+
+@When[arch != "wasm32"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func cjw_wasm_sp(): UInt32 { return 0u32 }
+
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func cjw_inflight_exception(): UInt32 {
-    return unsafe { cjwContextPtr().read(0).inFlightException }
+    return wasmReadU32(unsafe { cjw_context() } + 16u32)
 }
 
 @C
@@ -37,16 +76,11 @@ public func cjw_inflight_exception(): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_ThrowException(exception: UInt32): Unit {
-    let p = cjwContextPtr()
-    var cv = unsafe { p.read(0) }
-    cv.inFlightException = exception
-    unsafe { p.write(0, cv) }
+    wasmWriteU32(unsafe { cjw_context() } + 16u32, exception)
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exception) }
     }
-    if (workerGet(WORKER_CATCH_DEPTH) == 0u32 && g_abortOnError != 0u8) {
-        unsafe { _exit(CJW_RC_EXCEPTION) }
-    }
+    unsafe { cjw_wasm_throw(exception) }
 }
 
 @C
@@ -54,13 +88,11 @@ public func CJ_MCC_ThrowException(exception: UInt32): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_WasmRethrow(): Unit {
-    let exc = unsafe { cjwContextPtr().read(0).inFlightException }
+    let exc = wasmReadU32(unsafe { cjw_context() } + 16u32)
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exc) }
     }
-    if (workerGet(WORKER_CATCH_DEPTH) == 0u32 && g_abortOnError != 0u8) {
-        unsafe { _exit(CJW_RC_EXCEPTION) }
-    }
+    unsafe { cjw_wasm_throw(exc) }
 }
 
 @C
@@ -93,12 +125,10 @@ public func CJ_MCC_BeginCatch(wrapper: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_EndCatch(): Unit {
-    let p = cjwContextPtr()
-    var cv = unsafe { p.read(0) }
-    cv.inFlightException = 0u32
-    unsafe { p.write(0, cv) }
+    wasmWriteU32(unsafe { cjw_context() } + 16u32, 0u32)
 }
 
+@When[arch != "wasm32"]
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -108,15 +138,16 @@ public func cjw_call_with_cleanup(
     data: CPointer<Unit>,
     cleanup: CFunc<(CPointer<Unit>, Bool) -> Unit>
 ): Unit {
-    let prevExc = unsafe { cjwContextPtr().read(0).inFlightException }
+    let prevExc = wasmReadU32(unsafe { cjw_context() } + 16u32)
     workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) + 1u32)
     unsafe { call(data) }
     if (workerGet(WORKER_CATCH_DEPTH) > 0u32) { workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) - 1u32) }
-    let nowExc = unsafe { cjwContextPtr().read(0).inFlightException }
+    let nowExc = wasmReadU32(unsafe { cjw_context() } + 16u32)
     let unwinding = (nowExc != 0u32) && (nowExc != prevExc)
     unsafe { cleanup(data, unwinding) }
 }
 
+@When[arch != "wasm32"]
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -125,18 +156,14 @@ public func cjw_call_catching(
     call: CFunc<(CPointer<Unit>) -> Unit>,
     data: CPointer<Unit>
 ): Bool {
-    let p = cjwContextPtr()
-    var cv = unsafe { p.read(0) }
-    let saved = cv.inFlightException
-    cv.inFlightException = 0u32
-    unsafe { p.write(0, cv) }
+    let ctxSlot = unsafe { cjw_context() } + 16u32
+    let saved = wasmReadU32(ctxSlot)
+    wasmWriteU32(ctxSlot, 0u32)
     workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) + 1u32)
     unsafe { call(data) }
     if (workerGet(WORKER_CATCH_DEPTH) > 0u32) { workerSet(WORKER_CATCH_DEPTH, workerGet(WORKER_CATCH_DEPTH) - 1u32) }
-    let thrown = unsafe { p.read(0).inFlightException }
-    var cv2 = unsafe { p.read(0) }
-    cv2.inFlightException = saved
-    unsafe { p.write(0, cv2) }
+    let thrown = wasmReadU32(ctxSlot)
+    wasmWriteU32(ctxSlot, saved)
     return thrown == 0u32
 }
 
@@ -1126,6 +1153,22 @@ public func cjw_jspi_stack_limit(): UInt32 {
     return g_activeFiber - JSPI_STACK_BYTES
 }
 
+@When[arch == "wasm32"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
+    let slabAddr = fiberAddr - JSPI_FIBER_OFFSET
+    let stackStart = slabAddr + JSPI_GUARD_BYTES
+    let canary = wasmReadU32(stackStart - 4u32)
+    if (fiberAddr != g_activeFiber ||
+        sp < stackStart || sp > fiberAddr || (sp & 15u32) != 0u32 ||
+        canary != JSPI_CANARY) {
+        cjwTrapNow()
+    }
+}
+
+@When[arch != "wasm32"]
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
@@ -1146,12 +1189,13 @@ func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
 func enterFiber(fiberAddr: UInt32, hostSP: UInt32): Unit {
     let _ = unsafe { cjw_host_context() }
     unsafe { cjw_heap_lock() }
-    let fp = CPointer<CjwJspiFiber>(wasmMemPtr(fiberAddr))
-    var fv = unsafe { fp.read(0) }
-    fv.hostSP = hostSP
-    fv.parent = g_activeFiber
-    fv.host = unsafe { cjw_switch_context(fv.owner, false) }
-    unsafe { fp.write(0, fv) }
+    // Write only header fields (+0..+12) so fiber->context (+16) mutated by
+    // cjw_switch_context is never overwritten with a stale struct snapshot.
+    let owner = wasmReadU32(fiberAddr + 12u32)
+    wasmWriteU32(fiberAddr + 0u32, hostSP)
+    wasmWriteU32(fiberAddr + 4u32, g_activeFiber)
+    let host = unsafe { cjw_switch_context(owner, false) }
+    wasmWriteU32(fiberAddr + 8u32, host)
     g_activeFiber = fiberAddr
     unsafe { cjw_heap_unlock() }
 }
@@ -1186,13 +1230,14 @@ public func cjw_fiber_create(hostSP: UInt32): UInt32 {
 public func cjw_fiber_suspend(fiberAddr: UInt32, sp: UInt32): UInt32 {
     checkFiberStack(fiberAddr, sp)
     unsafe { cjw_heap_lock() }
-    let fp = CPointer<CjwJspiFiber>(wasmMemPtr(fiberAddr))
-    var fv = unsafe { fp.read(0) }
-    fv.owner = unsafe { cjw_switch_context(fv.host, false) }
-    unsafe { fp.write(0, fv) }
-    g_activeFiber = fv.parent
+    let hostSP = wasmReadU32(fiberAddr + 0u32)
+    let parent = wasmReadU32(fiberAddr + 4u32)
+    let host = wasmReadU32(fiberAddr + 8u32)
+    let owner = unsafe { cjw_switch_context(host, false) }
+    wasmWriteU32(fiberAddr + 12u32, owner)
+    g_activeFiber = parent
     unsafe { cjw_heap_unlock() }
-    return fv.hostSP
+    return hostSP
 }
 
 @C
@@ -1211,15 +1256,25 @@ public func cjw_fiber_destroy(fiberAddr: UInt32, sp: UInt32): Unit {
     workerSet(WORKER_ROOT, 0u32)
     checkFiberStack(fiberAddr, sp)
     unsafe { cjw_heap_lock() }
-    let fv = unsafe { CPointer<CjwJspiFiber>(wasmMemPtr(fiberAddr)).read(0) }
-    let _ = unsafe { cjw_switch_context(fv.host, true) }
-    g_activeFiber = fv.parent
+    let parent = wasmReadU32(fiberAddr + 4u32)
+    let host = wasmReadU32(fiberAddr + 8u32)
+    let _ = unsafe { cjw_switch_context(host, true) }
+    g_activeFiber = parent
     unsafe {
         cjw_heap_unlock()
         free(CPointer<Unit>(wasmMemPtr(fiberAddr - JSPI_FIBER_OFFSET)))
     }
 }
 
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_jspi_entry(body: CFunc<(UInt32, CPointer<Unit>) -> Unit>, arg: CPointer<Unit>): Unit
+
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_fiber_import(fiber: UInt32, importFn: CFunc<(CPointer<Unit>) -> Unit>, arg: CPointer<Unit>): Unit
+
+@When[arch != "wasm32"]
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -1233,6 +1288,7 @@ public func cjw_jspi_entry(body: CFunc<(UInt32, CPointer<Unit>) -> Unit>, arg: C
     }
 }
 
+@When[arch != "wasm32"]
 @C
 @NoHeapAlloc
 @NoStackGrow

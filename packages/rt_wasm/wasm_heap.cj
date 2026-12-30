@@ -178,6 +178,7 @@ const CHK_BLOCKS: Int64 = 5
 public var g_memBase: CPointer<UInt8> = CPointer<UInt8>()
 
 public var g_heapInitialized: UInt8 = 0u8
+public var g_heapInitDone: UInt32 = 0u32
 public var g_abortOnError: UInt8 = 1u8
 public var g_lastErrorCode: UInt32 = 0u32
 
@@ -1256,11 +1257,18 @@ public func objectBytesIn(c: CPointer<CjwChunk>, a: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_heap_is_object(p: UInt32): Int32 {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     let c = findChunk(p)
-    if (c.isNull() || (p & (CJW_GRANULE - 1u32)) != 0u32) { return 0i32 }
-    let ok = unsafe { testBit(c.read(0).allocBits, granuleOf(c, p)) }
-    return if (ok) { 1i32 } else { 0i32 }
+    let res = if (c.isNull() || (p & (CJW_GRANULE - 1u32)) != 0u32) {
+        0i32
+    } else if (unsafe { testBit(c.read(0).allocBits, granuleOf(c, p)) }) {
+        1i32
+    } else {
+        0i32
+    }
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return res
 }
 
 @C
@@ -1268,8 +1276,11 @@ public func cjw_heap_is_object(p: UInt32): Int32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_heap_contains(p: UInt32): Int32 {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
-    return if (!findChunk(p).isNull()) { 1i32 } else { 0i32 }
+    let res = if (!findChunk(p).isNull()) { 1i32 } else { 0i32 }
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return res
 }
 
 @C
@@ -1277,11 +1288,18 @@ public func cjw_heap_contains(p: UInt32): Int32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_heap_object_bytes(p: UInt32): UInt32 {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     let c = findChunk(p)
-    if (c.isNull() || (p & (CJW_GRANULE - 1u32)) != 0u32) { return 0u32 }
-    if (!unsafe { testBit(c.read(0).allocBits, granuleOf(c, p)) }) { return 0u32 }
-    return objectBytesIn(c, p)
+    let res = if (c.isNull() || (p & (CJW_GRANULE - 1u32)) != 0u32) {
+        0u32
+    } else if (!unsafe { testBit(c.read(0).allocBits, granuleOf(c, p)) }) {
+        0u32
+    } else {
+        objectBytesIn(c, p)
+    }
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return res
 }
 
 // ---- Compiler Allocation Entry Points (CjWasmRuntime.c:34-86) -----------------
@@ -1443,6 +1461,23 @@ public func CJ_MCC_NewArrayGeneric(arrayInfo: UInt32, nElems: Int64): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 func ensureHeap(): Unit {
+    if (WASM_THREADS) {
+        if (unsafe { ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_heapInitDone), CJW_MEM_ACQUIRE) } != 0u32) {
+            return
+        }
+        unsafe { cjw_heap_lock() }
+        if (g_heapInitialized == 0u8) {
+            cjwRuntimeInitTables()
+            unsafe {
+                cjw_selfhost_heap_ready()
+                g_redzone = UInt8(cjw_selfhost_env(3u32))
+            }
+            refreshFastBudget()
+            unsafe { ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_heapInitDone), 1u32, CJW_MEM_RELEASE) }
+        }
+        unsafe { cjw_heap_unlock() }
+        return
+    }
     if (g_heapInitialized == 0u8) {
         cjwRuntimeInitTables()
         unsafe {
