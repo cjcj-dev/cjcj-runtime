@@ -1,6 +1,6 @@
 package rt_net
 
-import rt_mem.atomicLoadAcquireU64
+import rt_mem.{atomicLoadAcquireU64, rawReadU32}
 import rt_sys.sysSchedYield
 
 @FastNative
@@ -85,4 +85,28 @@ func zeroTimeoutReady(): Int32 {
     if (schdfdWaitUntil(getSchdfdEntry(fd, false), fd, SCHDFD_EV_READ, 10u64, 1u64) != 0i32) { return 6 }
     if (fdDeadline(!0u64 - 1u64) != !0u64 - 1u64 || fdDeadline(!0u64) != !0u64) { return 7 }
     return netSockClose(netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION))
+}
+
+// Regression test for Wave-2B1 Bug #6: double netSocketBufferClose while an active
+// I/O operation holds a reference must NOT double-decrement count / unmap the slab.
+@C
+func sockBufDoubleClose(): Int32 {
+    var fds = VArray<Int32, $2>(repeat: 0i32)
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }
+    let fd = fds[0]
+    let sock = netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION)
+    if (netSchdfdRegister(fd) != 0i32) { return 2 }
+    let sb = netSocketBufferInit(sock, 4096i32, 4096i32)
+    if (sb == 0u64) { return 3 }
+    // Simulate an active reader/writer holding a slab reference (count: 1 -> 2).
+    if (sbIncRef(sb)) { return 4 }
+    // First close owns the handle transition and drops the owner ref (count: 2 -> 1).
+    if (netSocketBufferClose(sb, -1) != 0i32) { return 5 }
+    // Second concurrent close must see SB_INVALID_HANDLE, return -1, and keep count == 1.
+    if (netSocketBufferClose(sb, -1) != -1i32) { return 6 }
+    if (rawReadU32(sb + SB_OFF_COUNT) != 1u32) { return 7 }
+    // Active reader/writer finishing drops the final reference and releases the slab.
+    if (!sbDecRef(sb)) { return 8 }
+    let _ = netPalClose(fds[1])
+    return 0i32
 }

@@ -5,7 +5,7 @@ package rt_api
 import rt_asm.{cjTrap, asmCallFn3WithTls}
 import rt_eh.{ehGetImplicitExceptionRaiser, ehCallInitializer}
 import rt_sched.{TLD_OFF_CJTHREAD, TLD_OFF_MUTATOR}
-import rt_sync.syncEnterSaferegion
+import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_loader.*
 import rt_mem.{rawReadU64, rawReadU32}
 import rt_sys.{osDlopen, osDlsym, osDlclose, sysCarrierTid}
@@ -39,6 +39,8 @@ func rtInstallLoaderHooks(): Bool {
     rtLoaderHook(LOADER_HOOK_EXEC_GENERIC_FN, rtLoaderGeneric)
     rtLoaderHook(LOADER_HOOK_ABORT, rtLoaderAbort)
     rtLoaderHook(LOADER_HOOK_DLOPEN, rtLoaderOpen)
+    rtLoaderHook(LOADER_HOOK_ENTER_SAFE, rtLoaderEnterSafe)
+    rtLoaderHook(LOADER_HOOK_LEAVE_SAFE, rtLoaderLeaveSafe)
     return true
 }
 
@@ -182,4 +184,17 @@ func rtLoaderAbort(_: UInt64, _: UInt64, _: UInt64): UInt64 {
     loaderReportInitFailure()
     unsafe { exit(70i32) }
     return 70u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtLoaderEnterSafe(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return syncEnterSaferegion()
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtLoaderLeaveSafe(token: UInt64, _: UInt64, _: UInt64): UInt64 {
+    syncLeaveSaferegion(token)
+    return 0u64
 }

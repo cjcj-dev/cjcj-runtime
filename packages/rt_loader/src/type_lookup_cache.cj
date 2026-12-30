@@ -3,7 +3,6 @@
 package rt_loader
 
 import rt_mem.{atomicCasValU64, atomicFetchAddU64, atomicStoreReleaseU64}
-import rt_sys.sysCarrierTid
 
 // Lower to LLVM atomics in freestanding builds (mov on x64, ldar on arm64).
 @Intrinsic
@@ -69,7 +68,7 @@ func timCacheable(mgr: UInt64, ti: UInt64, target: UInt64): Bool {
     if (ti == 0u64 || target == 0u64 || tiIsGeneric(ti) || tiIsGeneric(target) ||
         timTiUuid(ti) == 0u32 || timTiUuid(target) == 0u32) { return false }
     let owner = timAcquire(mgr + TIM_OFF_BUILD_OWNER)
-    return owner == 0u64 || owner != UInt64(sysCarrierTid())
+    return owner == 0u64 || owner != piCurrentThreadId()
 }
 
 // Short generic keys front an immutable intern table. The separate

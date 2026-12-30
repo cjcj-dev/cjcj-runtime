@@ -20,7 +20,7 @@ package rt_eh
 
 import rt_sys.sysCarrierTls
 import rt_obj.{rtStackMapDecodeFrameSize, rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
-import rt_asm.{asmReadFp, asmCallFn3, asmCallFn3WithTls}
+import rt_asm.{asmReadFp, asmReadSp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFunc, loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
 import rt_mem.{
     atomicLoadAcquireU64,
@@ -38,6 +38,8 @@ public var g_ehImplicitExceptionRaiser: UInt64 = 0u64
 
 // Off-heap exception message snapshot buffer (per-process bounded scratch for standalone traces).
 const EH_MSG_CAP: UInt64 = 256u64
+const EH_TLD_PROTECT_ADDR: UInt64 = 40u64
+const EH_TLD_SAVED_GUARD: UInt64 = 464u64
 
 // Decoded stack trace output struct (`ehMccDecodeStackTraceRaw`).
 @C
@@ -145,6 +147,13 @@ public func ehMccPostThrowException(wrapperPtr: UInt64): UInt64 {
     }
     let exRef = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
     ehClearWrapper(wrapper)
+    let tls = sysCarrierTls()
+    if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
+        let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
+        if (savedGuard != 0u64 && asmReadSp() > savedGuard) {
+            rawWriteU64(tls + EH_TLD_PROTECT_ADDR, savedGuard)
+        }
+    }
     return exRef
 }
 
@@ -383,8 +392,6 @@ public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
 }
 
 const EH_MAX_TRANSFER_STEPS: UInt64 = 524288u64
-const EH_TLD_PROTECT_ADDR: UInt64 = 40u64
-const EH_TLD_SAVED_GUARD: UInt64 = 464u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
@@ -399,9 +406,14 @@ public func ehRaiseStackOverflowObject(tls: UInt64): UInt64 {
 public func ehThrowStackOverflowStandalone(): UInt64 {
     let tls = sysCarrierTls()
     if (tls == 0u64) { return 0u64 }
+    let curGuard = rawReadU64(tls + EH_TLD_PROTECT_ADDR)
+    if (curGuard != 0u64) { rawWriteU64(tls + EH_TLD_SAVED_GUARD, curGuard) }
     rawWriteU64(tls + EH_TLD_PROTECT_ADDR, 0u64)
     let ex = ehRaiseStackOverflowObject(tls)
-    if (ex == 0u64) { return 0u64 }
+    if (ex == 0u64) {
+        if (curGuard != 0u64) { rawWriteU64(tls + EH_TLD_PROTECT_ADDR, curGuard) }
+        return 0u64
+    }
     let wrapper = ehGetThreadWrapper()
     if (wrapper != 0u64) { ehClearWrapper(wrapper) }
     return ex

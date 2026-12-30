@@ -1,6 +1,7 @@
 package rt_zgc_cycle
 
-import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, cpuPause, futexMutexLock, futexMutexUnlock}
+import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
+import rt_mem.{atomicLoadAcquireU32, atomicLoadAcquireU64, atomicStoreReleaseU32, atomicStoreReleaseU64, cpuPause, futexMutexLock, futexMutexUnlock}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, KernelTimespec, sysNanosleep,
     osAddrWaitTimed32, SYS_ETIMEDOUT
@@ -187,4 +188,57 @@ func sretRootRange(): Int32 {
     let _ = vmemRelease(buf, 1024u64)
     let _ = vmemRelease(ti, 256u64)
     return 0i32
+}
+
+// Regression test for Wave-2B1 Bug #1: RT_ROOT_SLOT_EH_TABLE slots for non-M:N
+// carriers must be scanned during ZGC mark and repinned during relocate start.
+@C
+@OverflowWrapping
+func ehTableZgcRoot(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+    g_zPoisonSlab = 1u64
+
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    let rootSlot = asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE)
+    var tbl = atomicLoadAcquireU64(rootSlot)
+    let ehTableBytes = ((64u64 + 2048u64 * 896u64) + 4095u64) & !4095u64
+    var owned = false
+    if (tbl == 0u64) {
+        tbl = vmemCommitAnon(ehTableBytes)
+        if (tbl == 0u64) {
+            let _ = vmemRelease(ti, 256u64)
+            return 3i32
+        }
+        atomicStoreReleaseU64(rootSlot, tbl)
+        owned = true
+    }
+
+    // Populate slot 0 as a live non-M:N carrier slot (TID=1, EX_REF at +8).
+    let slot0 = tbl + 64u64
+    zSt(slot0, 1u64)
+    let masked = allocAndStoreOffHeap(ti, slot0 + 8u64)
+    if (masked == 0u64) { return 4i32 }
+    let _ = scrubHelperStack()
+
+    let _ = zMccInvokeGC(true)
+    let _ = zMccInvokeGC(true)
+
+    let expected = masked ^ ROOT_RANGE_MASK
+    var rc = 0i32
+    if (zLd(slot0 + 8u64) != expected) { rc = 5i32 }
+    else if (zLd(expected + 8u64) != ROOT_RANGE_MAGIC) { rc = 6i32 }
+
+    zSt(slot0 + 8u64, 0u64)
+    zSt(slot0, 0u64)
+    if (owned) {
+        atomicStoreReleaseU64(rootSlot, 0u64)
+        let _ = vmemRelease(tbl, ehTableBytes)
+    }
+    let _ = vmemRelease(ti, 256u64)
+    return rc
 }

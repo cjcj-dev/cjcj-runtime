@@ -1252,6 +1252,7 @@ L_n2c_ret_ok:
     movq  %rax,  -120(%rbp)
     movapd %xmm0, -144(%rbp)
     movapd %xmm1, -160(%rbp)
+    leaq  -288(%rbp), %rsp
     movq  $1, %rdi
     callq _MRT_SetNativeStackPin
     movq  %rbp, %rdi
@@ -1271,7 +1272,6 @@ L_n2c_none_enter:
     movq  -120(%rbp), %rax
     movapd -144(%rbp), %xmm0
     movapd -160(%rbp), %xmm1
-    addq  %rbx, %rsp
     addq  $288, %rsp
     movq  0(%rbp), %r12
     movq  %r12, 16(%rbp)
@@ -1601,7 +1601,7 @@ _unwindPCForStackGrowStubStart = L_unwindPCForStackGrowStubStart
     .globl _unwindPCForStackGrowStubEnd
 _unwindPCForStackGrowStubEnd = L_unwindPCForStackGrowStubEnd
 
-// 9f. _CJ_MCC_ExclusiveScope & _ExecuteExclusiveCangjieStub (x86_64 macOS parity stubs)
+// 9f. _CJ_MCC_ExclusiveScope & _ExecuteExclusiveCangjieStub (x86_64 macOS full parity)
     .p2align 4
     .globl _CJ_MCC_ExclusiveScope
 _CJ_MCC_ExclusiveScope:
@@ -1611,60 +1611,239 @@ _CJ_MCC_ExclusiveScope:
     .cfi_offset %rbp, -16
     movq  %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq  $80, %rsp
-    // Reserve -24..-1 for the N2C context.
-    movq  %r15, -32(%rbp)
-    .cfi_rel_offset %r15, -32
-    movq  %rdi, -40(%rbp)          // executeClosure
-    movq  %rsi, -48(%rbp)          // closureObj
+    subq  $176, %rsp
+
+    movq  %r15, -8(%rbp)
+    movq  %r14, -16(%rbp)
+    movq  %r13, -24(%rbp)
+    movq  %r12, -32(%rbp)
+    movq  %rbx, -40(%rbp)
+    .cfi_rel_offset %rbx, -40
+    .cfi_rel_offset %r12, -32
+    .cfi_rel_offset %r13, -24
+    .cfi_rel_offset %r14, -16
+    .cfi_rel_offset %r15, -8
+
+L_unwindPCForExclusiveStubStart:
+    movq  %rdi, -48(%rbp)          // executeClosure
+    movq  %rsi, -56(%rbp)          // closurePtr
+
+    callq _CJ_CJThreadGetHandle
+    testq %rax, %rax
+    jz    L_exc_no_cjthread
+    movq  %rax, -80(%rbp)          // oldCJThread
+
+    movq  LCJT_OFF_THREAD(%rax), %r12
+    testq %r12, %r12
+    jz    L_exc_no_thread
+    movq  %r12, -88(%rbp)          // thread
+
+    movq  LTHR_OFF_PROCESSOR(%r12), %r11
+    movq  %r11, -168(%rbp)         // oldProcessor
+
+    movq  -48(%rbp), %rdi
+    movq  -56(%rbp), %rsi
+    xorl  %edx, %edx               // futureTi = 0
+    callq _MCC_NewExclusiveCJThread
+    testq %rax, %rax
+    jz    L_exc_no_thread
+    movq  %rax, -160(%rbp)         // newCJThread
+
+    movq  %rbp, %rsi
+    call  L_exc_get_pc
+L_exc_get_pc:
+L_unwindPCForExclusiveStub:
+    popq  %rdi
+    movq  %r15, %rdx
+    callq _MRT_SaveC2NContext
+
+    xorl  %edi, %edi
+    callq _MRT_EnterSaferegion
+    movq  %rax, -96(%rbp)          // enterSafe
+
+    movq  %rsp, -104(%rbp)
+
+    // Save oldCJThread context
+    movq  -80(%rbp), %rax
+    leaq  LCJT_OFF_CONTEXT(%rax), %r14
+    leaq  8(%rsp), %r11
+    movq  %r11, LX64_CTX_RSP(%r14)
+    movq  %rbp, LX64_CTX_RBP(%r14)
+    movq  %rbx, LX64_CTX_RBX(%r14)
+    movq  (%rsp), %r11
+    movq  %r11, LX64_CTX_RIP(%r14)
+    movq  %r12, LX64_CTX_R12(%r14)
+    movq  %r13, LX64_CTX_R13(%r14)
+    movq  -16(%rbp), %r11
+    movq  %r11, LX64_CTX_R14(%r14)
+    movq  -8(%rbp), %r11
+    movq  %r11, LX64_CTX_R15(%r14)
+    stmxcsr LX64_CTX_MXCSR(%r14)
+    fnstcw  LX64_CTX_FPU_CW(%r14)
+
+    // Nested exclusive scope is already on OS thread stack
+    movq  -80(%rbp), %rdi
+    callq _IsExclusiveCJThread
+    testl %eax, %eax
+    jnz   L_exc_skip_stack_switch
+
+    // Switch to OS thread stack
+    movq  -88(%rbp), %rdi
+    callq _ExclusiveGetThreadContext
+    testq %rax, %rax
+    jz    L_exc_skip_stack_switch
+    movq  %rax, %r15
+
+    movq  LX64_CTX_RSP(%r15), %r11
+    testq %r11, %r11
+    jz    L_exc_skip_stack_switch
+    js    L_exc_skip_stack_switch
+    cmpq  $0x1000, %r11
+    jb    L_exc_skip_stack_switch
+    movq  %r11, %rsp
+    ldmxcsr LX64_CTX_MXCSR(%r15)
+    fldcw   LX64_CTX_FPU_CW(%r15)
+
+    subq  $128, %rsp
+    andq  $-16, %rsp
+
+    movq  -88(%rbp), %rdi
+    movq  -160(%rbp), %rsi
+    callq _ExclusiveExecutor
+    jmp   L_exc_after_executor
+
+L_exc_skip_stack_switch:
+    movq  -88(%rbp), %rdi
+    movq  -160(%rbp), %rsi
+    callq _ExclusiveExecutor
+
+L_exc_after_executor:
+    movq  %rax, %r13
+    movapd %xmm0, -128(%rbp)
+    movapd %xmm1, -144(%rbp)
+
+    // Switch back to cjthread stack
+    movq  -104(%rbp), %rsp
+
+    movq  -80(%rbp),  %rdi
+    movq  -88(%rbp),  %rsi
+    movq  -160(%rbp), %rdx
+    movq  -168(%rbp), %rcx
+    callq _ExclusiveRestore
+
+    movq  %r13, -112(%rbp)
+
+    movq  -96(%rbp), %rax
+    cmpq  $0, %rax
+    je    L_exc_skip_leave
+    callq _MRT_LeaveNative
+    callq _MRT_GetThreadLocalData
+    movq  %rax, %r13
+    jmp   L_exc_do_delete
+L_exc_skip_leave:
+    movq  -8(%rbp), %r13
+L_exc_do_delete:
+    movq  %r13, %rdi
+    callq _MRT_DeleteC2NContext
+
+    movq  -112(%rbp), %rax
+    movapd -128(%rbp), %xmm0
+    movapd -144(%rbp), %xmm1
+    jmp   L_exc_cleanup
+
+L_exc_no_cjthread:
+L_exc_no_thread:
     callq _MRT_GetThreadLocalData
     testq %rax, %rax
-    jz    L_exc_done
-
-    // Intel Darwin's _ExecuteExclusiveCangjieStub is a no-op. Perform its
-    // SysV managed call here on the carrier's own stack.
-    movq  %rax, %r15
-    movq  %rbp, %rdi
-    callq _MRT_SaveTopManagedContextToN2CStub
-    leaq  -80(%rbp), %rax          // 16-byte Unit scratch
-    movq  %rax, -64(%rbp)
-    leaq  -64(%rbp), %rdi          // sret slot
+    jz    L_exc_cleanup
+    movq  %rax, %r8
+    leaq  -128(%rbp), %rax         // 16-byte Unit scratch
+    movq  %rax, -112(%rbp)
+    leaq  -112(%rbp), %rdi
     xorl  %esi, %esi
-    movq  -48(%rbp), %rdx
-    movq  -40(%rbp), %rcx
-    callq *8(%rcx)
-    movq  %rbp, %rdi
-    callq _MRT_RestoreTopManagedContextFromN2CStub
-L_exc_done:
+    movq  -56(%rbp), %rdx          // closureObj
+    movq  -48(%rbp), %rcx          // executeClosure
+    callq _ExecuteExclusiveCangjieStub
     xorl  %eax, %eax
-    movq  -32(%rbp), %r15
-    movq  %rbp, %rsp
+
+L_unwindPCForExclusiveStubEnd:
+L_exc_cleanup:
+    movq  -8(%rbp),  %r15
+    movq  -16(%rbp), %r14
+    movq  -24(%rbp), %r13
+    movq  -32(%rbp), %r12
+    movq  -40(%rbp), %rbx
+
+    addq  $176, %rsp
     popq  %rbp
     .cfi_def_cfa %rsp, 8
     retq
     .cfi_endproc
 
     .globl _unwindPCForExclusiveStubStart
-_unwindPCForExclusiveStubStart:
+_unwindPCForExclusiveStubStart = L_unwindPCForExclusiveStubStart
     .globl _unwindPCForExclusiveStubEnd
-_unwindPCForExclusiveStubEnd:
+_unwindPCForExclusiveStubEnd = L_unwindPCForExclusiveStubEnd
     .globl _unwindPCForExclusiveStub
-_unwindPCForExclusiveStub:
-    xorl %eax, %eax
-    retq
+_unwindPCForExclusiveStub = L_unwindPCForExclusiveStub
 
     .p2align 4
     .globl _ExecuteExclusiveCangjieStub
 _ExecuteExclusiveCangjieStub:
     .cfi_startproc
-    xorl %eax, %eax
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq  %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    subq  $96, %rsp
+
+    movq  %r15, -8(%rbp)
+    movq  %r14, -16(%rbp)
+    movq  %r13, -24(%rbp)
+    movq  %r12, -32(%rbp)
+    movq  %rbx, -40(%rbp)
+    .cfi_rel_offset %rbx, -40
+    .cfi_rel_offset %r12, -32
+    .cfi_rel_offset %r13, -24
+    .cfi_rel_offset %r14, -16
+    .cfi_rel_offset %r15, -8
+
+    movq  %rdi, -48(%rbp)          // sret
+    movq  %rdx, -56(%rbp)          // closureObj
+    movq  %rcx, -64(%rbp)          // executeClosure
+    movq  %r8,  -80(%rbp)          // threadData
+
+    movq  %r8, %r15
+
+    movq  %rbp, %rdi
+    callq _MRT_SaveTopManagedContextToN2CStub
+
+    movq  -48(%rbp), %rdi
+    movq  -56(%rbp), %rdx
+    movq  -64(%rbp), %r11
+    movq  8(%r11),   %r11
+
+    callq *%r11
+L_unwindPCForExclusiveStubFull:
+
+    movq  %rbp, %rdi
+    callq _MRT_RestoreTopManagedContextFromN2CStub
+
+    movq  -8(%rbp),  %r15
+    movq  -16(%rbp), %r14
+    movq  -24(%rbp), %r13
+    movq  -32(%rbp), %r12
+    movq  -40(%rbp), %rbx
+
+    addq  $96, %rsp
+    popq  %rbp
+    .cfi_def_cfa %rsp, 8
     retq
     .cfi_endproc
 
     .globl _unwindPCForExclusiveStubFull
-_unwindPCForExclusiveStubFull:
-    xorl %eax, %eax
-    retq
+_unwindPCForExclusiveStubFull = L_unwindPCForExclusiveStubFull
 
 // 9g. _RestoreContextForEH
     .p2align 4

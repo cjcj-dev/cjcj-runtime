@@ -121,8 +121,10 @@ func rtStackGrow(frame: UInt64, size: UInt32, _: UInt64): UInt64 {
     let tls = unsafe { rtCarrierTls() }
     if (tls != 0u64) {
         // Temporarily disarm stack guard so StackOverflowError construction and
-        // unwinding can run in the reserved margin; ehPrepareTransfer re-arms it
-        // upon transferring to a landing pad above the saved guard.
+        // unwinding can run in the reserved margin; ehPrepareTransfer /
+        // ehMccPostThrowException re-arms it once SP is above the saved guard.
+        let curGuard = rawReadU64(tls + 40u64)
+        if (curGuard != 0u64) { rawWriteU64(tls + CARRIER_STACK_GUARD, curGuard) }
         rawWriteU64(tls + 40u64, 0u64)
         if (ehRaiseStackOverflowObject(tls) != 0u64) {
             return 0xFFFF_FFFF_FFFF_FFFFu64

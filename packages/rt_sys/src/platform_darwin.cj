@@ -922,9 +922,20 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
         } else {
             var absTs = KernelTimespec()
             let _ = unsafe { clock_gettime(DARWIN_CLOCK_REALTIME, CPointer<KernelTimespec>(inout absTs)) }
-            let totalNs = UInt64(absTs.tvNsec) + timeoutNs
-            absTs.tvSec = absTs.tvSec + Int64(totalNs / 1000000000u64)
-            absTs.tvNsec = Int64(totalNs % 1000000000u64)
+            let addSec = timeoutNs / 1_000_000_000u64
+            let addNsec = timeoutNs % 1_000_000_000u64
+            let curNsec = if (absTs.tvNsec > 0) { UInt64(absTs.tvNsec) } else { 0u64 }
+            let totalNsec = curNsec + addNsec
+            let carrySec = totalNsec / 1_000_000_000u64
+            absTs.tvNsec = Int64(totalNsec % 1_000_000_000u64)
+            let totalAddSec = addSec + carrySec
+            let baseSec = if (absTs.tvSec > 0) { absTs.tvSec } else { 0 }
+            let maxRemSec = UInt64(0x7FFF_FFFF_FFFF_FFFFi64 - baseSec)
+            if (totalAddSec >= maxRemSec) {
+                absTs.tvSec = 0x7FFF_FFFF_FFFF_FFFFi64
+            } else {
+                absTs.tvSec = baseSec + Int64(totalAddSec)
+            }
             let waitRc = unsafe { pthread_cond_timedwait(cond, mtx, CPointer<KernelTimespec>(inout absTs)) }
             if (waitRc == DARWIN_ETIMEDOUT) {
                 rc = -SYS_ETIMEDOUT
@@ -971,8 +982,19 @@ public func osAddrWakeAll32(uaddr: CPointer<UInt32>): Int32 {
 public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
     tsPtr: CPointer<KernelTimespec>): Int32 {
     let ts = unsafe { tsPtr.read() }
-    return osAddrWait32(uaddr, expected,
-        UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec))
+    if (ts.tvSec <= 0 && ts.tvNsec <= 0) {
+        return -SYS_ETIMEDOUT
+    }
+    let sec = if (ts.tvSec > 0) { UInt64(ts.tvSec) } else { 0u64 }
+    let nsec = if (ts.tvNsec > 0) { UInt64(ts.tvNsec) } else { 0u64 }
+    let maxSec = !0u64 / 1_000_000_000u64
+    let timeoutNs = if (sec > maxSec) {
+        !0u64
+    } else {
+        let secNs = sec * 1_000_000_000u64
+        if (nsec >= !0u64 - secNs) { !0u64 } else { secNs + nsec }
+    }
+    return osAddrWait32(uaddr, expected, timeoutNs)
 }
 
 // =============================================================================

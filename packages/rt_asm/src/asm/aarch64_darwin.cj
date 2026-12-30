@@ -1047,6 +1047,7 @@ _CJ_MCC_I2NStubEnd:
     .p2align 2
     .globl _CJ_MCC_N2CStub
 _CJ_MCC_N2CStub:
+L_n2c_range_start:
     ldp  x9, x10, [sp]
     add  sp, sp, #16
     .cfi_startproc
@@ -1121,6 +1122,15 @@ L_n2c_copy_end:
     mov  x7, x27
     blr  x9
 L_unwindPCForN2CStub:
+    adr  x16, L_n2c_range_start
+    cmp  x0, x16
+    b.lo L_n2c_ret_ok
+    adr  x16, L_n2c_range_end
+    cmp  x0, x16
+    b.hs L_n2c_ret_ok
+    mov  x0, xzr
+    mov  x1, xzr
+L_n2c_ret_ok:
     mov  x21, x0
     mov  x22, x1
     mov  x23, x2
@@ -1174,6 +1184,7 @@ L_n2c_none_enter:
     .cfi_restore x30
     sub  x30, x30, #2
     ret
+L_n2c_range_end:
     .cfi_endproc
 
     .globl _unwindPCForN2CStub

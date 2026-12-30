@@ -17,6 +17,7 @@ import rt_mem.{
     futexMutexLock,
     futexMutexUnlock,
     atomicLoadAcquireU64,
+    atomicStoreReleaseU64,
     atomicCasValU64,
     rawReadU64,
     rawWriteU64,
@@ -82,6 +83,17 @@ func ehTableGet(): UInt64 {
     return prev
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func ehCurrentTid(): UInt64 {
+    let raw = sysCarrierTid()
+    if (raw <= 0i32) { return 0u64 }
+    return UInt64(Int64(raw))
+}
+
 // Returns the calling thread's `ExceptionWrapper` slot address (allocates one on first access).
 @OverflowWrapping
 @NoHeapAlloc
@@ -99,7 +111,10 @@ public func ehGetThreadWrapper(): UInt64 {
     if (tbl == 0u64) {
         return 0u64
     }
-    let tid = UInt64(Int64(sysCarrierTid()))
+    let tid = ehCurrentTid()
+    if (tid == 0u64) {
+        return 0u64
+    }
     let lock = ehTableLock(tbl)
     futexMutexLock(lock)
     var freeIdx: Int64 = -1
@@ -125,7 +140,7 @@ public func ehGetThreadWrapper(): UInt64 {
     }
     let slot = tbl + EH_TABLE_HDR_BYTES + UInt64(freeIdx) * EH_SLOT_BYTES
     rawMemZero(slot, EH_SLOT_BYTES)
-    rawWriteU64(slot + EH_SLOT_OFF_TID, tid)
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slot + EH_SLOT_OFF_TID)) }, tid)
     if (carrier != 0u64) {
         rawWriteU64(carrier + TLD_OFFSET_EH_WRAPPER, slot)
     }
@@ -221,14 +236,16 @@ public func ehDetachCarrier(): Unit {
     }
     let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
     if (tbl == 0u64) { return }
-    let tid = UInt64(sysCarrierTid())
+    let tid = ehCurrentTid()
+    if (tid == 0u64) { return }
     let lock = ehTableLock(tbl)
     futexMutexLock(lock)
     var i = 0i64
     while (i < EH_MAX_THREADS) {
         let slot = tbl + EH_TABLE_HDR_BYTES + UInt64(i) * EH_SLOT_BYTES
         if (rawReadU64(slot + EH_SLOT_OFF_TID) == tid) {
-            rawWriteU64(slot + EH_SLOT_OFF_TID, 0u64)
+            rawWriteU64(slot + EH_SLOT_OFF_EX_REF, 0u64)
+            atomicStoreReleaseU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(slot + EH_SLOT_OFF_TID)) }, 0u64)
             break
         }
         i += 1

@@ -17,9 +17,9 @@
 package rt_loader
 
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
-import rt_sys.{osAddrWait32, osAddrWakeAll32}
+import rt_sys.{osAddrWait32, osAddrWakeAll32, sysSchedYield}
 import rt_mem.{
-    atomicLoadAcquireU32, atomicStoreReleaseU32,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32,
     FutexMutex,
     futexMutexInit,
     futexMutexLock,
@@ -96,6 +96,7 @@ const DYN_L_FLAGS: UInt64 = 32u64 // bit 0=closing, bit 1=retained, bit 2=initia
 const DYN_L_INIT_OWNER: UInt64 = 40u64
 const DYN_L_PKG_CNT: UInt64 = 48u64
 const DYN_L_INIT_BUSY: UInt64 = 56u64
+const DYN_L_SYM_READERS: UInt64 = 60u64
 
 const DYN_LIB_FLAG_CLOSING: UInt64 = 1u64
 const DYN_LIB_FLAG_RETAINED: UInt64 = 2u64
@@ -114,10 +115,12 @@ const DYN_S_HANDLE: UInt64 = 0u64
 const DYN_S_NAME: UInt64 = 8u64
 const DYN_S_ADDR: UInt64 = 16u64
 
-// The image constructor runs before CJ_MRT_CjRuntimeStart installs the
-// bootstrap heap/TLD.  Keep its init table pending until that entrypoint has
-// completed runtime initialization.
+// The image constructors run before CJ_MRT_CjRuntimeStart installs the
+// bootstrap heap/TLD. Queue every startup DSO header in registration order
+// (backed by SLOT_FLAG_INIT_PENDING for >256 DSOs) until runtime boot runs them.
 public var g_pendingInitHdr: UInt64 = 0u64
+var g_pendingInitHdrs = VArray<UInt64, $256>(repeat: 0u64)
+var g_pendingInitCount: UInt64 = 0u64
 
 // Process exit can run .fini_array while other carriers still walk stack
 // maps and static roots. Their images stay mapped until the OS reclaims them.
@@ -399,12 +402,28 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     }
     let _ = loaderIndexImageMetadata(address)
     let pkgCnt = dynIndexImagePackages(address, 0u64)
-    // Only the startup image belongs to rtPrepareMain. dlopen may run
+    // Only startup images belong to rtPrepareMain. dlopen may run
     // several dependency constructors before the requested image.
+    let slot = loaderImageSlot(address)
     if (loaderGetRuntimeHook(LOADER_HOOK_DLOPEN) == 0u64) {
+        if (slot != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_INIT_PENDING)
+        }
+        var exists = false
+        var q = 0u64
+        while (q < g_pendingInitCount) {
+            if (g_pendingInitHdrs[Int64(q)] == address) {
+                exists = true
+                break
+            }
+            q += 1u64
+        }
+        if (!exists && g_pendingInitCount < 256u64) {
+            g_pendingInitHdrs[Int64(g_pendingInitCount)] = address
+            g_pendingInitCount += 1u64
+        }
         g_pendingInitHdr = address
     }
-    let slot = loaderImageSlot(address)
     if (slot != 0u64) {
         rawWriteU64(slot + SLOT_OFF_PKG_COUNT, pkgCnt)
     }
@@ -415,10 +434,12 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
-    let hdr = g_pendingInitHdr
-    if (hdr == 0u64) { return 1u64 }
-    g_pendingInitHdr = 0u64
+func loaderRunImageGlobalInits(hdr: UInt64, tls: UInt64): Unit {
+    if (hdr == 0u64) { return }
+    let slot = loaderImageSlot(hdr)
+    if (slot != 0u64) {
+        rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) & !SLOT_FLAG_INIT_PENDING)
+    }
     let count = cjImageGlobalInitCount(hdr)
     var i = 0u64
     while (i < count) {
@@ -429,6 +450,37 @@ public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
             let _ = asmCallFn3WithTls(fn, 0u64, 0u64, 0u64, tls)
         }
         i = i + 1u64
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
+    let n = g_pendingInitCount
+    g_pendingInitCount = 0u64
+    g_pendingInitHdr = 0u64
+    var q = 0u64
+    while (q < n) {
+        let hdr = g_pendingInitHdrs[Int64(q)]
+        g_pendingInitHdrs[Int64(q)] = 0u64
+        if (hdr != 0u64) {
+            loaderRunImageGlobalInits(hdr, tls)
+        }
+        q += 1u64
+    }
+    let reg = loaderRegistryPeek()
+    if (reg != 0u64) {
+        var i: Int64 = 0
+        while (i < LOADER_MAX_IMAGES) {
+            let slot = loaderSlotAddr(reg, i)
+            let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
+            if (hdr != 0u64 && (rawReadU64(slot + SLOT_OFF_FLAGS) & SLOT_FLAG_INIT_PENDING) != 0u64) {
+                loaderRunImageGlobalInits(hdr, tls)
+            }
+            i += 1
+        }
     }
     return 1u64
 }
@@ -550,10 +602,18 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
         return 0u64
     }
     if (g_pendingInitHdr == address) { g_pendingInitHdr = 0u64 }
+    var q = 0u64
+    while (q < g_pendingInitCount) {
+        if (g_pendingInitHdrs[Int64(q)] == address) {
+            g_pendingInitHdrs[Int64(q)] = 0u64
+        }
+        q += 1u64
+    }
+    rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) & !SLOT_FLAG_INIT_PENDING)
     let r1 = dynRemovePackagesForImage(address)
+    let ok = loaderUnregisterImage(address)
     let r2 = loaderPurgeImageMetadata(address)
     let r3 = loaderPackageInitPurgeImage(address)
-    let ok = loaderUnregisterImage(address)
     if (ok) {
         return 1u64 | ((r1 + r2 + r3) & 0u64)
     }
@@ -807,7 +867,9 @@ public func loaderInitCJLibrary(libName: UInt64): Int32 {
             return LOADER_E_ARGS
         }
         futexMutexUnlock(lock)
+        let (safeIn, safeTok) = loaderEnterSafe()
         let _ = osAddrWait32(busy, 1u32, 0u64)
+        loaderLeaveSafe(safeIn, safeTok)
         futexMutexLock(lock)
         if (dynFindLibByBaseNameLocked(cat, bn) != entry) {
             futexMutexUnlock(lock)
@@ -928,13 +990,19 @@ public func loaderFindCJSymbol(libName: UInt64, symbolName: UInt64): UInt64 {
         }
         i = i + 1u64
     }
+    let dlsymHook = loaderGetRuntimeHook(LOADER_HOOK_DLSYM)
+    if (dlsymHook == 0u64 || handle == 0u64) {
+        futexMutexUnlock(lock)
+        return 0u64
+    }
+    // Pin this library entry while invoking dlsym so UnloadCJLibrary cannot dlclose concurrently.
+    let readersPtr = piU32Ptr(entry + DYN_L_SYM_READERS)
+    let _ = atomicFetchAddU32(readersPtr, 1u32)
     futexMutexUnlock(lock)
 
-    let dlsymHook = loaderGetRuntimeHook(LOADER_HOOK_DLSYM)
-    if (dlsymHook != 0u64 && handle != 0u64) {
-        return asmCallFn3(dlsymHook, handle, symbolName, 0u64)
-    }
-    return 0u64
+    let sym = asmCallFn3(dlsymHook, handle, symbolName, 0u64)
+    let _ = atomicFetchSubU32(readersPtr, 1u32)
+    return sym
 }
 
 // `UnloadCJLibrary(libName)` (`CangjieRuntimeApi.cpp:884-894`, `CjFileLoader.cpp:849-930`)
@@ -976,6 +1044,13 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
     var unloaded = 0u64
     if (hdr != 0u64) {
         unloaded = loaderLibraryUnLoad(hdr)
+    }
+    // Drain any in-flight loaderFindCJSymbol(dlsym) callers before dlclose.
+    let readersPtr = piU32Ptr(entry + DYN_L_SYM_READERS)
+    while (atomicLoadAcquireU32(readersPtr) != 0u32) {
+        let (safeIn, safeTok) = loaderEnterSafe()
+        sysSchedYield()
+        loaderLeaveSafe(safeIn, safeTok)
     }
     let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
     var closeRc = 0u64

@@ -37,7 +37,7 @@ globalAsm(#"
     .equ .LReturnSafepointStubFrameSize, (8 * 46 + 32)
     .equ .LStackGrowStubFrame, (8 * 46 + 32)
     .equ .LExclusiveScopeFrameSize, (8 * 26)
-    .equ .LEHContextFrameSize, (240 + 32 + 8)
+    .equ .LEHContextFrameSize, (240 + 32)
 
     .bss
     .p2align 3
@@ -1307,6 +1307,15 @@ CJ_MCC_N2CStub:
     callq   *%r12
     .globl unwindPCForN2CStub
 unwindPCForN2CStub:
+    leaq    CJ_MCC_N2CStub(%rip), %r11
+    cmpq    %r11, %rax
+    jb      .L_n2c_ret_ok
+    leaq    .L_n2c_range_end(%rip), %r11
+    cmpq    %r11, %rax
+    jae     .L_n2c_ret_ok
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+.L_n2c_ret_ok:
 
     movq    %rax,  -128(%rbp)
     movapd  %xmm0, -144(%rbp)
@@ -1353,6 +1362,7 @@ unwindPCForN2CStub:
     popq    %rcx
     popq    %rbp
     retq    $16
+.L_n2c_range_end:
     .seh_endproc
 
 // Win64 I2NStub: args in rcx/rdx/r8/r9 + xmm0..xmm3, stack[48(%rbp)]=calleeAddr, stack[56(%rbp)]=threadLocalData

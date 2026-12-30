@@ -647,7 +647,16 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     var p = WinPollFd()
     p.fd = IntNative(fd)
     p.events = if (isWrite) { 0x10i16 } else { 0x100i16 }
-    let ms = if (timeoutNs == !0u64) { -1i32 } else { Int32((timeoutNs + 999999u64) / 1000000u64) }
+    let ms = if (timeoutNs == !0u64) {
+        -1i32
+    } else if (timeoutNs == 0u64) {
+        0i32
+    } else {
+        let q = timeoutNs / 1_000_000u64
+        let r = timeoutNs % 1_000_000u64
+        let rounded = if (r != 0u64 && q < !0u64) { q + 1u64 } else { q }
+        if (rounded > 0x7FFF_FFFFu64) { 0x7FFF_FFFFi32 } else { Int32(rounded) }
+    }
     let r = sysWsaPoll(unsafe { CPointer<WinPollFd>(inout p) }, 1u32, ms)
     return if (r.isErr()) { -sysWsaMessageCode(r.errno()) } else { r.valI32() }
 }
@@ -749,7 +758,7 @@ func winAccept(fd: Int32, sa: UInt64, length: UInt64, ns: UInt64): Int32 {
     let ov = winBegin(fd, IO_READ, ns)
     if (ov == 0u64) { return IO_FALLBACK }
     let fn = winExtension(fd, true)
-    if (fn == 0u64) { return -SYS_EIO }
+    if (fn == 0u64) { return IO_FALLBACK }
     let acceptEx = CFunc<(UInt64, UInt64, UInt64, UInt32, UInt32, UInt32, UInt64, UInt64) -> Int32>(
         unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(fn)) })
     var addresses = VArray<UInt64, $36>(repeat: 0u64)
@@ -757,7 +766,9 @@ func winAccept(fd: Int32, sa: UInt64, length: UInt64, ns: UInt64): Int32 {
     var size = 128u32
     let name = netPalGetSockName(fd, data, UInt64(unsafe { CPointer<UInt32>(inout size).toUIntNative() }))
     if (name.isErr()) { return -name.errno() }
-    let client = netPalCreateSocket(Int32(rawReadU32(data) & 0xffffu32), NET_SOCK_STREAM, 0i32)
+    let family = Int32(rawReadU32(data) & 0xffffu32)
+    if (family != 2i32 && family != 23i32) { return IO_FALLBACK }
+    let client = netPalCreateSocket(family, NET_SOCK_STREAM, 0i32)
     if (client.isErr()) { return -client.errno() }
     var bytes = 0u32
     var listener = UInt64(fd)
@@ -777,12 +788,13 @@ func winAccept(fd: Int32, sa: UInt64, length: UInt64, ns: UInt64): Int32 {
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func winConnect(fd: Int32, bound: Bool, sa: UInt64, length: UInt32, ns: UInt64): SysResult {
-    if (!schedOnWorker()) { return netPalConnect(fd, sa, length) }
+    let family = if (sa != 0u64) { UInt64(rawReadU32(sa) & 0xffffu32) } else { 0u64 }
+    if (!schedOnWorker() || (family != 2u64 && family != 23u64)) { return netPalConnect(fd, sa, length) }
     if (ns == 0u64) { return SysResult.make(-Int64(SYS_ETIMEDOUT)) }
     if (netSchdfdNetpollAdd(fd) != 0i32) { return SysResult.make(-Int64(SYS_EIO)) }
     let ov = winBegin(fd, IO_WRITE, ns)
     let fn = winExtension(fd, false)
-    if (fn == 0u64 || ov == 0u64) { return SysResult.make(-Int64(SYS_EIO)) }
+    if (fn == 0u64 || ov == 0u64) { return netPalConnect(fd, sa, length) }
     let connectEx = CFunc<(UInt64, UInt64, UInt32, UInt64, UInt32, UInt64, UInt64) -> Int32>(
         unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(fn)) })
     if (!bound) {

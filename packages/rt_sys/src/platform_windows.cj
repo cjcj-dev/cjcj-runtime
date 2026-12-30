@@ -732,8 +732,13 @@ public func sysGetTid(): Int32 { return Int32(unsafe { GetCurrentThreadId() }) }
 @NoWriteBarrierRec
 public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: UInt64): Int32 {
     var expectedValue = expected
-    let timeoutMs = if (timeoutNs == 0u64) { WIN_INFINITE } else {
-        UInt32((timeoutNs + 999999u64) / 1000000u64)
+    let timeoutMs: UInt32 = if (timeoutNs == 0u64) {
+        WIN_INFINITE
+    } else {
+        let q = timeoutNs / 1_000_000u64
+        let r = timeoutNs % 1_000_000u64
+        let rounded = if (r != 0u64 && q < !0u64) { q + 1u64 } else { q }
+        if (rounded >= UInt64(WIN_INFINITE)) { WIN_INFINITE - 1u32 } else { UInt32(rounded) }
     }
     let ok = unsafe { WaitOnAddress(UInt64(uaddr.toUIntNative()),
         UInt64(CPointer<UInt32>(inout expectedValue).toUIntNative()), UIntNative(4), timeoutMs) }
@@ -749,8 +754,17 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
 public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
     tsPtr: CPointer<KernelTimespec>): Int32 {
     let ts = unsafe { tsPtr.read() }
-    if (ts.tvSec == 0 && ts.tvNsec == 0) { return -SYS_ETIMEDOUT }
-    return osAddrWait32(uaddr, expected, UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec))
+    if (ts.tvSec <= 0 && ts.tvNsec <= 0) { return -SYS_ETIMEDOUT }
+    let sec = if (ts.tvSec > 0) { UInt64(ts.tvSec) } else { 0u64 }
+    let nsec = if (ts.tvNsec > 0) { UInt64(ts.tvNsec) } else { 0u64 }
+    let maxSec = !0u64 / 1_000_000_000u64
+    let timeoutNs = if (sec > maxSec) {
+        !0u64
+    } else {
+        let secNs = sec * 1_000_000_000u64
+        if (nsec >= !0u64 - secNs) { !0u64 } else { secNs + nsec }
+    }
+    return osAddrWait32(uaddr, expected, timeoutNs)
 }
 
 @When[os == "Windows"]

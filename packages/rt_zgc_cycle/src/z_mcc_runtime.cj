@@ -16,7 +16,7 @@
 package rt_zgc_cycle
 
 import rt_sched.{schedCarrierWait, schedMonotonicNanos}
-import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
+import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls, asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite,
     KernelTimespec, osAddrWait32, osAddrWaitTimed32, osAddrWakeAll32
@@ -24,7 +24,7 @@ import rt_sys.{
 import rt_mem.{
     rawMemCopy, rawMemMove,
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU64,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicCasValU64,
     FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock
 }
 import rt_obj.{
@@ -1236,6 +1236,34 @@ public func zRuntimeUnregisterRootRange(node: UInt64): Unit {
     zRtUnlock(s, ZRS_EXPORT_LOCK)
 }
 
+// Off-heap non-M:N carrier EH table layout (`packages/rt_eh/src/exception_state.cj`).
+const Z_EH_MAX_THREADS: UInt64 = 2048u64
+const Z_EH_TABLE_HDR_BYTES: UInt64 = 64u64
+const Z_EH_SLOT_BYTES: UInt64 = 896u64
+const Z_EH_SLOT_OFF_TID: UInt64 = 0u64
+const Z_EH_SLOT_OFF_EX_REF: UInt64 = 8u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitEhTableRoots(h: UInt64, mark: Bool, old: UInt64): Unit {
+    let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
+    if (tbl == 0u64) { return }
+    var i = 0u64
+    while (i < Z_EH_MAX_THREADS) {
+        let slot = tbl + Z_EH_TABLE_HDR_BYTES + i * Z_EH_SLOT_BYTES
+        if (atomicLoadAcquireU64(CPointer<UInt64>(zU64ToBytePtr(slot + Z_EH_SLOT_OFF_TID))) != 0u64) {
+            let exSlot = slot + Z_EH_SLOT_OFF_EX_REF
+            if (zLd(exSlot) != 0u64) {
+                if (mark) {
+                    zScanWords(h, exSlot, exSlot + 8u64, h + ZH_DRIVER_TLS, CPointer<ZMarkStats>())
+                } else {
+                    zRepinWords(h, exSlot, exSlot + 8u64, old)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRepinRuntimeRootRanges(h: UInt64, old: UInt64): Unit {
     let s = zRtStatePeek()
@@ -1247,6 +1275,7 @@ func zRepinRuntimeRootRanges(h: UInt64, old: UInt64): Unit {
         rNode = zLd(rNode + 8u64)
     }
     zRtUnlock(s, ZRS_EXPORT_LOCK)
+    zVisitEhTableRoots(h, false, old)
 }
 
 // =============================================================================
@@ -1294,6 +1323,10 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
     }
 
     zRtUnlock(s, ZRS_EXPORT_LOCK)
+
+    if (mark) {
+        zVisitEhTableRoots(h, true, 0u64)
+    }
 
     // Never hold the barrier registry lock while entering the loader.
     let flag = if (mark) { 1u64 } else { 0u64 }

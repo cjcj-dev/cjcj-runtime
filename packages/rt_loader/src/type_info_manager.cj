@@ -34,6 +34,7 @@ import rt_mem.{
     rawWriteU8,
     rawWriteU32,
     rawWriteU64,
+    rawMemCopy,
     rawMemZero
 }
 
@@ -651,7 +652,9 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     // A recursive builder keeps GTD pointers while it runs callbacks.
     while (timAcquire(mgr + TIM_OFF_BUILD_OWNER) != 0u64) {
         futexMutexUnlock(lock)
+        let (safeIn, safeTok) = loaderEnterSafe()
         sysSchedYield()
+        loaderLeaveSafe(safeIn, safeTok)
         futexMutexLock(lock)
     }
     let tiList = rawReadU64(mgr + TIM_OFF_TI_LIST)
@@ -711,7 +714,11 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     // before dlclose. Never wait with the manager lock held across callbacks.
     // The RMW orders detachment before every later reader increment.
     if (atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 0u64) != 0u64) {
-        while (timAcquire(mgr + TIM_OFF_READERS) != 0u64) { sysSchedYield() }
+        while (timAcquire(mgr + TIM_OFF_READERS) != 0u64) {
+            let (safeIn, safeTok) = loaderEnterSafe()
+            sysSchedYield()
+            loaderLeaveSafe(safeIn, safeTok)
+        }
     }
     return 1u64
 }
@@ -1070,8 +1077,7 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     let kind = rawReadU8(tt + OM_TT_OFF_TYPE)
     let variadic = kind == XM_KIND_CFUNC || kind == TL_KIND_TUPLE ||
         Int8(kind) == META_KIND_FUNC || kind == XM_KIND_RAWARRAY
-    if ((variadic && argSize > 255u32) ||
-        (!variadic && readU16LE(tt + TT_OFF_TYPE_ARGS_NUM) > 255u16)) { return 0u64 }
+    if (argSize > 255u32 || (!variadic && readU16LE(tt + TT_OFF_TYPE_ARGS_NUM) > 255u16)) { return 0u64 }
     let mgr = timManager()
     if (mgr == 0u64) { return 0u64 }
     let epoch = timEpoch()
@@ -1085,10 +1091,12 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     // A recursive layout callback may use its own unfinished shell. Other
     // threads must wait for the entire graph (including mutual recursion)
     // before reading instance sizes, field offsets or GC bitmaps.
-    let tid = UInt64(sysCarrierTid())
+    let tid = piCurrentThreadId()
     while (rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != 0u64 && rawReadU64(mgr + TIM_OFF_BUILD_OWNER) != tid) {
         futexMutexUnlock(lock)
+        let (safeIn, safeTok) = loaderEnterSafe()
         let _ = sysSchedYield()
+        loaderLeaveSafe(safeIn, safeTok)
         futexMutexLock(lock)
     }
     // A competing creator may have published while we waited.
@@ -1100,10 +1108,11 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     let generation = timAcquire(mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION)
     let nested = rawReadU64(mgr + TIM_OFF_BUILD_OWNER) == tid
     let ttUuid = timGetOrAssignTtUuid(mgr, tt)
-    let uuidsBuf = if (argSize > 0u32) { loaderArenaAlloc(UInt64(argSize) * 4u64) } else { 0u64 }
-    if (argSize != 0u32 && uuidsBuf == 0u64) {
-        futexMutexUnlock(lock)
-        return 0u64
+    var stackUuids = VArray<UInt32, $256>(repeat: 0u32)
+    let uuidsBuf = if (argSize > 0u32) {
+        UInt64(unsafe { CPointer<UInt32>(inout stackUuids).toUIntNative() })
+    } else {
+        0u64
     }
     var i = 0u32
     while (i < argSize) {
@@ -1163,6 +1172,16 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
             futexMutexUnlock(lock)
             return 0u64
         }
+        var persistedUuids = 0u64
+        if (argSize > 0u32) {
+            let uuidBytes = UInt64(argSize) * 4u64
+            persistedUuids = loaderArenaAlloc(uuidBytes)
+            if (persistedUuids == 0u64) {
+                futexMutexUnlock(lock)
+                return 0u64
+            }
+            rawMemCopy(persistedUuids, uuidsBuf, uuidBytes)
+        }
         rawMemZero(shell, TYPE_INFO_BYTES)
         foundDesc = descs + descCnt * GTD_BYTES
         rawMemZero(foundDesc, GTD_BYTES)
@@ -1173,7 +1192,7 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
         rawWriteU64(foundDesc + GTD_OFF_TT, tt)
         rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, shell)
         rawWriteU32(foundDesc + GTD_OFF_PENDING_UUID, timNextTiUuid(mgr))
-        rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, uuidsBuf)
+        rawWriteU64(foundDesc + GTD_OFF_ARG_UUIDS, persistedUuids)
         rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt + 1u64)
         atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_BUILD_OWNER), tid)
         futexMutexUnlock(lock)
@@ -1550,7 +1569,9 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
             return 1u64
         }
         if ((cur & ED_FLAG_LOCK_BIT) != 0u32) {
+            let (safeIn, safeTok) = loaderEnterSafe()
             sysSchedYield()
+            loaderLeaveSafe(safeIn, safeTok)
             continue
         }
         let locked = (cur & !ED_FLAG_UPDATED_BITS) | ED_FLAG_LOCK_BIT
@@ -1871,8 +1892,13 @@ func timFindTypeInfoByExactName(name: UInt64): UInt64 {
     if (name == 0u64 || rawReadU8(name) == 0u8) {
         return 0u64
     }
-    // 1. Check indexed catalog (includes dynamically created generic TypeInfos).
+    // Pin TIM_OFF_READERS so concurrent loaderPurgeImageMetadata cannot release
+    // image-backed TI_OFF_NAME strings while this lookup is reading them.
     let mgr = timManagerPeek()
+    if (mgr != 0u64) {
+        let _ = atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64)
+    }
+    var found = 0u64
     if (mgr != 0u64) {
         let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
         let cnt = atomicLoadAcquireU64(timU64Ptr(mgr + TIM_OFF_TI_COUNT))
@@ -1880,21 +1906,26 @@ func timFindTypeInfoByExactName(name: UInt64): UInt64 {
         while (i < cnt) {
             let ti = atomicLoadAcquireU64(timU64Ptr(list + i * CAT_BYTES + CAT_OFF_PTR))
             if (ti != 0u64 && omCStrEquals(rawReadU64(ti + TI_OFF_NAME), name)) {
-                return ti
+                found = ti
+                break
             }
             i = i + 1u64
         }
     }
-    // 2. Fallback scan across all live registered images.
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return 0u64
+    if (found == 0u64) {
+        let reg = loaderRegistryPeek()
+        if (reg != 0u64) {
+            var len = 0u64
+            while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+                len = len + 1u64
+            }
+            found = loaderFindRecordByName(LOADER_KIND_TYPE_INFO, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+        }
     }
-    var len = 0u64
-    while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
-        len = len + 1u64
+    if (mgr != 0u64) {
+        let _ = atomicFetchSubU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64)
     }
-    return loaderFindRecordByName(LOADER_KIND_TYPE_INFO, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+    return found
 }
 
 @OverflowWrapping
@@ -1907,26 +1938,36 @@ func timFindTypeTemplateByExactName(name: UInt64): UInt64 {
     }
     let mgr = timManagerPeek()
     if (mgr != 0u64) {
+        let _ = atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64)
+    }
+    var found = 0u64
+    if (mgr != 0u64) {
         let list = rawReadU64(mgr + TIM_OFF_TT_LIST)
         let cnt = atomicLoadAcquireU64(timU64Ptr(mgr + TIM_OFF_TT_COUNT))
         var i = 0u64
         while (i < cnt) {
             let tt = atomicLoadAcquireU64(timU64Ptr(list + i * CAT_BYTES + CAT_OFF_PTR))
             if (tt != 0u64 && omCStrEquals(rawReadU64(tt + TT_OFF_NAME), name)) {
-                return tt
+                found = tt
+                break
             }
             i = i + 1u64
         }
     }
-    let reg = loaderRegistryPeek()
-    if (reg == 0u64) {
-        return 0u64
+    if (found == 0u64) {
+        let reg = loaderRegistryPeek()
+        if (reg != 0u64) {
+            var len = 0u64
+            while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+                len = len + 1u64
+            }
+            found = loaderFindRecordByName(LOADER_KIND_TYPE_TEMPLATE, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+        }
     }
-    var len = 0u64
-    while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
-        len = len + 1u64
+    if (mgr != 0u64) {
+        let _ = atomicFetchSubU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64)
     }
-    return loaderFindRecordByName(LOADER_KIND_TYPE_TEMPLATE, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
+    return found
 }
 
 // `CJ_MCC_getTypeByQualifiedName(qualifiedName)` (`CompilerCalls.cpp:1692-1700`)
@@ -1942,10 +1983,8 @@ public func loaderGetTypeByQualifiedName(qualifiedName: UInt64): UInt64 {
     if (direct != 0u64) {
         return direct
     }
-    let scratch = loaderArenaAlloc(512u64)
-    if (scratch == 0u64) {
-        return 0u64
-    }
+    var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
+    let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
     let _ = timNormalizeQualifiedName(qualifiedName, scratch, 512u64)
     return timFindTypeInfoByExactName(scratch)
 }
@@ -1972,10 +2011,8 @@ public func loaderGetTypeTemplate(name: UInt64): UInt64 {
     if (direct != 0u64) {
         return direct
     }
-    let scratch = loaderArenaAlloc(512u64)
-    if (scratch == 0u64) {
-        return 0u64
-    }
+    var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
+    let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
     let _ = timNormalizeQualifiedName(name, scratch, 512u64)
     return timFindTypeTemplateByExactName(scratch)
 }

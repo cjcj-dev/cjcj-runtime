@@ -636,9 +636,8 @@ CJ_MRT_ARKTS_CreateEngineStub:
     .cfi_rel_offset x29, 0
     .cfi_rel_offset x30, 8
     mov     x29, sp
-    mov     x19, sp
     bl      CJ_MRT_ARKTS_CreateEngine
-    mov     sp, x19
+    mov     sp, x29
     ldp     x29, x30, [sp], #16
     .cfi_adjust_cfa_offset -16
     .cfi_restore x29

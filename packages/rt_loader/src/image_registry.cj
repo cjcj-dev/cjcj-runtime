@@ -90,7 +90,9 @@ public const LOADER_HOOK_IS_HEAP_ADDR: UInt64 = 13u64     // (addr, 0, 0) -> 0/1
 public const LOADER_HOOK_EXEC_GENERIC_FN: UInt64 = 14u64  // (fnAddr, argSize, argsPtr) -> result
 public const LOADER_HOOK_ABORT: UInt64 = 15u64            // (pkg, unit, (phase<<32)|res) -> 0
 public const LOADER_HOOK_UNREGISTER_ROOTS: UInt64 = 16u64
-public const LOADER_HOOK_COUNT: UInt64 = 17u64
+public const LOADER_HOOK_ENTER_SAFE: UInt64 = 17u64       // (0, 0, 0) -> saferegion token
+public const LOADER_HOOK_LEAVE_SAFE: UInt64 = 18u64       // (token, 0, 0) -> 0
+public const LOADER_HOOK_COUNT: UInt64 = 19u64
 
 // Slot-table header fields (0..511).
 let REG_OFF_LOCK: UInt64 = 0u64
@@ -152,6 +154,7 @@ public const SLOT_FLAG_LOAD_FAILED: UInt64 = 2u64
 public const SLOT_FLAG_INITIALIZED: UInt64 = 4u64
 public const SLOT_FLAG_CLOSING: UInt64 = 8u64
 public const SLOT_FLAG_COMPATIBLE: UInt64 = 16u64
+public const SLOT_FLAG_INIT_PENDING: UInt64 = 32u64
 
 // Registration status codes (`loaderRegisterImage` return value when negative).
 public const LOADER_ERR_NULL: Int64 = -1
@@ -320,6 +323,32 @@ public func loaderCallHook3(hookIdx: UInt64, a0: UInt64, a1: UInt64, a2: UInt64)
         return 0u64
     }
     return asmCallFn3(fnAddr, a0, a1, a2)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderEnterSafe(): (Bool, UInt64) {
+    let hook = loaderGetRuntimeHook(LOADER_HOOK_ENTER_SAFE)
+    if (hook == 0u64) {
+        return (false, 0u64)
+    }
+    return (true, asmCallFn3(hook, 0u64, 0u64, 0u64))
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderLeaveSafe(entered: Bool, token: UInt64): Unit {
+    if (!entered) {
+        return
+    }
+    let hook = loaderGetRuntimeHook(LOADER_HOOK_LEAVE_SAFE)
+    if (hook != 0u64) {
+        let _ = asmCallFn3(hook, token, 0u64, 0u64)
+    }
 }
 
 // Plugs a format-specific metadata locator `(scratch: UInt64) -> hdr: UInt64`

@@ -107,7 +107,8 @@ func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
         rawWriteU64(arg + 56u64, rawReadU64(tls + 56u64))
         rawWriteU64(arg + 80u64, arg + 512u64)
         rawWriteU64(arg + 96u64, rawReadU64(tls + 96u64))
-        rawWriteU64(arg + CARRIER_STACK_GUARD, rawReadU64(arg + 40u64))
+        let guard = rawReadU64(arg + 40u64)
+        if (guard != 0u64) { rawWriteU64(arg + CARRIER_STACK_GUARD, guard) }
         zSwitchStack(rawReadU64(tls + 8u64), base, arg + 48u64)
         if (!rtSetCarrier(arg)) { cjTrap() }
     }

@@ -106,23 +106,32 @@ func currentTidU64(): UInt64 {
     return syncCurrentTid()
 }
 
-// The mutex state machine has at most one outstanding permit. A waiter
-// that loses it to a racing waiter stays safe across retries and EINTR.
+// Consumes 1 permit via CAS `cur > 0 -> cur - 1` so permit counts >= 2 never livelock.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func semTryDec(semPtr: CPointer<UInt32>): Bool {
+    var cur = atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE)
+    while (cur > 0u32) {
+        let prev = atomicCasValU32(semPtr, cur, cur - 1u32)
+        if (prev == cur) { return true }
+        cur = prev
+    }
+    return false
+}
+
+// A waiter that loses a permit to a racing waiter stays safe across retries and EINTR.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func semAcquire(node: UInt64, tid: UInt64): Unit {
     let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
-    if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) != 0u32 &&
-        atomicCasValU32(semPtr, 1u32, 0u32) == 1u32) {
+    if (semTryDec(semPtr)) {
         return
     }
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(wPtr, 1u32)
     // Publish the sleeper before checking the permit. The release side
     // posts the permit before checking sleepers (SeqCst RMW on each side).
-    if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 ||
-        atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
+    if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 || !semTryDec(semPtr)) {
         if (schedOnWorker()) {
-            while (atomicCasValU32(semPtr, 1u32, 0u32) != 1u32) {
+            while (!semTryDec(semPtr)) {
                 let _ = parkOnSequence(semPtr, 0u32, 0)
             }
             let _ = atomicFetchSubU32(wPtr, 1u32)
@@ -134,7 +143,7 @@ func semAcquire(node: UInt64, tid: UInt64): Unit {
             if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
                 let _ = osAddrWait32(semPtr, 0u32, 0u64)
             }
-            if (atomicCasValU32(semPtr, 1u32, 0u32) == 1u32) { break }
+            if (semTryDec(semPtr)) { break }
         }
         let _ = atomicFetchSubU32(wPtr, 1u32)
         if (g_nativeCarriers) { schedCarrierWait(false) }
@@ -633,16 +642,36 @@ func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool
     // Release mutex completely before parking
     syncMutexUnlockCount(mutexAddr, savedCount)
 
-    let woken = futexWaitMaybeTimed(seqPtr, seqBefore, timeoutNs)
+    let start = syncMonotonicNanos()
+    let req = UInt64(timeoutNs)
+    let deadline = if (req >= !0u64 - start) { !0u64 } else { start + req }
+    var woken = false
+    while (true) {
+        if (atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE) != seqBefore) {
+            woken = true
+            break
+        }
+        let now = syncMonotonicNanos()
+        if (now >= deadline) {
+            break
+        }
+        let remU64 = deadline - now
+        let rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
+        let ok = futexWaitMaybeTimed(seqPtr, seqBefore, rem)
+        if (atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE) != seqBefore) {
+            woken = true
+            break
+        }
+        if (!ok) {
+            break
+        }
+    }
     let _ = atomicFetchSubU32(wPtr, 1u32)
 
     // Re-acquire mutex with original reentrant depth before returning
     syncMutexLockCount(mutexAddr, savedCount)
     let _ = atomicFetchSubU32(busyPtr, 1u32)
-    if (!woken) {
-        return false
-    }
-    return atomicLoadU32(seqPtr, MEMORY_ORDER_RELAXED) != seqBefore
+    return woken
 }
 
 @OverflowWrapping
@@ -979,17 +1008,38 @@ func condWaitResolved(
     // Fully release mutex BEFORE entering saferegion.
     syncMutexUnlockCount(mutexAddrBefore, savedCount)
 
-    // Park strictly on off-heap `waitNode` inside saferegion.
-    let woken = futexWaitMaybeTimed(seqPtr, seqBefore, timeoutNs)
+    // Park strictly on off-heap `waitNode` inside saferegion, looping against
+    // a monotonic deadline so EINTR never surfaces as a spurious timeout.
+    let start = syncMonotonicNanos()
+    let req = UInt64(timeoutNs)
+    let deadline = if (req >= !0u64 - start) { !0u64 } else { start + req }
+    var woken = false
+    while (true) {
+        if (atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE) != seqBefore) {
+            woken = true
+            break
+        }
+        let now = syncMonotonicNanos()
+        if (now >= deadline) {
+            break
+        }
+        let remU64 = deadline - now
+        let rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
+        let ok = futexWaitMaybeTimed(seqPtr, seqBefore, rem)
+        if (atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE) != seqBefore) {
+            woken = true
+            break
+        }
+        if (!ok) {
+            break
+        }
+    }
     let _ = atomicFetchSubU32(wPtr, 1u32)
 
     // Re-acquire mutex via live handle resolution (safe across multiple relocations!).
     mutexLockCountResolved(ownerHandleSlot, ownerFieldOffset, savedCount)
     let _ = atomicFetchSubU32(busyPtr, 1u32)
-    if (!woken) {
-        return false
-    }
-    return atomicLoadU32(seqPtr, MEMORY_ORDER_RELAXED) != seqBefore
+    return woken
 }
 
 @OverflowWrapping

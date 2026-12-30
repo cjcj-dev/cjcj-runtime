@@ -233,7 +233,10 @@ for name in heapLayout threadLayout schedulerLayout \
     threadStateAbi shutdownRace closeRace workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
     handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock \
-    dedupLockOrder shutdownPendingFutex sretRootRange outerExtSlotReuse; do
+    dedupLockOrder shutdownPendingFutex sretRootRange outerExtSlotReuse \
+    ehTableZgcRoot lsdaCleanupAndEncoding stackGuardPreemptPreserve \
+    sockBufDoubleClose osAddrWaitTimeout semMultiPermit \
+    multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

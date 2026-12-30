@@ -1,7 +1,8 @@
 package rt_sync
 
 import rt_asm.asmSetSyncHookTable
-import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr}
+import rt_mem.{atomicLoadU32, MEMORY_ORDER_ACQUIRE}
+import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, SYS_ETIMEDOUT}
 
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
@@ -88,4 +89,28 @@ func spinnerWake(): Int32 {
     var result = 1u64
     if (unsafe { pthread_join(waiter, CPointer<UInt64>(inout result)) } != 0i32 || result != 0u64) { return 6 }
     return if (liveLoad64(m + LM_STATE) == 0u64) { 0i32 } else { 7i32 }
+}
+
+// Regression test for Wave-2B1 Bug #8: Linux osAddrWait32 with non-zero timeoutNs
+// must pass &timespec to futex and return -SYS_ETIMEDOUT instead of blocking forever.
+@C
+func osAddrWaitTimeout(): Int32 {
+    var word: UInt32 = 0u32
+    let rc = osAddrWait32(unsafe { CPointer<UInt32>(inout word) }, 0u32, 20_000_000u64)
+    return if (rc == -SYS_ETIMEDOUT) { 0i32 } else { 1i32 }
+}
+
+// Regression test for Wave-2B1 Bug #20: semAcquire must not livelock when
+// semRelease has raised the permit count to >= 2.
+@C
+func semMultiPermit(): Int32 {
+    var node = VArray<UInt64, $8>(repeat: 0u64)
+    let addr = UInt64(unsafe { CPointer<UInt64>(inout node).toUIntNative() })
+    let tid = UInt64(sysGetTid())
+    semRelease(addr)
+    semRelease(addr)
+    semAcquire(addr, tid)
+    semAcquire(addr, tid)
+    let rem = atomicLoadU32(syncAddrToU32Ptr(addr + SYNC_NODE_OFF_FUTEX), MEMORY_ORDER_ACQUIRE)
+    return if (rem == 0u32) { 0i32 } else { 1i32 }
 }

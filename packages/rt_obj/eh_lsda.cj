@@ -17,9 +17,24 @@ package rt_obj
 
 public const TTYPE_ENC_ABS_PTR: UInt8 = 0u8
 public const TTYPE_ENC_UDATA4: UInt8 = 3u8
+public const TTYPE_ENC_PCREL_SDATA4: UInt8 = 27u8        // 0x1B: DW_EH_PE_pcrel | DW_EH_PE_sdata4
+public const TTYPE_ENC_PCREL_SDATA8: UInt8 = 28u8        // 0x1C: DW_EH_PE_pcrel | DW_EH_PE_sdata8
 public const TTYPE_ENC_INDIR_PCREL_SDATA4: UInt8 = 155u8 // 0x9B: DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
 public const TTYPE_ENC_INDIR_PCREL_SDATA8: UInt8 = 156u8 // 0x9C: DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata8
 public const TTYPE_ENC_OMIT: UInt8 = 255u8               // 0xFF: DW_EH_PE_omit
+
+public const LSDA_ACTION_NONE: UInt64 = 0u64
+public const LSDA_ACTION_CLEANUP: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@OverflowWrapping
+func lsdaTtypeEncodingSupported(enc: UInt8): Bool {
+    return enc == TTYPE_ENC_ABS_PTR || enc == TTYPE_ENC_UDATA4 ||
+        enc == TTYPE_ENC_PCREL_SDATA4 || enc == TTYPE_ENC_PCREL_SDATA8 ||
+        enc == TTYPE_ENC_INDIR_PCREL_SDATA4 || enc == TTYPE_ENC_INDIR_PCREL_SDATA8
+}
 
 public const CALLSITE_ENC_ULEB128: UInt8 = 1u8           // 0x01: DW_EH_PE_uleb128
 public const CALLSITE_ENC_UDATA4: UInt8 = 3u8            // 0x03: DW_EH_PE_udata4
@@ -194,6 +209,22 @@ public struct LsdaHeaderView {
             let tiAddr = UInt64(ptrFromAddr<UInt32>(slotAddr).read(0))
             return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
         }
+        if (ttypeEncoding == TTYPE_ENC_PCREL_SDATA4) {
+            let slotAddr = baseAddr - UIntNative(typeIndex) * 4
+            let rel = ptrFromAddr<Int32>(slotAddr).read(0)
+            if (rel == 0i32) {
+                return CPointer<TypeInfoRaw>()
+            }
+            return ptrFromAddr<TypeInfoRaw>(UIntNative(Int64(slotAddr) + Int64(rel)))
+        }
+        if (ttypeEncoding == TTYPE_ENC_PCREL_SDATA8) {
+            let slotAddr = baseAddr - UIntNative(typeIndex) * 8
+            let rel = ptrFromAddr<Int64>(slotAddr).read(0)
+            if (rel == 0) {
+                return CPointer<TypeInfoRaw>()
+            }
+            return ptrFromAddr<TypeInfoRaw>(UIntNative(Int64(slotAddr) + rel))
+        }
         if (ttypeEncoding == TTYPE_ENC_INDIR_PCREL_SDATA4) {
             let slotAddr = baseAddr - UIntNative(typeIndex) * 4
             let rel = ptrFromAddr<Int32>(slotAddr).read(0)
@@ -235,40 +266,45 @@ public struct LsdaHeaderView {
         let endAddr = if (hasEnd) { endPtr.toUIntNative() } else { !UIntNative(0) }
         var actionPtr = actionTableStart + Int64(actionEntry - 1u64)
 
+        var sawCleanup = false
         var guardSteps: UInt32 = 0u32
         while (guardSteps < 4096u32) {
             guardSteps += 1u32
             let curAddr = actionPtr.toUIntNative()
             if (curAddr < startAddr || curAddr >= endAddr) {
-                return 0u64
+                return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
             }
             let typeIdxDec = readSleb128(actionPtr, endPtr)
             if (!typeIdxDec.valid) {
-                return 0u64
+                return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
             }
             actionPtr = typeIdxDec.nextPtr
             if (actionPtr.toUIntNative() >= endAddr) {
-                return 0u64
+                return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
             }
             if (typeIdxDec.value > 0) {
-                let idx = UInt64(typeIdxDec.value)
-                let catchTi = readCatchTypeInfo(idx)
-                // Null `catchTi` represents a catch-all clause (`EhTable.cpp:205-209`).
-                if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
-                    return idx
+                if (lsdaTtypeEncodingSupported(ttypeEncoding) && !exceptionTypeStart.isNull()) {
+                    let idx = UInt64(typeIdxDec.value)
+                    let catchTi = readCatchTypeInfo(idx)
+                    // Null `catchTi` from a valid table slot represents a catch-all clause (`EhTable.cpp:205-209`).
+                    if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
+                        return idx
+                    }
                 }
+            } else if (typeIdxDec.value == 0) {
+                sawCleanup = true
             }
             if (actionPtr.read(0) == 0u8) {
-                return 0u64
+                return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
             }
             let offsetBasePtr = actionPtr
             let nextOffDec = readSleb128(actionPtr, endPtr)
             if (!nextOffDec.valid || nextOffDec.value == 0) {
-                return 0u64
+                return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
             }
             actionPtr = offsetBasePtr + nextOffDec.value
         }
-        return 0u64
+        return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
     }
 }
 
@@ -329,6 +365,22 @@ public unsafe func lsdaReadCatchTypeInfo(h: LsdaHeaderView, typeIndex: UInt64): 
         let tiAddr = UInt64(ptrFromAddr<UInt32>(slotAddr).read(0))
         return ptrFromAddr<TypeInfoRaw>(UIntNative(tiAddr))
     }
+    if (h.ttypeEncoding == TTYPE_ENC_PCREL_SDATA4) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 4
+        let rel = ptrFromAddr<Int32>(slotAddr).read(0)
+        if (rel == 0i32) {
+            return CPointer<TypeInfoRaw>()
+        }
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(Int64(slotAddr) + Int64(rel)))
+    }
+    if (h.ttypeEncoding == TTYPE_ENC_PCREL_SDATA8) {
+        let slotAddr = baseAddr - UIntNative(typeIndex) * 8
+        let rel = ptrFromAddr<Int64>(slotAddr).read(0)
+        if (rel == 0) {
+            return CPointer<TypeInfoRaw>()
+        }
+        return ptrFromAddr<TypeInfoRaw>(UIntNative(Int64(slotAddr) + rel))
+    }
     if (h.ttypeEncoding == TTYPE_ENC_INDIR_PCREL_SDATA4) {
         let slotAddr = baseAddr - UIntNative(typeIndex) * 4
         let rel = ptrFromAddr<Int32>(slotAddr).read(0)
@@ -370,39 +422,44 @@ public unsafe func lsdaMatchActionChain(
     let endAddr = if (hasEnd) { endPtr.toUIntNative() } else { !UIntNative(0) }
     var actionPtr = h.actionTableStart + Int64(actionEntry - 1u64)
 
+    var sawCleanup = false
     var guardSteps: UInt32 = 0u32
     while (guardSteps < 4096u32) {
         guardSteps += 1u32
         let curAddr = actionPtr.toUIntNative()
         if (curAddr < startAddr || curAddr >= endAddr) {
-            return 0u64
+            return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
         }
         let typeIdxDec = readSleb128(actionPtr, endPtr)
         if (!typeIdxDec.valid) {
-            return 0u64
+            return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
         }
         actionPtr = typeIdxDec.nextPtr
         if (actionPtr.toUIntNative() >= endAddr) {
-            return 0u64
+            return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
         }
         if (typeIdxDec.value > 0) {
-            let idx = UInt64(typeIdxDec.value)
-            let catchTi = lsdaReadCatchTypeInfo(h, idx)
-            if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
-                return idx
+            if (lsdaTtypeEncodingSupported(h.ttypeEncoding) && !h.exceptionTypeStart.isNull()) {
+                let idx = UInt64(typeIdxDec.value)
+                let catchTi = lsdaReadCatchTypeInfo(h, idx)
+                if (catchTi.isNull() || typeInfoIsClassSubTypeEh(thrownTypeInfo, catchTi)) {
+                    return idx
+                }
             }
+        } else if (typeIdxDec.value == 0) {
+            sawCleanup = true
         }
         if (actionPtr.read(0) == 0u8) {
-            return 0u64
+            return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
         }
         let offsetBasePtr = actionPtr
         let nextOffDec = readSleb128(actionPtr, endPtr)
         if (!nextOffDec.valid || nextOffDec.value == 0) {
-            return 0u64
+            return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
         }
         actionPtr = offsetBasePtr + nextOffDec.value
     }
-    return 0u64
+    return if (sawCleanup) { LSDA_ACTION_CLEANUP } else { LSDA_ACTION_NONE }
 }
 
 // Scans a frame's LSDA for `returnPC` (`ip = returnPC - 1`, matching `EHTable::ScanEHTable`,
@@ -472,6 +529,13 @@ public unsafe func scanEhTable(
                 return result
             }
             let matchedIdx = lsdaMatchActionChain(header, act.value, thrownTypeInfo)
+            if (matchedIdx == LSDA_ACTION_CLEANUP) {
+                result.typeIndex = 0u64
+                result.landingPad = absLandingPad
+                result.hasLandingPad = true
+                result.isCaught = false
+                return result
+            }
             if (matchedIdx > 0u64) {
                 result.typeIndex = matchedIdx
                 result.landingPad = absLandingPad

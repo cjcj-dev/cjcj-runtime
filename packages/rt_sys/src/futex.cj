@@ -125,23 +125,7 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
         return -err
     }
     var ts = KernelTimespec.fromNanos(timeoutNs)
-    // Materialize stack pointer via local VArray of 2 Int64 words (tvSec, tvNsec)
-    var rawWords: VArray<Int64, $2> = [ts.tvSec, ts.tvNsec]
-    let res = sysSyscall6(
-        SYS_NR_FUTEX,
-        Int64(uaddr.toUIntNative()),
-        Int64(FUTEX_WAIT_PRIVATE),
-        Int64(expected),
-        0,
-        0,
-        0
-    )
-    // Note: for timed waits, pass explicit CPointer<KernelTimespec> via `osAddrWaitTimed32`.
-    let _ = rawWords[0]
-    if (res.isOk() || res.errno() == SYS_EAGAIN || res.errno() == SYS_EINTR) {
-        return 0i32
-    }
-    return -res.errno()
+    return osAddrWaitTimed32(uaddr, expected, unsafe { CPointer<KernelTimespec>(inout ts) })
 }
 
 @When[os == "Linux" || env == "ohos"]

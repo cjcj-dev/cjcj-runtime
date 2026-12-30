@@ -17,6 +17,7 @@
 
 package rt_loader
 
+import rt_asm.cjTrap
 import rt_sys.{
     sysGetTid,
     sysWrite,
@@ -393,7 +394,9 @@ public func loaderPackageInitBegin(
         piSetWaiterEdge(coord, caller, stateAddr)
         futexMutexUnlock(lock)
         if (atomicLoadAcquireU32(piU32Ptr(stateAddr + PI_U_STATUS)) == PI_STATUS_INITIALIZING) {
+            let (safeIn, safeTok) = loaderEnterSafe()
             let _ = osAddrWait32(futexPtr, seq, 0u64)
+            loaderLeaveSafe(safeIn, safeTok)
         }
         futexMutexLock(lock)
         piClearWaiterEdge(coord, caller)
@@ -565,14 +568,45 @@ public func loaderPackageInitPurgeImage(hdr: UInt64): UInt64 {
 @NoWriteBarrierRec
 func piExitProcess(code: Int64): Unit {
     let _ = sysSyscall1(PI_SYS_EXIT_GROUP, code)
+    cjTrap()
 }
 
-@When[os != "Linux" && env != "ohos"]
+@When[os == "macOS" || os == "iOS"]
+@FastNative
+foreign func _exit(status: Int32): Unit
+
+@When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func piExitProcess(_: Int64): Unit {}
+func piExitProcess(code: Int64): Unit {
+    unsafe { _exit(Int32(code)) }
+    cjTrap()
+}
+
+@When[os == "Windows"]
+@FastNative
+foreign func ExitProcess(uExitCode: UInt32): Unit
+
+@When[os == "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func piExitProcess(code: Int64): Unit {
+    unsafe { ExitProcess(UInt32(code)) }
+    cjTrap()
+}
+
+@When[os != "Linux" && env != "ohos" && os != "macOS" && os != "iOS" && os != "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func piExitProcess(_: Int64): Unit {
+    cjTrap()
+}
 
 // `CJ_MCC_PackageInitAbort(packageEntry, unitEntry, phase, beginResult)`
 // Writes a concise native message to stderr and terminates with exit code 70

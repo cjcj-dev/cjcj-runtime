@@ -21,7 +21,9 @@ import rt_mem.{
     rawWriteU64,
     rawMemZero,
     rawMemCopy,
+    atomicLoadAcquireU32,
     atomicStoreReleaseU32,
+    atomicCasValU32,
     atomicFetchAddU32,
     atomicFetchSubU32,
     atomicLoadAcquireU64,
@@ -96,12 +98,12 @@ public func netSocketBufferSetHandle(sockBuf: UInt64, newHandle: Int64): UInt64 
 func sbIncRef(sockBuf: UInt64): Bool {
     if (sockBuf == 0u64) { return true }
     let cntPtr = netU32Ptr(sockBuf + SB_OFF_COUNT)
-    let prev = atomicFetchAddU32(cntPtr, 1u32)
-    let handle = atomicLoadAcquireU64(netU64Ptr(sockBuf + SB_OFF_HANDLE))
-    if (prev == 0u32) {
-        let _ = atomicFetchSubU32(cntPtr, 1u32)
-        return true
+    while (true) {
+        let cur = atomicLoadAcquireU32(cntPtr)
+        if (cur == 0u32) { return true }
+        if (atomicCasValU32(cntPtr, cur, cur + 1u32) == cur) { break }
     }
+    let handle = atomicLoadAcquireU64(netU64Ptr(sockBuf + SB_OFF_HANDLE))
     if (handle == SB_INVALID_HANDLE) {
         // Close may already have dropped its reference.
         let _ = sbDecRef(sockBuf)
@@ -174,7 +176,11 @@ public func netSocketBufferRecvFrom(
         return 0i32
     }
     let dst = rawReadU64(sockBuf + SB_OFF_RBUF) + bufOff
-    let recvLen = netSockRecvfromTimeout(handle, dst, UInt32(maxRead), flags, addrPtr, UInt64(timeout))
+    let recvLen = if (timeout < 0) {
+        netSockRecvfrom(handle, dst, UInt32(maxRead), flags, addrPtr)
+    } else {
+        netSockRecvfromTimeout(handle, dst, UInt32(maxRead), flags, addrPtr, UInt64(timeout))
+    }
     if (sbDecRef(sockBuf)) { return 0i32 }
     return recvLen
 }
@@ -282,15 +288,15 @@ public func netSocketBufferClose(sockBuf: UInt64, knownHandle: Int64): Int32 {
     var handle: UInt64 = SB_INVALID_HANDLE
     if (knownHandle == -1) {
         handle = atomicExchangeU64(hPtr, SB_INVALID_HANDLE)
+        if (handle == SB_INVALID_HANDLE) { return -1i32 }
     } else {
         let expect = UInt64(knownHandle)
+        if (expect == SB_INVALID_HANDLE) { return -1i32 }
         let prev = atomicCasValU64(hPtr, expect, SB_INVALID_HANDLE)
         if (prev != expect) { return -1i32 }
         handle = expect
     }
-    if (handle != SB_INVALID_HANDLE) {
-        let _ = netSockClose(Int64(handle))
-    }
+    let _ = netSockClose(Int64(handle))
     let _ = sbDecRef(sockBuf)
     return 0i32
 }

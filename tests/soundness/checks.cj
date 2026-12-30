@@ -4,7 +4,12 @@ import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, sch
     checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
-import rt_mem.rawReadU64
+import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_obj.{
+    scanEhTable, TypeInfoRaw, TTYPE_ENC_ABS_PTR, TTYPE_ENC_OMIT, CALLSITE_ENC_ULEB128,
+    TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET
+}
+import rt_sched.{MN_DISPATCH, MN_RETURN}
 import rt_zgc.{zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, g_cjStoreGoodMask, g_cjLoadBadMask}
 import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt}
 import rt_sys.vmemCommitAnon
@@ -235,4 +240,140 @@ func readRefRanges(): Int32 {
     zSt(first, (second << 16u64) | g_cjLoadBadMask)
     if (zMccReadRefField(0u64, first) != second || (rawReadU64(first) & g_cjLoadBadMask) != 0u64) { return 8 }
     return 0
+}
+
+// Regression test for Wave-2B1 Bug #3: LSDA action chains must preserve cleanup
+// (typeIdx == 0) after non-matching catches, decode 0x1B/0x1C PC-relative ttype
+// encodings, and fail closed (never catch-all) on unrecognized ttype encodings.
+@C
+func lsdaCleanupAndEncoding(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let subTiAddr = page + 1024u64
+    let otherTiAddr = page + 1280u64
+    rawWriteU8(subTiAddr + UInt64(TI64_TYPE_OFFSET), UInt8(Int64(TYPE_KIND_CLASS) & 0xFF))
+    rawWriteU64(subTiAddr + UInt64(TI64_SUPER_OFFSET), 0u64)
+    rawWriteU8(otherTiAddr + UInt64(TI64_TYPE_OFFSET), UInt8(Int64(TYPE_KIND_CLASS) & 0xFF))
+    rawWriteU64(otherTiAddr + UInt64(TI64_SUPER_OFFSET), 0u64)
+    let subTi = unsafe { CPointer<TypeInfoRaw>(CPointer<UInt8>() + Int64(subTiAddr)) }
+    let otherTi = unsafe { CPointer<TypeInfoRaw>(CPointer<UInt8>() + Int64(otherTiAddr)) }
+    let fnStart: UIntNative = 0x10000
+
+    // Case 1: ABS_PTR with catch(typeIdx=1 -> subTi) chained to cleanup(typeIdx=0).
+    let lsda1 = page
+    rawWriteU8(lsda1 + 0u64, TTYPE_ENC_OMIT)
+    rawWriteU8(lsda1 + 1u64, TTYPE_ENC_ABS_PTR)
+    // classInfoOff = 2 (csEnc+csLen) + 4 (cs entry) + 4 (action table) + 8 (1 abs ptr) = 18
+    rawWriteU8(lsda1 + 2u64, 18u8)
+    rawWriteU8(lsda1 + 3u64, CALLSITE_ENC_ULEB128)
+    rawWriteU8(lsda1 + 4u64, 4u8)
+    rawWriteU8(lsda1 + 5u64, 0x10u8)
+    rawWriteU8(lsda1 + 6u64, 0x20u8)
+    rawWriteU8(lsda1 + 7u64, 0x40u8)
+    rawWriteU8(lsda1 + 8u64, 1u8) // actionEntry = 1
+    // Action table at +9..+12: [typeIdx=1, next=+1], [typeIdx=0, next=0]
+    rawWriteU8(lsda1 + 9u64, 1u8)
+    rawWriteU8(lsda1 + 10u64, 1u8)
+    rawWriteU8(lsda1 + 11u64, 0u8)
+    rawWriteU8(lsda1 + 12u64, 0u8)
+    // TType slot 1 at +13..+20 (exceptionTypeStart = +21 = 3 + 18)
+    rawWriteU64(lsda1 + 13u64, subTiAddr)
+
+    let p1 = unsafe { CPointer<UInt8>() + Int64(lsda1) }
+    let r1Catch = unsafe { scanEhTable(p1, fnStart, fnStart + 0x18, subTi) }
+    if (!r1Catch.hasLandingPad || !r1Catch.isCaught || r1Catch.typeIndex != 1u64) { return 2i32 }
+    let r1Cleanup = unsafe { scanEhTable(p1, fnStart, fnStart + 0x18, otherTi) }
+    if (!r1Cleanup.hasLandingPad || r1Cleanup.isCaught || r1Cleanup.typeIndex != 0u64 ||
+        r1Cleanup.landingPad != fnStart + 0x40) { return 3i32 }
+
+    // Case 2: 0x1B (DW_EH_PE_pcrel | DW_EH_PE_sdata4) with catch(typeIdx=1 -> subTi), no cleanup.
+    let lsda2 = page + 128u64
+    rawWriteU8(lsda2 + 0u64, TTYPE_ENC_OMIT)
+    rawWriteU8(lsda2 + 1u64, 0x1Bu8)
+    // classInfoOff = 2 + 4 + 2 (1 action entry) + 4 (sdata4) = 12
+    rawWriteU8(lsda2 + 2u64, 12u8)
+    rawWriteU8(lsda2 + 3u64, CALLSITE_ENC_ULEB128)
+    rawWriteU8(lsda2 + 4u64, 4u8)
+    rawWriteU8(lsda2 + 5u64, 0x10u8)
+    rawWriteU8(lsda2 + 6u64, 0x20u8)
+    rawWriteU8(lsda2 + 7u64, 0x40u8)
+    rawWriteU8(lsda2 + 8u64, 1u8)
+    rawWriteU8(lsda2 + 9u64, 1u8)
+    rawWriteU8(lsda2 + 10u64, 0u8)
+    let slot2 = lsda2 + 11u64
+    rawWriteU32(slot2, UInt32(Int32(Int64(subTiAddr) - Int64(slot2))))
+
+    let p2 = unsafe { CPointer<UInt8>() + Int64(lsda2) }
+    let r2Miss = unsafe { scanEhTable(p2, fnStart, fnStart + 0x18, otherTi) }
+    if (r2Miss.hasLandingPad) { return 4i32 }
+    let r2Hit = unsafe { scanEhTable(p2, fnStart, fnStart + 0x18, subTi) }
+    if (!r2Hit.hasLandingPad || !r2Hit.isCaught || r2Hit.typeIndex != 1u64) { return 5i32 }
+
+    // Case 3: 0x1C (DW_EH_PE_pcrel | DW_EH_PE_sdata8).
+    let lsda3 = page + 256u64
+    rawWriteU8(lsda3 + 0u64, TTYPE_ENC_OMIT)
+    rawWriteU8(lsda3 + 1u64, 0x1Cu8)
+    // classInfoOff = 2 + 4 + 2 + 8 = 16
+    rawWriteU8(lsda3 + 2u64, 16u8)
+    rawWriteU8(lsda3 + 3u64, CALLSITE_ENC_ULEB128)
+    rawWriteU8(lsda3 + 4u64, 4u8)
+    rawWriteU8(lsda3 + 5u64, 0x10u8)
+    rawWriteU8(lsda3 + 6u64, 0x20u8)
+    rawWriteU8(lsda3 + 7u64, 0x40u8)
+    rawWriteU8(lsda3 + 8u64, 1u8)
+    rawWriteU8(lsda3 + 9u64, 1u8)
+    rawWriteU8(lsda3 + 10u64, 0u8)
+    let slot3 = lsda3 + 11u64
+    rawWriteU64(slot3, UInt64(Int64(subTiAddr) - Int64(slot3)))
+
+    let p3 = unsafe { CPointer<UInt8>() + Int64(lsda3) }
+    let r3Miss = unsafe { scanEhTable(p3, fnStart, fnStart + 0x18, otherTi) }
+    if (r3Miss.hasLandingPad) { return 6i32 }
+    let r3Hit = unsafe { scanEhTable(p3, fnStart, fnStart + 0x18, subTi) }
+    if (!r3Hit.hasLandingPad || !r3Hit.isCaught || r3Hit.typeIndex != 1u64) { return 7i32 }
+
+    // Case 4: Unrecognized ttypeEncoding (0x55) must fail closed, never catch-all.
+    let lsda4 = page + 384u64
+    rawWriteU8(lsda4 + 0u64, TTYPE_ENC_OMIT)
+    rawWriteU8(lsda4 + 1u64, 0x55u8)
+    rawWriteU8(lsda4 + 2u64, 16u8)
+    rawWriteU8(lsda4 + 3u64, CALLSITE_ENC_ULEB128)
+    rawWriteU8(lsda4 + 4u64, 4u8)
+    rawWriteU8(lsda4 + 5u64, 0x10u8)
+    rawWriteU8(lsda4 + 6u64, 0x20u8)
+    rawWriteU8(lsda4 + 7u64, 0x40u8)
+    rawWriteU8(lsda4 + 8u64, 1u8)
+    rawWriteU8(lsda4 + 9u64, 1u8)
+    rawWriteU8(lsda4 + 10u64, 0u8)
+    rawWriteU64(lsda4 + 11u64, subTiAddr)
+
+    let p4 = unsafe { CPointer<UInt8>() + Int64(lsda4) }
+    let r4 = unsafe { scanEhTable(p4, fnStart, fnStart + 0x18, otherTi) }
+    if (r4.hasLandingPad) { return 8i32 }
+
+    return 0i32
+}
+
+// Regression test for Wave-2B1 Bug #2: MN_DISPATCH must not overwrite a saved
+// CARRIER_STACK_GUARD with 0 when a task parks with its guard temporarily disarmed.
+@C
+func stackGuardPreemptPreserve(): Int32 {
+    let workerTls = vmemCommitAnon(CARRIER_BYTES)
+    let taskTls = vmemCommitAnon(CARRIER_BYTES)
+    let mutatorBuf = vmemCommitAnon(4096u64)
+    if (workerTls == 0u64 || taskTls == 0u64 || mutatorBuf == 0u64) { return 1i32 }
+    rawWriteU64(workerTls + 8u64, mutatorBuf)
+    if (!rtSetCarrier(workerTls)) { return 2i32 }
+    let guardAddr = 0x7000_1234_0000u64
+    rawWriteU64(taskTls + 40u64, guardAddr)
+    let _ = unsafe { rtWorkerHook(MN_DISPATCH, taskTls, 0u64) }
+    if (rawReadU64(taskTls + CARRIER_STACK_GUARD) != guardAddr) { return 3i32 }
+    // Simulate guard disarm during StackOverflowError construction followed by preemption/re-dispatch.
+    rawWriteU64(taskTls + 40u64, 0u64)
+    let _ = unsafe { rtWorkerHook(MN_RETURN, 0u64, 0u64) }
+    let _ = unsafe { rtWorkerHook(MN_DISPATCH, taskTls, 0u64) }
+    if (rawReadU64(taskTls + CARRIER_STACK_GUARD) != guardAddr) { return 4i32 }
+    let _ = unsafe { rtWorkerHook(MN_RETURN, 0u64, 0u64) }
+    let _ = rtSetCarrier(0u64)
+    return 0i32
 }

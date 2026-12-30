@@ -533,8 +533,10 @@ func netPalWritev(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: UInt64, len2: UIn
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func darwinTimeoutNsToPollMs(timeoutNs: UInt64): Int32 {
     if (timeoutNs == !0u64) { return -1i32 }
-    if (timeoutNs < 1_000_000u64) { return 0i32 }
-    let ms = timeoutNs / 1_000_000u64
+    if (timeoutNs == 0u64) { return 0i32 }
+    let q = timeoutNs / 1_000_000u64
+    let r = timeoutNs % 1_000_000u64
+    let ms = if (r != 0u64 && q < !0u64) { q + 1u64 } else { q }
     return if (ms > 0x7FFF_FFFFu64) { 0x7FFF_FFFFi32 } else { Int32(ms) }
 }
 
@@ -545,7 +547,7 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
     var pfd = DarwinPollFd()
     pfd.fd = fd
     pfd.events = (if (isWrite) { DARWIN_POLLOUT } else { DARWIN_POLLIN }) | DARWIN_POLLERR | DARWIN_POLLHUP
-    let finite = timeoutNs != !0u64 && timeoutNs >= 1_000_000u64
+    let finite = timeoutNs != !0u64 && timeoutNs > 0u64
     var ts = KernelTimespec()
     let startNs = if (finite) {
         sysClockMonotonicNanos(unsafe { CPointer<KernelTimespec>(inout ts) })
