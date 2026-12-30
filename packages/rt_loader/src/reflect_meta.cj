@@ -206,7 +206,7 @@ public func loaderGetTypeInfoModifier(ti: CPointer<Unit>): UInt32 {
     if (!tiHasReflection(tiAddr)) {
         return META_MODIFIER_INVALID
     }
-    let infoAddr = rawReadU64(tiAddr + TI_OFF_REFLECT)
+    let infoAddr = omTypeReflectOrTemplateEnumInfo(tiAddr)
     if (infoAddr == 0u64) {
         return META_MODIFIER_INVALID
     }
@@ -326,7 +326,7 @@ public func loaderGetNumOfInstanceMethodInfos(ti: CPointer<Unit>): UInt32 {
     if (tiAddr == 0u64 || !tiHasReflection(tiAddr)) {
         return 0u32
     }
-    let info = rawReadU64(tiAddr + TI_OFF_REFLECT)
+    let info = omTypeReflectOrTemplateEnumInfo(tiAddr)
     if (info == 0u64) {
         return 0u32
     }
@@ -337,19 +337,22 @@ public func loaderGetNumOfInstanceMethodInfos(ti: CPointer<Unit>): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func loaderGetInstanceMethodInfo(ti: CPointer<Unit>, index: UInt32): CPointer<Unit> {
     let tiAddr = addrOfUnit(ti)
     if (tiAddr == 0u64) {
         return CPointer<Unit>()
     }
+    let kind = Int8(rawReadU8(tiAddr + TI_OFF_TYPE))
+    if (kind == META_KIND_ENUM || kind == META_KIND_TEMP_ENUM) {
+        let info = xmEnumInfoParsed(tiAddr)
+        if (info == 0u64) {
+            return CPointer<Unit>()
+        }
+        return unitPtr(dataRefOffset64(info + EI_OFF_BASE + UInt64(index) * 8u64))
+    }
     let info = rawReadU64(tiAddr + TI_OFF_REFLECT)
     if (info == 0u64) {
         return CPointer<Unit>()
-    }
-    let kind = Int8(rawReadU8(tiAddr + TI_OFF_TYPE))
-    if (kind == META_KIND_ENUM || kind == META_KIND_TEMP_ENUM) {
-        return unitPtr(dataRefOffset64(info + EI_OFF_BASE + UInt64(index) * 8u64))
     }
     let instF = UInt64(readU16LE(info + RI_OFF_INST_FIELD_CNT))
     let statF = UInt64(readU16LE(info + RI_OFF_STAT_FIELD_CNT))
@@ -366,7 +369,7 @@ public func loaderGetNumOfStaticMethodInfos(ti: CPointer<Unit>): UInt32 {
     if (tiAddr == 0u64 || !tiHasReflection(tiAddr)) {
         return 0u32
     }
-    let info = rawReadU64(tiAddr + TI_OFF_REFLECT)
+    let info = omTypeReflectOrTemplateEnumInfo(tiAddr)
     if (info == 0u64) {
         return 0u32
     }
@@ -377,21 +380,25 @@ public func loaderGetNumOfStaticMethodInfos(ti: CPointer<Unit>): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func loaderGetStaticMethodInfo(ti: CPointer<Unit>, index: UInt32): CPointer<Unit> {
     let tiAddr = addrOfUnit(ti)
     if (tiAddr == 0u64) {
         return CPointer<Unit>()
     }
+    let kind = Int8(rawReadU8(tiAddr + TI_OFF_TYPE))
+    if (kind == META_KIND_ENUM || kind == META_KIND_TEMP_ENUM) {
+        let info = xmEnumInfoParsed(tiAddr)
+        if (info == 0u64) {
+            return CPointer<Unit>()
+        }
+        let instM = UInt64(rawReadU32(info + RI_OFF_INST_METHOD_CNT))
+        return unitPtr(dataRefOffset64(info + EI_OFF_BASE + (instM + UInt64(index)) * 8u64))
+    }
     let info = rawReadU64(tiAddr + TI_OFF_REFLECT)
     if (info == 0u64) {
         return CPointer<Unit>()
     }
-    let kind = Int8(rawReadU8(tiAddr + TI_OFF_TYPE))
     let instM = UInt64(rawReadU32(info + RI_OFF_INST_METHOD_CNT))
-    if (kind == META_KIND_ENUM || kind == META_KIND_TEMP_ENUM) {
-        return unitPtr(dataRefOffset64(info + EI_OFF_BASE + (instM + UInt64(index)) * 8u64))
-    }
     let instF = UInt64(readU16LE(info + RI_OFF_INST_FIELD_CNT))
     let statF = UInt64(readU16LE(info + RI_OFF_STAT_FIELD_CNT))
     return unitPtr(dataRefOffset64(info + RI_OFF_BASE + (instF + statF + instM + UInt64(index)) * 8u64))

@@ -65,14 +65,15 @@ const ED_FLAG_UPDATED_BITS: UInt32 = 0x0000_0600u32   // bits 1&2 of byte@5 = bi
 const TIM_SYNC_PAYLOAD_BYTES: UInt32 = 160u32
 
 // Power-of-two capacities for off-heap TypeInfoManager tables.
-const TIM_FAST_MAP_CAP: UInt64 = 16384u64
+// `TIM_OFF_DESCS` starts at `TIM_INIT_DESCS` and grows dynamically on demand.
+const TIM_FAST_MAP_CAP: UInt64 = 131072u64
 const TIM_DESC_BUCKETS: UInt64 = 256u64
-const TIM_MAX_DESCS: UInt64 = 4096u64
-const TIM_MAX_STATIC_TIS: UInt64 = 32768u64
-const TIM_MAX_TTS: UInt64 = 2048u64
+const TIM_INIT_DESCS: UInt64 = 8192u64
+const TIM_MAX_STATIC_TIS: UInt64 = 262144u64
+const TIM_MAX_TTS: UInt64 = 16384u64
 const TIM_MAX_OUTER_EXTS: UInt64 = 4096u64
 
-// TypeInfoManager state slab header offsets (128B).
+// TypeInfoManager state slab header offsets (160B; TIM_OFF_READERS = 152 in type_lookup_cache.cj).
 const TIM_OFF_LOCK: UInt64 = 0u64
 const TIM_OFF_TI_UUID: UInt64 = 8u64
 const TIM_OFF_TT_UUID: UInt64 = 12u64
@@ -89,6 +90,7 @@ const TIM_OFF_TT_COUNT: UInt64 = 112u64
 const TIM_OFF_EXT_LIST: UInt64 = 120u64
 const TIM_OFF_EXT_COUNT: UInt64 = 128u64
 const TIM_OFF_BUILD_OWNER: UInt64 = 136u64
+const TIM_OFF_DESC_CAP: UInt64 = 144u64
 const TIM_HDR_BYTES: UInt64 = 160u64
 
 // Off-heap `GenericTiDesc` record (64B).
@@ -202,21 +204,25 @@ func timManager(): UInt64 {
         return cur
     }
     let fastSlotsBytes = TIM_FAST_MAP_CAP * 8u64
-    let descsBytes = TIM_MAX_DESCS * GTD_BYTES
     let tisBytes = TIM_MAX_STATIC_TIS * CAT_BYTES
     let ttsBytes = TIM_MAX_TTS * CAT_BYTES
     let extsBytes = TIM_MAX_OUTER_EXTS * OEXT_BYTES + (OEXT_FALLBACK + 1u64) * OEXT_BUCKET_BYTES
-    let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + descsBytes + tisBytes + ttsBytes + extsBytes
+    let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + tisBytes + ttsBytes + extsBytes
     let mem = anonMap(totalBytes)
     if (mem == 0u64) {
+        return 0u64
+    }
+    let descsBytes = TIM_INIT_DESCS * GTD_BYTES
+    let descs = anonMap(descsBytes)
+    if (descs == 0u64) {
+        let _ = sysMunmap(mem, pageRound(totalBytes))
         return 0u64
     }
     futexMutexInit(timLockPtr(mem))
     rawWriteU32(mem + TIM_OFF_TI_UUID, 1u32)
     rawWriteU32(mem + TIM_OFF_TT_UUID, 1u32)
     let fastSlots = mem + TIM_HDR_BYTES
-    let descs = fastSlots + fastSlotsBytes
-    let tis = descs + descsBytes
+    let tis = fastSlots + fastSlotsBytes
     let tts = tis + tisBytes
     let exts = tts + ttsBytes
     // Wire `GenericTiDescFastMap` & its initial `Table` matching `type_info_fast_map.cj`.
@@ -227,6 +233,7 @@ func timManager(): UInt64 {
     rawWriteU64(mem + TIM_OFF_FAST_MAP + TFM_MAP_OFF_ACTIVE_TABLE, tableAddr)
     rawWriteU64(mem + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION, 1u64)
     rawWriteU64(mem + TIM_OFF_DESCS, descs)
+    rawWriteU64(mem + TIM_OFF_DESC_CAP, TIM_INIT_DESCS)
     rawWriteU64(mem + TIM_OFF_TI_LIST, tis)
     rawWriteU64(mem + TIM_OFF_TT_LIST, tts)
     rawWriteU64(mem + TIM_OFF_EXT_LIST, exts)
@@ -234,8 +241,45 @@ func timManager(): UInt64 {
     if (prev == 0u64) {
         return mem
     }
+    let _ = sysMunmap(descs, pageRound(descsBytes))
     let _ = sysMunmap(mem, pageRound(totalBytes))
     return prev
+}
+
+// Doubles the writer-owned `TIM_OFF_DESCS` table under `timLockPtr(mgr)`.
+// Only the lock holder accesses `TIM_OFF_DESCS`, so copying and unmapping the
+// previous buffer is safe as long as recursive builders re-read `TIM_OFF_DESCS`
+// after reacquiring the lock.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timGrowDescsLocked(mgr: UInt64): UInt64 {
+    let oldCap = rawReadU64(mgr + TIM_OFF_DESC_CAP)
+    let newCap = oldCap * 2u64
+    if (oldCap == 0u64 || newCap <= oldCap) {
+        return 0u64
+    }
+    let oldBytes = oldCap * GTD_BYTES
+    let newBytes = newCap * GTD_BYTES
+    if (newBytes / GTD_BYTES != newCap) {
+        return 0u64
+    }
+    let newBuf = anonMap(newBytes)
+    if (newBuf == 0u64) {
+        return 0u64
+    }
+    let oldBuf = rawReadU64(mgr + TIM_OFF_DESCS)
+    let count = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    if (count > 0u64 && oldBuf != 0u64) {
+        timCopyBytes(newBuf, oldBuf, count * GTD_BYTES)
+    }
+    rawWriteU64(mgr + TIM_OFF_DESCS, newBuf)
+    rawWriteU64(mgr + TIM_OFF_DESC_CAP, newCap)
+    if (oldBuf != 0u64) {
+        let _ = sysMunmap(oldBuf, pageRound(oldBytes))
+    }
+    return newBuf
 }
 
 @OverflowWrapping
@@ -519,26 +563,6 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
     return if (status != 0u64) { 1u64 } else { 0u64 }
 }
 
-// True for FE-emitted parent enum TypeInfos (distinct from enum-ctor TIs).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func timIsParentEnumTi(ti: UInt64): Bool {
-    if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
-        return false
-    }
-    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
-    if (source != 0u64) {
-        return omTemplateIsEnumCtor(source) == 0u32
-    }
-    let ei = atomicLoadAcquireU64(timU64Ptr(ti + TI_OFF_REFLECT))
-    if (ei == 0u64) {
-        return false
-    }
-    return (atomicLoadAcquireU32(timU32Ptr(ei + EI_OFF_MODIFIER)) & OM_MODIFIER_ENUM_CTOR) == 0u32
-}
-
 // `CJFileLoader::ParseEnumCtor` (`CjFileLoader.cpp:255-281`): resolves compiler-emitted
 // `*.Ctor_N.Fn` thunks in FE-emitted Enum TypeInfos into real constructor TypeInfo*.
 // Runs outside `timLockPtr(mgr)` so generic ctor thunks may call `CJ_MCC_GetOrCreateTypeInfo`.
@@ -628,8 +652,8 @@ func xmEnumInfoParsed(ti: UInt64): UInt64 {
 }
 
 // Indexes all static TypeInfos, TypeTemplates, and OuterTypeExtensions from a loaded image.
-// Uses two-phase publication for parent enum TypeInfos so readers never observe an
-// unparsed enum TypeInfo in the catalog before its constructor thunks have been resolved.
+// Static parent enum constructors are parsed lazily on first reflection access via
+// `xmEnumInfoParsed(ti)` so image startup never eagerly materializes unused generic ctors.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -651,15 +675,9 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
         i = i + 1u64
     }
     let nTi = cjImageRecordCount(hdr, LOADER_KIND_TYPE_INFO)
-    var hasParentEnum = false
     i = 0u64
     while (i < nTi) {
-        let ti = cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i)
-        if (timIsParentEnumTi(ti)) {
-            hasParentEnum = true
-        } else {
-            timRecordTiLocked(mgr, hdr, ti)
-        }
+        timRecordTiLocked(mgr, hdr, cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i))
         i = i + 1u64
     }
     let outerRange = cjHeaderTable(hdr, CJ_TABLE_OUTER_TYPE_EXTENSIONS)
@@ -676,30 +694,6 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
     }
     timInvalidate()
     futexMutexUnlock(lock)
-    if (hasParentEnum) {
-        // Parse FE-emitted parent enum constructors outside timLockPtr(mgr) so
-        // generic ctor thunks can re-enter CJ_MCC_GetOrCreateTypeInfo safely.
-        i = 0u64
-        while (i < nTi) {
-            let ti = cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i)
-            if (timIsParentEnumTi(ti)) {
-                timParseStaticEnumCtor(ti)
-            }
-            i = i + 1u64
-        }
-        // Phase 2: publish the fully parsed parent enum TypeInfos.
-        futexMutexLock(lock)
-        i = 0u64
-        while (i < nTi) {
-            let ti = cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i)
-            if (timIsParentEnumTi(ti)) {
-                timRecordTiLocked(mgr, hdr, ti)
-            }
-            i = i + 1u64
-        }
-        timInvalidate()
-        futexMutexUnlock(lock)
-    }
     return nTi + nTt
 }
 
@@ -1308,7 +1302,15 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     }
     if (foundDesc != 0u64) {
         resultTi = rawReadU64(foundDesc + GTD_OFF_TYPE_INFO)
-    } else if (resultTi == 0u64 && descCnt < TIM_MAX_DESCS) {
+    } else if (resultTi == 0u64) {
+        var activeDescs = descs
+        if (descCnt >= rawReadU64(mgr + TIM_OFF_DESC_CAP)) {
+            activeDescs = timGrowDescsLocked(mgr)
+            if (activeDescs == 0u64) {
+                futexMutexUnlock(lock)
+                return 0u64
+            }
+        }
         // Type-info construction can recursively request another generic
         // descriptor through the compiler callback.  Do not hold the manager
         // mutex across that callback: publish an initializing descriptor before
@@ -1329,7 +1331,7 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
             rawMemCopy(persistedUuids, uuidsBuf, uuidBytes)
         }
         rawMemZero(shell, TYPE_INFO_BYTES)
-        foundDesc = descs + descCnt * GTD_BYTES
+        foundDesc = activeDescs + descCnt * GTD_BYTES
         rawMemZero(foundDesc, GTD_BYTES)
         rawWriteU32(foundDesc + GTD_OFF_HASH, keyHash)
         rawWriteU32(foundDesc + GTD_OFF_TT_UUID, ttUuid)
@@ -1344,13 +1346,17 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
         futexMutexUnlock(lock)
         resultTi = timBuildNewTypeInfo(tt, argSize, typeArgs, shell)
         futexMutexLock(lock)
+        // Re-read TIM_OFF_DESCS: a nested recursive instantiation may have grown
+        // and relocated the descriptor array while the lock was released.
+        let curDescs = rawReadU64(mgr + TIM_OFF_DESCS)
+        let curDesc = curDescs + descCnt * GTD_BYTES
         if (resultTi != 0u64) {
-            rawWriteU32(foundDesc + GTD_OFF_STATUS, 2u32)
-            rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, resultTi)
-            rawWriteU64(foundDesc + GTD_OFF_ARGS, rawReadU64(resultTi + TI_OFF_TYPE_ARGS))
+            rawWriteU32(curDesc + GTD_OFF_STATUS, 2u32)
+            rawWriteU64(curDesc + GTD_OFF_TYPE_INFO, resultTi)
+            rawWriteU64(curDesc + GTD_OFF_ARGS, rawReadU64(resultTi + TI_OFF_TYPE_ARGS))
         } else {
-            rawWriteU32(foundDesc + GTD_OFF_STATUS, 0u32)
-            rawWriteU64(foundDesc + GTD_OFF_TYPE_INFO, 0u64)
+            rawWriteU32(curDesc + GTD_OFF_STATUS, 0u32)
+            rawWriteU64(curDesc + GTD_OFF_TYPE_INFO, 0u64)
         }
         // The name catalog has lock-free readers too. A completed nested
         // descriptor can still refer back to an unfinished enclosing shell.
@@ -1358,7 +1364,7 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
             var idx = descCnt
             let end = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
             while (idx < end) {
-                let d = descs + idx * GTD_BYTES
+                let d = curDescs + idx * GTD_BYTES
                 let complete = rawReadU64(d + GTD_OFF_TYPE_INFO)
                 if (complete != 0u64) {
                     atomicStoreReleaseU32(timU32Ptr(complete + TI_OFF_UUID), rawReadU32(d + GTD_OFF_PENDING_UUID))
@@ -1368,7 +1374,7 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
             atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_BUILD_OWNER), 0u64)
             idx = descCnt
             while (idx < end) {
-                timRecordTiLocked(mgr, 0u64, rawReadU64(descs + idx * GTD_BYTES + GTD_OFF_TYPE_INFO))
+                timRecordTiLocked(mgr, 0u64, rawReadU64(curDescs + idx * GTD_BYTES + GTD_OFF_TYPE_INFO))
                 idx += 1u64
             }
         }

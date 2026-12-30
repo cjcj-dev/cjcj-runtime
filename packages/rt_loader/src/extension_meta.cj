@@ -10,7 +10,7 @@
 
 package rt_loader
 
-import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU64}
+import rt_mem.{atomicLoadAcquireU64, rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU64}
 
 // `Flags.h`
 const XM_KIND_BOOL: UInt8 = 2u8
@@ -43,15 +43,23 @@ const XM_CH_COLON: UInt8 = 58u8
 const XM_CH_LT: UInt8 = 60u8
 const XM_CH_GT: UInt8 = 62u8
 
-// `TypeInfo::GetEnumInfo`
+// `TypeInfo::GetEnumInfo` (falls back to template EnumInfo for lazily parsed FE generic enums).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 func xmEnumInfo(ti: UInt64): UInt64 {
-    if (omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
-        return rawReadU64(ti + TI_OFF_REFLECT)
+    if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+        return 0u64
+    }
+    let ei = atomicLoadAcquireU64(timU64Ptr(ti + TI_OFF_REFLECT))
+    if (ei != 0u64) {
+        return ei
+    }
+    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    if (source != 0u64) {
+        return rawReadU64(source + TT_OFF_REFLECT_INFO)
     }
     return 0u64
 }
@@ -66,7 +74,7 @@ public func omTypeIsOptionLikeRefEnum(ti: UInt64): UInt32 {
     if (!omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u32
     }
-    var info = rawReadU64(ti + TI_OFF_REFLECT)
+    var info = xmEnumInfo(ti)
     if (omTypeIsEnumCtor(ti) != 0u32) {
         info = xmEnumInfo(rawReadU64(ti + TI_OFF_SUPER))
     }

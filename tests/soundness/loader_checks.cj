@@ -324,3 +324,87 @@ func enumCtorConcurrentParse(): Int32 {
     let _ = vmemRelease(page, 8192u64)
     return 0i32
 }
+
+// Regression test for bootstrap SIGSEGV:
+// 1. Unparsed FE-specialized generic parent enum (TI_OFF_REFLECT == 0, source != 0)
+//    must report modifier/kind/non-ctor accurately via template fallback without eager parse.
+// 2. Generic descriptor table must grow dynamically past TIM_INIT_DESCS (8192 -> 16384)
+//    instead of returning NULL when the initial descriptor capacity is exceeded.
+@C
+func timGenericDescGrowth(): Int32 {
+    let page = vmemCommitAnon(65536u64)
+    if (page == 0u64) { return 1i32 }
+
+    // Part 1: unparsed FE-specialized generic parent enum (KIND2 option-like ref enum).
+    let genEnum = page + 0x100u64
+    let enumTt = page + 0x200u64
+    let enumTtEi = page + 0x300u64
+    let fieldArr = page + 0x400u64
+    let refFieldTi = page + 0x500u64
+    rawWriteU8(refFieldTi + TI_OFF_TYPE, 0x01u8) // class (non-Bool)
+    rawWriteU64(fieldArr, refFieldTi)
+    rawWriteU8(genEnum + TI_OFF_TYPE, 23u8) // META_KIND_ENUM
+    rawWriteU8(genEnum + TI_OFF_FLAG, META_FLAG_REFLECTION)
+    rawWriteU64(genEnum + TI_OFF_SOURCE_GENERIC, enumTt)
+    rawWriteU64(genEnum + TI_OFF_FIELDS, fieldArr)
+    rawWriteU8(enumTt + OM_TT_OFF_TYPE, 23u8)
+    rawWriteU64(enumTt + TT_OFF_REFLECT_INFO, enumTtEi)
+    rawWriteU32(enumTtEi + EI_OFF_MODIFIER, XM_MODIFIER_ENUM_KIND2)
+
+    if (omTypeIsEnumCtor(genEnum) != 0u32) { return 2i32 }
+    if ((omTypeGetModifier(genEnum) & XM_MODIFIER_ENUM_KIND2) == 0u32) { return 3i32 }
+    if (omTypeIsOptionLikeRefEnum(genEnum) != 1u32) { return 4i32 }
+    if (rawReadU64(genEnum + TI_OFF_REFLECT) != 0u64) { return 5i32 }
+
+    // Part 2: instantiate 95*95 = 9025 > TIM_INIT_DESCS (8192) distinct generic TypeInfos.
+    let name = page + 0x600u64
+    rawWriteU8(name, 80u8)      // 'P'
+    rawWriteU8(name + 1u64, 0u8)
+    let tt = page + 0x700u64
+    rawWriteU64(tt + TT_OFF_NAME, name)
+    rawWriteU8(tt + OM_TT_OFF_TYPE, TL_KIND_STRUCT)
+    rawWriteU8(tt + TT_OFF_TYPE_ARGS_NUM, 2u8)
+
+    let argBase = page + 0x1000u64
+    let argN = 95u64
+    var a = 0u64
+    while (a < argN) {
+        let argTi = argBase + a * 128u64
+        rawWriteU64(argTi + TI_OFF_NAME, name)
+        rawWriteU8(argTi + TI_OFF_TYPE, TL_KIND_STRUCT)
+        rawWriteU32(argTi + TI_OFF_UUID, UInt32(100000u64 + a))
+        a += 1u64
+    }
+
+    let mgr = timManager()
+    if (mgr == 0u64) { return 6i32 }
+    var pair = VArray<UInt64, $2>(repeat: 0u64)
+    let pairPtr = UInt64(unsafe { CPointer<UInt64>(inout pair).toUIntNative() })
+    var firstTi = 0u64
+    var lastTi = 0u64
+    a = 0u64
+    while (a < argN) {
+        var b = 0u64
+        while (b < argN) {
+            rawWriteU64(pairPtr, argBase + a * 128u64)
+            rawWriteU64(pairPtr + 8u64, argBase + b * 128u64)
+            let created = loaderGetOrCreateTypeInfo(tt, 2u32, pairPtr)
+            if (created == 0u64) { return 7i32 }
+            if (a == 0u64 && b == 0u64) { firstTi = created }
+            if (a == argN - 1u64 && b == argN - 1u64) { lastTi = created }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    if (rawReadU64(mgr + TIM_OFF_DESC_CAP) < TIM_INIT_DESCS * 2u64) { return 8i32 }
+    if (rawReadU64(mgr + TIM_OFF_DESC_COUNT) < argN * argN) { return 9i32 }
+    rawWriteU64(pairPtr, argBase)
+    rawWriteU64(pairPtr + 8u64, argBase)
+    if (loaderGetOrCreateTypeInfo(tt, 2u32, pairPtr) != firstTi) { return 10i32 }
+    rawWriteU64(pairPtr, argBase + (argN - 1u64) * 128u64)
+    rawWriteU64(pairPtr + 8u64, argBase + (argN - 1u64) * 128u64)
+    if (loaderGetOrCreateTypeInfo(tt, 2u32, pairPtr) != lastTi) { return 11i32 }
+
+    let _ = vmemRelease(page, 65536u64)
+    return 0i32
+}

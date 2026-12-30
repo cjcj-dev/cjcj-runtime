@@ -426,6 +426,18 @@ public func omTemplateIsEnumCtor(tt: UInt64): UInt32 {
     return omFlag(info == 0u64 || (rawReadU32(info + EI_OFF_MODIFIER) & OM_MODIFIER_ENUM_CTOR) != 0u32)
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func omTypeReflectOrTemplateEnumInfo(ti: UInt64): UInt64 {
+    if (omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+        return xmEnumInfo(ti)
+    }
+    return rawReadU64(ti + TI_OFF_REFLECT)
+}
+
 // `TypeInfo::GetReflectInfo`
 @OverflowWrapping
 @NoHeapAlloc
@@ -433,7 +445,7 @@ public func omTemplateIsEnumCtor(tt: UInt64): UInt32 {
 @NoWriteBarrierRec
 @Frozen
 public func omTypeGetReflectInfo(ti: UInt64): UInt64 {
-    return rawReadU64(ti + TI_OFF_REFLECT)
+    return omTypeReflectOrTemplateEnumInfo(ti)
 }
 
 // `TypeInfo::ReflectIsEnable`
@@ -456,7 +468,7 @@ public func omTypeGetReflectionVersion(ti: UInt64): UInt32 {
     if ((rawReadU8(ti + TI_OFF_FLAG) & META_FLAG_REFLECTION) == 0u8) {
         return 0u32
     }
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    let info = omTypeReflectOrTemplateEnumInfo(ti)
     if (info == 0u64) {
         return 0u32
     }
@@ -477,7 +489,7 @@ public func omTypeGetModifier(ti: UInt64): UInt32 {
     if (!tiHasReflection(ti)) {
         return META_MODIFIER_INVALID
     }
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    let info = omTypeReflectOrTemplateEnumInfo(ti)
     if (info == 0u64) {
         return META_MODIFIER_INVALID
     }
@@ -505,7 +517,7 @@ public func omTypeIsEnumCtor(ti: UInt64): UInt32 {
     if (!omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u32
     }
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    let info = xmEnumInfo(ti)
     return omFlag(info == 0u64 || (rawReadU32(info + EI_OFF_MODIFIER) & OM_MODIFIER_ENUM_CTOR) != 0u32)
 }
 
@@ -558,7 +570,11 @@ public func omTypeGetNumOfInstanceMethodInfos(ti: UInt64): UInt32 {
     if (!tiHasReflection(ti)) {
         return 0u32
     }
-    return rawReadU32(rawReadU64(ti + TI_OFF_REFLECT) + RI_OFF_INST_METHOD_CNT)
+    let info = omTypeReflectOrTemplateEnumInfo(ti)
+    if (info == 0u64) {
+        return 0u32
+    }
+    return rawReadU32(info + RI_OFF_INST_METHOD_CNT)
 }
 
 // `TypeInfo::GetNumOfStaticMethodInfos`
@@ -571,7 +587,11 @@ public func omTypeGetNumOfStaticMethodInfos(ti: UInt64): UInt32 {
     if (!tiHasReflection(ti)) {
         return 0u32
     }
-    return rawReadU32(rawReadU64(ti + TI_OFF_REFLECT) + RI_OFF_STAT_METHOD_CNT)
+    let info = omTypeReflectOrTemplateEnumInfo(ti)
+    if (info == 0u64) {
+        return 0u32
+    }
+    return rawReadU32(info + RI_OFF_STAT_METHOD_CNT)
 }
 
 // `TypeInfo::GetInstanceFieldInfo`
@@ -599,12 +619,14 @@ public func omTypeGetStaticFieldInfo(ti: UInt64, index: UInt32): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func omTypeGetInstanceMethodInfo(ti: UInt64, index: UInt32): UInt64 {
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
     if (omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+        let info = xmEnumInfoParsed(ti)
+        if (info == 0u64) { return 0u64 }
         return omEnumGetInstanceMethodInfo(info, index)
     }
+    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    if (info == 0u64) { return 0u64 }
     return omReflectGetInstanceMethodInfo(info, index)
 }
 
@@ -613,12 +635,14 @@ public func omTypeGetInstanceMethodInfo(ti: UInt64, index: UInt32): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func omTypeGetStaticMethodInfo(ti: UInt64, index: UInt32): UInt64 {
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
     if (omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+        let info = xmEnumInfoParsed(ti)
+        if (info == 0u64) { return 0u64 }
         return omEnumGetStaticMethodInfo(info, index)
     }
+    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    if (info == 0u64) { return 0u64 }
     return omReflectGetStaticMethodInfo(info, index)
 }
 
