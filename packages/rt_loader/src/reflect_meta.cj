@@ -236,7 +236,6 @@ public func loaderIsBox(ti: CPointer<Unit>): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func loaderGetNumOfEnumConstructorInfos(ti: CPointer<Unit>): UInt32 {
     let tiAddr = addrOfUnit(ti)
     if (tiAddr == 0u64) {
@@ -249,7 +248,7 @@ public func loaderGetNumOfEnumConstructorInfos(ti: CPointer<Unit>): UInt32 {
     if (!tiHasReflection(tiAddr)) {
         return 0u32
     }
-    let ei = rawReadU64(tiAddr + TI_OFF_REFLECT)
+    let ei = xmEnumInfoParsed(tiAddr)
     if (ei == 0u64) {
         return 0u32
     }
@@ -261,7 +260,6 @@ public func loaderGetNumOfEnumConstructorInfos(ti: CPointer<Unit>): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func loaderGetEnumConstructorInfo(ti: CPointer<Unit>, idx: UInt32): CPointer<Unit> {
     let tiAddr = addrOfUnit(ti)
     if (tiAddr == 0u64) {
@@ -271,7 +269,7 @@ public func loaderGetEnumConstructorInfo(ti: CPointer<Unit>, idx: UInt32): CPoin
     if (kind != META_KIND_ENUM && kind != META_KIND_TEMP_ENUM) {
         return CPointer<Unit>()
     }
-    let ei = rawReadU64(tiAddr + TI_OFF_REFLECT)
+    let ei = xmEnumInfoParsed(tiAddr)
     if (ei == 0u64) {
         return CPointer<Unit>()
     }

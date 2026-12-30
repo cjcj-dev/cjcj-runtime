@@ -1,7 +1,7 @@
 package rt_loader
 
-import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, atomicStoreReleaseU64}
-import rt_sys.{vmemCommitAnon, vmemRelease}
+import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicStoreReleaseU64, cpuPause}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysSchedYield}
 
 // Regression test for Bug 6: loaderIndexImageMetadata must reuse cleared
 // outer-extension slots after loaderPurgeImageMetadata instead of exhausting
@@ -188,4 +188,139 @@ func loaderSubPkgNoArenaLeak(): Int32 {
     let after = rawReadU64(reg + REG_OFF_ARENA_POS)
     let _ = vmemRelease(page, 4096u64)
     return if (after == before) { 0i32 } else { 3i32 }
+}
+
+@FastNative
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@FastNative
+foreign func pthread_join(id: UInt64, result: CPointer<UInt64>): Int32
+
+var g_enumRaceGo: UInt32 = 0u32
+var g_enumRaceReady: UInt32 = 0u32
+var g_enumCtor0Calls: UInt32 = 0u32
+var g_enumCtor1Calls: UInt32 = 0u32
+var g_enumCtor0Ret: UInt64 = 0u64
+var g_enumCtor1Ret: UInt64 = 0u64
+var g_enumRaceTi: UInt64 = 0u64
+var g_enumRaceGenTi: UInt64 = 0u64
+
+@C
+func enumRaceCtor0Fn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_enumCtor0Calls) }, 1u32)
+    // Yield briefly to widen the concurrency window for competing callers.
+    sysSchedYield()
+    return g_enumCtor0Ret
+}
+
+@C
+func enumRaceCtor1Fn(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_enumCtor1Calls) }, 1u32)
+    sysSchedYield()
+    return g_enumCtor1Ret
+}
+
+@C
+func enumRaceWorker(_: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_enumRaceReady) }, 1u32)
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_enumRaceGo) }) == 0u32) {
+        cpuPause()
+    }
+    timParseStaticEnumCtor(g_enumRaceTi)
+    timParseStaticEnumCtor(g_enumRaceGenTi)
+    let ei1 = xmEnumInfoParsed(g_enumRaceTi)
+    let ei2 = xmEnumInfoParsed(g_enumRaceGenTi)
+    if (ei1 == 0u64 || ei2 == 0u64) { return 1u64 }
+    let ctors1 = dataRefOffset64(ei1 + EI_OFF_CTORS)
+    if (rawReadU64(ctors1 + XM_ECI_OFF_TYPE_INFO) != g_enumCtor0Ret) { return 2u64 }
+    if (rawReadU64(ctors1 + ENUM_CTOR_INFO_BYTES + XM_ECI_OFF_TYPE_INFO) != g_enumCtor1Ret) { return 3u64 }
+    let ctors2 = dataRefOffset64(ei2 + EI_OFF_CTORS)
+    if (rawReadU64(ctors2 + XM_ECI_OFF_TYPE_INFO) != g_enumCtor0Ret) { return 4u64 }
+    return 0u64
+}
+
+// Regression test for Wave-4 Bugs #1 & #2: concurrent timParseStaticEnumCtor
+// must execute non-generic enum ctor thunks exactly once (EI_MODIFIER_PARSING CAS)
+// and publish generic FE enum EnumInfo idempotently via TI_OFF_REFLECT CAS.
+@C
+func enumCtorConcurrentParse(): Int32 {
+    let page = vmemCommitAnon(8192u64)
+    if (page == 0u64) { return 1i32 }
+
+    let ti = page + 0x100u64
+    let ei = page + 0x200u64
+    let ctors = page + 0x300u64
+    let ctor0Ti = page + 0x400u64
+    let ctor1Ti = page + 0x500u64
+
+    let fn0: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = enumRaceCtor0Fn
+    let fn1: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = enumRaceCtor1Fn
+    let fn0Addr = UInt64(CPointer<Unit>(fn0).toUIntNative())
+    let fn1Addr = UInt64(CPointer<Unit>(fn1).toUIntNative())
+    g_enumCtor0Ret = ctor0Ti
+    g_enumCtor1Ret = ctor1Ti
+
+    // Non-generic parent enum TypeInfo + EnumInfo with 2 ctor thunks.
+    rawWriteU8(ti + TI_OFF_TYPE, 23u8) // META_KIND_ENUM
+    rawWriteU64(ti + TI_OFF_REFLECT, ei)
+    rawWriteU64(ei + EI_OFF_CTORS, ctors - (ei + EI_OFF_CTORS))
+    rawWriteU32(ei + EI_OFF_MODIFIER, 0x2000u32) // KIND0, not yet parsed
+    rawWriteU32(ei + EI_OFF_CTOR_CNT, 2u32)
+    rawWriteU64(ctors + XM_ECI_OFF_TYPE_INFO, fn0Addr)
+    rawWriteU64(ctors + ENUM_CTOR_INFO_BYTES + XM_ECI_OFF_TYPE_INFO, fn1Addr)
+
+    // Generic FE-specialized parent enum TypeInfo (source != 0, TI_OFF_REFLECT == 0).
+    let genTi = page + 0x600u64
+    let tt = page + 0x700u64
+    let ttEi = page + 0x800u64
+    let ttCtors = page + 0x900u64
+    rawWriteU8(genTi + TI_OFF_TYPE, 23u8)
+    rawWriteU64(genTi + TI_OFF_SOURCE_GENERIC, tt)
+    rawWriteU8(tt + OM_TT_OFF_TYPE, 23u8)
+    rawWriteU64(tt + TT_OFF_REFLECT_INFO, ttEi)
+    rawWriteU64(ttEi + EI_OFF_CTORS, ttCtors - (ttEi + EI_OFF_CTORS))
+    rawWriteU32(ttEi + EI_OFF_MODIFIER, 0x2000u32)
+    rawWriteU32(ttEi + EI_OFF_CTOR_CNT, 1u32)
+    rawWriteU64(ttCtors + XM_ECI_OFF_TYPE_INFO, fn0Addr)
+
+    g_enumRaceTi = ti
+    g_enumRaceGenTi = genTi
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_enumRaceGo) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_enumRaceReady) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_enumCtor0Calls) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_enumCtor1Calls) }, 0u32)
+
+    var tids = VArray<UInt64, $4>(repeat: 0u64)
+    var i = 0i64
+    while (i < 4) {
+        let tidPtr = unsafe { CPointer<UInt64>(inout tids) + i }
+        if (unsafe { pthread_create(tidPtr, 0u64, enumRaceWorker, 0u64) } != 0i32) {
+            return 2i32
+        }
+        i += 1
+    }
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_enumRaceReady) }) < 4u32) {
+        cpuPause()
+    }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_enumRaceGo) }, 1u32)
+
+    i = 0i64
+    var failed = 0i32
+    while (i < 4) {
+        var ret = 0u64
+        if (unsafe { pthread_join(tids[i], CPointer<UInt64>(inout ret)) } != 0i32 || ret != 0u64) {
+            failed = 3i32
+        }
+        i += 1
+    }
+    if (failed != 0i32) { return failed }
+    // Non-generic ctor1 was ONLY in the non-generic enum: must be executed EXACTLY ONCE!
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_enumCtor1Calls) }) != 1u32) { return 4i32 }
+    if ((atomicLoadAcquireU32(timU32Ptr(ei + EI_OFF_MODIFIER)) & EI_MODIFIER_PARSED) == 0u32) { return 5i32 }
+    if ((atomicLoadAcquireU32(timU32Ptr(ei + EI_OFF_MODIFIER)) & EI_MODIFIER_PARSING) != 0u32) { return 6i32 }
+    let pubGenEi = atomicLoadAcquireU64(timU64Ptr(genTi + TI_OFF_REFLECT))
+    if (pubGenEi == 0u64 || (atomicLoadAcquireU32(timU32Ptr(pubGenEi + EI_OFF_MODIFIER)) & EI_MODIFIER_PARSED) == 0u32) {
+        return 7i32
+    }
+    let _ = vmemRelease(page, 8192u64)
+    return 0i32
 }

@@ -160,12 +160,12 @@ public func loaderGetTypeInfoAnnotations(ti: UInt64, arrayTi: UInt64): UInt64 {
     let kind = rawReadU8(ti + TI_OFF_TYPE)
     if (omIsEnumKind(kind)) {
         if (omTypeIsEnumCtor(ti) == 0u32) {
-            let ei = rawReadU64(ti + TI_OFF_REFLECT)
+            let ei = xmEnumInfoParsed(ti)
             let fnAddr = if (ei != 0u64) { rawReadU64(ei + EI_OFF_ANNOTATION_METHOD) } else { 0u64 }
             return loaderBuildAnnotations(fnAddr, arrayTi)
         }
         let sup = rawReadU64(ti + TI_OFF_SUPER)
-        let ei = if (sup != 0u64) { rawReadU64(sup + TI_OFF_REFLECT) } else { 0u64 }
+        let ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
         if (ei == 0u64 || omEnumGetReflectVersion(ei) < 2u32) {
             return loaderBuildAnnotations(0u64, arrayTi)
         }
@@ -396,7 +396,7 @@ public func omTypeIsOptionLikeUnassociatedCtor(ti: UInt64): UInt32 {
         return 0u32
     }
     let sup = rawReadU64(ti + TI_OFF_SUPER)
-    let ei = if (sup != 0u64) { xmEnumInfo(sup) } else { 0u64 }
+    let ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
     if (ei == 0u64 || (rawReadU32(ei + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) == 0u32) {
         return 0u32
     }
@@ -471,10 +471,10 @@ public func loaderGetEnumTag(obj: UInt64, ti: UInt64): Int32 {
     if (obj == 0u64 || ti == 0u64) {
         return 0i32
     }
-    var ei = xmEnumInfo(ti)
+    var ei = xmEnumInfoParsed(ti)
     if (omTypeIsEnumCtor(ti) != 0u32) {
         let sup = rawReadU64(ti + TI_OFF_SUPER)
-        ei = if (sup != 0u64) { xmEnumInfo(sup) } else { 0u64 }
+        ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
     }
     if (ei == 0u64 || omTypeIsZeroSizedEnum(ti) != 0u32) {
         return 0i32
@@ -510,10 +510,10 @@ public func loaderGetEnumConstructorInfoFromAny(obj: UInt64): UInt64 {
     if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u64
     }
-    var ei = xmEnumInfo(ti)
+    var ei = xmEnumInfoParsed(ti)
     if (omTypeIsEnumCtor(ti) != 0u32) {
         let sup = rawReadU64(ti + TI_OFF_SUPER)
-        ei = if (sup != 0u64) { xmEnumInfo(sup) } else { 0u64 }
+        ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
     }
     if (ei == 0u64) {
         return 0u64
@@ -543,7 +543,7 @@ public func loaderGetAssociatedValues(obj: UInt64, arrayTi: UInt64): UInt64 {
         return 0u64
     }
     if (omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE)) && omTypeIsEnumCtor(ti) == 0u32) {
-        let ei = xmEnumInfo(ti)
+        let ei = xmEnumInfoParsed(ti)
         if (ei != 0u64) {
             let tag = loaderGetEnumTag(obj, ti)
             let ctorsBase = dataRefOffset64(ei + EI_OFF_CTORS)

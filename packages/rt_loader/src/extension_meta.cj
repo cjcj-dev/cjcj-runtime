@@ -82,7 +82,6 @@ public func omTypeIsOptionLikeRefEnum(ti: UInt64): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
 public func omTypeIsZeroSizedEnum(ti: UInt64): UInt32 {
     if (!omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u32
@@ -90,7 +89,7 @@ public func omTypeIsZeroSizedEnum(ti: UInt64): UInt32 {
     if (omTypeIsEnumCtor(ti) != 0u32) {
         return omFlag(rawReadU32(ti + TI_OFF_INSTANCE_SIZE) == 0u32)
     }
-    let info = rawReadU64(ti + TI_OFF_REFLECT)
+    let info = xmEnumInfoParsed(ti)
     if (info == 0u64 || (rawReadU32(info + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND0) == 0u32) {
         return 0u32
     }
