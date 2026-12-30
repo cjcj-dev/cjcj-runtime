@@ -163,3 +163,29 @@ func qualNameNoArenaLeak(): Int32 {
     let after = rawReadU64(reg + REG_OFF_ARENA_POS)
     return if (after == before) { 0i32 } else { 4i32 }
 }
+
+// Regression test for Wave-3 Bug #7: loaderGetSubPackages must use a stack VArray
+// scratch buffer instead of leaking 1 KiB per call from the permanent bump arena.
+@C
+func loaderSubPkgNoArenaLeak(): Int32 {
+    let reg = loaderRegistry()
+    if (reg == 0u64) { return 1i32 }
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 2i32 }
+    let pkg = page
+    let arrayTi = page + 256u64
+    // Provide minimal valid TI_OFF_FIELD_NUM=1 + TI_OFF_FIELDS slot so tlFieldType(arrayTi, 0) is valid.
+    rawWriteU32(arrayTi + TI_OFF_FIELD_NUM, 1u32)
+    rawWriteU64(arrayTi + TI_OFF_FIELDS, page + 512u64)
+    // Warm up once so any one-time catalog allocation is excluded.
+    let _ = loaderGetSubPackages(pkg, arrayTi)
+    let before = rawReadU64(reg + REG_OFF_ARENA_POS)
+    var i = 0i64
+    while (i < 32) {
+        let _ = loaderGetSubPackages(pkg, arrayTi)
+        i += 1
+    }
+    let after = rawReadU64(reg + REG_OFF_ARENA_POS)
+    let _ = vmemRelease(page, 4096u64)
+    return if (after == before) { 0i32 } else { 3i32 }
+}

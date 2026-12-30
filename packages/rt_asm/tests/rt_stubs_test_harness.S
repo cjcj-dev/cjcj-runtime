@@ -183,6 +183,11 @@ MRT_LeaveNative:
     .globl  MRT_SaveTopManagedContextToN2CStub
 MRT_SaveTopManagedContextToN2CStub:
     incq    g_mock_n2c_save_cnt(%rip)
+    // Mirror real ehExchangeN2C writing 24-byte N2CSlotData at [fa - 24 .. fa).
+    movq    $0xdeadbeefcafebabe, %rax
+    movq    %rax, -24(%rdi)
+    movq    %rax, -16(%rdi)
+    movq    %rax, -8(%rdi)
     retq
 
     .globl  MRT_RestoreTopManagedContextFromN2CStub
@@ -1187,7 +1192,13 @@ probe_exclusive_scope_stub:
     movq    $0x0102030405060708, %rcx
     cmpq    %rcx, %rbx; jne 6f
 
-    // Also test ExecuteExclusiveCangjieStub
+    // Also test ExecuteExclusiveCangjieStub (verify callee-saved r13/r14/r15
+    // survive N2CSlotData writes to -24(%rbp)..-8(%rbp)).
+    pushq   %r13
+    pushq   %r14
+    movq    $0x1313131313131313, %r13
+    movq    $0x1414141414141414, %r14
+    movq    $0x1515151515151515, %r15
     leaq    g_mock_exc_closure_obj(%rip), %rcx
     leaq    .L_exc_closure_fn(%rip), %rdx
     movq    %rdx, 8(%rcx)
@@ -1196,6 +1207,14 @@ probe_exclusive_scope_stub:
     movq    $45, %rdx              // closureObj
     movq    $0xdeadbeefcafe9999, %r8
     callq   ExecuteExclusiveCangjieStub
+    movq    $0x1313131313131313, %rcx
+    cmpq    %rcx, %r13; jne 9f
+    movq    $0x1414141414141414, %rcx
+    cmpq    %rcx, %r14; jne 9f
+    movq    $0x1515151515151515, %rcx
+    cmpq    %rcx, %r15; jne 9f
+    popq    %r14
+    popq    %r13
     cmpq    $345, %rax; jne 7f
     movq    $0xdeadbeefcafe9999, %rcx
     cmpq    %rcx, g_mock_callee_tld(%rip); jne 8f
@@ -1213,6 +1232,7 @@ probe_exclusive_scope_stub:
 6:  movl $6, %eax; popq %r15; popq %rbx; popq %rbp; retq
 7:  movl $7, %eax; popq %r15; popq %rbx; popq %rbp; retq
 8:  movl $8, %eax; popq %r15; popq %rbx; popq %rbp; retq
+9:  movl $9, %eax; popq %r14; popq %r13; popq %r15; popq %rbx; popq %rbp; retq
 
 // Probe 10: Syscall3 (SYS_getpid=39) & Syscall6 (SYS_close=-1 -> -1 + EBADF=9)
     .globl  probe_syscall_wrap_stubs

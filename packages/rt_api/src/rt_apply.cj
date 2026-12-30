@@ -130,6 +130,23 @@ func rtApplyView(view: UInt64, count: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtAllocRootRangeBuf(frame: UInt64, size: UInt64): (UInt64, UInt64) {
+    if (size == 0u64 || size > 0xffff_ff00u64) { return (0u64, 0u64) }
+    // [0..32): block header {next, bytes, pinCount=0, pinList=0}
+    // [32..64): off-heap intrusive ZRS_ROOT_RANGES node {prev, next, low, high}
+    // [64..64+size): sret buffer
+    let bytes = (64u64 + size + 7u64) & !7u64
+    let block = vmemCommitAnon(bytes)
+    if (block == 0u64) { return (0u64, 0u64) }
+    rawWriteU64(block, rawReadU64(frame))
+    rawWriteU64(frame, block)
+    rawWriteU64(block + 8u64, bytes)
+    rawWriteU64(block + 16u64, 0u64)
+    rawWriteU64(block + 24u64, 0u64)
+    return (block + 32u64, block + 64u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtAllocNativeBuf(frame: UInt64, size: UInt64): UInt64 {
     if (size == 0u64) { return 0u64 }
     if (size > 0xffff_ff00u64) { return 0u64 }
@@ -329,12 +346,14 @@ func rtApply(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt64, 
     // frame[1]: pinned receiver / mutable struct copy / ctor object
     // frame[2]: sret slot (SRET1: ObjRef*; SRET3: ObjRef; SRET0/2/enum: pre-allocated box)
     // frame[3]: pinned sret object (always unpinned even if callee overwrites frame[2])
-    // frame[4..7]: intrusive ZGC root-range node for off-heap ref-bearing sret buffer
-    var roots = VArray<UInt64, $8>(repeat: 0u64)
+    // frame[4]: pointer to off-heap intrusive ZGC root-range node (never stack-allocated,
+    //           so an exception unwinding past rtApply never leaves a dangling stack node)
+    var roots = VArray<UInt64, $5>(repeat: 0u64)
     let frame = UInt64(unsafe { CPointer<UInt64>(inout roots).toUIntNative() })
     let result = rtApplyImpl(method, receiver, generic, actual, thisTi, isStatic, frame)
-    if (rawReadU64(frame + 48u64) != 0u64) {
-        zRuntimeUnregisterRootRange(frame + 32u64)
+    let rootNode = rawReadU64(frame + 32u64)
+    if (rootNode != 0u64) {
+        zRuntimeUnregisterRootRange(rootNode)
     }
     var block = rawReadU64(frame)
     while (block != 0u64) {
@@ -450,12 +469,15 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         }
         if (retSize <= APPLY_INLINE_SRET_BYTES) {
             sretBuf = sretInlinePtr
+        } else if ((rawReadU8(resultTi + TI_OFF_FLAG) & TYPE_FLAG_HAS_REF_FIELD) != 0u8) {
+            let (rootNode, buf) = rtAllocRootRangeBuf(frame, retSize)
+            if (buf == 0u64) { return 0u64 }
+            sretBuf = buf
+            rawWriteU64(frame + 32u64, rootNode)
+            zRuntimeRegisterRootRange(rootNode, sretBuf, sretBuf + ((retSize + 7u64) & !7u64))
         } else {
             sretBuf = rtAllocNativeBuf(frame, retSize)
             if (sretBuf == 0u64) { return 0u64 }
-            if ((rawReadU8(resultTi + TI_OFF_FLAG) & TYPE_FLAG_HAS_REF_FIELD) != 0u8) {
-                zRuntimeRegisterRootRange(frame + 32u64, sretBuf, sretBuf + ((retSize + 7u64) & !7u64))
-            }
         }
         sretArg = sretBuf
         if (!APPLY_SRET_IN_X8) {

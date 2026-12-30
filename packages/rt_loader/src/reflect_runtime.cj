@@ -641,13 +641,11 @@ func methodResolveGenericType(mi: UInt64, gti: UInt64, genericArgs: UInt64): UIn
         let tt = rawReadU64(gti + GTI_OFF_SOURCE_GENERIC)
         let cnt = UInt64(rawReadU8(gti + GTI_OFF_ARGS_NUM))
         let gArr = rawReadU64(gti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-        if (tt == 0u64 || cnt == 0u64 || gArr == 0u64) {
+        if (tt == 0u64 || cnt == 0u64 || cnt > 256u64 || gArr == 0u64) {
             return 0u64
         }
-        let resolvedArgs = loaderArenaAlloc(cnt * 8u64)
-        if (resolvedArgs == 0u64) {
-            return 0u64
-        }
+        var resolvedArr = VArray<UInt64, $256>(repeat: 0u64)
+        let resolvedArgs = UInt64(unsafe { CPointer<UInt64>(inout resolvedArr).toUIntNative() })
         var idx = 0u64
         while (idx < cnt) {
             let sub = rawReadU64(gArr + idx * 8u64)

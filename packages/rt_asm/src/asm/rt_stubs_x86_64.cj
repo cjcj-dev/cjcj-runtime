@@ -458,10 +458,32 @@ CJ_MCC_N2CStub:
     .global unwindPCForN2CStub
 unwindPCForN2CStub:
 
+    leaq    CJ_MCC_N2CStub(%rip), %r11
+    cmpq    %r11, %rax
+    jb      .L_n2c_ret_ok
+    leaq    .L_n2c_range_end(%rip), %r11
+    cmpq    %r11, %rax
+    jae     .L_n2c_ret_ok
+    xorq    %rax, %rax
+    xorq    %rdx, %rdx
+.L_n2c_ret_ok:
+
     movq    %rdx,  -112(%rbp)
     movq    %rax,  -120(%rbp)
     movapd  %xmm0, -144(%rbp)
     movapd  %xmm1, -160(%rbp)
+
+    .ifdef .Lohos
+    callq   CJ_GetUIThreadStackTop@PLT
+    testq   %rax, %rax
+    jz      .L_n2c_restore_sp
+    movq    %rax, %rsp
+    callq   CJ_PopUIThreadStackTop@PLT
+    jmp     .L_n2c_restore_sp_end
+    .endif
+.L_n2c_restore_sp:
+    movq    -296(%rbp), %rsp
+.L_n2c_restore_sp_end:
 
     movq    $1, %rdi
     callq   MRT_SetNativeStackPin@PLT
@@ -481,18 +503,6 @@ unwindPCForN2CStub:
     movq    $0, %rdi
     callq   MRT_EnterSaferegion@PLT
 .L_n2c_none_enter:
-
-    .ifdef .Lohos
-    callq   CJ_GetUIThreadStackTop@PLT
-    testq   %rax, %rax
-    jz      .L_n2c_restore_sp
-    movq    %rax, %rsp
-    callq   CJ_PopUIThreadStackTop@PLT
-    jmp     .L_n2c_restore_sp_end
-    .endif
-.L_n2c_restore_sp:
-    movq    -296(%rbp), %rsp
-.L_n2c_restore_sp_end:
 
     movq    -112(%rbp), %rdx
     movq    -120(%rbp), %rax
@@ -516,6 +526,7 @@ unwindPCForN2CStub:
     popq    %rbp
     .cfi_def_cfa %rsp, 8
     retq
+.L_n2c_range_end:
     .cfi_endproc
     .size   CJ_MCC_N2CStub, .-CJ_MCC_N2CStub
 
@@ -1562,32 +1573,33 @@ ExecuteExclusiveCangjieStub:
     .cfi_offset %rbp, -16
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq    $96, %rsp
+    subq    $128, %rsp
 
-    movq    %r15, -8(%rbp)
-    movq    %r14, -16(%rbp)
-    movq    %r13, -24(%rbp)
-    movq    %r12, -32(%rbp)
-    movq    %rbx, -40(%rbp)
-    .cfi_rel_offset %rbx, -40
-    .cfi_rel_offset %r12, -32
-    .cfi_rel_offset %r13, -24
-    .cfi_rel_offset %r14, -16
-    .cfi_rel_offset %r15, -8
+    // Reserve -24(%rbp)..-1(%rbp) for N2CSlotData written by MRT_SaveTopManagedContextToN2CStub.
+    movq    %r15, -32(%rbp)
+    movq    %r14, -40(%rbp)
+    movq    %r13, -48(%rbp)
+    movq    %r12, -56(%rbp)
+    movq    %rbx, -64(%rbp)
+    .cfi_rel_offset %rbx, -64
+    .cfi_rel_offset %r12, -56
+    .cfi_rel_offset %r13, -48
+    .cfi_rel_offset %r14, -40
+    .cfi_rel_offset %r15, -32
 
-    movq    %rdi, -48(%rbp)        // sret
-    movq    %rdx, -56(%rbp)        // closureObj
-    movq    %rcx, -64(%rbp)        // executeClosure
-    movq    %r8,  -80(%rbp)        // threadData
+    movq    %rdi, -72(%rbp)        // sret
+    movq    %rdx, -80(%rbp)        // closureObj
+    movq    %rcx, -88(%rbp)        // executeClosure
+    movq    %r8,  -96(%rbp)        // threadData
 
     movq    %r8, %r15
 
     movq    %rbp, %rdi
     callq   MRT_SaveTopManagedContextToN2CStub@PLT
 
-    movq    -48(%rbp), %rdi
-    movq    -56(%rbp), %rdx
-    movq    -64(%rbp), %r11
+    movq    -72(%rbp), %rdi
+    movq    -80(%rbp), %rdx
+    movq    -88(%rbp), %r11
     movq    8(%r11),   %r11
 
     callq   *%r11
@@ -1597,13 +1609,13 @@ unwindPCForExclusiveStubFull:
     movq    %rbp, %rdi
     callq   MRT_RestoreTopManagedContextFromN2CStub@PLT
 
-    movq    -8(%rbp),  %r15
-    movq    -16(%rbp), %r14
-    movq    -24(%rbp), %r13
-    movq    -32(%rbp), %r12
-    movq    -40(%rbp), %rbx
+    movq    -32(%rbp), %r15
+    movq    -40(%rbp), %r14
+    movq    -48(%rbp), %r13
+    movq    -56(%rbp), %r12
+    movq    -64(%rbp), %rbx
 
-    addq    $96, %rsp
+    addq    $128, %rsp
     popq    %rbp
     .cfi_def_cfa %rsp, 8
     retq

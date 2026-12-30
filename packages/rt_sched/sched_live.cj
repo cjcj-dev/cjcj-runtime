@@ -1957,10 +1957,11 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
     spinLockAddr(cjt + CJT_OFF_ROOT_LOCK)
     rawMemZero(cjt + CJT_TLS, TASK_TLS_BYTES)
     if (g_schedPoisonSlab != 0u64) {
-        // Fill unused TASK_TLS padding [120..464) and [472..504), preserving
-        // ThreadLocalData + TASK_WORKER [0..120), CARRIER_STACK_GUARD [464..472),
+        // Fill unused TASK_TLS padding [120..352) and [472..504), preserving
+        // ThreadLocalData + TASK_WORKER [0..120), CARRIER_CONTEXT / CARRIER_GROW_REQUEST /
+        // OHOS UI stack head / CARRIER_STACK_GUARD [352..472),
         // TASK_WATERMARK [504..512), and ExceptionWrapper/unwind [512..1408).
-        schedPoisonRange(cjt + CJT_TLS + 120u64, 344u64)
+        schedPoisonRange(cjt + CJT_TLS + 120u64, 232u64)
         schedPoisonRange(cjt + CJT_TLS + 472u64, 32u64)
     }
     rawWriteU64(cjt + CJT_OFF_THREAD, 0u64)
@@ -2134,7 +2135,7 @@ func schedTrampMraw(parkCjt: UInt64): UInt64 {
     let nextCjt = rawReadU64(cjt0 + CJT_OFF_ARG_START)
     memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
     let tls = schedGetTls()
-    rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(nextCjt + CJT_OFF_STK_GUARD))
+    rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(nextCjt))
     let nextMut = rawReadU64(nextCjt + CJT_OFF_MUTATOR)
     if (nextMut != 0u64) {
         let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, nextMut, 0u64, 0u64)
@@ -3504,7 +3505,7 @@ func processorScheduleLoop(): Unit {
             rawWriteU64(thr + THR_OFF_PROCESSOR, 0u64)
             let _ = threadAllocBindProcessor(proc, false)
             threadSleepLoop(thr)
-            rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(boundCjt + CJT_OFF_STK_GUARD))
+            rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(boundCjt))
             let bmut = rawReadU64(boundCjt + CJT_OFF_MUTATOR)
             if (bmut != 0u64) {
                 let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, bmut, 0u64, 0u64)
@@ -3525,7 +3526,7 @@ func processorScheduleLoop(): Unit {
         let flg = rawReadU32(nextCjt + CJT_OFF_FLAGS)
         rawWriteU32(nextCjt + CJT_OFF_FLAGS, flg & (!CJT_FLAG_AWAITING_FIRST))
         if (g_workerHook == 0u64) { memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED) }
-        rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(nextCjt + CJT_OFF_STK_GUARD))
+        rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(nextCjt))
         let boundThr = rawReadU64(nextCjt + CJT_OFF_BOUND_THR)
         if (boundThr != 0u64) {
             let curP = rawReadU64(thr + THR_OFF_PROCESSOR)

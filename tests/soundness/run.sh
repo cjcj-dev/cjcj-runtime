@@ -236,7 +236,9 @@ for name in heapLayout threadLayout schedulerLayout \
     dedupLockOrder shutdownPendingFutex sretRootRange outerExtSlotReuse \
     ehTableZgcRoot lsdaCleanupAndEncoding stackGuardPreemptPreserve \
     sockBufDoubleClose osAddrWaitTimeout semMultiPermit \
-    multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak; do
+    multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak \
+    stackGuardDeepRearm loaderSubPkgNoArenaLeak poisonPreservesCarrierContext \
+    rtApplyOffHeapRootNode; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
@@ -305,6 +307,19 @@ if LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_
 else
     rc=$?
     echo "FAIL sleepUnsignedClamp ($rc)"
+    failed=1
+fi
+# Live managed test: FE-emitted non-generic and generic Enum TypeInfo reflection.
+"$sdk/bin/cjc" "$root/tests/soundness/enum_reflect.cj" -O2 \
+    -L "$build/out/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -o "$build/enum_reflect"
+if LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    timeout 10 "$build/enum_reflect"; then
+    echo "PASS enumReflect"
+else
+    rc=$?
+    echo "FAIL enumReflect ($rc)"
     failed=1
 fi
 exit "$failed"

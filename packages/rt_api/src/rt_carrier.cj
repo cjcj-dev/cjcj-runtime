@@ -18,7 +18,7 @@ import rt_sync.{
     syncEnterSaferegion, syncLeaveSaferegion, syncSetSaferegionHooks, syncClearSaferegionHooks,
     syncReleaseCarrier, syncSetRefResolveHook, syncClearRefResolveHook
 }
-import rt_eh.{ehDetachCarrier}
+import rt_eh.{ehDetachCarrier, ehReArmStackGuard}
 import rt_loader.{loaderVisitStaticRootsAddr, loaderSetRuntimeHook, LOADER_HOOK_UNREGISTER_ROOTS}
 import rt_obj.{rtObjHasWrappedEnv}
 import rt_sched.{
@@ -478,6 +478,7 @@ func rtResume(m: UInt64, _: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtSafepoint(tls: UInt64): UInt64 {
     if (tls != 0u64) {
+        ehReArmStackGuard(tls)
         let m = rawReadU64(tls + 8u64)
         if (m != 0u64) { zMutatorPoll(m) }
     }

@@ -1473,7 +1473,8 @@ public func loaderGetSubPackages(pkg: UInt64, arrayTi: UInt64): UInt64 {
     if (pkg == 0u64 || arrayTi == 0u64) {
         return 0u64
     }
-    let tmpBuf = loaderArenaAlloc(128u64 * 8u64)
+    var tmpArr = VArray<UInt64, $128>(repeat: 0u64)
+    let tmpBuf = UInt64(unsafe { CPointer<UInt64>(inout tmpArr).toUIntNative() })
     let subCnt = loaderCollectSubPackages(pkg, tmpBuf, 128u64)
     let copyCnt = if (subCnt > 128u64) { 128u64 } else { subCnt }
 

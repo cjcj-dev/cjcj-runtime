@@ -241,14 +241,22 @@ public func RegisterArkTSInteropCallbacks(callbacks: CPointer<ArkTSInteropCallba
     arktsSpinUnlock()
 }
 
-// Resolves `libark_interop.z.so` lazily when callbacks have not been pre-registered.
+// Resolves `libark_interop.z.so` lazily outside `arktsSpinLock()` so `dlopen`/`dlsym`
+// cannot deadlock with dynamic linker locks or recursive registration callbacks.
 @When[env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func resolveArkTSCallbacksLocked(): Bool {
-    if (g_arktsReady != 0u8) { return true }
+func resolveArkTSCallbacks(outCb: CPointer<ArkTSInteropCallbacks>): Bool {
+    arktsSpinLock()
+    if (g_arktsReady != 0u8) {
+        unsafe { outCb.write(g_arktsCallbacks) }
+        arktsSpinUnlock()
+        return true
+    }
+    arktsSpinUnlock()
+
     // "libark_interop.z.so\0" (20 bytes)
     var libName: VArray<UInt8, $24> = [
         108u8, 105u8, 98u8, 97u8, 114u8, 107u8, 95u8, 105u8,
@@ -288,8 +296,21 @@ func resolveArkTSCallbacksLocked(): Bool {
     cb.createEngine = CFunc<() -> CPointer<Unit>>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pCreate)) })
     cb.updateStackInfo = CFunc<(UInt64, CPointer<Unit>, UInt32) -> Unit>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pUpdate)) })
     cb.getContext = CFunc<(CPointer<Unit>) -> UInt64>(unsafe { CPointer<Unit>(CPointer<UInt8>() + Int64(pGetCtx)) })
-    g_arktsCallbacks = cb
-    g_arktsReady = 1u8
+
+    arktsSpinLock()
+    var lostRace = false
+    if (g_arktsReady == 0u8) {
+        g_arktsCallbacks = cb
+        g_arktsReady = 1u8
+        unsafe { outCb.write(cb) }
+    } else {
+        unsafe { outCb.write(g_arktsCallbacks) }
+        lostRace = true
+    }
+    arktsSpinUnlock()
+    if (lostRace) {
+        unsafe { let _ = dlclose(handle) }
+    }
     return true
 }
 
@@ -301,10 +322,8 @@ func resolveArkTSCallbacksLocked(): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func CJ_MRT_ARKTS_CreateEngine(): CPointer<Unit> {
-    arktsSpinLock()
-    let ok = resolveArkTSCallbacksLocked()
-    let cb = g_arktsCallbacks
-    arktsSpinUnlock()
+    var cb = ArkTSInteropCallbacks()
+    let ok = resolveArkTSCallbacks(unsafe { CPointer<ArkTSInteropCallbacks>(inout cb) })
     if (!ok) {
         return CPointer<Unit>()
     }

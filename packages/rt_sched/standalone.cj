@@ -42,13 +42,30 @@ func workerCall(op: UInt64, a: UInt64, b: UInt64): UInt64 {
     return asmCallFn3(g_workerHook, op, a, b)
 }
 
+@When[arch == "x86_64"]
+public const CJT_SP = CJT_OFF_CONTEXT
+@When[arch == "aarch64"]
+public const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func cjtEffectiveGuard(cjt: UInt64): UInt64 {
+    let guard = rawReadU64(cjt + CJT_OFF_STK_GUARD)
+    if (guard == 0u64) { return 0u64 }
+    let sp = rawReadU64(cjt + CJT_SP)
+    let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
+    if (sp >= top && sp <= guard) { return 0u64 }
+    return guard
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
     if (g_workerHook == 0u64) { return tls + UInt64(TLD_CJTHREAD_OFFSET) }
     let task = cjt + CJT_TLS
     rawWriteU64(task + UInt64(TLD_CJTHREAD_OFFSET), rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET)))
     rawWriteU64(task + UInt64(TLD_SCHEDULE_OFFSET), rawReadU64(cjt + CJT_OFF_SCHEDULE))
-    rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), rawReadU64(cjt + CJT_OFF_STK_GUARD))
+    let guard = rawReadU64(cjt + CJT_OFF_STK_GUARD)
+    if (guard != 0u64) { rawWriteU64(task + 464u64, guard) }
+    rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(cjt))
     let _ = workerCall(MN_DISPATCH, task, rawReadU64(cjt + CJT_OFF_STK_BASE))
     rawWriteU32(cjt + CJT_OFF_STATE, CJTHREAD_STATE_RUNNING)
     return task + UInt64(TLD_CJTHREAD_OFFSET)
@@ -58,11 +75,6 @@ func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
 public func schedOnWorker(): Bool {
     return g_workerHook != 0u64 && tlsGetSchedule() != 0u64
 }
-
-@When[arch == "x86_64"]
-public const CJT_SP = CJT_OFF_CONTEXT
-@When[arch == "aarch64"]
-public const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedIsMonitor(entry: UInt64): Bool {

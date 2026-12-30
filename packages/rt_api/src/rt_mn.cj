@@ -1,6 +1,7 @@
 package rt_api
 
 import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
+import rt_eh.ehReArmStackGuard
 import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
 @When[os == "macOS" || os == "iOS"]
@@ -117,7 +118,10 @@ func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
         zSwitchStack(rawReadU64(tls + 8u64), 0u64, worker + 48u64)
         if (!rtSetCarrier(worker)) { cjTrap() }
     }
-    if (op == MN_POLL) { zMutatorPoll(rawReadU64(tls + 8u64)) }
+    if (op == MN_POLL) {
+        ehReArmStackGuard(tls)
+        zMutatorPoll(rawReadU64(tls + 8u64))
+    }
     if (op == MN_RUN_TASK) {
         let obj = rawReadU64(arg + LWT_DATA_OFF_OBJ)
         var ti = rawReadU64(arg + LWT_DATA_OFF_FUTURE_TI)

@@ -4,6 +4,8 @@ import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, sch
     checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
+import rt_eh.ehEndCatch
+import rt_asm.asmReadSp
 import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_obj.{
     scanEhTable, TypeInfoRaw, TTYPE_ENC_ABS_PTR, TTYPE_ENC_OMIT, CALLSITE_ENC_ULEB128,
@@ -11,8 +13,9 @@ import rt_obj.{
 }
 import rt_sched.{MN_DISPATCH, MN_RETURN}
 import rt_zgc.{zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, g_cjStoreGoodMask, g_cjLoadBadMask}
-import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt}
-import rt_sys.vmemCommitAnon
+import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt, zMccInvokeGC, zMccNewObject,
+    zRuntimeRegisterRootRange, zRuntimeUnregisterRootRange}
+import rt_sys.{vmemCommitAnon, vmemRelease}
 import rt_zgc.{zMarkStripeSetCreate, zMarkTlsCreate, zMarkTlsPop, zMarkTlsPush, zMarkTlsFlush,
     zMarkTlsIsEmpty, ZMarkStackEntry, Z_MARK_STACK_FIRST_CAPACITY}
 
@@ -375,5 +378,93 @@ func stackGuardPreemptPreserve(): Int32 {
     if (rawReadU64(taskTls + CARRIER_STACK_GUARD) != guardAddr) { return 4i32 }
     let _ = unsafe { rtWorkerHook(MN_RETURN, 0u64, 0u64) }
     let _ = rtSetCarrier(0u64)
+    return 0i32
+}
+
+// Regression test for Wave-3 Bug #3: ehEndCatch and rtSafepoint must re-arm
+// TLD+40 from CARRIER_STACK_GUARD once SP has unwound safely above savedGuard.
+@C
+func stackGuardDeepRearm(): Int32 {
+    let tls = vmemCommitAnon(CARRIER_BYTES)
+    if (tls == 0u64) { return 1i32 }
+    if (!rtSetCarrier(tls)) { return 2i32 }
+    let sp = asmReadSp()
+    let lowGuard = sp - 65536u64
+    // Case 1: ehEndCatch re-arms when SP > savedGuard.
+    rawWriteU64(tls + CARRIER_STACK_GUARD, lowGuard)
+    rawWriteU64(tls + 40u64, 0u64)
+    ehEndCatch()
+    if (rawReadU64(tls + 40u64) != lowGuard) { return 3i32 }
+
+    // Case 2: rtSafepoint re-arms when SP > savedGuard.
+    rawWriteU64(tls + 40u64, 0u64)
+    let _ = unsafe { rtSafepoint(tls) }
+    if (rawReadU64(tls + 40u64) != lowGuard) { return 4i32 }
+
+    // Case 3: do NOT re-arm while SP <= savedGuard (still inside overflow margin).
+    let highGuard = sp + 65536u64
+    rawWriteU64(tls + CARRIER_STACK_GUARD, highGuard)
+    rawWriteU64(tls + 40u64, 0u64)
+    ehEndCatch()
+    let _ = unsafe { rtSafepoint(tls) }
+    if (rawReadU64(tls + 40u64) != 0u64) { return 5i32 }
+
+    let _ = rtSetCarrier(0u64)
+    return 0i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtApplyRegisterFromChildFrame(ti: UInt64, outNode: UInt64, outBlock: UInt64, outBytes: UInt64): UInt64 {
+    var roots = VArray<UInt64, $5>(repeat: 0u64)
+    let frame = UInt64(unsafe { CPointer<UInt64>(inout roots).toUIntNative() })
+    let (node, buf) = rtAllocRootRangeBuf(frame, 1024u64)
+    if (node == 0u64 || buf == 0u64) { return 0u64 }
+    let block = rawReadU64(frame)
+    let bytes = rawReadU64(block + 8u64)
+    zRuntimeRegisterRootRange(node, buf, buf + 1024u64)
+    let obj = zMccNewObject(ti, 32u32)
+    if (obj == 0u64) { return 0u64 }
+    rawWriteU64(obj + 8u64, 0xCAFE_BABE_1234_5678u64)
+    rawWriteU64(buf + 600u64, obj)
+    rawWriteU64(outNode, node)
+    rawWriteU64(outBlock, block)
+    rawWriteU64(outBytes, bytes)
+    return obj ^ 0x5A5A_5A5A_5A5A_5A5Au64
+}
+
+// Regression test for Wave-3 Bug #5: rtAllocRootRangeBuf embeds the ZRS_ROOT_RANGES
+// node off-heap inside the vmem block so returning/unwinding past rtApply's stack
+// frame never leaves a dangling stack node in ZRS_ROOT_RANGES.
+@C
+@OverflowWrapping
+func rtApplyOffHeapRootNode(): Int32 {
+    if (zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64) == 0u64) { return 1i32 }
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    rawWriteU8(ti + UInt64(TI64_TYPE_OFFSET), UInt8(Int64(TYPE_KIND_CLASS) & 0xFF))
+    rawWriteU32(ti + 28u64, 24u32) // TI64_INSTANCE_SIZE_OFFSET
+    var node = 0u64
+    var block = 0u64
+    var bytes = 0u64
+    let masked = rtApplyRegisterFromChildFrame(
+        ti,
+        UInt64(unsafe { CPointer<UInt64>(inout node).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt64>(inout block).toUIntNative() }),
+        UInt64(unsafe { CPointer<UInt64>(inout bytes).toUIntNative() })
+    )
+    if (masked == 0u64 || node == 0u64 || block == 0u64) { return 3i32 }
+    // Verify the registered node is off-heap inside the vmem block (not on the unwound stack).
+    if (node != block + 32u64) { return 4i32 }
+    // Overwrite stack area where child frame lived, then run 2 full ZGC cycles.
+    var scrub = VArray<UInt64, $64>(repeat: 0xDEAD_BEEF_DEAD_BEEFu64)
+    if (scrub[0] == 0u64) { return 5i32 }
+    let _ = zMccInvokeGC(true)
+    let _ = zMccInvokeGC(true)
+    let expected = masked ^ 0x5A5A_5A5A_5A5A_5A5Au64
+    if (rawReadU64(block + 64u64 + 600u64) != expected) { return 6i32 }
+    if (rawReadU64(expected + 8u64) != 0xCAFE_BABE_1234_5678u64) { return 7i32 }
+    zRuntimeUnregisterRootRange(node)
+    let _ = vmemRelease(block, bytes)
+    let _ = vmemRelease(ti, 256u64)
     return 0i32
 }

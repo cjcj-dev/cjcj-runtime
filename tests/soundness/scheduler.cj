@@ -514,3 +514,25 @@ func expiredDeadline(): Int32 {
     if (calls != 3u64 || timerEarliest(sch) != 0u64) { return 8 }
     return 0
 }
+
+// Regression test for Wave-3 Bug #8: cjthreadInitFields slab poisoning must
+// restrict to [120..352) and keep CARRIER_CONTEXT..CARRIER_STACK_GUARD [352..472) zero.
+@C
+func poisonPreservesCarrierContext(): Int32 {
+    let sch = testSchedule()
+    if (sch == 0u64) { return 1i32 }
+    g_schedPoisonSlab = 1u64
+    let cjt = schedLiveTestStackCJThreadNew(sch)
+    if (cjt == 0u64) { return 2i32 }
+    cjthreadInitFields(cjt, 0u64, 0u32, 0u64)
+    // Padding at +120 must be poisoned (non-zero).
+    if (rawReadU64(cjt + CJT_TLS + 120u64) == 0u64) { return 3i32 }
+    // CARRIER_CONTEXT (+352), CARRIER_GROW_REQUEST (+448), OHOS UI stack (+456),
+    // and CARRIER_STACK_GUARD (+464) must remain zero-initialized.
+    var off = 352u64
+    while (off < 472u64) {
+        if (rawReadU64(cjt + CJT_TLS + off) != 0u64) { return 4i32 }
+        off += 8u64
+    }
+    return 0i32
+}

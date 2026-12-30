@@ -53,7 +53,7 @@ const RI_OFF_ANNOTATION_METHOD: UInt64 = 24u64
 const RI_OFF_DECLARING_GTI: UInt64 = 32u64
 const EI_OFF_ANNOTATION_METHOD: UInt64 = 24u64
 const EI_OFF_DECLARING_GTI: UInt64 = 32u64
-const EI_MODIFIER_PARSED: UInt32 = 0x0040_0000u32
+const EI_MODIFIER_PARSED: UInt32 = 0x0080_0000u32
 
 // `ExtensionData` flag bits (`ExtensionData.h:50-75`)
 const ED_FLAG_DIRECT: UInt8 = 0x80u8
@@ -518,6 +518,52 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
     return if (status != 0u64) { 1u64 } else { 0u64 }
 }
 
+// `CJFileLoader::ParseEnumCtor` (`CjFileLoader.cpp:255-281`): resolves compiler-emitted
+// `*.Ctor_N.Fn` thunks in FE-emitted Enum TypeInfos into real constructor TypeInfo*.
+// Runs outside `timLockPtr(mgr)` so generic ctor thunks may call `CJ_MCC_GetOrCreateTypeInfo`.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func timParseStaticEnumCtor(ti: UInt64): Unit {
+    if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+        return
+    }
+    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    if (source != 0u64) {
+        let curEi = xmEnumInfo(ti)
+        if (curEi == 0u64 || (rawReadU32(curEi + EI_OFF_MODIFIER) & EI_MODIFIER_PARSED) == 0u32) {
+            timParseEnumInfo(source, UInt32(tiTypeArgCount(ti)), rawReadU64(ti + TI_OFF_TYPE_ARGS), ti)
+        }
+        return
+    }
+    let ei = xmEnumInfo(ti)
+    if (ei == 0u64) {
+        return
+    }
+    let mod = rawReadU32(ei + EI_OFF_MODIFIER)
+    if ((mod & OM_MODIFIER_ENUM_CTOR) != 0u32 || (mod & EI_MODIFIER_PARSED) != 0u32) {
+        return
+    }
+    let ctorNum = UInt64(rawReadU32(ei + EI_OFF_CTOR_CNT))
+    let ctors = dataRefOffset64(ei + EI_OFF_CTORS)
+    if (ctorNum == 0u64 || ctors == 0u64) {
+        return
+    }
+    let argSize = UInt32(tiTypeArgCount(ti))
+    let typeArgs = rawReadU64(ti + TI_OFF_TYPE_ARGS)
+    var idx = 0u64
+    while (idx < ctorNum) {
+        let ctor = ctors + idx * ENUM_CTOR_INFO_BYTES
+        let fnAddr = rawReadU64(ctor + XM_ECI_OFF_TYPE_INFO)
+        if (fnAddr != 0u64) {
+            rawWriteU64(ctor + XM_ECI_OFF_TYPE_INFO, timExecGenericFn(fnAddr, argSize, typeArgs))
+        }
+        idx = idx + 1u64
+    }
+    rawWriteU32(ei + EI_OFF_MODIFIER, mod | EI_MODIFIER_PARSED)
+}
+
 // Indexes all static TypeInfos, TypeTemplates, and OuterTypeExtensions from a loaded image.
 @OverflowWrapping
 @NoHeapAlloc
@@ -559,6 +605,16 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
     }
     timInvalidate()
     futexMutexUnlock(lock)
+    // Parse FE-emitted enum constructors after releasing timLockPtr(mgr) so
+    // generic ctor thunks can re-enter CJ_MCC_GetOrCreateTypeInfo safely.
+    i = 0u64
+    while (i < nTi) {
+        let ti = cjImageRecordAt(hdr, LOADER_KIND_TYPE_INFO, i)
+        if (ti != 0u64 && omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+            timParseStaticEnumCtor(ti)
+        }
+        i = i + 1u64
+    }
     return nTi + nTt
 }
 
@@ -829,6 +885,7 @@ func timParseEnumInfo(tt: UInt64, argSize: UInt32, args: UInt64, ti: UInt64): Un
                 }
             }
         }
+        rawWriteU32(dbg + EI_OFF_MODIFIER, rawReadU32(dbg + EI_OFF_MODIFIER) | EI_MODIFIER_PARSED)
         let _ = omTypeSetEnumDebugInfo(ti, dbg)
         return
     }
@@ -1266,13 +1323,11 @@ func timResolveGenericTypeFromArgs(gti: UInt64, dataBase: UInt64, argLen: UInt64
         return gti
     }
     let len = UInt64(rawReadU8(gti + GTI_OFF_ARGS_NUM))
-    if (len == 0u64) {
+    if (len == 0u64 || len > 256u64) {
         return 0u64
     }
-    let tmp = loaderArenaAlloc(len * 8u64)
-    if (tmp == 0u64) {
-        return 0u64
-    }
+    var tmpArr = VArray<UInt64, $256>(repeat: 0u64)
+    let tmp = UInt64(unsafe { CPointer<UInt64>(inout tmpArr).toUIntNative() })
     let gArgs = rawReadU64(gti + GTI_OFF_ARGS_OR_CONSTRAINTS)
     var i = 0u64
     while (i < len) {

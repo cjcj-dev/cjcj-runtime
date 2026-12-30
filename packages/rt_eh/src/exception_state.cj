@@ -215,8 +215,9 @@ public func ehClearWrapper(wrapper: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-@Frozen
-public func ehEndCatch(): Unit {}
+public func ehEndCatch(): Unit {
+    ehReArmStackGuard(sysCarrierTls())
+}
 
 // `CompilerCalls.cpp:3154` (`__ccc_personality_v0`: Cangjie frame LSDA personality anchor).
 @OverflowWrapping

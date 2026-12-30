@@ -130,6 +130,20 @@ public func ehMccThrowException(exRef: UInt64): UInt64 {
     return ehRecordThrow(exRef)
 }
 
+// Re-arms TLD+40 stack guard from TLD+464 once SP has unwound safely above savedGuard.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehReArmStackGuard(tls: UInt64): Unit {
+    if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
+        let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
+        if (savedGuard != 0u64 && asmReadSp() > savedGuard) {
+            rawWriteU64(tls + EH_TLD_PROTECT_ADDR, savedGuard)
+        }
+    }
+}
+
 // `CJ_MCC_PostThrowException` (`CompilerCalls.cpp:777-781` / `ExceptionManager::BeginCatch`):
 // Extracts the thrown exception reference from `wrapperPtr` (or current thread wrapper
 // if null), clears the active pending exception state, and returns the caught reference.
@@ -147,13 +161,7 @@ public func ehMccPostThrowException(wrapperPtr: UInt64): UInt64 {
     }
     let exRef = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
     ehClearWrapper(wrapper)
-    let tls = sysCarrierTls()
-    if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
-        let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
-        if (savedGuard != 0u64 && asmReadSp() > savedGuard) {
-            rawWriteU64(tls + EH_TLD_PROTECT_ADDR, savedGuard)
-        }
-    }
+    ehReArmStackGuard(sysCarrierTls())
     return exRef
 }
 
