@@ -892,7 +892,27 @@ func dynMetadataHeader(handle: UInt64): UInt64 {
     return peLocateMetadataHeader(peImageFromHModule(handle), addr)
 }
 
-@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func dynResolveMetadataHeaderSymbol(sym: UInt64): UInt64 {
+    if (sym == 0u64) { return 0u64 }
+    if (cjHeaderIsValid(sym)) { return sym }
+    if ((sym & 7u64) != 0u64) { return 0u64 }
+    let target = rawReadU64(sym)
+    return if (target != 0u64 && cjHeaderIsValid(target)) { target } else { 0u64 }
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func dynMetadataHeader(handle: UInt64): UInt64 {
+    // Darwin cjstart exports _CJMetadataStart (Mach-O __CJMetadataStart) as a
+    // pointer cell holding L_CJMetadataHeader, which __CJ_Init_Start registers
+    // with loaderLibraryOnLoad. Dereference the cell before validating.
+    var symbol: VArray<UInt8, $17> = [95, 67, 74, 77, 101, 116, 97, 100, 97, 116, 97, 83, 116, 97, 114, 116, 0]
+    let name = UInt64(unsafe { CPointer<UInt8>(inout symbol).toUIntNative() })
+    return dynResolveMetadataHeaderSymbol(loaderCallHook3(LOADER_HOOK_DLSYM, handle, name, 0u64))
+}
+
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func dynMetadataHeader(handle: UInt64): UInt64 {
     // cjstart exports _CJMetadataStart at the address it registered.
