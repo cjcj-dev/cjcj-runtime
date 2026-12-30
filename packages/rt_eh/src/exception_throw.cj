@@ -160,7 +160,9 @@ func ehWalk(self: UInt64, isThrow: Bool, fp: UInt64): Unit {
     let owner = rawReadU64(self + SI_OWNER)
     let anchor = rawReadU64(stream + SS_ANCHOR)
     ehSeedTop(stream, context, fp)
-    while (ehFrameIsAnchor(info + FI_FRAME, anchor) == 0u64) {
+    var steps: UInt64 = 0u64
+    while (steps < EH_MAX_TRANSFER_STEPS && ehFrameIsAnchor(info + FI_FRAME, anchor) == 0u64) {
+        let curFa = rawReadU64(info + FI_FRAME + MF_FA)
         let _ = ehStreamClassify(stream, context)
         let frameType = rawReadU32(info + FI_TYPE)
         if (owner != 0u64 && frameType == FRAME_MANAGED) {
@@ -174,6 +176,11 @@ func ehWalk(self: UInt64, isThrow: Bool, fp: UInt64): Unit {
         }
         rawWriteU32(stream + SS_LAST_TYPE, frameType)
         let _ = ehStepToCaller(tbl, context)
+        let nextFa = rawReadU64(info + FI_FRAME + MF_FA)
+        if (frameType != FRAME_N2C && (nextFa <= curFa || (nextFa & 7u64) != 0u64)) {
+            break
+        }
+        steps += 1u64
     }
 }
 

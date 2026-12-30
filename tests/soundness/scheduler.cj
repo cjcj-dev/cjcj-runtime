@@ -1,7 +1,12 @@
 package rt_sched
 
-import rt_mem.{rawReadU32, rawReadU64, rawWriteU32, rawWriteU64}
-import rt_sys.{sysEventfd2, sysClose, EPOLLIN}
+import rt_mem.{rawReadU32, rawReadU64, rawWriteU32, rawWriteU64, atomicLoadAcquireU32, atomicStoreReleaseU32}
+import rt_sys.{sysEventfd2, sysClose, EPOLLIN, KernelTimespec, sysNanosleep}
+
+@FastNative
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@FastNative
+foreign func pthread_join(id: UInt64, result: CPointer<UInt64>): Int32
 
 var testTls = VArray<UInt64, $128>(repeat: 0u64)
 
@@ -595,5 +600,125 @@ func signalHandlerCapError(): Int32 {
         i = i + 1u32
     }
     if (schedLiveSignalHandlerCount(testSig) != 0u32) { return 5i32 }
+    return 0i32
+}
+
+var g_perTimerHandle: UInt64 = 0u64
+var g_perTimerCalls: UInt64 = 0u64
+var g_perTimerStopRc: Int32 = -99i32
+
+@C
+func periodicSelfStopCb(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_perTimerCalls = g_perTimerCalls + 1u64
+    g_perTimerStopRc = schedLiveTimerStop(g_perTimerHandle)
+    return 0u64
+}
+
+var g_movingNode: UInt64 = 0u64
+
+@C
+func finishMovingWorker(_: UInt64): UInt64 {
+    var ts = KernelTimespec.fromNanos(5_000_000u64)
+    var rem = KernelTimespec()
+    let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout ts), CPointer<KernelTimespec>(inout rem)) }
+    atomicStoreReleaseU32(u64ToU32Ptr(g_movingNode + TN_OFF_STATUS), TIMER_WAITING)
+    return 0u64
+}
+
+// Regression test for TIMER-1 (stop during periodic callback) and TIMER-2
+// (timerResetAt waits out transient TIMER_MOVING state).
+@C
+func timerPeriodicStopAndResetMoving(): Int32 {
+    let sch = testSchedule()
+    if (sch == 0u64) { return 1i32 }
+    let proc = curProcessor()
+
+    // TIMER-1: periodic timer stopped from inside its running callback must return 0
+    // and transition to TIMER_STOPPED so subsequent ticks never fire it again.
+    g_perTimerCalls = 0u64
+    g_perTimerStopRc = -99i32
+    let cb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = periodicSelfStopCb
+    let cbAddr = UInt64(CPointer<Unit>(cb).toUIntNative())
+    let h = schedLiveTimerNew(1u64, 1_000_000u64, cbAddr, 0u64)
+    if (h == 0u64) { return 2i32 }
+    g_perTimerHandle = h
+
+    var now = UInt64(schedMonotonicNanos()) + 10_000_000u64
+    let clock = UInt64(unsafe { CPointer<UInt64>(inout now).toUIntNative() })
+    timerTriggerProc(proc, clock)
+    // Without the TIMER-1 fix, the 1ms periodic timer would fire 10 times during this
+    // +10ms trigger window and schedLiveTimerStop would return -1. With the fix, it
+    // fires once, stops cleanly (rc == 0), and topAdjust immediately pops it to REMOVED.
+    if (g_perTimerCalls != 1u64 || g_perTimerStopRc != 0i32) { return 3i32 }
+    if (atomicLoadAcquireU32(u64ToU32Ptr(h + TN_OFF_STATUS)) != TIMER_REMOVED) { return 4i32 }
+    // Second stop must fail (already removed).
+    if (schedLiveTimerStop(h) != ERROR_TIMER_STOP_FAILED) { return 5i32 }
+
+    // Advance clock well past multiple periods: timer must NEVER fire again.
+    now = now + 50_000_000u64
+    timerTriggerProc(proc, clock)
+    if (g_perTimerCalls != 1u64 || timerEarliest(sch) != 0u64) { return 6i32 }
+    if (rawReadU64(rawReadU64(h + TN_OFF_HEAP) + TH_OFF_STOPPED) != 0u64) { return 7i32 }
+    let _ = schedLiveTimerRelease(h)
+
+    // TIMER-2: schedLiveTimerReset meeting transient TIMER_MOVING must wait it out and succeed.
+    let h2 = schedLiveTimerNew(100_000_000u64, 0u64, cbAddr, 0u64)
+    if (h2 == 0u64) { return 8i32 }
+    g_movingNode = h2
+    atomicStoreReleaseU32(u64ToU32Ptr(h2 + TN_OFF_STATUS), TIMER_MOVING)
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, finishMovingWorker, 0u64) } != 0i32) {
+        return 9i32
+    }
+    let resetRc = schedLiveTimerReset(h2, 200_000_000u64, 0u64, 0u64, 0u64)
+    let _ = unsafe { pthread_join(tid, CPointer<UInt64>()) }
+    if (resetRc != 0i32) { return 10i32 }
+    let _ = schedLiveTimerStop(h2)
+    let _ = schedLiveTimerRelease(h2)
+    return 0i32
+}
+
+// Regression test for EH/Signal F1 (dispatchSlot/returnFromTask redirect THR_OFF_PREEMPT_*
+// to active task TLD and schmon arms pollingWord) and F2 (cjtEffectiveGuard does not re-arm
+// while StackOverflowError is being constructed).
+@C
+func standalonePreemptAndGuardConstruct(): Int32 {
+    let sch = testSchedule()
+    if (sch == 0u64) { return 1i32 }
+    let proc = curProcessor()
+    let thr = curThread()
+    let workerTls = schedGetTls()
+    let cjt = schedLiveTestStackCJThreadNew(sch)
+    if (cjt == 0u64) { return 2i32 }
+    rawWriteU64(cjt + CJT_OFF_THREAD, thr)
+    rawWriteU64(cjt + CJT_OFF_SCHEDULE, sch)
+
+    let task = cjt + CJT_TLS
+    let guard = 0x7000_0001_0000u64
+    rawWriteU64(cjt + CJT_OFF_STK_TOP, 0x7000_0000_0000u64)
+    rawWriteU64(cjt + CJT_OFF_STK_GUARD, guard)
+    rawWriteU64(cjt + CJT_SP, guard + 4096u64) // SP above guard (large-frame overflow)
+
+    // F2: Guard disarmed + EH_SLOT_OFF_INIT_RETURN active -> cjtEffectiveGuard stays 0.
+    rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), 0u64)
+    rawWriteU64(task + TASK_EH_INIT_RETURN, 0x12345678u64)
+    if (cjtEffectiveGuard(cjt) != 0u64) { return 3i32 }
+    // Once construction finishes (INIT_RETURN == 0), guard re-arms normally.
+    rawWriteU64(task + TASK_EH_INIT_RETURN, 0u64)
+    if (cjtEffectiveGuard(cjt) != guard) { return 4i32 }
+
+    // F1: dispatchSlot redirects THR_OFF_PREEMPT_FLAG/REQ to task TLD; schmon writes task TLD.
+    let _ = dispatchSlot(workerTls, cjt)
+    if (rawReadU64(thr + THR_OFF_PREEMPT_FLAG) != task + UInt64(TLD_PREEMPT_FLAG_OFFSET)) { return 5i32 }
+    if (rawReadU64(thr + THR_OFF_PREEMPT_REQ) != task + 48u64) { return 6i32 }
+    rawWriteU64(task + 48u64, TLS_DISARMED_POLL_WORD)
+    schmonPreemptProcessor(proc)
+    if (rawReadU64(task + UInt64(TLD_PREEMPT_FLAG_OFFSET)) != PREEMPT_DO_FLAG) { return 7i32 }
+    if (rawReadU64(task + 48u64) != 1u64) { return 8i32 }
+
+    // returnFromTask restores THR_OFF_PREEMPT_FLAG/REQ back to worker TLD.
+    returnFromTask(cjt)
+    if (rawReadU64(thr + THR_OFF_PREEMPT_FLAG) != workerTls + UInt64(TLD_PREEMPT_FLAG_OFFSET)) { return 9i32 }
+    if (rawReadU64(thr + THR_OFF_PREEMPT_REQ) != workerTls + 48u64) { return 10i32 }
     return 0i32
 }

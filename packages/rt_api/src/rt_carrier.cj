@@ -9,7 +9,8 @@ import rt_sys.{sysNativeCarrierTls}
 import rt_asm.{cjTrap, asmReadFp, asmCallFn3}
 import rt_mem.{
     rawReadU64, rawWriteU64,
-    atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32, cpuPause
+    atomicLoadAcquireU32, atomicCasValU32, atomicStoreReleaseU32,
+    atomicLoadAcquireU64, atomicStoreReleaseU64, atomicFenceSeqCst, cpuPause
 }
 import rt_sys.{TLD_OFFSET_EH_WRAPPER, TLD_OFFSET_SCHEDULE, sysGetTid, osAddrWait32, osAddrWakeOne32, vmemCommitAnon, vmemRelease}
 @When[os == "macOS" || os == "iOS"]
@@ -24,7 +25,8 @@ import rt_obj.{rtObjHasWrappedEnv}
 import rt_sched.{
     schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
     schedAttachCarrier, schedDetachCarrier, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
-    schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD
+    schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD,
+    schedOnWorker, schedLivePreemptResched, PREEMPT_DO_FLAG
 }
 import rt_zgc_cycle.{
     zMccReadRefField, zRuntimeEnsureHeap, zRuntimeAttach, zRuntimeDetach, zRootSet, zMutatorPark,
@@ -479,8 +481,19 @@ func rtResume(m: UInt64, _: UInt64): UInt64 {
 func rtSafepoint(tls: UInt64): UInt64 {
     if (tls != 0u64) {
         ehReArmStackGuard(tls)
+        let preempted = schedOnWorker() &&
+            atomicLoadAcquireU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(tls + 32u64)) }) == PREEMPT_DO_FLAG
+        if (preempted) {
+            // Dekker ordering against zStopMutators: clear pollingWord and fence
+            // BEFORE zMutatorPoll reads ZH_PAUSE_ARMED so a GC arm is never lost.
+            atomicStoreReleaseU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(tls + 48u64)) }, TLS_DISARMED_POLL_WORD)
+            atomicFenceSeqCst()
+        }
         let m = rawReadU64(tls + 8u64)
         if (m != 0u64) { zMutatorPoll(m) }
+        if (preempted) {
+            let _ = schedLivePreemptResched()
+        }
     }
     return tls
 }

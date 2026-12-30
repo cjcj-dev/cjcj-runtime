@@ -39,6 +39,7 @@ const TIMER_MODIFYING: UInt32 = 6u32
 const TIMER_MODIFIED_AHEAD: UInt32 = 7u32
 const TIMER_MODIFIED_DELAYED: UInt32 = 8u32
 const TIMER_MOVING: UInt32 = 9u32
+const TIMER_RUNNING_STOPPED: UInt32 = 10u32
 
 const ERROR_TIMER_STOP_FAILED: Int32 = -1i32
 
@@ -378,10 +379,17 @@ public func schedLiveTimerTryStop(handle: UInt64): Int32 {
                 memStU32(stPtr, TIMER_STOPPED, MEMORY_ORDER_RELEASE)
                 return 0i32
             }
+        } else if (st == TIMER_RUNNING && rawReadU64(handle + TN_OFF_PERIOD) > 0u64) {
+            // Periodic timer is still heaped for its next tick while the callback runs.
+            // Transition RUNNING -> RUNNING_STOPPED so the callback tail marks it STOPPED
+            // instead of re-arming WAITING (and self-stop from inside callback never deadlocks).
+            if (memCasU32(stPtr, TIMER_RUNNING, TIMER_RUNNING_STOPPED) == TIMER_RUNNING) {
+                return 0i32
+            }
         } else if (st == TIMER_MODIFYING || st == TIMER_MOVING) {
             asmCpuPause()
         } else {
-            // TIMER_RUNNING / TIMER_STOPPED / TIMER_REMOVING / TIMER_REMOVED
+            // one-shot TIMER_RUNNING / TIMER_RUNNING_STOPPED / TIMER_STOPPED / TIMER_REMOVING / TIMER_REMOVED
             return ERROR_TIMER_STOP_FAILED
         }
     }
@@ -399,7 +407,9 @@ public func schedLiveTimerStop(handle: UInt64): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedDrainDeadline(handle: UInt64): Unit {
     if (schedLiveTimerTryStop(handle) != 0i32) {
-        while (memLdU32(u64ToU32Ptr(handle + TN_OFF_STATUS), MEMORY_ORDER_ACQUIRE) == TIMER_RUNNING) {
+        while (true) {
+            let st = memLdU32(u64ToU32Ptr(handle + TN_OFF_STATUS), MEMORY_ORDER_ACQUIRE)
+            if (st != TIMER_RUNNING && st != TIMER_RUNNING_STOPPED) { break }
             asmCpuPause()
         }
     }
@@ -448,10 +458,18 @@ func timerResetAt(handle: UInt64, deadline: UInt64, period: UInt64, fnPtr: UInt6
     if (handle == 0u64) { return ERROR_TIMER_STOP_FAILED }
     let heap = rawReadU64(handle + TN_OFF_HEAP)
     let state = u64ToU32Ptr(handle + TN_OFF_STATUS)
-    let st = memLdU32(state, MEMORY_ORDER_ACQUIRE)
-    if ((st != TIMER_WAITING && st != TIMER_STOPPED && st != TIMER_REMOVED &&
-        st != TIMER_MODIFIED_DELAYED && st != TIMER_MODIFIED_AHEAD) ||
-        memCasU32(state, st, TIMER_MODIFYING) != st) { return ERROR_TIMER_STOP_FAILED }
+    var st = TIMER_NO_STATUS
+    while (true) {
+        st = memLdU32(state, MEMORY_ORDER_ACQUIRE)
+        if (st == TIMER_WAITING || st == TIMER_STOPPED || st == TIMER_REMOVED ||
+            st == TIMER_MODIFIED_DELAYED || st == TIMER_MODIFIED_AHEAD) {
+            if (memCasU32(state, st, TIMER_MODIFYING) == st) { break }
+        } else if (st == TIMER_MODIFYING || st == TIMER_MOVING || st == TIMER_REMOVING) {
+            asmCpuPause()
+        } else {
+            return ERROR_TIMER_STOP_FAILED
+        }
+    }
     let sch = rawReadU64(rawReadU64(heap + TH_OFF_PROC) + PROC_OFF_SCHEDULE)
     rawWriteU64(handle + TN_OFF_PERIOD, period)
     if (fnPtr != 0u64) {
@@ -566,7 +584,12 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
             timerHeapUpdateDdl0(heap)
             spinUnlockAddr(heap + TH_OFF_LOCK)
             let _ = asmCallFn3(fnPtr, args, 0u64, 0u64)
-            let _ = memCasU32(stPtr, TIMER_RUNNING, TIMER_WAITING)
+            if (memCasU32(stPtr, TIMER_RUNNING, TIMER_WAITING) != TIMER_RUNNING) {
+                // Stopped during periodic callback (TIMER_RUNNING_STOPPED): finalize
+                // into TIMER_STOPPED now that callback has finished so it never fires again.
+                let _ = memAddU64(u64ToU64Ptr(heap + TH_OFF_STOPPED), 1u64)
+                memStU32(stPtr, TIMER_STOPPED, MEMORY_ORDER_RELEASE)
+            }
             spinLockAddr(heap + TH_OFF_LOCK)
         } else {
             timerPop(heap)

@@ -20,7 +20,7 @@ import rt_zgc_cycle.{
     zRuntimeSetGcStress, zRuntimeSetPoisonSlab
 }
 
-import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
+import rt_sys.{KernelTimespec, sysClockMonotonicNanos, vmemCommitAnon, vmemRelease}
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
 import rt_mem.{
     futexMutexLock,
@@ -81,6 +81,7 @@ import rt_sched.{
     executeHandshakeAll,
     processorEnqueueLocal,
     processorPopLocal,
+    prunqNextPtr,
     prunqDequePtr,
     stealTop,
     g_schedManagerAbi,
@@ -669,16 +670,98 @@ public func rtApiRequestMinorCycle(): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func rtApiOverflowPush(taskToken: UInt64): Bool {
+    let lock = rtApiOverflowLockPtr()
+    futexMutexLock(lock)
+    let slab = g_ctrlSlabAddr
+    var buf = rawReadU64(slab + OFF_OVERFLOW_BUF)
+    var cap = rawReadU64(slab + OFF_OVERFLOW_CAP)
+    var head = rawReadU64(slab + OFF_OVERFLOW_HEAD)
+    let countPtr = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_OVERFLOW_COUNT)) }
+    let count = atomicLoadU64(countPtr, MEMORY_ORDER_RELAXED)
+    if (count == cap) {
+        let newCap = if (cap == 0u64) { 512u64 } else { cap << 1u64 }
+        let newBuf = vmemCommitAnon(newCap * 8u64)
+        if (newBuf == 0u64) {
+            futexMutexUnlock(lock)
+            return false
+        }
+        if (buf != 0u64 && cap != 0u64) {
+            let mask = cap - 1u64
+            var i = 0u64
+            while (i < count) {
+                rawWriteU64(newBuf + i * 8u64, rawReadU64(buf + ((head + i) & mask) * 8u64))
+                i += 1u64
+            }
+            let _ = vmemRelease(buf, cap * 8u64)
+        }
+        buf = newBuf
+        cap = newCap
+        head = 0u64
+        rawWriteU64(slab + OFF_OVERFLOW_BUF, buf)
+        rawWriteU64(slab + OFF_OVERFLOW_CAP, cap)
+        rawWriteU64(slab + OFF_OVERFLOW_HEAD, 0u64)
+    }
+    let idx = (head + count) & (cap - 1u64)
+    rawWriteU64(buf + idx * 8u64, taskToken)
+    atomicStoreU64(countPtr, count + 1u64, MEMORY_ORDER_RELEASE)
+    futexMutexUnlock(lock)
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiOverflowPop(): UInt64 {
+    let countPtr = unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_OVERFLOW_COUNT)) }
+    if (atomicLoadU64(countPtr, MEMORY_ORDER_ACQUIRE) == 0u64) {
+        return 0u64
+    }
+    let lock = rtApiOverflowLockPtr()
+    futexMutexLock(lock)
+    let count = atomicLoadU64(countPtr, MEMORY_ORDER_RELAXED)
+    if (count == 0u64) {
+        futexMutexUnlock(lock)
+        return 0u64
+    }
+    let slab = g_ctrlSlabAddr
+    let buf = rawReadU64(slab + OFF_OVERFLOW_BUF)
+    let cap = rawReadU64(slab + OFF_OVERFLOW_CAP)
+    let head = rawReadU64(slab + OFF_OVERFLOW_HEAD)
+    let tok = rawReadU64(buf + head * 8u64)
+    rawWriteU64(slab + OFF_OVERFLOW_HEAD, (head + 1u64) & (cap - 1u64))
+    atomicStoreU64(countPtr, count - 1u64, MEMORY_ORDER_RELEASE)
+    futexMutexUnlock(lock)
+    return tok
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
 public func rtApiSpawnTask(taskToken: UInt64, isResched: Bool): Bool {
     if (taskToken == 0u64 || !rtRetainRuntime()) {
         return false
     }
     // Charge before publication: a thief can consume the token immediately.
     let _ = atomicFetchAddU64(rtApiCounterPtr(CNT_ACTIVE_TASKS), 1u64)
-    let overflow = processorEnqueueLocal(rtApiRunQueuePtr(), taskToken, isResched)
-    // The queued token owns the reference until a pop or steal consumes it.
-    if (overflow != 0u64) { rtApiDecActiveTasks() }
-    return overflow == 0u64
+    let rq = rtApiRunQueuePtr()
+    let overflow = processorEnqueueLocal(rq, taskToken, isResched)
+    if (overflow == 0u64) {
+        return true
+    }
+    // Spill the displaced task (which may be a previously accepted runnext task!)
+    // to the growable overflow queue so no accepted task is ever dropped.
+    if (rtApiOverflowPush(overflow)) {
+        return true
+    }
+    // OOM fallback: restore displaced runnext if possible so only the new task is rejected.
+    if (!isResched && overflow != taskToken) {
+        let _ = atomicCasBoolU64(prunqNextPtr(rq), taskToken, overflow)
+    }
+    rtApiDecActiveTasks()
+    return false
 }
 
 @OverflowWrapping
@@ -707,7 +790,10 @@ public func rtApiPopLocalTask(): UInt64 {
     if (!rtRetainRuntime()) {
         return 0u64
     }
-    let tok = processorPopLocal(rtApiRunQueuePtr())
+    var tok = processorPopLocal(rtApiRunQueuePtr())
+    if (tok == 0u64) {
+        tok = rtApiOverflowPop()
+    }
     if (tok != 0u64) {
         rtApiDecActiveTasks()
     }
@@ -724,11 +810,15 @@ public func rtApiStealTask(): UInt64 {
         return 0u64
     }
     let sr = stealTop(prunqDequePtr(rtApiRunQueuePtr()))
-    if (sr.status == 0) {
+    var tok = if (sr.status == 0) { sr.item } else { 0u64 }
+    if (tok == 0u64) {
+        tok = rtApiOverflowPop()
+    }
+    if (tok != 0u64) {
         rtApiDecActiveTasks()
     }
     rtReleaseRuntime()
-    return if (sr.status == 0) { sr.item } else { 0u64 }
+    return tok
 }
 
 // =============================================================================

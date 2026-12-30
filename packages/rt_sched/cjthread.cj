@@ -685,7 +685,7 @@ public struct ProcessorRunQueue {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func prunqNextPtr(rq: CPointer<ProcessorRunQueue>): CPointer<UInt64> {
+public func prunqNextPtr(rq: CPointer<ProcessorRunQueue>): CPointer<UInt64> {
     unsafe { return CPointer<UInt64>(CPointer<UInt8>(rq) + PRUNQ_NEXT_OFFSET) }
 }
 

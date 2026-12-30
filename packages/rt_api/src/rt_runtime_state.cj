@@ -37,6 +37,7 @@ import rt_mem.{
     atomicStoreU64,
     atomicFetchAddU64,
     rawMemZero,
+    rawReadU64,
     rawWriteU64,
     MEMORY_ORDER_ACQUIRE,
     MEMORY_ORDER_RELEASE,
@@ -65,9 +66,14 @@ import rt_zgc.{
     zGlobalsPublishHeapRange
 }
 import rt_zgc_cycle.zRuntimeConfigureHeap
-import rt_sync.{syncUseNativeCarriers}
+import rt_sync.{syncUseNativeCarriers, syncEnterSaferegion, syncLeaveSaferegion}
 import rt_sched.{
     schedAttachCarrier,
+    schedInstallWorkers,
+    schedLiveSetActive,
+    schedLiveScheduleStopOutside,
+    schedLiveScheduleExitMode,
+    g_schedManagerAbi,
     TLS_DISARMED_POLL_WORD,
     HANDSHAKE_DEFAULT_QUEUE_CAPACITY,
     HandshakePollRegistry,
@@ -118,6 +124,11 @@ const OFF_HSTATES: UInt64 = 1536u64           // HandshakeState[RT_API_MAX_MUTAT
 const OFF_HSTATE_PTRS: UInt64 = 1792u64       // CPointer<HandshakeState>[RT_API_MAX_MUTATORS]
 const OFF_HSTATE_SCRATCH: UInt64 = 1856u64    // CPointer<HandshakeState>[RT_API_MAX_MUTATORS]
 const OFF_RUN_QUEUE: UInt64 = 2048u64         // ProcessorRunQueue (~512B)
+const OFF_OVERFLOW_LOCK: UInt64 = 2624u64     // FutexMutex (4B)
+const OFF_OVERFLOW_BUF: UInt64 = 2632u64      // UInt64* growable FIFO spill ring
+const OFF_OVERFLOW_CAP: UInt64 = 2640u64      // UInt64 power-of-two capacity
+const OFF_OVERFLOW_HEAD: UInt64 = 2648u64     // UInt64 head index
+const OFF_OVERFLOW_COUNT: UInt64 = 2656u64    // UInt64 atomic queued spill count
 const OFF_RQ_BACKING: UInt64 = 3072u64        // UInt64[RT_API_RUNQUEUE_CAPACITY] (2048B)
 const OFF_FWD_ENTRIES: UInt64 = 6144u64       // UInt64[256] (2048B)
 const OFF_PAGE_TABLE_BUF: UInt64 = 8192u64    // UInt64[8] (64B)
@@ -289,6 +300,15 @@ public func rtApiRunQueuePtr(): CPointer<ProcessorRunQueue> {
     return unsafe { CPointer<ProcessorRunQueue>(ctrlBytePtr(OFF_RUN_QUEUE)) }
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func rtApiOverflowLockPtr(): CPointer<FutexMutex> {
+    return unsafe { CPointer<FutexMutex>(ctrlBytePtr(OFF_OVERFLOW_LOCK)) }
+}
+
 // Reserves & commits `RT_API_DEFAULT_HEAP_BYTES` at a power-of-two ZGC `heapBase`
 // (`1 << addrOffsetBits`, trying the canonical 42-bit base downwards) via the
 // cross-platform virtual-memory PAL.  Native Cangjie images encode their ZGC
@@ -396,6 +416,7 @@ func rtBuildState(heapBytes: UInt64): Bool {
 
     // 2. Initialize L1a `FutexMutex` and reset L4 `ZRuntimeCallbacks`.
     futexMutexInit(rtApiLockPtr())
+    futexMutexInit(rtApiOverflowLockPtr())
     zRuntimeCallbacksReset(rtApiCallbacksPtr())
 
     // Bring up the leaf PAL state before publishing the L4 initialized flag.
@@ -583,8 +604,17 @@ public func rtApiStateShutdown(): Bool {
         rtReleaseRuntime()
         return false
     }
-    // Drain callbacks while the loader and mutator hooks are still valid,
-    // without holding a lock that a finalizer can acquire.
+    // Drain M:N workers and finalizer callbacks while the loader, carrier key,
+    // and mutator hooks are still valid, without holding locks workers may take.
+    let defSch = g_schedManagerAbi.words[1]
+    if (defSch != 0u64) {
+        let token = syncEnterSaferegion()
+        let _ = schedLiveScheduleStopOutside(defSch)
+        let _ = schedLiveScheduleExitMode(defSch)
+        syncLeaveSaferegion(token)
+        let _ = schedLiveSetActive(0u64)
+        schedInstallWorkers(0u64, 0u64)
+    }
     rtStopFinalizerCarrier()
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
@@ -593,6 +623,16 @@ public func rtApiStateShutdown(): Bool {
     rtUninstallCarrier()
     syncUseNativeCarriers(false)
     g_rtBootstrapTlsAddr = 0u64
+
+    let overflowBuf = rawReadU64(g_ctrlSlabAddr + OFF_OVERFLOW_BUF)
+    let overflowCap = rawReadU64(g_ctrlSlabAddr + OFF_OVERFLOW_CAP)
+    if (overflowBuf != 0u64 && overflowCap != 0u64) {
+        let _ = vmemRelease(overflowBuf, overflowCap * 8u64)
+        rawWriteU64(g_ctrlSlabAddr + OFF_OVERFLOW_BUF, 0u64)
+        rawWriteU64(g_ctrlSlabAddr + OFF_OVERFLOW_CAP, 0u64)
+        rawWriteU64(g_ctrlSlabAddr + OFF_OVERFLOW_HEAD, 0u64)
+        atomicStoreU64(unsafe { CPointer<UInt64>(ctrlBytePtr(OFF_OVERFLOW_COUNT)) }, 0u64, MEMORY_ORDER_RELEASE)
+    }
 
     if (!g_storeBarrierBuf.isNull()) {
         zStoreBarrierBufferDestroy(g_storeBarrierBuf)

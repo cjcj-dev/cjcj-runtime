@@ -3,7 +3,7 @@
 package rt_sched
 
 import rt_asm.asmCallFn3
-import rt_mem.{rawMemCopy, rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU64}
+import rt_mem.{rawMemCopy, rawReadU32, rawWriteU32, rawReadU64, rawWriteU64, atomicLoadAcquireU32, atomicFetchAddU64, atomicStoreReleaseU64}
 
 public const MN_DISPATCH = 1u64
 public const MN_RETURN = 2u64
@@ -26,6 +26,7 @@ public const CJT_TLS = CJT_OFF_ARG_BUF + COARGS_SIZE_MAX
 const TASK_TLS_SIZE = 512u64
 public const TASK_WATERMARK = TASK_TLS_SIZE - 8u64
 public const TASK_EXCEPTION = TASK_TLS_SIZE + 8u64
+const TASK_EH_INIT_RETURN = TASK_TLS_SIZE + 80u64
 const TASK_TLS_BYTES = TASK_TLS_SIZE + 896u64 // ThreadLocalData, unwind context, exception wrapper
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -51,6 +52,12 @@ public const CJT_SP = CJT_OFF_CONTEXT + 0x70u64
 func cjtEffectiveGuard(cjt: UInt64): UInt64 {
     let guard = rawReadU64(cjt + CJT_OFF_STK_GUARD)
     if (guard == 0u64) { return 0u64 }
+    // Keep the guard disarmed across a park while StackOverflowError is being constructed.
+    if (g_workerHook != 0u64 &&
+        rawReadU64(cjt + CJT_TLS + UInt64(TLD_PROTECT_ADDR_OFFSET)) == 0u64 &&
+        rawReadU64(cjt + CJT_TLS + TASK_EH_INIT_RETURN) != 0u64) {
+        return 0u64
+    }
     let sp = rawReadU64(cjt + CJT_SP)
     let top = rawReadU64(cjt + CJT_OFF_STK_TOP)
     if (sp >= top && sp <= guard) { return 0u64 }
@@ -63,12 +70,35 @@ func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
     let task = cjt + CJT_TLS
     rawWriteU64(task + UInt64(TLD_CJTHREAD_OFFSET), rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET)))
     rawWriteU64(task + UInt64(TLD_SCHEDULE_OFFSET), rawReadU64(cjt + CJT_OFF_SCHEDULE))
+    atomicStoreReleaseU64(u64ToU64Ptr(task + UInt64(TLD_PREEMPT_FLAG_OFFSET)), 0u64)
     let guard = rawReadU64(cjt + CJT_OFF_STK_GUARD)
     if (guard != 0u64) { rawWriteU64(task + 464u64, guard) }
     rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(cjt))
     let _ = workerCall(MN_DISPATCH, task, rawReadU64(cjt + CJT_OFF_STK_BASE))
+    // Redirect schmon preemption writes from the worker TLD to the active task's TLD.
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    if (thr != 0u64) {
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), task + UInt64(TLD_PREEMPT_FLAG_OFFSET))
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), task + 48u64)
+    }
     rawWriteU32(cjt + CJT_OFF_STATE, CJTHREAD_STATE_RUNNING)
     return task + UInt64(TLD_CJTHREAD_OFFSET)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func returnFromTask(cjt: UInt64): Unit {
+    if (g_workerHook == 0u64) { return }
+    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    if (thr != 0u64) {
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), 0u64)
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), 0u64)
+    }
+    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    if (thr != 0u64) {
+        let tls = schedGetTls()
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), tls + UInt64(TLD_PREEMPT_FLAG_OFFSET))
+        atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), tls + 48u64)
+    }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

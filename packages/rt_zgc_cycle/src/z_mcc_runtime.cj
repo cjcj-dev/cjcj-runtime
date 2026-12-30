@@ -1798,6 +1798,9 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
     zSt(buf + 0u64, 0x3130_3030_4448_4A43u64)
     var pageCount: UInt64 = 0u64
     if (h != 0u64) {
+        // Hold ZH_ALLOC_LOCK across the page-table walk so zFreePage/zAllocatePage
+        // cannot recycle a descriptor while we read its fields (NoStaleDescriptorRead).
+        zLock(h, ZH_ALLOC_LOCK)
         zSt(buf + 8u64, zLdAcq(h + ZH_MAX_CAPACITY))
         zSt(buf + 16u64, zLdAcq(h + ZH_CAPACITY))
         zSt(buf + 24u64, zLdAcq(h + ZH_USED))
@@ -1805,18 +1808,22 @@ public func zMccDumpCJHeapData(fd: Int32): Bool {
         zSt(buf + 40u64, zLdAcq(h + ZH_STAT_GC_FREED_BYTES))
         var idx: UInt64 = 0u64
         let maxPagesInBuf: UInt64 = (4096u64 - 64u64) >> 5u64
-        while (idx < zGranulesInUse(h) && pageCount < maxPagesInBuf) {
+        let granules = zGranulesInUse(h)
+        while (idx < granules && pageCount < maxPagesInBuf) {
             let d = zPageStartingAt(h, idx)
             idx = idx + 1u64
             if (d != 0u64) {
                 let rec = buf + 64u64 + pageCount * 32u64
-                zSt(rec + 0u64, zAddressOf(h, zLd(d + ZP_START)))
+                let start = zLd(d + ZP_START)
+                let top = zLdAcq(d + ZP_TOP)
+                zSt(rec + 0u64, zAddressOf(h, start))
                 zSt(rec + 8u64, zLd(d + ZP_SIZE))
-                zSt(rec + 16u64, zLdAcq(d + ZP_TOP) - zLd(d + ZP_START))
+                zSt(rec + 16u64, if (top >= start) { top - start } else { 0u64 })
                 zSt(rec + 24u64, (zLd8(d + ZP_AGE) << 8u64) | zLd8(d + ZP_TYPE))
                 pageCount = pageCount + 1u64
             }
         }
+        zUnlock(h, ZH_ALLOC_LOCK)
     }
     zSt(buf + 48u64, pageCount)
     zSt(buf + 56u64, zMccGetAllocatedLocalObjectSize())

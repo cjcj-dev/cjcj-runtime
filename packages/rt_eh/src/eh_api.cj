@@ -18,7 +18,7 @@
 
 package rt_eh
 
-import rt_sys.{sysCarrierTls, vmemCommitAnon, vmemRelease}
+import rt_sys.{sysCarrierTls, TLD_OFFSET_EH_WRAPPER, vmemCommitAnon, vmemRelease}
 import rt_obj.{rtStackMapDecodeFrameSize, rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
 import rt_asm.{asmReadFp, asmReadSp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFunc, loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
@@ -131,12 +131,17 @@ public func ehMccThrowException(exRef: UInt64): UInt64 {
 }
 
 // Re-arms TLD+40 stack guard from TLD+464 once SP has unwound safely above savedGuard.
+// Never re-arms while EH_SLOT_OFF_INIT_RETURN is active (StackOverflowError construction).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func ehReArmStackGuard(tls: UInt64): Unit {
     if (tls != 0u64 && rawReadU64(tls + EH_TLD_PROTECT_ADDR) == 0u64) {
+        let wrapper = rawReadU64(tls + TLD_OFFSET_EH_WRAPPER)
+        if (wrapper != 0u64 && rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN) != 0u64) {
+            return
+        }
         let savedGuard = rawReadU64(tls + EH_TLD_SAVED_GUARD)
         if (savedGuard != 0u64 && asmReadSp() > savedGuard) {
             rawWriteU64(tls + EH_TLD_PROTECT_ADDR, savedGuard)

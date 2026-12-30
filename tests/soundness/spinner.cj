@@ -1,8 +1,8 @@
 package rt_sync
 
 import rt_asm.asmSetSyncHookTable
-import rt_mem.{atomicLoadU32, MEMORY_ORDER_ACQUIRE}
-import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, SYS_ETIMEDOUT}
+import rt_mem.{atomicLoadU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32, MEMORY_ORDER_ACQUIRE}
+import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, SYS_ETIMEDOUT, KernelTimespec, sysNanosleep}
 
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
@@ -113,4 +113,71 @@ func semMultiPermit(): Int32 {
     semAcquire(addr, tid)
     let rem = atomicLoadU32(syncAddrToU32Ptr(addr + SYNC_NODE_OFF_FUTEX), MEMORY_ORDER_ACQUIRE)
     return if (rem == 0u32) { 0i32 } else { 1i32 }
+}
+
+var g_s1Node: UInt64 = 0u64
+var g_s1NewStarted: UInt32 = 0u32
+var g_s1NewAcquired: UInt32 = 0u32
+
+@C
+func sync1NewArrival(_: UInt64): UInt64 {
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_s1NewStarted) }, 1u32)
+    semAcquire(g_s1Node, UInt64(sysGetTid()))
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_s1NewAcquired) }, 1u32)
+    return 0u64
+}
+
+// Regression test for SYNC-1: while a starved waiter is active (SYNC_NODE_OFF_FLAGS > 0),
+// a new arrival's semAcquire fast path must NOT steal the STARVING handoff permit.
+@C
+func syncStarvingHandoffNoSteal(): Int32 {
+    var nodeBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let node = UInt64(unsafe { CPointer<UInt64>(inout nodeBuf).toUIntNative() })
+    g_s1Node = node
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_s1NewStarted) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_s1NewAcquired) }, 0u32)
+
+    // Simulate a starved waiter waiting for a handoff permit that was just posted.
+    let starvedPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FLAGS)
+    let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
+    let _ = atomicFetchAddU32(starvedPtr, 1u32)
+    semRelease(node)
+
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, sync1NewArrival, 0u64) } != 0i32) {
+        return 1i32
+    }
+    while (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_s1NewStarted) }, MEMORY_ORDER_ACQUIRE) == 0u32) {
+        sysSchedYield()
+    }
+    // Give the new arrival ample time to hit semAcquire's fast path and wait loop.
+    var ts = KernelTimespec.fromNanos(15_000_000u64)
+    var rem = KernelTimespec()
+    let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout ts), CPointer<KernelTimespec>(inout rem)) }
+
+    // The new arrival must NOT have stolen the starved waiter's permit!
+    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_s1NewAcquired) }, MEMORY_ORDER_ACQUIRE) != 0u32) {
+        return 2i32
+    }
+    if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) != 1u32) {
+        return 3i32
+    }
+
+    // Now the starved waiter claims its handoff permit and clears starvedCount.
+    semAcquireImpl(node, UInt64(sysGetTid()), true)
+    let _ = atomicFetchSubU32(starvedPtr, 1u32)
+    if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) != 0u32) {
+        return 4i32
+    }
+
+    // Post the next permit for the new arrival and verify it wakes cleanly.
+    semRelease(node)
+    var res = 0u64
+    if (unsafe { pthread_join(tid, CPointer<UInt64>(inout res)) } != 0i32) {
+        return 5i32
+    }
+    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_s1NewAcquired) }, MEMORY_ORDER_ACQUIRE) != 1u32) {
+        return 6i32
+    }
+    return if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) { 0i32 } else { 7i32 }
 }

@@ -1,7 +1,11 @@
 package rt_api
 
 import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, cpuPause}
-import rt_sched.{schedLiveCJThreadSetState, CJTHREAD_STATE_IDLE, CJTHREAD_STATE_SYSCALL}
+import rt_sched.{
+    schedLiveCJThreadSetState, CJTHREAD_STATE_IDLE, CJTHREAD_STATE_SYSCALL,
+    schedInstallWorkers, schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew,
+    schedLiveProcessorWake, schedLiveSetActive, g_schedManagerAbi, SCHD_TYPE_DEFAULT
+}
 import rt_sys.vmemCommitAnon
 import rt_zgc_cycle.zMccReferenceRuntimeRunning
 
@@ -54,4 +58,31 @@ func shutdownRace(): Int32 {
         i++
     }
     return 0
+}
+
+// Regression test for rt_loader_api ShutdownDrains: rtApiShutdown must stop the
+// default M:N schedule and join all spawned worker threads before tearing down state.
+@C
+func shutdownDrainsMnWorkers(): Int32 {
+    if (!rtApiInit()) { return 1i32 }
+    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtWorkerHook
+    let create: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtCreateWorker
+    schedInstallWorkers(
+        UInt64(CPointer<Unit>(hook).toUIntNative()),
+        UInt64(CPointer<Unit>(create).toUIntNative())
+    )
+    var attr = VArray<UInt64, $3>(repeat: 0u64)
+    let ap = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
+    let _ = schedLiveScheduleAttrInitWithParams(ap, 128u64, 64u64, 2u32, false, true)
+    let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ap)
+    if (sch == 0u64) { return 2i32 }
+    let _ = schedLiveSetActive(1u64)
+    // Wake a second processor so a real OS worker thread starts in rtWorkerStart
+    // and binds a ZGC mutator before rtApiShutdown runs.
+    let _ = schedLiveProcessorWake(sch, 0u64)
+    if (g_schedManagerAbi.words[1] != sch) { return 3i32 }
+    if (!rtApiShutdown()) { return 4i32 }
+    if (g_schedManagerAbi.words[1] != 0u64) { return 5i32 }
+    if (rtApiIsInitialized()) { return 6i32 }
+    return 0i32
 }

@@ -4,9 +4,12 @@ import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, sch
     checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
-import rt_eh.ehEndCatch
+import rt_eh.{ehEndCatch, ehReArmStackGuard, ehBindFrameTable, ehWalkPrint}
 import rt_asm.asmReadSp
-import rt_mem.{rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
+import rt_mem.{
+    rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64,
+    MmapSlabAllocator, mmapSlabInit, mmapSlabAlloc, mmapSlabFree, mmapSlabDestroy, mmapSlabMappedPages
+}
 import rt_obj.{
     scanEhTable, TypeInfoRaw, TTYPE_ENC_ABS_PTR, TTYPE_ENC_OMIT, CALLSITE_ENC_ULEB128,
     TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET
@@ -466,5 +469,139 @@ func rtApplyOffHeapRootNode(): Int32 {
     zRuntimeUnregisterRootRange(node)
     let _ = vmemRelease(block, bytes)
     let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+// Regression test for EH/Signal F2 (ehReArmStackGuard stays disarmed during
+// StackOverflowError construction when EH_SLOT_OFF_INIT_RETURN != 0) and F3
+// (ehWalk rejects non-monotone / cyclic frame pointer chains and terminates).
+@C
+func ehWalkMonotoneAndGuardConstruct(): Int32 {
+    let tls = vmemCommitAnon(CARRIER_BYTES)
+    let wrapper = vmemCommitAnon(1024u64)
+    if (tls == 0u64 || wrapper == 0u64) { return 1i32 }
+    if (!rtSetCarrier(tls)) { return 2i32 }
+
+    let sp = asmReadSp()
+    let lowGuard = sp - 65536u64
+    rawWriteU64(tls + CARRIER_STACK_GUARD, lowGuard)
+    rawWriteU64(tls + 40u64, 0u64)
+    rawWriteU64(tls + 80u64, wrapper) // TLD_OFFSET_EH_WRAPPER
+
+    // F2: EH_SLOT_OFF_INIT_RETURN (+80) non-zero -> ehReArmStackGuard & rtSafepoint must NOT re-arm.
+    rawWriteU64(wrapper + 80u64, 0xDEAD_BEEFu64)
+    ehReArmStackGuard(tls)
+    let _ = unsafe { rtSafepoint(tls) }
+    if (rawReadU64(tls + 40u64) != 0u64) { return 3i32 }
+
+    // Once construction finishes (INIT_RETURN == 0), ehReArmStackGuard re-arms normally.
+    rawWriteU64(wrapper + 80u64, 0u64)
+    ehReArmStackGuard(tls)
+    if (rawReadU64(tls + 40u64) != lowGuard) { return 4i32 }
+
+    // F3: Corrupt cyclic frame chain (frame0.caller == frame0) must terminate ehWalk.
+    let scratch = vmemCommitAnon(4096u64)
+    if (scratch == 0u64) { return 5i32 }
+    let tbl = scratch
+    let stackInfo = scratch + 512u64
+    let topCtx = scratch + 1280u64
+    let cyclicFrame = scratch + 2048u64
+    // FrameAddress: +0 = caller FA (self-loop!), +8 = return PC (non-zero)
+    rawWriteU64(cyclicFrame + 0u64, cyclicFrame)
+    rawWriteU64(cyclicFrame + 8u64, 0x1000u64)
+    // Top UnwindContext (info@+8, frame@+16: fa@+32, ip@+40; status@+88)
+    rawWriteU64(topCtx + 32u64, cyclicFrame)
+    rawWriteU64(topCtx + 40u64, 0x2000u64)
+    rawWriteU32(topCtx + 88u64, 1u32)
+    // StackInfo: stream@+8, SS_TOP_CONTEXT@stream+24
+    rawWriteU64(stackInfo + 8u64 + 24u64, topCtx)
+    // Mock EhFrameTable: FT_INTERP_START_PTR@136 and FT_INTERP_END_PTR@144 point to zero word.
+    let zeroWord = scratch + 3072u64
+    rawWriteU64(tbl + 136u64, zeroWord)
+    rawWriteU64(tbl + 144u64, zeroWord)
+    let _ = ehBindFrameTable(tbl)
+    let _ = ehWalkPrint(stackInfo)
+    let _ = ehBindFrameTable(0u64)
+
+    let _ = rtSetCarrier(0u64)
+    let _ = vmemRelease(scratch, 4096u64)
+    let _ = vmemRelease(wrapper, 1024u64)
+    let _ = vmemRelease(tls, CARRIER_BYTES)
+    return 0i32
+}
+
+// Regression test for rt_mem F2: mmapSlabDestroy must release BOTH fullPages and nonFullPages.
+@C
+func slabDestroyFullPages(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let slab1 = unsafe { CPointer<MmapSlabAllocator>(CPointer<UInt8>() + Int64(page)) }
+    // slotSize = 2500 -> 1 slot per 4 KiB page -> every alloc produces an immediately full page.
+    if (!mmapSlabInit(slab1, 2500u32)) { return 2i32 }
+    let a = mmapSlabAlloc(slab1)
+    let b = mmapSlabAlloc(slab1)
+    let c = mmapSlabAlloc(slab1)
+    if (a == 0u64 || b == 0u64 || c == 0u64) { return 3i32 }
+    if (mmapSlabMappedPages(slab1) != 3u32) { return 4i32 }
+    // Freeing one full single-slot page must move it back and release it (mappedPages -> 2).
+    mmapSlabFree(slab1, b)
+    if (mmapSlabMappedPages(slab1) != 2u32) { return 5i32 }
+    // Destroying with 2 live full pages must unmap both full pages without leaking.
+    mmapSlabDestroy(slab1)
+    if (mmapSlabMappedPages(slab1) != 0u32) { return 6i32 }
+
+    // Also test mixed full + non-full pages (slotSize = 1024 -> 3 slots per page).
+    let slab2 = unsafe { CPointer<MmapSlabAllocator>(CPointer<UInt8>() + Int64(page + 256u64)) }
+    if (!mmapSlabInit(slab2, 1024u32)) { return 7i32 }
+    let s1 = mmapSlabAlloc(slab2)
+    let s2 = mmapSlabAlloc(slab2)
+    let s3 = mmapSlabAlloc(slab2) // page 1 now full
+    let s4 = mmapSlabAlloc(slab2) // page 2 non-full
+    if (s1 == 0u64 || s2 == 0u64 || s3 == 0u64 || s4 == 0u64) { return 8i32 }
+    if (mmapSlabMappedPages(slab2) != 2u32) { return 9i32 }
+    mmapSlabDestroy(slab2)
+    if (mmapSlabMappedPages(slab2) != 0u32) { return 10i32 }
+
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}
+
+// Regression test for rt_api F1: rtApiSpawnTask overflowing the 256-slot local deque
+// spills the displaced runnext task instead of dropping it.
+@C
+func spawnTaskOverflowNoDrop(): Int32 {
+    if (!rtApiInit()) { return 1i32 }
+    let total: UInt64 = 300u64
+    var i: UInt64 = 1u64
+    while (i <= total) {
+        if (!rtApiSpawnTask(i, false)) { return 2i32 }
+        i += 1u64
+    }
+    if (rtApiGetActiveTaskCount() != total) { return 3i32 }
+
+    var seen = VArray<UInt8, $301>(repeat: 0u8)
+    var drained: UInt64 = 0u64
+    while (true) {
+        let tok = if ((drained & 1u64) == 0u64) {
+            let s = rtApiStealTask()
+            if (s != 0u64) { s } else { rtApiPopLocalTask() }
+        } else {
+            let p = rtApiPopLocalTask()
+            if (p != 0u64) { p } else { rtApiStealTask() }
+        }
+        if (tok == 0u64) { break }
+        if (tok < 1u64 || tok > total) { return 4i32 }
+        if (seen[Int64(tok)] != 0u8) { return 5i32 } // duplicate!
+        seen[Int64(tok)] = 1u8
+        drained += 1u64
+    }
+    if (drained != total) { return 6i32 }
+    if (rtApiGetActiveTaskCount() != 0u64) { return 7i32 }
+    i = 1u64
+    while (i <= total) {
+        if (seen[Int64(i)] != 1u8) { return 8i32 } // dropped!
+        i += 1u64
+    }
+    if (!rtApiShutdown()) { return 9i32 }
     return 0i32
 }

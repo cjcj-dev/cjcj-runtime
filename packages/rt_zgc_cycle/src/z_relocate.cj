@@ -27,7 +27,7 @@ import rt_zgc.{
     zForwardingSetInPlaceAtomic, zForwardingMarkDoneAtomic, zU64ToForwardingPtr, zU64ToU64Ptr,
     zU64ToPagePtr, zPageAllocObjectAtomic, zPageAgeNext, zBarrierSelfHealLoadGood,
     Z_PAGE_TYPE_LARGE, Z_PAGE_TYPE_MEDIUM, Z_PAGE_TYPE_SMALL, Z_PAGE_AGE_OLD,
-    Z_FWD_DONE_OFFSET, Z_FWD_REF_COUNT_OFFSET
+    Z_FWD_DONE_OFFSET, Z_FWD_REF_COUNT_OFFSET, Z_POINTER_REMEMBERED_MASK
 }
 
 // Private sets of small relocation targets, indexed by worker and age.
@@ -414,6 +414,9 @@ func zFinishCopy(h: UInt64, f: ZForwarding, from: UInt64, to: UInt64, bytes: UIn
 
 // Remembers fields of a newly old object that may refer to young objects. Targets in the
 // young relocation set count as young because they may not have moved yet.
+// For non-young targets (old or null), ensure both remembered bits are set so a
+// pre-RelocateStart one-epoch color cannot alias as store-good two young cycles later
+// without triggering the store barrier (HotSpot zRelocate.cpp:740-795).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -422,10 +425,15 @@ func zRememberPromotedFields(h: UInt64, obj: UInt64, cfg: ZColorState): Unit {
     var it = ZSlotIter.of(obj)
     var slot = it.next()
     while (slot != 0u64) {
-        let target = cfg.uncolorUnsafe(ZPointer.make(zLdAcq(slot))).raw
+        let raw = zLdAcq(slot)
+        let target = cfg.uncolorUnsafe(ZPointer.make(raw)).raw
         if (target != 0u64 &&
             (zForwardingOf(h, ZH_YOUNG_FWD, target) != 0u64 || zIsYoungPage(zPageOf(h, target)))) {
             zRememberUnchecked(h, slot)
+        } else if (raw == 0u64) {
+            let _ = zxCasU64(zU64ToU64Ptr(slot), 0u64, cfg.colorNull().raw)
+        } else if ((raw & Z_POINTER_REMEMBERED_MASK) != Z_POINTER_REMEMBERED_MASK) {
+            let _ = zxCasU64(zU64ToU64Ptr(slot), raw, raw | Z_POINTER_REMEMBERED_MASK)
         }
         slot = it.next()
     }

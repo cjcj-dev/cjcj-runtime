@@ -1995,7 +1995,7 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
 func schedTrampMexit(delCjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(delCjt)
-    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    returnFromTask(delCjt)
     let sch = rawReadU64(delCjt + CJT_OFF_SCHEDULE)
     spinLockAddr(delCjt + CJT_OFF_ROOT_LOCK)
     rawWriteU64(delCjt + CJT_OFF_ARG_START, 0u64)
@@ -2062,7 +2062,7 @@ func schedTrampEntryInitMutator(cjt: UInt64): UInt64 {
 func schedTrampMpark(parkCjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(parkCjt)
-    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    returnFromTask(parkCjt)
     let sch = rawReadU64(parkCjt + CJT_OFF_SCHEDULE)
     let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
     let tls = schedGetTls()
@@ -2103,7 +2103,7 @@ func schedTrampMpark(parkCjt: UInt64): UInt64 {
 func schedTrampMresched(reCjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(reCjt)
-    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    returnFromTask(reCjt)
     let sch = rawReadU64(reCjt + CJT_OFF_SCHEDULE)
     let mutatorPtr = rawReadU64(reCjt + CJT_OFF_MUTATOR)
     if (mutatorPtr != 0u64) {
@@ -2123,7 +2123,7 @@ func schedTrampMresched(reCjt: UInt64): UInt64 {
 func schedTrampMraw(parkCjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(parkCjt)
-    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    returnFromTask(parkCjt)
     let mutatorPtr = rawReadU64(parkCjt + CJT_OFF_MUTATOR)
     if (mutatorPtr != 0u64) {
         let pc = rawReadU64(parkCjt + CJT_CTX_PC_OFF)
@@ -2611,7 +2611,7 @@ public func schedLiveTryResched(): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLivePreemptResched(): UInt64 {
     let cjt = tlsGetCJThread()
-    if (cjt == 0u64) { return 0u64 }
+    if (cjt == 0u64 || (rawReadU32(cjt + CJT_OFF_FLAGS) & CJT_FLAG_THREAD0) != 0u32) { return 0u64 }
     if (tlsGetPreemptFlag() != PREEMPT_DO_FLAG) { return 0u64 }
     tlsSetPreemptFlag(0u64)
     if (rawReadU32(cjt + CJT_OFF_PREEMPT_OFF) != 0u32) { return 0u64 }
@@ -3722,17 +3722,21 @@ func schmonCheckProcPreempt(proc: UInt64, now: UInt64, sch: UInt64): Bool {
     if (pState == PROC_STATE_RUNNING) {
         let thr = memLdU64(u64ToU64Ptr(proc + PROC_OFF_THREAD), MEMORY_ORDER_ACQUIRE)
         if (thr == 0u64) { return false }
-        let pFlagAddr = rawReadU64(thr + THR_OFF_PREEMPT_FLAG)
+        let pFlagAddr = memLdU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), MEMORY_ORDER_ACQUIRE)
         if (pFlagAddr != 0u64) {
             memStU64(u64ToU64Ptr(pFlagAddr), PREEMPT_DO_FLAG, MEMORY_ORDER_RELEASE)
         }
         let mgr = g_schedMgrPtr
-        if (mgr != 0u64) {
-            let preFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
-            let pReqAddr = rawReadU64(thr + THR_OFF_PREEMPT_REQ)
-            if (preFn != 0u64 && pReqAddr != 0u64) {
+        let pReqAddr = memLdU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), MEMORY_ORDER_ACQUIRE)
+        if (pReqAddr != 0u64) {
+            let preFn = if (mgr != 0u64) {
+                rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
+            } else { 0u64 }
+            if (preFn != 0u64) {
                 let req = asmCallFn3(preFn, 0u64, 0u64, 0u64)
                 memStU64(u64ToU64Ptr(pReqAddr), req, MEMORY_ORDER_RELEASE)
+            } else if (g_workerHook != 0u64) {
+                memStU64(u64ToU64Ptr(pReqAddr), 1u64, MEMORY_ORDER_RELEASE)
             }
         }
     }
@@ -4011,17 +4015,21 @@ public func schedLiveScheduleStartNoWait(timeoutMs: UInt64): Int32 {
 func schmonPreemptProcessor(proc: UInt64): Unit {
     let thr = memLdU64(u64ToU64Ptr(proc + PROC_OFF_THREAD), MEMORY_ORDER_ACQUIRE)
     if (thr == 0u64) { return }
-    let pFlagAddr = rawReadU64(thr + THR_OFF_PREEMPT_FLAG)
+    let pFlagAddr = memLdU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), MEMORY_ORDER_ACQUIRE)
     if (pFlagAddr != 0u64) {
         memStU64(u64ToU64Ptr(pFlagAddr), PREEMPT_DO_FLAG, MEMORY_ORDER_RELEASE)
     }
     let mgr = g_schedMgrPtr
-    if (mgr != 0u64) {
-        let preFn = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
-        let pReqAddr = rawReadU64(thr + THR_OFF_PREEMPT_REQ)
-        if (preFn != 0u64 && pReqAddr != 0u64) {
+    let pReqAddr = memLdU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), MEMORY_ORDER_ACQUIRE)
+    if (pReqAddr != 0u64) {
+        let preFn = if (mgr != 0u64) {
+            rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_PREEMPT_REQ) * 8u64)
+        } else { 0u64 }
+        if (preFn != 0u64) {
             let req = asmCallFn3(preFn, 0u64, 0u64, 0u64)
             memStU64(u64ToU64Ptr(pReqAddr), req, MEMORY_ORDER_RELEASE)
+        } else if (g_workerHook != 0u64) {
+            memStU64(u64ToU64Ptr(pReqAddr), 1u64, MEMORY_ORDER_RELEASE)
         }
     }
 }
@@ -4073,7 +4081,14 @@ func scheduleProcessorsExitFrom(sch: UInt64, curP: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func scheduleProcessorsExit(sch: UInt64): Unit {
-    let curP = if (tlsGetCJThread() != 0u64) { curProcessor() } else { 0u64 }
+    var curP = if (tlsGetCJThread() != 0u64) { curProcessor() } else { 0u64 }
+    if (curP == 0u64) {
+        let selfTid = rtHook(SCHED_HOOK_PTHREAD_SELF, 0u64, 0u64, 0u64, 0u64)
+        let bootstrapThr = rawReadU64(sch + SCH_OFF_THREAD0)
+        if (bootstrapThr != 0u64 && rawReadU64(bootstrapThr + THR_OFF_OS_THREAD) == selfTid) {
+            curP = rawReadU64(bootstrapThr + THR_OFF_PROCESSOR)
+        }
+    }
     scheduleProcessorsExitFrom(sch, curP)
 }
 
@@ -4210,7 +4225,7 @@ public func schedLiveSyscallEnter(): UInt64 {
 func schedTrampSyscallExit0(cjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(cjt)
-    let _ = workerCall(MN_RETURN, 0u64, 0u64)
+    returnFromTask(cjt)
     let thr = curThread()
     let mutatorPtr = rawReadU64(cjt + CJT_OFF_MUTATOR)
     if (mutatorPtr != 0u64) {

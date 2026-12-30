@@ -135,12 +135,13 @@ public struct MmapSlabPageHeader {
     public var _pad: UInt32 = 0u32
 }
 
-// `MmapSlabAllocator` exact field offsets (48 bytes total):
+// `MmapSlabAllocator` exact field offsets (80 bytes total):
 //   +0..+31 : `nonFullPages: IntrusiveList` (32 B)
 //   +32..+35: `lock: FutexMutex` (4 B)
 //   +36..+39: `slotStride: UInt32` (4 B)
 //   +40..+43: `mappedPages: UInt32` (4 B)
 //   +44..+47: `_pad: UInt32` (4 B)
+//   +48..+79: `fullPages: IntrusiveList` (32 B)
 @C
 public struct MmapSlabAllocator {
     public var nonFullPages: IntrusiveList = IntrusiveList()
@@ -148,11 +149,13 @@ public struct MmapSlabAllocator {
     public var slotStride: UInt32 = 0u32
     public var mappedPages: UInt32 = 0u32
     public var _pad: UInt32 = 0u32
+    public var fullPages: IntrusiveList = IntrusiveList()
 }
 
 const SLAB_OFF_LOCK: UInt64 = 32u64
 const SLAB_OFF_STRIDE: UInt64 = 36u64
 const SLAB_OFF_MAPPED_PAGES: UInt64 = 40u64
+const SLAB_OFF_FULL_PAGES: UInt64 = 48u64
 
 const PAGE_HDR_OFF_FREE_HEAD: UInt64 = 16u64
 const PAGE_HDR_OFF_COUNTS_PACKED: UInt64 = 24u64 // low 16b = freeCount, high 16b = totalSlots
@@ -198,6 +201,7 @@ public func mmapSlabInit(slabPtr: CPointer<MmapSlabAllocator>, slotSize: UInt32)
     }
     let slabAddr = UInt64(slabPtr.toUIntNative())
     intrusiveListInit(CPointer<IntrusiveList>(slabPtr), 0u64)
+    intrusiveListInit(slabFullListPtr(slabPtr), 0u64)
     futexMutexInit(CPointer<FutexMutex>(RawAddr.make(slabAddr + SLAB_OFF_LOCK).toBytePtr()))
     rawWriteU32(slabAddr + SLAB_OFF_STRIDE, UInt32(stride))
     rawWriteU32(slabAddr + SLAB_OFF_MAPPED_PAGES, 0u32)
@@ -213,6 +217,16 @@ public func mmapSlabInit(slabPtr: CPointer<MmapSlabAllocator>, slotSize: UInt32)
 func slabLockPtr(slabPtr: CPointer<MmapSlabAllocator>): CPointer<FutexMutex> {
     let slabAddr = UInt64(slabPtr.toUIntNative())
     return CPointer<FutexMutex>(RawAddr.make(slabAddr + SLAB_OFF_LOCK).toBytePtr())
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func slabFullListPtr(slabPtr: CPointer<MmapSlabAllocator>): CPointer<IntrusiveList> {
+    let slabAddr = UInt64(slabPtr.toUIntNative())
+    return CPointer<IntrusiveList>(RawAddr.make(slabAddr + SLAB_OFF_FULL_PAGES).toBytePtr())
 }
 
 @OverflowWrapping
@@ -284,6 +298,7 @@ public func mmapSlabAlloc(slabPtr: CPointer<MmapSlabAllocator>): UInt64 {
 
     if (newFreeCount == 0u16) {
         let _ = intrusiveListRemove(listPtr, pageAddr)
+        let _ = intrusiveListInsertFirst(slabFullListPtr(slabPtr), pageAddr)
     }
 
     futexMutexUnlock(mtx)
@@ -318,6 +333,7 @@ public func mmapSlabFree(slabPtr: CPointer<MmapSlabAllocator>, slotAddr: UInt64)
     rawWriteU32(pageAddr + PAGE_HDR_OFF_COUNTS_PACKED, packPageCounts(newFreeCount, totalSlots))
 
     if (wasFull) {
+        let _ = intrusiveListRemove(slabFullListPtr(slabPtr), pageAddr)
         let _ = intrusiveListInsertFirst(listPtr, pageAddr)
     }
     if (newFreeCount == totalSlots) {
@@ -336,10 +352,18 @@ public func mmapSlabFree(slabPtr: CPointer<MmapSlabAllocator>, slotAddr: UInt64)
 @NoWriteBarrierRec
 public func mmapSlabDestroy(slabPtr: CPointer<MmapSlabAllocator>): Unit {
     let slabAddr = UInt64(slabPtr.toUIntNative())
+    let mtx = slabLockPtr(slabPtr)
+    futexMutexLock(mtx)
     let listPtr = CPointer<IntrusiveList>(slabPtr)
     while (!intrusiveListIsEmpty(listPtr)) {
         let pageAddr = intrusiveListPopFirst(listPtr)
         let _ = vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)
     }
+    let fullPtr = slabFullListPtr(slabPtr)
+    while (!intrusiveListIsEmpty(fullPtr)) {
+        let pageAddr = intrusiveListPopFirst(fullPtr)
+        let _ = vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)
+    }
     atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), 0u32)
+    futexMutexUnlock(mtx)
 }

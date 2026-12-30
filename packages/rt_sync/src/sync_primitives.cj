@@ -119,38 +119,61 @@ func semTryDec(semPtr: CPointer<UInt32>): Bool {
 }
 
 // A waiter that loses a permit to a racing waiter stays safe across retries and EINTR.
+// When `SYNC_NODE_OFF_FLAGS` tracks pending starved waiters (> 0), non-starved callers
+// (`allowStarved == false`) defer taking permits so a new arrival's fast path cannot
+// steal a STARVING handoff permit and clear STARVING (SYNC-1).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func semAcquire(node: UInt64, tid: UInt64): Unit {
+func semAcquireImpl(node: UInt64, tid: UInt64, allowStarved: Bool): Unit {
     let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
-    if (semTryDec(semPtr)) {
+    let starvedPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FLAGS)
+    if ((allowStarved || atomicLoadU32(starvedPtr, MEMORY_ORDER_ACQUIRE) == 0u32) && semTryDec(semPtr)) {
         return
     }
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(wPtr, 1u32)
     // Publish the sleeper before checking the permit. The release side
     // posts the permit before checking sleepers (SeqCst RMW on each side).
-    if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32 || !semTryDec(semPtr)) {
-        if (schedOnWorker()) {
-            while (!semTryDec(semPtr)) {
-                let _ = parkOnSequence(semPtr, 0u32, 0)
-            }
-            let _ = atomicFetchSubU32(wPtr, 1u32)
-            return
-        }
-        let srTok = srEnter(tid)
-        if (g_nativeCarriers) { schedCarrierWait(true) }
-        while (true) {
-            if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
-                let _ = osAddrWait32(semPtr, 0u32, 0u64)
-            }
-            if (semTryDec(semPtr)) { break }
-        }
+    if ((allowStarved || atomicLoadU32(starvedPtr, MEMORY_ORDER_SEQ_CST) == 0u32) &&
+        atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) != 0u32 && semTryDec(semPtr)) {
         let _ = atomicFetchSubU32(wPtr, 1u32)
-        if (g_nativeCarriers) { schedCarrierWait(false) }
-        syncLeaveSaferegion(srTok)
         return
     }
+    if (schedOnWorker()) {
+        while (true) {
+            if ((allowStarved || atomicLoadU32(starvedPtr, MEMORY_ORDER_SEQ_CST) == 0u32) && semTryDec(semPtr)) {
+                break
+            }
+            if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32) {
+                let _ = parkOnSequence(semPtr, 0u32, 0)
+            } else {
+                wakeSequence(semPtr, true)
+                let _ = schedLiveTimerSleep(0)
+            }
+        }
+        let _ = atomicFetchSubU32(wPtr, 1u32)
+        return
+    }
+    let srTok = srEnter(tid)
+    if (g_nativeCarriers) { schedCarrierWait(true) }
+    while (true) {
+        if ((allowStarved || atomicLoadU32(starvedPtr, MEMORY_ORDER_SEQ_CST) == 0u32) && semTryDec(semPtr)) {
+            break
+        }
+        if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
+            let _ = osAddrWait32(semPtr, 0u32, 0u64)
+        } else {
+            wakeSequence(semPtr, true)
+            sysSchedYield()
+        }
+    }
     let _ = atomicFetchSubU32(wPtr, 1u32)
+    if (g_nativeCarriers) { schedCarrierWait(false) }
+    syncLeaveSaferegion(srTok)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func semAcquire(node: UInt64, tid: UInt64): Unit {
+    semAcquireImpl(node, tid, false)
 }
 
 // Releases 1 permit to a futex semaphore stored at `node + SYNC_NODE_OFF_FUTEX`.
@@ -384,12 +407,19 @@ func mutexLockContended(initial: UInt64, count: UInt64, tid: UInt64, handleSlot:
         }
         next = next + MUTEX_STATE_WAITER_UNIT
         if (starved && locked) { next = next | MUTEX_STATE_STARVING }
-        if (!atomicCasBoolU64(state, cur, next)) { continue }
+        let busy = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
+        let starvedPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FLAGS)
+        let _ = atomicFetchAddU32(busy, 1u32)
+        if (starved) { let _ = atomicFetchAddU32(starvedPtr, 1u32) }
+        if (!atomicCasBoolU64(state, cur, next)) {
+            if (starved) { let _ = atomicFetchSubU32(starvedPtr, 1u32) }
+            let _ = atomicFetchSubU32(busy, 1u32)
+            continue
+        }
 
         if (firstWait == 0u64) { firstWait = syncMonotonicNanos() }
-        let busy = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
-        let _ = atomicFetchAddU32(busy, 1u32)
-        semAcquire(node, tid)
+        semAcquireImpl(node, tid, starved)
+        if (starved) { let _ = atomicFetchSubU32(starvedPtr, 1u32) }
         if (handleSlot != 0u64) { mutex = resolveMutexTarget(handleSlot, ownerFieldOffset) }
         let _ = atomicFetchSubU32(busy, 1u32)
         if (mutex == 0u64) { return }

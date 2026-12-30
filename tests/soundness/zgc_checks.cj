@@ -4,7 +4,7 @@ import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
 import rt_mem.{atomicLoadAcquireU32, atomicLoadAcquireU64, atomicStoreReleaseU32, atomicStoreReleaseU64, cpuPause, futexMutexLock, futexMutexUnlock}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, KernelTimespec, sysNanosleep,
-    osAddrWaitTimed32, SYS_ETIMEDOUT
+    osAddrWaitTimed32, SYS_ETIMEDOUT, sysSyscall2, sysRead, sysClose
 }
 import rt_obj.{
     TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_SOURCE_GENERIC_OFFSET,
@@ -18,7 +18,7 @@ import rt_sched.{
 import rt_zgc.{
     zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
     zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS,
-    zGlobalsIsHeapAddress
+    zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZPointer, Z_PAGE_TYPE_SMALL
 }
 
 var g_dedupTestTi: UInt64 = 0u64
@@ -611,4 +611,170 @@ func fallbackTlsZgcRoot(): Int32 {
     if (rc == 0i32 && schedLiveMccGetCurrentCJThreadObject() != 0u64) { rc = 6i32 }
     let _ = vmemRelease(ti, 256u64)
     return rc
+}
+
+// Regression test for Wave-2 ZGC remset 3-cycle epoch-aliasing bug:
+// zRememberPromotedFields must recolor non-young fields (setting both remembered
+// bits) and raw nulls so a pre-RelocateStart one-epoch color cannot alias as
+// store-good two young cycles later and bypass zPreStore.
+@C
+@OverflowWrapping
+func zgcPromotedRemsetEpochAlias(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 1u64)
+    if (h == 0u64) { return 1i32 }
+    zSetDynamicTenuring(h, false)
+    g_zPoisonSlab = 1u64
+
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    zSt8(ti + UInt64(TI64_FLAG_OFFSET), 1u64) // TYPE_FLAG_HAS_REF
+    // 2 ref slots at payload +0 (obj+8) and payload +8 (obj+16)
+    zSt(ti + UInt64(TI64_GCTIB_OFFSET), 0x8000_0000_0000_0003u64)
+
+    let m = zRuntimeCurrentMutator(h)
+    if (m == 0u64) { return 3i32 }
+
+    // Create an old target object and a holder object, promote both to old.
+    let oldTarget = zMccNewObject(ti, 32u32)
+    let holder = zMccNewObject(ti, 32u32)
+    if (oldTarget == 0u64 || holder == 0u64) { return 4i32 }
+    zRootSet(m, 0u64, oldTarget)
+    zRootSet(m, 1u64, holder)
+    let _ = zMccInvokeGC(false)
+    let _ = zMccInvokeGC(false)
+    let oldAddr = zRootGet(m, 0u64)
+    let holderAddr = zRootGet(m, 1u64)
+    if (!zIsOldPage(zPageOf(h, oldAddr)) || !zIsOldPage(zPageOf(h, holderAddr))) { return 5i32 }
+
+    // Craft the exact pre-RelocateStart one-epoch color on holderAddr+8 (old target)
+    // and raw 0 on holderAddr+16, then simulate zRememberPromotedFields after a
+    // RelocateStart flip (remap flipped once relative to stored color).
+    var preFlipCfg = zColor(h)
+    let singleEpochOld = preFlipCfg.storeGood(ZAddress.make(oldAddr)).raw
+    if ((singleEpochOld & Z_POINTER_REMEMBERED_MASK) == Z_POINTER_REMEMBERED_MASK) { return 6i32 }
+    zStRel(holderAddr + 8u64, singleEpochOld)
+    zStRel(holderAddr + 16u64, 0u64)
+
+    var postFlipCfg = preFlipCfg
+    postFlipCfg.flipYoungRelocateStart()
+    zRememberPromotedFields(h, holderAddr, postFlipCfg)
+
+    let afterOld = zLdAcq(holderAddr + 8u64)
+    let afterNull = zLdAcq(holderAddr + 16u64)
+    // Both slots must now carry BOTH remembered bits (store-bad in every epoch).
+    if ((afterOld & Z_POINTER_REMEMBERED_MASK) != Z_POINTER_REMEMBERED_MASK) { return 7i32 }
+    if ((afterNull & Z_POINTER_REMEMBERED_MASK) != Z_POINTER_REMEMBERED_MASK) { return 8i32 }
+    if (postFlipCfg.uncolorUnsafe(ZPointer.make(afterOld)).raw != oldAddr) { return 9i32 }
+    if (postFlipCfg.uncolorUnsafe(ZPointer.make(afterNull)).raw != 0u64) { return 10i32 }
+
+    // Advance 2 full young cycles (wrapping the 2-state mark/remap epoch) and verify
+    // storing a new young object into holderAddr+8 STILL triggers remset insertion
+    // and keeps the young object alive across the next minor GC!
+    let _ = zMccInvokeGC(false)
+    let _ = zMccInvokeGC(false)
+    let curHolder = zRootGet(m, 1u64)
+    let preStoreRaw = zLdAcq(curHolder + 8u64)
+    if ((preStoreRaw & zLd(h + ZH_STORE_BAD)) == 0u64) { return 11i32 }
+
+    let youngChild = zMccNewObject(ti, 32u32)
+    if (youngChild == 0u64) { return 12i32 }
+    zSt(youngChild + 24u64, 0x1357_2468_ABCD_EF01u64)
+    zFieldStore(m, curHolder + 8u64, youngChild)
+    let _ = zMccInvokeGC(false)
+
+    let finalHolder = zRootGet(m, 1u64)
+    let survived = zFieldLoad(m, finalHolder + 8u64)
+    if (survived == 0u64 || zLd(survived + 24u64) != 0x1357_2468_ABCD_EF01u64) { return 13i32 }
+
+    zRootSet(m, 0u64, 0u64)
+    zRootSet(m, 1u64, 0u64)
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+var g_dumpTestDone: UInt32 = 0u32
+var g_dumpTestErr: UInt32 = 0u32
+var g_dumpTestHeap: UInt64 = 0u64
+
+@C
+func dumpAllocChurnWorker(_: UInt64): UInt64 {
+    let h = g_dumpTestHeap
+    var i = 0u32
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_dumpTestDone) }) == 0u32 && i < 200u32) {
+        let p = zAllocPage(h, Z_PAGE_TYPE_SMALL, zGranuleSize(h), 0u8)
+        if (p != 0u64) {
+            zFreePage(h, p)
+        }
+        i += 1u32
+    }
+    return 0u64
+}
+
+// Regression test for Wave-2 heap dump descriptor race (NoStaleDescriptorRead):
+// zMccDumpCJHeapData holds ZH_ALLOC_LOCK while walking zPageStartingAt so concurrent
+// zAllocPage/zFreePage cannot recycle descriptors mid-walk.
+@C
+@OverflowWrapping
+func zgcHeapDumpAllocLock(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let pipeBuf = vmemCommitAnon(4096u64)
+    let readBuf = vmemCommitAnon(4096u64)
+    if (pipeBuf == 0u64 || readBuf == 0u64) { return 2i32 }
+    let pr = sysSyscall2(293, Int64(pipeBuf), 0)
+    if (!pr.isOk()) { return 3i32 }
+    let rfd = Int32(zLd32(pipeBuf))
+    let wfd = Int32(zLd32(pipeBuf + 4u64))
+
+    g_dumpTestHeap = h
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestDone) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }, 0u32)
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, dumpAllocChurnWorker, 0u64) } != 0i32) {
+        let _ = sysClose(wfd)
+        let _ = sysClose(rfd)
+        return 4i32
+    }
+
+    var iter = 0u32
+    while (iter < 40u32) {
+        if (!zMccDumpCJHeapData(wfd)) {
+            atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }, 5u32)
+            break
+        }
+        let rr = sysRead(rfd, zU64ToBytePtr(readBuf), 4096u64)
+        if (!rr.isOk() || rr.valU64() < 64u64) {
+            atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }, 6u32)
+            break
+        }
+        let magic = zLd(readBuf)
+        let nPages = zLd(readBuf + 48u64)
+        if (magic != 0x3130_3030_4448_4A43u64 || rr.valU64() != 64u64 + nPages * 32u64) {
+            atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }, 7u32)
+            break
+        }
+        var p = 0u64
+        while (p < nPages) {
+            let rec = readBuf + 64u64 + p * 32u64
+            let sz = zLd(rec + 8u64)
+            let used = zLd(rec + 16u64)
+            if (sz == 0u64 || used > sz) {
+                atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }, 8u32)
+                break
+            }
+            p += 1u64
+        }
+        iter += 1u32
+    }
+
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_dumpTestDone) }, 1u32)
+    let _ = unsafe { pthread_join(tid, 0u64) }
+    let _ = sysClose(wfd)
+    let _ = sysClose(rfd)
+    let _ = vmemRelease(pipeBuf, 4096u64)
+    let _ = vmemRelease(readBuf, 4096u64)
+    return Int32(atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }))
 }
