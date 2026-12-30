@@ -826,3 +826,455 @@ func pkgInitPurgeRevalidate(): Int32 {
     if (workerRes != PKG_INIT_UNAVAILABLE) { return 6i32 }
     return 0i32
 }
+
+// ---------------------------------------------------------------------------
+// Regression test for LoaderDlopenUnload.tla formal findings F1, F2, F3
+// ---------------------------------------------------------------------------
+
+var g_f1SafeCalls: UInt32 = 0u32
+var g_f1BinderDone: UInt32 = 0u32
+var g_f1LibNamePtr: UInt64 = 0u64
+var g_f1NewHandle: UInt64 = 0u64
+var g_f1NewHdr: UInt64 = 0u64
+var g_f1BoundEntry: UInt64 = 0u64
+
+@C
+func f1EnterSafeHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_f1SafeCalls) }, 1u32)
+    return 1u64
+}
+
+@C
+func f1LeaveSafeHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return 0u64
+}
+
+@C
+func f1BinderWorker(_: UInt64): UInt64 {
+    let e = loaderBindLibraryImage(g_f1LibNamePtr, g_f1NewHandle, g_f1NewHdr)
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(inout g_f1BoundEntry) }, e)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f1BinderDone) }, 1u32)
+    return 0u64
+}
+
+var g_f2UnloadLibName: UInt64 = 0u64
+var g_f2DlcloseCount: UInt32 = 0u32
+
+@C
+func f2DlcloseHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_f2DlcloseCount) }, 1u32)
+    return 0u64
+}
+
+@C
+func f2UnloadWorker(_: UInt64): UInt64 {
+    let rc = loaderUnloadCJLibrary(g_f2UnloadLibName)
+    return if (rc == LOADER_E_OK) { 0u64 } else { 1u64 }
+}
+
+var g_f3DlopenArrived: UInt32 = 0u32
+var g_f3DlopenCount: UInt32 = 0u32
+var g_f3DlcloseCount: UInt32 = 0u32
+var g_f3LastClosedHandle: UInt64 = 0u64
+var g_f3LibNamePtr: UInt64 = 0u64
+
+@C
+func f3DlopenHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let seq = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_f3DlopenCount) }, 1u32) + 1u32
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_f3DlopenArrived) }, 1u32)
+    // Deterministic 2-thread rendezvous outside dynLockPtr(cat) so both callers
+    // finish dlopen before either binds into the library catalog.
+    var spins = 0u64
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlopenArrived) }) < 2u32 && spins < 10000000u64) {
+        sysSchedYield()
+        spins += 1u64
+    }
+    return 0xF300u64 + UInt64(seq)
+}
+
+@C
+func f3DlsymHook(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    return 0u64
+}
+
+@C
+func f3DlcloseHook(handle: UInt64, _: UInt64, _: UInt64): UInt64 {
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(inout g_f3LastClosedHandle) }, handle)
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }, 1u32)
+    return 0u64
+}
+
+@C
+func f3LoaderWorker(_: UInt64): UInt64 {
+    let rc = loaderLoadCJLibrary(g_f3LibNamePtr)
+    return if (rc == LOADER_E_OK) { 0u64 } else { 1u64 }
+}
+
+func writeAsciiZ(dst: UInt64, bytes: VArray<UInt8, $16>, len: UInt64): Unit {
+    var i = 0u64
+    while (i < len) {
+        rawWriteU8(dst + i, bytes[Int64(i)])
+        i += 1u64
+    }
+    rawWriteU8(dst + len, 0u8)
+}
+
+// Regression test for LoaderDlopenUnload.tla F1, F2, F3:
+//   F1: loaderBindLibraryImage waits out a DYN_LIB_FLAG_CLOSING entry instead of binding onto it.
+//   F2: buildPackageSnapshot pins distinct child libraries (including >32 overflow) and skips closing ones.
+//   F3: concurrent first-load / duplicate handle bind closes the extra handle via LOADER_HOOK_DLCLOSE.
+@C
+func loaderFormalDlopenUnloadFixes(): Int32 {
+    let memBytes = 131072u64
+    let page = vmemCommitAnon(memBytes)
+    if (page == 0u64) { return 1i32 }
+
+    let cat = dynCatalog()
+    if (cat == 0u64) {
+        let _ = vmemRelease(page, memBytes)
+        return 2i32
+    }
+    let lock = dynLockPtr(cat)
+
+    // ---- F1: loaderBindLibraryImage waits out DYN_LIB_FLAG_CLOSING ----
+    let f1Name = page + 0x100u64
+    let f1Bytes: VArray<UInt8, $16> = [108, 105, 98, 102, 49, 95, 114, 97, 99, 101, 46, 115, 111, 0, 0, 0] // "libf1_race.so"
+    writeAsciiZ(f1Name, f1Bytes, 13u64)
+
+    let enterHook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f1EnterSafeHook
+    let leaveHook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f1LeaveSafeHook
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ENTER_SAFE, UInt64(CPointer<Unit>(enterHook).toUIntNative()))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_LEAVE_SAFE, UInt64(CPointer<Unit>(leaveHook).toUIntNative()))
+
+    let f1Entry1 = loaderBindLibraryImage(f1Name, 0xF101u64, 0u64)
+    if (f1Entry1 == 0u64) {
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_ENTER_SAFE, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_LEAVE_SAFE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 10i32
+    }
+    futexMutexLock(lock)
+    rawWriteU64(f1Entry1 + DYN_L_FLAGS, rawReadU64(f1Entry1 + DYN_L_FLAGS) | DYN_LIB_FLAG_CLOSING)
+    futexMutexUnlock(lock)
+
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f1SafeCalls) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f1BinderDone) }, 0u32)
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(inout g_f1BoundEntry) }, 0u64)
+    g_f1LibNamePtr = f1Name
+    g_f1NewHandle = 0xF102u64
+    g_f1NewHdr = 0u64
+
+    var f1Tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout f1Tid), 0u64, f1BinderWorker, 0u64) } != 0i32) {
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_ENTER_SAFE, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_LEAVE_SAFE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 11i32
+    }
+    var spins = 0u64
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f1SafeCalls) }) < 2u32 && spins < 10000000u64) {
+        sysSchedYield()
+        spins += 1u64
+    }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f1SafeCalls) }) < 2u32 ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f1BinderDone) }) != 0u32 ||
+        rawReadU64(f1Entry1 + DYN_L_HANDLE) != 0xF101u64) {
+        futexMutexLock(lock)
+        rawMemZero(f1Entry1, DYN_LIB_BYTES)
+        futexMutexUnlock(lock)
+        var r = 0u64
+        let _ = unsafe { pthread_join(f1Tid, CPointer<UInt64>(inout r)) }
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_ENTER_SAFE, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_LEAVE_SAFE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 12i32
+    }
+    // Simulate loaderUnloadCJLibrary retiring the closing entry.
+    futexMutexLock(lock)
+    rawMemZero(f1Entry1, DYN_LIB_BYTES)
+    futexMutexUnlock(lock)
+
+    var f1Ret = 0u64
+    let _ = unsafe { pthread_join(f1Tid, CPointer<UInt64>(inout f1Ret)) }
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_ENTER_SAFE, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_LEAVE_SAFE, 0u64)
+
+    let f1Bound = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_f1BoundEntry) })
+    if (f1Bound == 0u64 ||
+        rawReadU64(f1Bound + DYN_L_HANDLE) != 0xF102u64 ||
+        (rawReadU64(f1Bound + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) != 0u64) {
+        let _ = vmemRelease(page, memBytes)
+        return 13i32
+    }
+    let _ = loaderUnloadCJLibrary(f1Name)
+
+    // ---- F2: buildPackageSnapshot pins >32 distinct child libs and skips CLOSING libs ----
+    let liveChildCount = 36u64 // >32 to exercise VArray<UInt64, $32> -> anonMap overflow
+    let recStride = 80u64
+    let hdrBase = page + 0x1000u64   // 38 headers * 512B = 19456B
+    let pkgBase = page + 0x8000u64   // 38 packages * 80B = 3040B
+    let strBase = page + 0xA000u64   // 38 * 64B strings (pkgName + libName)
+
+    // Helper setup: index 0 = root ("f2_root"), 1..36 = live children ("f2_root.c00".."c35"),
+    // index 37 = closing child ("f2_root.closing")
+    let rootPkgName = strBase
+    let rootPkgBytes: VArray<UInt8, $16> = [102, 50, 95, 114, 111, 111, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0] // "f2_root"
+    writeAsciiZ(rootPkgName, rootPkgBytes, 7u64)
+    let rootLibName = strBase + 32u64
+    let rootLibBytes: VArray<UInt8, $16> = [108, 105, 98, 102, 50, 95, 114, 111, 111, 116, 46, 115, 111, 0, 0, 0] // "libf2_root.so"
+    writeAsciiZ(rootLibName, rootLibBytes, 13u64)
+
+    let rootHdr = hdrBase
+    let rootPkg = pkgBase
+    rawWriteU64(rootPkg + OM_PKG_OFF_PACKAGE_NAME, rootPkgName - (rootPkg + OM_PKG_OFF_PACKAGE_NAME))
+    rawWriteU32(rootHdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(rootHdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    let rootTab = rootHdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * CJ_TABLE_RANGE_BYTES
+    rawWriteU64(rootTab, rootPkg)
+    rawWriteU64(rootTab + 8u64, rootPkg + recStride)
+    if (loaderBindLibraryImage(rootLibName, 0xF200u64, rootHdr) == 0u64) {
+        let _ = vmemRelease(page, memBytes)
+        return 20i32
+    }
+
+    var childEntries = VArray<UInt64, $36>(repeat: 0u64)
+    var c = 0u64
+    while (c < liveChildCount) {
+        let idx = 1u64 + c
+        let cHdr = hdrBase + idx * 512u64
+        let cPkg = pkgBase + idx * recStride
+        let cPkgName = strBase + idx * 64u64
+        let cLibName = strBase + idx * 64u64 + 32u64
+
+        // "f2_root.cNN"
+        writeAsciiZ(cPkgName, rootPkgBytes, 7u64)
+        rawWriteU8(cPkgName + 7u64, 46u8) // '.'
+        rawWriteU8(cPkgName + 8u64, 99u8) // 'c'
+        rawWriteU8(cPkgName + 9u64, UInt8(48u64 + (c / 10u64)))
+        rawWriteU8(cPkgName + 10u64, UInt8(48u64 + (c % 10u64)))
+        rawWriteU8(cPkgName + 11u64, 0u8)
+
+        // "libf2_cNN.so"
+        let cLibPrefix: VArray<UInt8, $16> = [108, 105, 98, 102, 50, 95, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        writeAsciiZ(cLibName, cLibPrefix, 7u64)
+        rawWriteU8(cLibName + 7u64, UInt8(48u64 + (c / 10u64)))
+        rawWriteU8(cLibName + 8u64, UInt8(48u64 + (c % 10u64)))
+        rawWriteU8(cLibName + 9u64, 46u8)  // '.'
+        rawWriteU8(cLibName + 10u64, 115u8) // 's'
+        rawWriteU8(cLibName + 11u64, 111u8) // 'o'
+        rawWriteU8(cLibName + 12u64, 0u8)
+
+        rawWriteU64(cPkg + OM_PKG_OFF_PACKAGE_NAME, cPkgName - (cPkg + OM_PKG_OFF_PACKAGE_NAME))
+        rawWriteU32(cHdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+        rawWriteU32(cHdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+        let cTab = cHdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * CJ_TABLE_RANGE_BYTES
+        rawWriteU64(cTab, cPkg)
+        rawWriteU64(cTab + 8u64, cPkg + recStride)
+
+        let ce = loaderBindLibraryImage(cLibName, 0xF210u64 + c, cHdr)
+        if (ce == 0u64) {
+            let _ = vmemRelease(page, memBytes)
+            return 21i32
+        }
+        childEntries[Int64(c)] = ce
+        c += 1u64
+    }
+
+    // Closing child library (index 37)
+    let clIdx = 1u64 + liveChildCount
+    let clHdr = hdrBase + clIdx * 512u64
+    let clPkg = pkgBase + clIdx * recStride
+    let clPkgName = strBase + clIdx * 64u64
+    let clLibName = strBase + clIdx * 64u64 + 32u64
+    let clPkgBytes: VArray<UInt8, $16> = [102, 50, 95, 114, 111, 111, 116, 46, 99, 108, 115, 0, 0, 0, 0, 0] // "f2_root.cls"
+    writeAsciiZ(clPkgName, clPkgBytes, 11u64)
+    let clLibBytes: VArray<UInt8, $16> = [108, 105, 98, 102, 50, 95, 99, 108, 115, 46, 115, 111, 0, 0, 0, 0] // "libf2_cls.so"
+    writeAsciiZ(clLibName, clLibBytes, 12u64)
+    rawWriteU64(clPkg + OM_PKG_OFF_PACKAGE_NAME, clPkgName - (clPkg + OM_PKG_OFF_PACKAGE_NAME))
+    rawWriteU32(clHdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(clHdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    let clTab = clHdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_PACKINFO) * CJ_TABLE_RANGE_BYTES
+    rawWriteU64(clTab, clPkg)
+    rawWriteU64(clTab + 8u64, clPkg + recStride)
+    let clEntry = loaderBindLibraryImage(clLibName, 0xF2FFu64, clHdr)
+    if (clEntry == 0u64) {
+        let _ = vmemRelease(page, memBytes)
+        return 22i32
+    }
+    futexMutexLock(lock)
+    rawWriteU64(clEntry + DYN_L_FLAGS, rawReadU64(clEntry + DYN_L_FLAGS) | DYN_LIB_FLAG_CLOSING)
+    futexMutexUnlock(lock)
+
+    // F2a: Verify pinning skips closing child, overflows >32 stack slots, and blocks unload until released.
+    var subOut = VArray<UInt64, $40>(repeat: 0u64)
+    var pinStack = VArray<UInt64, $32>(repeat: 0u64)
+    var pinState = VArray<UInt64, $3>(repeat: 0u64)
+    pinState[0] = UInt64(unsafe { CPointer<UInt64>(inout pinStack).toUIntNative() })
+    pinState[1] = 32u64
+    pinState[2] = 0u64
+    let subOutPtr = UInt64(unsafe { CPointer<UInt64>(inout subOut).toUIntNative() })
+    let pinStatePtr = UInt64(unsafe { CPointer<UInt64>(inout pinState).toUIntNative() })
+    let pinnedWritten = loaderCollectSubPackagesPinned(rootPkg, subOutPtr, 40u64, pinStatePtr)
+    if (pinnedWritten != liveChildCount || pinState[1] != liveChildCount || pinState[2] == 0u64) {
+        loaderReleasePinnedLibs(pinStatePtr)
+        let _ = vmemRelease(page, memBytes)
+        return 23i32
+    }
+    // Every live child library must have DYN_L_SYM_READERS == 1; closing child must have 0.
+    c = 0u64
+    while (c < liveChildCount) {
+        if (atomicLoadAcquireU32(piU32Ptr(childEntries[Int64(c)] + DYN_L_SYM_READERS)) != 1u32) {
+            loaderReleasePinnedLibs(pinStatePtr)
+            let _ = vmemRelease(page, memBytes)
+            return 24i32
+        }
+        c += 1u64
+    }
+    if (atomicLoadAcquireU32(piU32Ptr(clEntry + DYN_L_SYM_READERS)) != 0u32) {
+        loaderReleasePinnedLibs(pinStatePtr)
+        let _ = vmemRelease(page, memBytes)
+        return 25i32
+    }
+
+    // Spawn concurrent loaderUnloadCJLibrary on child 0 while pinned: dlclose must wait!
+    let f2CloseFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f2DlcloseHook
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, UInt64(CPointer<Unit>(f2CloseFn).toUIntNative()))
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f2DlcloseCount) }, 0u32)
+    g_f2UnloadLibName = strBase + 64u64 + 32u64 // "libf2_c00.so"
+    var f2Tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout f2Tid), 0u64, f2UnloadWorker, 0u64) } != 0i32) {
+        loaderReleasePinnedLibs(pinStatePtr)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 26i32
+    }
+    spins = 0u64
+    while ((rawReadU64(childEntries[0] + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) == 0u64 && spins < 10000000u64) {
+        sysSchedYield()
+        spins += 1u64
+    }
+    var y = 0u64
+    while (y < 64u64) {
+        sysSchedYield()
+        y += 1u64
+    }
+    let closedWhilePinned = atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f2DlcloseCount) })
+    // Release pins so child 0 unload can complete.
+    loaderReleasePinnedLibs(pinStatePtr)
+    var f2Ret = 0u64
+    let _ = unsafe { pthread_join(f2Tid, CPointer<UInt64>(inout f2Ret)) }
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+    if (closedWhilePinned != 0u32 ||
+        f2Ret != 0u64 ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f2DlcloseCount) }) != 1u32) {
+        let _ = vmemRelease(page, memBytes)
+        return 27i32
+    }
+
+    // F2b: End-to-end buildPackageSnapshot over remaining 35 live child libs (>32 overflow) + 1 closing child.
+    let snap = buildPackageSnapshot(rootPkg, 0u32)
+    if (snap == 0u64 || rawReadU32(snap + PKG_SNAP_OFF_SUB_CNT) != UInt32(liveChildCount - 1u64)) {
+        let _ = vmemRelease(page, memBytes)
+        return 28i32
+    }
+    c = 1u64
+    while (c < liveChildCount) {
+        if (atomicLoadAcquireU32(piU32Ptr(childEntries[Int64(c)] + DYN_L_SYM_READERS)) != 0u32) {
+            let _ = vmemRelease(page, memBytes)
+            return 29i32
+        }
+        c += 1u64
+    }
+
+    // Clean up F2 libraries.
+    futexMutexLock(lock)
+    rawWriteU64(clEntry + DYN_L_FLAGS, rawReadU64(clEntry + DYN_L_FLAGS) & !DYN_LIB_FLAG_CLOSING)
+    futexMutexUnlock(lock)
+    let _ = loaderUnloadCJLibrary(clLibName)
+    c = 1u64
+    while (c < liveChildCount) {
+        let idx = 1u64 + c
+        let _ = loaderUnloadCJLibrary(strBase + idx * 64u64 + 32u64)
+        c += 1u64
+    }
+    let _ = loaderUnloadCJLibrary(rootLibName)
+
+    // ---- F3: concurrent first-load & duplicate handle bind closes duplicate via LOADER_HOOK_DLCLOSE ----
+    let f3Name = page + 0x200u64
+    let f3Bytes: VArray<UInt8, $16> = [108, 105, 98, 102, 51, 95, 100, 117, 112, 46, 115, 111, 0, 0, 0, 0] // "libf3_dup.so"
+    writeAsciiZ(f3Name, f3Bytes, 12u64)
+    g_f3LibNamePtr = f3Name
+
+    let dlopenFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f3DlopenHook
+    let dlsymFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f3DlsymHook
+    let dlcloseFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = f3DlcloseHook
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, UInt64(CPointer<Unit>(dlopenFn).toUIntNative()))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, UInt64(CPointer<Unit>(dlsymFn).toUIntNative()))
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, UInt64(CPointer<Unit>(dlcloseFn).toUIntNative()))
+
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f3DlopenArrived) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f3DlopenCount) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }, 0u32)
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(inout g_f3LastClosedHandle) }, 0u64)
+
+    var f3Tid1 = 0u64
+    var f3Tid2 = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout f3Tid1), 0u64, f3LoaderWorker, 0u64) } != 0i32 ||
+        unsafe { pthread_create(CPointer<UInt64>(inout f3Tid2), 0u64, f3LoaderWorker, 0u64) } != 0i32) {
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 30i32
+    }
+    var r1 = 0u64
+    var r2 = 0u64
+    let _ = unsafe { pthread_join(f3Tid1, CPointer<UInt64>(inout r1)) }
+    let _ = unsafe { pthread_join(f3Tid2, CPointer<UInt64>(inout r2)) }
+    if (r1 != 0u64 || r2 != 0u64 ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlopenCount) }) != 2u32 ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }) != 1u32) {
+        let _ = loaderUnloadCJLibrary(f3Name)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 31i32
+    }
+    if (loaderUnloadCJLibrary(f3Name) != LOADER_E_OK ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }) != 2u32) {
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 32i32
+    }
+
+    // F3b: Identical handle value returned by concurrent dlopen (POSIX refcount=2) must also be closed once.
+    let f3SameName = page + 0x240u64
+    let f3SameBytes: VArray<UInt8, $16> = [108, 105, 98, 102, 51, 95, 115, 97, 109, 101, 46, 115, 111, 0, 0, 0] // "libf3_same.so"
+    writeAsciiZ(f3SameName, f3SameBytes, 13u64)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }, 0u32)
+    atomicStoreReleaseU64(unsafe { CPointer<UInt64>(inout g_f3LastClosedHandle) }, 0u64)
+    if (loaderBindLibraryImage(f3SameName, 0xF3AAu64, 0u64) == 0u64 ||
+        loaderBindLibraryImage(f3SameName, 0xF3AAu64, 0u64) == 0u64 ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }) != 1u32 ||
+        atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_f3LastClosedHandle) }) != 0xF3AAu64) {
+        let _ = loaderUnloadCJLibrary(f3SameName)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, 0u64)
+        let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+        let _ = vmemRelease(page, memBytes)
+        return 33i32
+    }
+    let unloadSameRc = loaderUnloadCJLibrary(f3SameName)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLSYM, 0u64)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+    let _ = vmemRelease(page, memBytes)
+    if (unloadSameRc != LOADER_E_OK ||
+        atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_f3DlcloseCount) }) != 2u32) {
+        return 34i32
+    }
+    return 0i32
+}

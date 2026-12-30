@@ -156,6 +156,12 @@ func zLocalUnlock(s: UInt64): Unit {
     spinLockRelease(CPointer<SpinLock>(zU64ToBytePtr(s + ZLS_LOCK)))
 }
 
+// Keyed by OS carrier TID (`sysCarrierTid()`): `zLocalDetach()` is invoked only
+// from `zRuntimeDetach()` on OS carrier teardown, and `ZLS_THREAD_TABLE` is a
+// fixed 8192-slot table (~200 KiB committed per active entry) with no per-CJThread
+// exit hook in `rt_sched`. Keying by logical CJThread without a CJThread-exit
+// detach hook would leak slots/vmem on short-lived tasks and miss cleanup in
+// `zRuntimeDetach`. Keep OS carrier keying until a CJThread-exit hook is wired.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -571,69 +577,33 @@ public func zMccStartLocalRegion(ownerFA: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zRunFinalizersFrom(td: UInt64, fromIdx: UInt64): Unit {
-    let count = zLd(td + ZLT_FIN_COUNT)
-    if (zLd(td + ZLT_FIN_POOL) == 0u64 || count <= fromIdx) {
-        return
+func zLocalAddrInReclaimed(td: UInt64, snapChunk: UInt64, snapTop: UInt64, addr: UInt64): Bool {
+    if (addr == 0u64) {
+        return true
     }
-    // Run pending finalizers in LIFO order before memory rollback.
-    var i = count
-    while (i > fromIdx) {
-        i = i - 1u64
-        let fins = zLd(td + ZLT_FIN_POOL)
-        let entry = fins + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES
-        if (zLd(entry + 8u64) == ZLFIN_PENDING) {
-            let obj = zLd(entry)
-            zSt(entry + 8u64, ZLFIN_RUNNING)
-            let _ = zMccReferenceInvokeFinalize(obj)
-            let finsAfter = zLd(td + ZLT_FIN_POOL)
-            zSt(finsAfter + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES + 8u64, ZLFIN_DONE)
+    var c: UInt64 = 0u64
+    if (snapChunk == 0u64) {
+        c = zLd(td + ZLT_HEAD_CHUNK)
+    } else {
+        if (addr >= snapTop && addr < zLd(snapChunk + ZLC_END)) {
+            return true
         }
+        c = zLd(snapChunk + ZLC_NEXT)
     }
-    zSt(td + ZLT_FIN_COUNT, fromIdx)
+    while (c != 0u64) {
+        if (addr >= zLd(c + ZLC_BASE) && addr < zLd(c + ZLC_END)) {
+            return true
+        }
+        c = zLd(c + ZLC_NEXT)
+    }
+    return false
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
-    let s = zLocalPeek()
-    let td = zLocalThreadData(false)
-    if (s == 0u64 || td == 0u64) {
-        return 0u64
-    }
-    let frames = zLd(td + ZLT_FRAMES)
-    if (frames == 0u64) {
-        return 0u64
-    }
-    let overflow = zLd(frames + ZLF_HDR_OVERFLOW)
-    if (overflow > 0u64) {
-        zSt(frames + ZLF_HDR_OVERFLOW, overflow - 1u64)
-        return 0u64
-    }
-    let depth = zLd(td + ZLT_FRAME_DEPTH)
-    if (depth == 0u64) {
-        return 0u64
-    }
-    let frame = frames + ZLF_HDR_BYTES + (depth - 1u64) * ZLF_SIZE
-    if (zLd(frame + ZLF_OWNER_FA) != ownerFA) {
-        // Never pop an outer live frame on ownerFA mismatch.
-        return 0u64
-    }
-
-    // 1. Run pending local finalizers registered in this region.
-    zRunFinalizersFrom(td, zLd(frame + ZLF_SNAP_FIN))
-
-    // 2. Roll back local-to-heap root registrations from this region.
-    let roots = zLd(td + ZLT_ROOT_POOL)
-    if (roots != 0u64) {
-        zStRel(roots, zLd(frame + ZLF_SNAP_ROOT))
-    }
-
-    // 3. Reclaim chunks allocated after snapshot and rewind bump pointer.
-    let snapChunk = zLd(frame + ZLF_SNAP_CHUNK)
-    let snapTop = zLd(frame + ZLF_SNAP_TOP)
+func zLocalReclaimChunks(s: UInt64, td: UInt64, snapChunk: UInt64, snapTop: UInt64): Unit {
     var reclaimedBytes: UInt64 = 0u64
     var detach: UInt64 = 0u64
     zLocalLock(s)
@@ -662,7 +632,140 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
         detach = next
     }
     zSub(s + ZLS_ALLOC_BYTES, reclaimedBytes)
-    zSt(td + ZLT_FRAME_DEPTH, depth - 1u64)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zRunFinalizersFrom(td: UInt64, fromIdx: UInt64): Unit {
+    // Drain pending finalizers in LIFO order before memory rollback.
+    // Pop each entry before invoking its callback and re-read ZLT_FIN_POOL on
+    // every iteration so finalizers that register additional finalizers or grow
+    // ZLT_FIN_POOL are all drained without stale pool dereferences.
+    while (true) {
+        let count = zLd(td + ZLT_FIN_COUNT)
+        let fins = zLd(td + ZLT_FIN_POOL)
+        if (fins == 0u64 || count <= fromIdx) {
+            return
+        }
+        let idx = count - 1u64
+        let entry = fins + ZLFIN_HDR_BYTES + idx * ZLFIN_ENTRY_BYTES
+        let state = zLd(entry + 8u64)
+        let obj = zLd(entry)
+        zSt(entry + 8u64, ZLFIN_DONE)
+        zSt(td + ZLT_FIN_COUNT, idx)
+        if (state == ZLFIN_PENDING && obj != 0u64) {
+            let _ = zMccReferenceInvokeFinalize(obj)
+        }
+    }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
+    let s = zLocalPeek()
+    let td = zLocalThreadData(false)
+    if (s == 0u64 || td == 0u64) {
+        return 0u64
+    }
+    let frames = zLd(td + ZLT_FRAMES)
+    if (frames == 0u64) {
+        return 0u64
+    }
+    let depth = zLd(td + ZLT_FRAME_DEPTH)
+    var matchIdx = depth
+    var searchIdx = depth
+    while (searchIdx > 0u64) {
+        searchIdx = searchIdx - 1u64
+        let cand = frames + ZLF_HDR_BYTES + searchIdx * ZLF_SIZE
+        if (zLd(cand + ZLF_OWNER_FA) == ownerFA) {
+            matchIdx = searchIdx
+            break
+        }
+    }
+    if (matchIdx == depth) {
+        // ownerFA is not on the frame stack: consume an OOM overflow frame if
+        // present; otherwise ignore unmatched/foreign End without popping live frames.
+        let overflow = zLd(frames + ZLF_HDR_OVERFLOW)
+        if (overflow > 0u64) {
+            zSt(frames + ZLF_HDR_OVERFLOW, overflow - 1u64)
+        }
+        return 0u64
+    }
+    // Matched a live frame at matchIdx: any overflowed frames above it were
+    // skipped (e.g., by exception unwinding), so clear overflow before unwinding.
+    if (zLd(frames + ZLF_HDR_OVERFLOW) > 0u64) {
+        zSt(frames + ZLF_HDR_OVERFLOW, 0u64)
+    }
+
+    // Pop and clean up frames from top down to matchIdx (inclusive) so skipped
+    // inner frames never strand outer frames.
+    while (true) {
+        let curDepth = zLd(td + ZLT_FRAME_DEPTH)
+        if (curDepth <= matchIdx) {
+            break
+        }
+        let curIdx = curDepth - 1u64
+        let curFrames = zLd(td + ZLT_FRAMES)
+        if (curFrames == 0u64) {
+            break
+        }
+        let frame = curFrames + ZLF_HDR_BYTES + curIdx * ZLF_SIZE
+        // Snapshot all needed frame fields into locals BEFORE calling finalizers
+        // (a finalizer may open nested regions that grow/reallocate ZLT_FRAMES).
+        let snapChunk = zLd(frame + ZLF_SNAP_CHUNK)
+        let snapTop = zLd(frame + ZLF_SNAP_TOP)
+        let snapFin = zLd(frame + ZLF_SNAP_FIN)
+        let snapRoot = zLd(frame + ZLF_SNAP_ROOT)
+        zSt(td + ZLT_FRAME_DEPTH, curIdx)
+
+        // 1. Drain all pending local finalizers registered in this region.
+        zRunFinalizersFrom(td, snapFin)
+
+        // Guard against a finalizer leaving an unclosed nested frame above curIdx.
+        let postFrames = zLd(td + ZLT_FRAMES)
+        if (postFrames != 0u64 && zLd(postFrames + ZLF_HDR_OVERFLOW) > 0u64) {
+            zSt(postFrames + ZLF_HDR_OVERFLOW, 0u64)
+        }
+        if (zLd(td + ZLT_FRAME_DEPTH) > curIdx) {
+            zRunFinalizersFrom(td, snapFin)
+            zSt(td + ZLT_FRAME_DEPTH, curIdx)
+        }
+
+        // 2. Compact local-to-heap root registrations added since snapRoot:
+        //    drop slots inside memory being reclaimed while preserving slots
+        //    in outer still-live regions (callee writes into caller objects).
+        let roots = zLd(td + ZLT_ROOT_POOL)
+        if (roots != 0u64) {
+            let count = zLd(roots)
+            var start = snapRoot
+            if (start > count) {
+                start = count
+            }
+            var writeIdx = start
+            var readIdx = start
+            while (readIdx < count) {
+                let srcEntry = roots + ZLROOT_HDR_BYTES + readIdx * ZLROOT_ENTRY_BYTES
+                let slotAddr = zLd(srcEntry + 8u64)
+                if (!zLocalAddrInReclaimed(td, snapChunk, snapTop, slotAddr)) {
+                    if (writeIdx != readIdx) {
+                        let dstEntry = roots + ZLROOT_HDR_BYTES + writeIdx * ZLROOT_ENTRY_BYTES
+                        zSt(dstEntry, zLd(srcEntry))
+                        zSt(dstEntry + 8u64, slotAddr)
+                    }
+                    writeIdx = writeIdx + 1u64
+                }
+                readIdx = readIdx + 1u64
+            }
+            zStRel(roots, writeIdx)
+        }
+
+        // 3. Reclaim chunks allocated after snapshot and rewind bump pointer.
+        zLocalReclaimChunks(s, td, snapChunk, snapTop)
+    }
     return 0u64
 }
 

@@ -17,7 +17,8 @@ import rt_sched.{
 }
 import rt_zgc.{
     zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
-    zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS
+    zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS,
+    zGlobalsIsHeapAddress
 }
 
 var g_dedupTestTi: UInt64 = 0u64
@@ -325,6 +326,195 @@ func localRegionDeepNesting(): Int32 {
         let _ = vmemRelease(ti, 256u64)
         return 8i32
     }
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+var g_lfFinRanPrimary: UInt64 = 0u64
+var g_lfFinRanLate: UInt64 = 0u64
+var g_lfLateObj: UInt64 = 0u64
+var g_lfUnwindFinOrder: UInt64 = 0u64
+var g_lfUnwindFinCount: UInt64 = 0u64
+
+@C
+@OverflowWrapping
+func localFormalGrowAndRegCb(obj: UInt64, _: UInt64, _: UInt64): UInt64 {
+    if (obj == g_lfLateObj) {
+        g_lfFinRanLate = g_lfFinRanLate + 1u64
+        return 0u64
+    }
+    g_lfFinRanPrimary = g_lfFinRanPrimary + 1u64
+    // Open >128 nested local regions to force ZLT_FRAMES reallocation & release
+    // of the old frame buffer while outer zMccEndLocalRegion is still executing (F2).
+    var k: UInt64 = 1u64
+    while (k <= 200u64) {
+        let _ = zMccStartLocalRegion(0x30000u64 + k * 16u64)
+        k = k + 1u64
+    }
+    k = 200u64
+    while (k >= 1u64) {
+        let _ = zMccEndLocalRegion(0x30000u64 + k * 16u64)
+        k = k - 1u64
+    }
+    // Register a late finalizer during finalization (F3).
+    if (g_lfLateObj != 0u64) {
+        let _ = zMccAddLocalFinalizer(g_lfLateObj)
+    }
+    return 0u64
+}
+
+@C
+@OverflowWrapping
+func localFormalUnwindFinCb(obj: UInt64, _: UInt64, _: UInt64): UInt64 {
+    let tag = zLd(obj + 8u64)
+    g_lfUnwindFinOrder = g_lfUnwindFinOrder * 10u64 + tag
+    g_lfUnwindFinCount = g_lfUnwindFinCount + 1u64
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func allocHeapAndMaybeLocalWrite(ti: UInt64, owner: UInt64, slot: UInt64): UInt64 {
+    let obj = zMccNewObject(ti, 32u32)
+    if (obj == 0u64) { return 0u64 }
+    zSt(obj + 8u64, ROOT_RANGE_MAGIC)
+    let _ = zMccMaybeLocalWriteRef(obj, owner, slot)
+    return obj ^ ROOT_RANGE_MASK
+}
+
+// Regression test for formal findings F1..F4 in z_mcc_local.cj:
+//  - F1: callee stores heap ref into caller's local object -> root survives callee
+//        End (keeping heap object alive across GC) and is dropped on caller End.
+//  - F2 + F3: finalizer opens >128 nested regions (growing/freeing old ZLT_FRAMES)
+//        and registers a late finalizer -> late finalizer runs and outer End
+//        completes without dereferencing stale ZLT_FRAMES.
+//  - F4: skipped inner Ends (exception unwind) -> outer End(outerFA) cleanly
+//        unwinds inner + outer frames in LIFO order while foreign End stays no-op.
+@C
+@OverflowWrapping
+func localRegionFormalFixes(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+    g_zPoisonSlab = 1u64
+
+    let ti = vmemCommitAnon(256u64)
+    let tiGrow = vmemCommitAnon(256u64)
+    let tiUnwind = vmemCommitAnon(256u64)
+    if (ti == 0u64 || tiGrow == 0u64 || tiUnwind == 0u64) { return 2i32 }
+
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    zSt8(tiGrow + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(tiGrow + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    let growCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = localFormalGrowAndRegCb
+    zSt(tiGrow + UInt64(TI64_SOURCE_GENERIC_OFFSET), UInt64(CPointer<Unit>(growCb).toUIntNative()))
+
+    zSt8(tiUnwind + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(tiUnwind + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    let unwindCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = localFormalUnwindFinCb
+    zSt(tiUnwind + UInt64(TI64_SOURCE_GENERIC_OFFSET), UInt64(CPointer<Unit>(unwindCb).toUIntNative()))
+
+    // --- F1: callee stores heap ref into caller's local object ---
+    let _ = zMccStartLocalRegion(0x20010u64)
+    let outerObj = zMccNewLocalObject(ti, 32u32)
+    if (outerObj == 0u64 || !zIsLocalAddress(outerObj)) { return 3i32 }
+
+    let _ = zMccStartLocalRegion(0x20020u64)
+    let innerObj = zMccNewLocalObject(ti, 32u32)
+    let innerChunkObj = zMccNewLocalObject(ti, 4096u32)
+    if (innerObj == 0u64 || innerChunkObj == 0u64) { return 4i32 }
+
+    let maskedOuterHeap = allocHeapAndMaybeLocalWrite(ti, outerObj, outerObj + 8u64)
+    let maskedInnerHeap1 = allocHeapAndMaybeLocalWrite(ti, innerObj, innerObj + 8u64)
+    let maskedInnerHeap2 = allocHeapAndMaybeLocalWrite(ti, innerChunkObj, innerChunkObj + 8u64)
+    if (maskedOuterHeap == 0u64 || maskedInnerHeap1 == 0u64 || maskedInnerHeap2 == 0u64) { return 5i32 }
+    let _ = scrubHelperStack()
+
+    let td = zLocalThreadData(false)
+    if (td == 0u64) { return 6i32 }
+    let rootsBefore = zLd(td + ZLT_ROOT_POOL)
+    if (rootsBefore == 0u64 || zLd(rootsBefore) != 3u64) { return 7i32 }
+
+    // Callee End must drop innerObj + innerChunkObj roots and preserve outerObj root.
+    let _ = zMccEndLocalRegion(0x20020u64)
+    let rootsAfterInner = zLd(td + ZLT_ROOT_POOL)
+    if (zLd(rootsAfterInner) != 1u64) { return 8i32 }
+    if (zLd(rootsAfterInner + ZLROOT_HDR_BYTES + 8u64) != outerObj + 8u64) { return 9i32 }
+
+    // Force GC cycles: outerObj+8 must remain a live root keeping its heap target intact.
+    let _ = zMccInvokeGC(true)
+    let _ = zMccInvokeGC(true)
+    let liveHeap = zLd(outerObj + 8u64)
+    if (liveHeap == 0u64 || !zGlobalsIsHeapAddress(liveHeap)) { return 10i32 }
+    if (zLd(liveHeap + 8u64) != ROOT_RANGE_MAGIC) { return 11i32 }
+
+    // Caller End must drop outerObj root and reclaim all local bytes.
+    let _ = zMccEndLocalRegion(0x20010u64)
+    if (zLd(zLd(td + ZLT_ROOT_POOL)) != 0u64) { return 12i32 }
+    if (zMccGetAllocatedLocalObjectSize() != 0u64) { return 13i32 }
+
+    // --- F2 + F3: finalizer grows ZLT_FRAMES AND registers a late finalizer ---
+    g_lfFinRanPrimary = 0u64
+    g_lfFinRanLate = 0u64
+    g_lfLateObj = 0u64
+
+    let _ = zMccStartLocalRegion(0x21000u64)
+    let primaryFinObj = zMccNewLocalFinalizer(tiGrow, 32u32)
+    let lateFinObj = zMccNewLocalFinalizer(tiGrow, 32u32)
+    if (primaryFinObj == 0u64 || lateFinObj == 0u64) { return 14i32 }
+    g_lfLateObj = lateFinObj
+    let _ = zMccAddLocalFinalizer(primaryFinObj)
+
+    let framesBeforeGrow = zLd(td + ZLT_FRAMES)
+    let _ = zMccEndLocalRegion(0x21000u64)
+    let framesAfterGrow = zLd(td + ZLT_FRAMES)
+    if (framesAfterGrow == framesBeforeGrow) { return 15i32 }
+    if (g_lfFinRanPrimary != 1u64 || g_lfFinRanLate != 1u64) { return 16i32 }
+    if (zLd(td + ZLT_FRAME_DEPTH) != 0u64 || zLd(td + ZLT_FIN_COUNT) != 0u64) { return 17i32 }
+    if (zMccGetAllocatedLocalObjectSize() != 0u64) { return 18i32 }
+
+    // --- F4: skipped inner Ends (exception unwind) -> outer End unwinds all ---
+    g_lfUnwindFinOrder = 0u64
+    g_lfUnwindFinCount = 0u64
+
+    let _ = zMccStartLocalRegion(0x22010u64)
+    let o0 = zMccNewLocalFinalizer(tiUnwind, 32u32)
+    if (o0 == 0u64) { return 19i32 }
+    zSt(o0 + 8u64, 1u64)
+    let _ = zMccAddLocalFinalizer(o0)
+    let _ = allocHeapAndMaybeLocalWrite(ti, o0, o0 + 16u64)
+
+    let _ = zMccStartLocalRegion(0x22020u64)
+    let o1 = zMccNewLocalFinalizer(tiUnwind, 32u32)
+    if (o1 == 0u64) { return 20i32 }
+    zSt(o1 + 8u64, 2u64)
+    let _ = zMccAddLocalFinalizer(o1)
+    let _ = allocHeapAndMaybeLocalWrite(ti, o1, o1 + 16u64)
+
+    let _ = zMccStartLocalRegion(0x22030u64)
+    let o2 = zMccNewLocalFinalizer(tiUnwind, 32u32)
+    let o2Big = zMccNewLocalObject(ti, 4096u32)
+    if (o2 == 0u64 || o2Big == 0u64) { return 21i32 }
+    zSt(o2 + 8u64, 3u64)
+    let _ = zMccAddLocalFinalizer(o2)
+    let _ = allocHeapAndMaybeLocalWrite(ti, o2Big, o2Big + 8u64)
+
+    // Foreign End must still be a no-op when frames are live.
+    let bytesBeforeForeign = zMccGetAllocatedLocalObjectSize()
+    let _ = zMccEndLocalRegion(0xDEAD_0001u64)
+    if (zLd(td + ZLT_FRAME_DEPTH) != 3u64 || zMccGetAllocatedLocalObjectSize() != bytesBeforeForeign) {
+        return 22i32
+    }
+
+    // Skip inner 0x22030 and mid 0x22020 Ends; outer End(0x22010) must unwind all 3 in LIFO order.
+    let _ = zMccEndLocalRegion(0x22010u64)
+    if (g_lfUnwindFinCount != 3u64 || g_lfUnwindFinOrder != 321u64) { return 23i32 }
+    if (zLd(td + ZLT_FRAME_DEPTH) != 0u64 || zLd(td + ZLT_FIN_COUNT) != 0u64) { return 24i32 }
+    if (zLd(zLd(td + ZLT_ROOT_POOL)) != 0u64) { return 25i32 }
+    if (zMccGetAllocatedLocalObjectSize() != 0u64) { return 26i32 }
+
+    let _ = vmemRelease(tiUnwind, 256u64)
+    let _ = vmemRelease(tiGrow, 256u64)
     let _ = vmemRelease(ti, 256u64)
     return 0i32
 }

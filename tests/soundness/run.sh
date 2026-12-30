@@ -244,7 +244,8 @@ for name in heapLayout threadLayout schedulerLayout \
     buildPkgSnapshotOver64 timOuterTiRawArray recursiveOptionEnumKind \
     ehDemangleStackTraceFix pkgInitPurgeRevalidate \
     localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
-    waitqueueParkNoCjthread signalHandlerCapError; do
+    waitqueueParkNoCjthread signalHandlerCapError \
+    localRegionFormalFixes loaderFormalDlopenUnloadFixes; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

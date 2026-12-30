@@ -669,6 +669,33 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     return (r1 + r2 + r3) & 0u64
 }
 
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func dynFindLibForPkgLocked(cat: UInt64, pkgHdr: UInt64, pkgLibBase: UInt64): UInt64 {
+    if (pkgHdr == 0u64 && (pkgLibBase == 0u64 || rawReadU8(pkgLibBase) == 0u8)) {
+        return 0u64
+    }
+    let libs = rawReadU64(cat + DYN_HDR_LIBS)
+    let cnt = rawReadU64(cat + DYN_HDR_LIB_COUNT)
+    var i = 0u64
+    while (i < cnt) {
+        let e = libs + i * DYN_LIB_BYTES
+        let bn = rawReadU64(e + DYN_L_BASE_NAME)
+        if (bn != 0u64) {
+            if (pkgHdr != 0u64 && rawReadU64(e + DYN_L_IMAGE_HDR) == pkgHdr) {
+                return e
+            }
+            if (pkgLibBase != 0u64 && omCStrEquals(bn, pkgLibBase)) {
+                return e
+            }
+        }
+        i = i + 1u64
+    }
+    return 0u64
+}
+
 // Binds an already-registered image header to a library name/handle (useful for
 // dlopen callbacks, synthetic images, and platform loaders).
 @OverflowWrapping
@@ -679,11 +706,6 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
     if (libName == 0u64 || rawReadU8(libName) == 0u8) {
         return 0u64
     }
-    if (hdr != 0u64 && loaderImageSlot(hdr) == 0u64) {
-        if (loaderLibraryOnLoad(hdr, 1u32) == 0u64) {
-            return 0u64
-        }
-    }
     let cat = dynCatalog()
     if (cat == 0u64) {
         return 0u64
@@ -692,6 +714,29 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
     let lock = dynLockPtr(cat)
     futexMutexLock(lock)
     var entry = dynFindLibByBaseNameLocked(cat, bn)
+    while (true) {
+        // F1 (`BindWaitsForClosing`): never bind onto a CLOSING entry; drop the
+        // catalog lock, yield in a GC-safe region, and re-lookup until cleared.
+        if (entry != 0u64 && (rawReadU64(entry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) != 0u64) {
+            futexMutexUnlock(lock)
+            let (safeIn, safeTok) = loaderEnterSafe()
+            sysSchedYield()
+            loaderLeaveSafe(safeIn, safeTok)
+            futexMutexLock(lock)
+            entry = dynFindLibByBaseNameLocked(cat, bn)
+            continue
+        }
+        if (hdr != 0u64 && loaderImageSlot(hdr) == 0u64) {
+            futexMutexUnlock(lock)
+            if (loaderLibraryOnLoad(hdr, 1u32) == 0u64) {
+                return 0u64
+            }
+            futexMutexLock(lock)
+            entry = dynFindLibByBaseNameLocked(cat, bn)
+            continue
+        }
+        break
+    }
     if (entry == 0u64) {
         let libs = rawReadU64(cat + DYN_HDR_LIBS)
         let cnt = rawReadU64(cat + DYN_HDR_LIB_COUNT)
@@ -717,18 +762,34 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
         rawWriteU64(entry + DYN_L_BASE_NAME, dynDupCStr(bn))
         rawWriteU64(entry + DYN_L_FULL_PATH, dynDupCStr(libName))
     }
+    // F3 (`BindDropsDuplicate`): when a concurrent first-load already installed
+    // a handle on `entry`, keep the winner's handle and close our duplicate
+    // `handle` via `LOADER_HOOK_DLCLOSE` after releasing the catalog lock.
+    var dupHandle = 0u64
     if (handle != 0u64) {
-        rawWriteU64(entry + DYN_L_HANDLE, handle)
+        if (rawReadU64(entry + DYN_L_HANDLE) == 0u64) {
+            rawWriteU64(entry + DYN_L_HANDLE, handle)
+        } else {
+            dupHandle = handle
+        }
     }
-    if (hdr != 0u64) {
+    var needAttach = false
+    if (hdr != 0u64 && rawReadU64(entry + DYN_L_IMAGE_HDR) == 0u64) {
         rawWriteU64(entry + DYN_L_IMAGE_HDR, hdr)
         if ((loaderSlotGetFlags(hdr) & SLOT_FLAG_RETAINED) != 0u64) {
             rawWriteU64(entry + DYN_L_FLAGS, rawReadU64(entry + DYN_L_FLAGS) | DYN_LIB_FLAG_RETAINED)
         }
+        needAttach = true
     }
     let bnCopy = rawReadU64(entry + DYN_L_BASE_NAME)
     futexMutexUnlock(lock)
-    if (hdr != 0u64) {
+    if (dupHandle != 0u64) {
+        let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
+        if (dlcloseHook != 0u64) {
+            let _ = asmCallFn3(dlcloseHook, dupHandle, 0u64, 0u64)
+        }
+    }
+    if (needAttach) {
         // Associate image's packages with this library's basename.
         let pkgCnt = dynAttachPackagesToLib(hdr, bnCopy)
         futexMutexLock(lock)
@@ -897,14 +958,11 @@ public func loaderLoadCJLibrary(libName: UInt64): Int32 {
         }
         return LOADER_E_ARGS
     }
-    let flags = rawReadU64(entry + DYN_L_FLAGS)
-    if ((flags & DYN_LIB_FLAG_FAILED) != 0u64) {
-        if ((flags & DYN_LIB_FLAG_RETAINED) == 0u64) {
-            let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
-            if (dlcloseHook != 0u64) {
-                let _ = asmCallFn3(dlcloseHook, handle, 0u64, 0u64)
-            }
-        }
+    futexMutexLock(lock)
+    let boundEntry = dynFindLibByBaseNameLocked(cat, bn)
+    let failed = (boundEntry != 0u64 && (rawReadU64(boundEntry + DYN_L_FLAGS) & DYN_LIB_FLAG_FAILED) != 0u64)
+    futexMutexUnlock(lock)
+    if (failed) {
         return LOADER_E_ARGS
     }
     return LOADER_E_OK
@@ -1231,7 +1289,16 @@ func buildPackageSnapshot(source: UInt64, depth: UInt32): UInt64 {
         let tmpBytes = subCnt * 8u64
         let tmpSubs = anonMap(tmpBytes)
         if (tmpSubs != 0u64) {
-            let written = loaderCollectSubPackages(source, tmpSubs, subCnt)
+            // F2 (`PinSnapshotChildren`): collect child `PackageInfo*` pointers
+            // and pin every distinct owning library (`DYN_L_SYM_READERS += 1`)
+            // under a single `dynLockPtr(cat)` acquisition, skipping CLOSING libs.
+            var pinnedStack = VArray<UInt64, $32>(repeat: 0u64)
+            var pinState = VArray<UInt64, $3>(repeat: 0u64)
+            pinState[0] = UInt64(unsafe { CPointer<UInt64>(inout pinnedStack).toUIntNative() })
+            pinState[1] = 32u64
+            pinState[2] = 0u64
+            let pinStatePtr = UInt64(unsafe { CPointer<UInt64>(inout pinState).toUIntNative() })
+            let written = loaderCollectSubPackagesPinned(source, tmpSubs, subCnt, pinStatePtr)
             let copyCnt = if (written < subCnt) { written } else { subCnt }
             if (copyCnt > 0u64) {
                 let subArr = loaderArenaAlloc(copyCnt * 8u64)
@@ -1246,6 +1313,7 @@ func buildPackageSnapshot(source: UInt64, depth: UInt32): UInt64 {
                     rawWriteU64(snap + PKG_SNAP_OFF_SUBS, subArr)
                 }
             }
+            loaderReleasePinnedLibs(pinStatePtr)
             let _ = sysMunmap(tmpSubs, pageRound(tmpBytes))
         }
     }
@@ -1511,6 +1579,137 @@ public func loaderGetPackageGlobalFieldInfo(pkg: UInt64, index: UInt32): UInt64 
     return omPackageGetGlobalFieldInfo(pkg, index)
 }
 
+// Zero-alloc helper: collects sub-packages of `pkg` into `outBuf[0..cap)` while
+// atomically pinning every distinct non-closing owning library (`DYN_L_SYM_READERS += 1`)
+// under the same `dynLockPtr(cat)` acquisition. Closing libraries are skipped.
+// `pinState` is a 3-word buffer:
+//   [0] = pinBuf (in: stack buf, out: stack or anonMap overflow buf)
+//   [1] = pinCap (in: stack cap, out: pinCnt)
+//   [2] = pinMappedBytes (out: 0 if stack buf, else sysMunmap byte length)
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderCollectSubPackagesPinned(
+    pkg: UInt64, outBuf: UInt64, cap: UInt64, pinState: UInt64
+): UInt64 {
+    var pinBuf = rawReadU64(pinState)
+    var pinCap = rawReadU64(pinState + 8u64)
+    var pinCnt = 0u64
+    var pinMappedBytes = 0u64
+    rawWriteU64(pinState + 8u64, 0u64)
+    rawWriteU64(pinState + 16u64, 0u64)
+    if (pkg == 0u64 || outBuf == 0u64 || cap == 0u64) {
+        return 0u64
+    }
+    if (isPackageSnapshot(pkg)) {
+        let subCnt = UInt64(rawReadU32(pkg + PKG_SNAP_OFF_SUB_CNT))
+        let arr = rawReadU64(pkg + PKG_SNAP_OFF_SUBS)
+        var n = 0u64
+        while (n < subCnt && n < cap && arr != 0u64) {
+            rawWriteU64(outBuf + n * 8u64, rawReadU64(arr + n * 8u64))
+            n = n + 1u64
+        }
+        return n
+    }
+    let parentName = loaderGetPackageName(pkg)
+    if (parentName == 0u64 || rawReadU8(parentName) == 0u8) {
+        return 0u64
+    }
+    let cat = dynCatalogPeek()
+    if (cat == 0u64) {
+        return 0u64
+    }
+    let lock = dynLockPtr(cat)
+    futexMutexLock(lock)
+    let pkgs = rawReadU64(cat + DYN_HDR_PKGS)
+    let cnt = rawReadU64(cat + DYN_HDR_PKG_COUNT)
+    var written = 0u64
+    var i = 0u64
+    while (i < cnt && written < cap) {
+        let e = pkgs + i * DYN_PKG_BYTES
+        let child = rawReadU64(e + DYN_P_PKG_PTR)
+        if (child != 0u64 && child != pkg) {
+            let libEntry = dynFindLibForPkgLocked(cat, rawReadU64(e + DYN_P_HDR), rawReadU64(e + DYN_P_LIB_BASE))
+            if (libEntry == 0u64 || (rawReadU64(libEntry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) == 0u64) {
+                let childName = dataRefOffset64(child + OM_PKG_OFF_PACKAGE_NAME)
+                if (childName != 0u64 && pkgIsSubPackage(parentName, childName) != 0u32) {
+                    var okToRecord = true
+                    if (libEntry != 0u64) {
+                        var seen = false
+                        var k = 0u64
+                        while (k < pinCnt) {
+                            if (rawReadU64(pinBuf + k * 8u64) == libEntry) {
+                                seen = true
+                                break
+                            }
+                            k = k + 1u64
+                        }
+                        if (!seen) {
+                            if (pinCnt >= pinCap) {
+                                let newCap = if (pinCap > 0u64) { pinCap * 2u64 } else { 32u64 }
+                                let newBytes = newCap * 8u64
+                                let newBuf = anonMap(newBytes)
+                                if (newBuf == 0u64) {
+                                    okToRecord = false
+                                } else {
+                                    var c = 0u64
+                                    while (c < pinCnt) {
+                                        rawWriteU64(newBuf + c * 8u64, rawReadU64(pinBuf + c * 8u64))
+                                        c = c + 1u64
+                                    }
+                                    if (pinMappedBytes != 0u64) {
+                                        let _ = sysMunmap(pinBuf, pinMappedBytes)
+                                    }
+                                    pinBuf = newBuf
+                                    pinCap = newCap
+                                    pinMappedBytes = pageRound(newBytes)
+                                }
+                            }
+                            if (okToRecord) {
+                                let _ = atomicFetchAddU32(piU32Ptr(libEntry + DYN_L_SYM_READERS), 1u32)
+                                rawWriteU64(pinBuf + pinCnt * 8u64, libEntry)
+                                pinCnt = pinCnt + 1u64
+                            }
+                        }
+                    }
+                    if (okToRecord) {
+                        rawWriteU64(outBuf + written * 8u64, child)
+                        written = written + 1u64
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    futexMutexUnlock(lock)
+    rawWriteU64(pinState, pinBuf)
+    rawWriteU64(pinState + 8u64, pinCnt)
+    rawWriteU64(pinState + 16u64, pinMappedBytes)
+    return written
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderReleasePinnedLibs(pinState: UInt64): Unit {
+    let pinBuf = rawReadU64(pinState)
+    let pinCnt = rawReadU64(pinState + 8u64)
+    let pinMappedBytes = rawReadU64(pinState + 16u64)
+    var i = 0u64
+    while (i < pinCnt) {
+        let libEntry = rawReadU64(pinBuf + i * 8u64)
+        if (libEntry != 0u64) {
+            let _ = atomicFetchSubU32(piU32Ptr(libEntry + DYN_L_SYM_READERS), 1u32)
+        }
+        i = i + 1u64
+    }
+    if (pinMappedBytes != 0u64 && pinBuf != 0u64) {
+        let _ = sysMunmap(pinBuf, pinMappedBytes)
+    }
+}
+
 // Zero-alloc helper: collects direct/descendant sub-packages of `pkg` into `outBuf[0..cap)`.
 @OverflowWrapping
 @NoHeapAlloc
@@ -1545,14 +1744,18 @@ public func loaderCollectSubPackages(pkg: UInt64, outBuf: UInt64, cap: UInt64): 
     var found = 0u64
     var i = 0u64
     while (i < cnt) {
-        let child = rawReadU64(pkgs + i * DYN_PKG_BYTES + DYN_P_PKG_PTR)
+        let e = pkgs + i * DYN_PKG_BYTES
+        let child = rawReadU64(e + DYN_P_PKG_PTR)
         if (child != 0u64 && child != pkg) {
-            let childName = dataRefOffset64(child + OM_PKG_OFF_PACKAGE_NAME)
-            if (childName != 0u64 && pkgIsSubPackage(parentName, childName) != 0u32) {
-                if (outBuf != 0u64 && found < cap) {
-                    rawWriteU64(outBuf + found * 8u64, child)
+            let libEntry = dynFindLibForPkgLocked(cat, rawReadU64(e + DYN_P_HDR), rawReadU64(e + DYN_P_LIB_BASE))
+            if (libEntry == 0u64 || (rawReadU64(libEntry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) == 0u64) {
+                let childName = dataRefOffset64(child + OM_PKG_OFF_PACKAGE_NAME)
+                if (childName != 0u64 && pkgIsSubPackage(parentName, childName) != 0u32) {
+                    if (outBuf != 0u64 && found < cap) {
+                        rawWriteU64(outBuf + found * 8u64, child)
+                    }
+                    found = found + 1u64
                 }
-                found = found + 1u64
             }
         }
         i = i + 1u64
