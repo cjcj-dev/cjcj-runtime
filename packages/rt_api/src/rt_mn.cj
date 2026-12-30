@@ -156,6 +156,11 @@ func rtExitProcess(code: Int32): UInt64 {
     return 0u64
 }
 
+@When[os == "macOS" || os == "iOS" || env == "ohos" || env == "android"]
+const RT_DEFAULT_STACK_GROW: Bool = false
+@When[os != "macOS" && os != "iOS" && env != "ohos" && env != "android"]
+const RT_DEFAULT_STACK_GROW: Bool = true
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartMn(execute: UInt64): Int32 {
     @When[os == "Windows"]
@@ -173,14 +178,33 @@ func rtStartMn(execute: UInt64): Int32 {
     let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtWorkerHook
     let create: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtCreateWorker
     schedInstallWorkers(UInt64(CPointer<Unit>(hook).toUIntNative()), UInt64(CPointer<Unit>(create).toUIntNative()))
-    // CJCJ_COSTACK_KB controls the initial compiler guard, not the growth cap.
+    // CJCJ_COSTACK_KB / cjStackSize control initial coroutine stack size (KB).
+    // Targets or images compiled with --cj-stack-grow=false (Darwin, iOS,
+    // Android, OHOS) cannot call CJ_MCC_StackGrowStub, so they must start with
+    // a full demand-paged 8 MiB slot instead of 16 KiB.
+    let entryHdr = loaderImageForPC(execute)
+    let imgStackGrow = if (entryHdr != 0u64) {
+        cjHeaderGcFlags(entryHdr).stackGrowConfig != 0u8
+    } else {
+        RT_DEFAULT_STACK_GROW
+    }
     var costackKey: VArray<UInt8, $16> = [67,74,67,74,95,67,79,83,84,65,67,75,95,75,66,0]
+    var cjStackKey: VArray<UInt8, $12> = [99,106,83,116,97,99,107,83,105,122,101,0]
     var guardKey: VArray<UInt8, $17> = [67,74,67,74,95,83,84,65,67,75,95,71,85,65,82,68,0]
     let sizeVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout costackKey).toUIntNative())) }
+    let cjStackVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout cjStackKey).toUIntNative())) }
     let guardVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout guardKey).toUIntNative())) }
     let protect = guardVal != 0u64 && rtApiParsePosNumFromEnv(guardVal) == 1u64
-    var kb = if (sizeVal == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(sizeVal) }
-    if (kb == 0u64 || kb > 8192u64) { kb = 16u64 }
+    var kb = if (sizeVal != 0u64) {
+        rtApiParsePosNumFromEnv(sizeVal)
+    } else if (cjStackVal != 0u64) {
+        rtApiParseSizeFromEnv(cjStackVal)
+    } else {
+        0u64
+    }
+    if (kb == 0u64 || kb > 1048576u64) {
+        kb = if (imgStackGrow) { 16u64 } else { 8192u64 }
+    }
     if (protect) {
         if (kb < 128u64) { kb = 128u64 }
         let _ = schedLiveStackReversedSet(64u64 * 1024u64)
