@@ -118,7 +118,8 @@ public func schedVisitStoppedStacks(visit: CFunc<(UInt64, UInt64, UInt64, UInt64
     }
 }
 
-var g_stoppedCursor = CJT_SHARDS
+// Must be a literal matching CJT_SHARDS so `--freestanding` keeps it in `.data`.
+var g_stoppedCursor: UInt64 = 64u64
 
 // Lock in increasing order until End. The lists themselves are the snapshot,
 // so Begin is independent of task count and cannot fail to allocate. The

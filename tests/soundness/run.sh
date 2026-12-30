@@ -34,6 +34,190 @@ if n2c_files < 5:
     sys.exit(f"FAIL n2cStackPinGuard: expected >= 5 N2CStub asm files, found {n2c_files}")
 print(f"PASS n2cStackPinGuard ({n2c_files} asm targets)")
 PY
+# Under `cjc --freestanding`, package init functions are pruned; non-literal top-level
+# `var` initializers (const refs, shifts, expressions, calls) are silently zeroed into `.bss`.
+python3 - "$root/packages" <<'PY'
+from pathlib import Path
+import re, sys
+
+pkg_root = Path(sys.argv[1])
+lit_re = re.compile(r"^(?:(?:0[xX][0-9a-fA-F_]+|[0-9][0-9_]*)(?:[ui](?:8|16|32|64))?|true|false)$")
+zero_ctor_re = re.compile(
+    r"^(?:CPointer<[^>]+>\(\)"
+    r"|VArray<[^,]+,\s*\$\d+>\(repeat:\s*0(?:[ui](?:8|16|32|64))?\)"
+    r"|[A-Z][A-Za-z0-9_]*\((?:CPointer<[^>]+>\(\))?\))$"
+)
+var_re = re.compile(
+    r"^(?:(?:public|internal|private|protected)\s+)?var\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+)$"
+)
+checked = 0
+bad = []
+for p in sorted(pkg_root.rglob("*.cj")):
+    rel = p.relative_to(pkg_root)
+    if rel.parts[0] == "rt_wasm" or "tests" in rel.parts:
+        continue
+    depth = 0
+    in_block = False
+    for lineno, line in enumerate(p.read_text().splitlines(), 1):
+        i = 0
+        chars = []
+        start_depth = depth
+        while i < len(line):
+            if in_block:
+                if line[i:i + 2] == "*/":
+                    in_block = False
+                    i += 2
+                else:
+                    i += 1
+            elif line[i:i + 2] == "/*":
+                in_block = True
+                i += 2
+            elif line[i:i + 2] == "//":
+                break
+            elif line[i] == '"':
+                chars.append('"')
+                i += 1
+                while i < len(line):
+                    if line[i] == "\\" and i + 1 < len(line):
+                        i += 2
+                    elif line[i] == '"':
+                        chars.append('"')
+                        i += 1
+                        break
+                    else:
+                        i += 1
+            else:
+                ch = line[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                chars.append(ch)
+                i += 1
+        code = "".join(chars).strip()
+        if start_depth != 0:
+            continue
+        m = var_re.match(code)
+        if not m:
+            continue
+        checked += 1
+        name, rhs = m.group(1), m.group(2).strip()
+        if not (lit_re.match(rhs) or zero_ctor_re.match(rhs)):
+            bad.append(f"{rel}:{lineno}: {name} = {rhs}")
+if checked < 50:
+    sys.exit(f"FAIL freestandingGlobalsGuard(source): expected >= 50 top-level vars, scanned {checked}")
+if bad:
+    sys.exit("FAIL freestandingGlobalsGuard(source): non-literal top-level var initializer(s):\n  " + "\n  ".join(bad))
+print(f"PASS freestandingGlobalsGuard(source) ({checked} top-level vars)")
+PY
+# Verify compiled librt_sched.a places critical non-zero globals in data (D/d, not B/b/S/s)
+# with exact initial byte values across linux-x64, darwin-arm64, and darwin-x64.
+fg_pids=()
+for fg_plat in linux-x64 darwin-arm64 darwin-x64; do
+    (
+        cmake -S "$root" -B "$build/fg_$fg_plat" \
+            -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM="$fg_plat" \
+            -DCJCJ_BUILD_NATIVE=ON -DCJCJ_BUILD_WASM=OFF -DCJCJ_COMPILE_ONLY=ON >/dev/null
+        cmake --build "$build/fg_$fg_plat" --target cjcj-runtime-objects --parallel >/dev/null
+    ) &
+    fg_pids+=("$!")
+done
+for fg_pid in "${fg_pids[@]}"; do
+    wait "$fg_pid"
+done
+python3 - "$sdk/third_party/llvm/bin" "$build" <<'PY'
+from pathlib import Path
+import re, struct, subprocess, sys
+
+llvm_bin = Path(sys.argv[1])
+build = Path(sys.argv[2])
+llvm_nm = str(llvm_bin / "llvm-nm")
+llvm_ar = str(llvm_bin / "llvm-ar")
+llvm_objdump = str(llvm_bin / "llvm-objdump")
+
+targets = [
+    ("linux-x64", {"g_pageSize": 4096, "g_cjthreadStackReservedState": 8192, "g_stoppedCursor": 64}),
+    ("darwin-arm64", {"g_pageSize": 16384, "g_cjthreadStackReservedState": 8192, "g_stoppedCursor": 64}),
+    ("darwin-x64", {"g_pageSize": 4096, "g_cjthreadStackReservedState": 8192, "g_stoppedCursor": 64}),
+]
+mangled = {
+    "g_pageSize": "CN8rt_sched10g_pageSizeE",
+    "g_cjthreadStackReservedState": "CN8rt_sched28g_cjthreadStackReservedStateE",
+    "g_stoppedCursor": "CN8rt_sched15g_stoppedCursorE",
+}
+
+def read_section_bytes(obj: Path, sec_name: str) -> dict[int, int]:
+    sec_query = sec_name.split(",")[-1]
+    out = subprocess.check_output([llvm_objdump, "-s", "-j", sec_query, str(obj)], text=True)
+    data = {}
+    in_sec = False
+    for line in out.splitlines():
+        if line.startswith("Contents of section "):
+            in_sec = line.endswith(f"{sec_query}:")
+            continue
+        if not in_sec:
+            continue
+        m = re.match(r"^\s+([0-9a-fA-F]+)\s+(.*)$", line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        hex_field = m.group(2)[:35]
+        hex_str = "".join(hex_field.split())
+        raw = bytes.fromhex(hex_str)
+        for i, b in enumerate(raw):
+            data[addr + i] = b
+    return data
+
+errors = []
+for plat, expected_vals in targets:
+    archive = build / f"fg_{plat}" / "target" / "librt_sched.a"
+    if not archive.is_file():
+        sys.exit(f"FAIL freestandingGlobalsGuard: missing {archive}")
+    nm_out = subprocess.check_output([llvm_nm, "--defined-only", str(archive)], text=True)
+    prefix = "__" if plat.startswith("darwin-") else "_"
+    for name, expected in expected_vals.items():
+        sym = prefix + mangled[name]
+        matches = []
+        for line in nm_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == sym:
+                matches.append(parts[1])
+        if len(matches) != 1:
+            errors.append(f"{plat} {name} ({sym}): expected 1 definition in llvm-nm, found {matches}")
+            continue
+        sym_type = matches[0]
+        if sym_type not in ("D", "d"):
+            errors.append(f"{plat} {name} ({sym}): section type '{sym_type}' (must be D/d data, not bss/common)")
+            continue
+    extract_dir = build / f"fg_x_{plat}"
+    extract_dir.mkdir(exist_ok=True)
+    subprocess.check_call([llvm_ar, "x", str(archive)], cwd=str(extract_dir))
+    found_vals = {}
+    for obj in sorted(extract_dir.glob("*.o")):
+        syms_out = subprocess.check_output([llvm_objdump, "--syms", str(obj)], text=True)
+        for line in syms_out.splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            sym_name = parts[-1]
+            for name, expected in expected_vals.items():
+                if sym_name == prefix + mangled[name] and "O" in parts[1:-1]:
+                    sym_addr = int(parts[0], 16)
+                    sec_name = parts[parts.index("O") + 1]
+                    sec_bytes = read_section_bytes(obj, sec_name)
+                    if all((sym_addr + i) in sec_bytes for i in range(8)):
+                        raw8 = bytes(sec_bytes[sym_addr + i] for i in range(8))
+                        found_vals[name] = struct.unpack("<Q", raw8)[0]
+    for name, expected in expected_vals.items():
+        if name not in found_vals:
+            if not any(f"{plat} {name} " in e for e in errors):
+                errors.append(f"{plat} {name}: could not extract 8-byte initial value from {archive}")
+        elif found_vals[name] != expected:
+            errors.append(f"{plat} {name}: initial value {found_vals[name]} != expected {expected}")
+if errors:
+    sys.exit("FAIL freestandingGlobalsGuard(binary):\n  " + "\n  ".join(errors))
+print("PASS freestandingGlobalsGuard (linux-x64, darwin-arm64, darwin-x64)")
+PY
 cmake -S "$build/src" -B "$build/out" -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM=linux-x64 \
     -DCJCJ_LINK_OPTIONS="-Wl,--wrap=calloc,--wrap=free"
 cmake --build "$build/out" --target cjcj-runtime-merged cjcj-runtime-artifacts --parallel

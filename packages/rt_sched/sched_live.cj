@@ -51,7 +51,7 @@ import rt_sys.{
 import rt_sys.{VMEM_MAP_NORESERVE, VMEM_MADV_DONTNEED as STACK_DISCARD}
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.{
-    DARWIN_DEFAULT_PAGE_SIZE, VMEM_MADV_FREE as STACK_DISCARD, sysThreadSelf, sysThreadJoin,
+    VMEM_MADV_FREE as STACK_DISCARD, sysThreadSelf, sysThreadJoin,
     DarwinSigaction, sysSigaction, sysSigprocmask
 }
 @When[os == "Windows"]
@@ -232,12 +232,14 @@ public struct CJThreadKeysAbiBuf {
 // Exported via --defsym as CJ_GScheduleManager, CJ_GGetTlsFunc, CJ_GPageSize, etc.
 public var g_schedManagerAbi: SchedManagerAbiBuf = SchedManagerAbiBuf()
 public var g_getTlsFunc: UInt64 = 0u64
-@When[os == "macOS" || os == "iOS"]
-public var g_pageSize: UInt64 = DARWIN_DEFAULT_PAGE_SIZE
-@When[os != "macOS" && os != "iOS"]
+// Literal initializers keep every non-zero global in `.data` under `--freestanding`
+// (non-literal `const` refs or expressions are lowered to pruned package init funcs and zeroed in `.bss`).
+@When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
+public var g_pageSize: UInt64 = 16384u64
+@When[(os != "macOS" && os != "iOS") || arch != "aarch64"]
 public var g_pageSize: UInt64 = 4096u64
 public var g_cjthreadStackReservedSize: UInt64 = 4096u64
-public var g_cjthreadStackReservedState: UInt64 = 4096u64 << 1u64
+public var g_cjthreadStackReservedState: UInt64 = 8192u64
 public var g_cjthreadKeysAbi: CJThreadKeysAbiBuf = CJThreadKeysAbiBuf()
 public var g_logFunc: UInt64 = 0u64
 public var g_logEnable: UInt64 = 0u64
