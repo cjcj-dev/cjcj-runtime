@@ -13,6 +13,15 @@ linker="$root/../../scripts/wasm_link.sh"
 sysroot="${WASI_SDK_DIR:-$CANGJIE_HOME}/third_party/wasi-sysroot"
 node_bin="${NODE_BIN:-${NODE:-node}}"
 
+has_node=0
+if command -v "$node_bin" >/dev/null 2>&1; then
+    has_node=1
+fi
+node_has_exnref=0
+if [[ "$has_node" == 1 ]] && "$node_bin" --v8-options 2>&1 | grep -q -- '--experimental-wasm-exnref'; then
+    node_has_exnref=1
+fi
+
 # Locate a Wasmtime binary that supports `-W exceptions=y` (standard try_table/exnref EH).
 wasmtime_eh=""
 for cand in "${WASMTIME_BIN:-}" "$HOME/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
@@ -21,6 +30,11 @@ for cand in "${WASMTIME_BIN:-}" "$HOME/.local/wasmtime/wasmtime" "$(command -v w
         break
     fi
 done
+
+if [[ "$has_node" == 0 && -z "$wasmtime_eh" ]]; then
+    echo "ERROR: neither Node ($node_bin) nor an exception-capable Wasmtime is available" >&2
+    exit 1
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -157,27 +171,54 @@ for mode in off on; do
 
     "$CANGJIE_HOME/bin/cjc" "${args[@]}" "$root"/*.cj --output-type=staticlib -o tests.a
 
-    # 1. Legacy EH (wasm32-wasi / wasm32-js ABI): run under Node.
+    # 1. Legacy EH (wasm32-wasi / wasm32-js ABI): link always, execute under Node when available.
     "$linker" "${link[@]}" "$lib/crt1-command.o" tests.a worker.o start.o eh_jspi_legacy.o "$lib/libc.a" -o tests.wasm
-    CJW_FORBID_EXIT_134=1 timeout 60 "$node_bin" "$work/run_node_wasi.mjs" tests.wasm A | tee stdout
-    grep -Eq '^PASS [1-9][0-9]*$' stdout
+    if [[ "$has_node" == 1 ]]; then
+        CJW_FORBID_EXIT_134=1 timeout 60 "$node_bin" "$work/run_node_wasi.mjs" tests.wasm A | tee stdout
+        grep -Eq '^PASS [1-9][0-9]*$' stdout
+    else
+        echo "  (Node unavailable; linked tests.wasm, skipping legacy EH execution)"
+    fi
 
     # 2. Standard EH try_table/exnref (wasm32-wasip2 / wasm32-wasip3 ABI):
-    #    Run under Wasmtime (-W exceptions=y) for threads=off, and under Node (--experimental-wasm-exnref) for both modes.
+    #    Execute under Wasmtime (`${wt_run[@]}`) when available (and threads supported),
+    #    and under Node (`--experimental-wasm-exnref`) when available.
     "$linker" "${link[@]}" "$lib/crt1-command.o" tests.a worker.o start.o eh_jspi_std.o "$lib/libc.a" -o tests_std.wasm
-    if [[ "$mode" == "off" && -n "$wasmtime_eh" ]]; then
-        echo "wasm32-wasi (standard EH try_table) threads=$mode via $wasmtime_eh"
-        timeout 60 "$wasmtime_eh" -W exceptions=y tests_std.wasm A | tee stdout_std
-        grep -Eq '^PASS [1-9][0-9]*$' stdout_std
+    ran_std=0
+    if [[ -n "$wasmtime_eh" ]]; then
+        wt_ok=1
+        if [[ "$mode" == "on" ]]; then
+            # Wasmtime 51+ removed `-S threads=y`; skip threaded Wasmtime run cleanly if unsupported.
+            printf '\000asm\001\000\000\000' > "$work/empty.wasm"
+            probe="$("$wasmtime_eh" "${wt_run[@]}" "$work/empty.wasm" 2>&1 || true)"
+            if printf '%s\n' "$probe" | grep -qi 'no longer supported\|unknown option'; then
+                wt_ok=0
+            fi
+        fi
+        if [[ "$wt_ok" == 1 ]]; then
+            echo "wasm32-wasi (standard EH try_table) threads=$mode via $wasmtime_eh"
+            timeout 60 "$wasmtime_eh" "${wt_run[@]}" tests_std.wasm A | tee stdout_std
+            grep -Eq '^PASS [1-9][0-9]*$' stdout_std
+            ran_std=1
+        else
+            echo "  (Wasmtime $wasmtime_eh does not support -S threads=y; skipping threads=$mode Wasmtime run)"
+        fi
     fi
-    echo "wasm32-wasi (standard EH try_table) threads=$mode via $node_bin --experimental-wasm-exnref"
-    CJW_FORBID_EXIT_134=1 timeout 60 "$node_bin" --experimental-wasm-exnref "$work/run_node_wasi.mjs" tests_std.wasm A | tee stdout_std_node
-    grep -Eq '^PASS [1-9][0-9]*$' stdout_std_node
+    if [[ "$has_node" == 1 && "$node_has_exnref" == 1 ]]; then
+        echo "wasm32-wasi (standard EH try_table) threads=$mode via $node_bin --experimental-wasm-exnref"
+        CJW_FORBID_EXIT_134=1 timeout 60 "$node_bin" --experimental-wasm-exnref "$work/run_node_wasi.mjs" tests_std.wasm A | tee stdout_std_node
+        grep -Eq '^PASS [1-9][0-9]*$' stdout_std_node
+        ran_std=1
+    fi
+    if [[ "$mode" == "off" && "$ran_std" == 0 && "$has_node" == 0 ]]; then
+        echo "ERROR: standard EH execution did not run for threads=off" >&2
+        exit 1
+    fi
 done
 
 # 3. End-to-end Cangjie `try { throw ... } catch` + rethrow + throw-in-static-init test
-#    linked against our newly built rt_wasm runtime (requires wasm32_wasi_cjnative std modules).
-if [[ -d "$CANGJIE_HOME/modules/wasm32_wasi_cjnative" ]]; then
+#    linked against our newly built rt_wasm runtime (requires Node + wasm32_wasi_cjnative std modules).
+if [[ "$has_node" == 1 && -d "$CANGJIE_HOME/modules/wasm32_wasi_cjnative" ]]; then
     echo "wasm32-wasi end-to-end Cangjie try/throw/catch + rethrow"
     cmake -S "$root/../.." -B "$work/rt_build" \
         -DCANGJIE_HOME="$CANGJIE_HOME" -DCJCJ_TARGET_PLATFORM=wasm32-wasi \

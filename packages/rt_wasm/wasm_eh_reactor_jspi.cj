@@ -1186,18 +1186,36 @@ func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-func enterFiber(fiberAddr: UInt32, hostSP: UInt32): Unit {
+func enterFiberEx(fiberAddr: UInt32, hostSP: UInt32, propagateExc: Bool): Unit {
     let _ = unsafe { cjw_host_context() }
     unsafe { cjw_heap_lock() }
     // Write only header fields (+0..+12) so fiber->context (+16) mutated by
     // cjw_switch_context is never overwritten with a stale struct snapshot.
     let owner = wasmReadU32(fiberAddr + 12u32)
+    var exc: UInt32 = 0u32
+    if (propagateExc) {
+        let cur = unsafe { cjw_context() }
+        exc = wasmReadU32(cur + 16u32)
+        if (exc != 0u32) {
+            wasmWriteU32(cur + 16u32, 0u32)
+        }
+    }
     wasmWriteU32(fiberAddr + 0u32, hostSP)
     wasmWriteU32(fiberAddr + 4u32, g_activeFiber)
     let host = unsafe { cjw_switch_context(owner, false) }
     wasmWriteU32(fiberAddr + 8u32, host)
+    if (exc != 0u32) {
+        wasmWriteU32(owner + 16u32, exc)
+    }
     g_activeFiber = fiberAddr
     unsafe { cjw_heap_unlock() }
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func enterFiber(fiberAddr: UInt32, hostSP: UInt32): Unit {
+    enterFiberEx(fiberAddr, hostSP, false)
 }
 
 @C
@@ -1245,7 +1263,36 @@ public func cjw_fiber_suspend(fiberAddr: UInt32, sp: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_fiber_resume(fiberAddr: UInt32, hostSP: UInt32): Unit {
-    enterFiber(fiberAddr, hostSP)
+    enterFiberEx(fiberAddr, hostSP, false)
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_fiber_resume_unwind(fiberAddr: UInt32, hostSP: UInt32): Unit {
+    enterFiberEx(fiberAddr, hostSP, true)
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func destroyFiberEx(fiberAddr: UInt32, sp: UInt32, propagateExc: Bool): Unit {
+    workerSet(WORKER_ROOT, 0u32)
+    checkFiberStack(fiberAddr, sp)
+    unsafe { cjw_heap_lock() }
+    let parent = wasmReadU32(fiberAddr + 4u32)
+    let host = wasmReadU32(fiberAddr + 8u32)
+    let exc = if (propagateExc) { wasmReadU32(unsafe { cjw_context() } + 16u32) } else { 0u32 }
+    let _ = unsafe { cjw_switch_context(host, true) }
+    if (exc != 0u32) {
+        wasmWriteU32(host + 16u32, exc)
+    }
+    g_activeFiber = parent
+    unsafe {
+        cjw_heap_unlock()
+        free(CPointer<Unit>(wasmMemPtr(fiberAddr - JSPI_FIBER_OFFSET)))
+    }
 }
 
 @C
@@ -1253,17 +1300,15 @@ public func cjw_fiber_resume(fiberAddr: UInt32, hostSP: UInt32): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_fiber_destroy(fiberAddr: UInt32, sp: UInt32): Unit {
-    workerSet(WORKER_ROOT, 0u32)
-    checkFiberStack(fiberAddr, sp)
-    unsafe { cjw_heap_lock() }
-    let parent = wasmReadU32(fiberAddr + 4u32)
-    let host = wasmReadU32(fiberAddr + 8u32)
-    let _ = unsafe { cjw_switch_context(host, true) }
-    g_activeFiber = parent
-    unsafe {
-        cjw_heap_unlock()
-        free(CPointer<Unit>(wasmMemPtr(fiberAddr - JSPI_FIBER_OFFSET)))
-    }
+    destroyFiberEx(fiberAddr, sp, false)
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+public func cjw_fiber_destroy_unwind(fiberAddr: UInt32, sp: UInt32): Unit {
+    destroyFiberEx(fiberAddr, sp, true)
 }
 
 @When[arch == "wasm32"]

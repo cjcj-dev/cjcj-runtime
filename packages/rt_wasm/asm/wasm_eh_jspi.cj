@@ -20,8 +20,10 @@ __cpp_exception:
 
     .functype cjw_fiber_create (i32) -> (i32)
     .functype cjw_fiber_destroy (i32, i32) -> ()
+    .functype cjw_fiber_destroy_unwind (i32, i32) -> ()
     .functype cjw_fiber_suspend (i32, i32) -> (i32)
     .functype cjw_fiber_resume (i32, i32) -> ()
+    .functype cjw_fiber_resume_unwind (i32, i32) -> ()
 
     .section .text.cjw_wasm_throw,"",@
     .hidden cjw_wasm_throw
@@ -122,7 +124,7 @@ cjw_jspi_entry:
     local.get 2
     i32.load 0
     global.set __stack_pointer
-    call cjw_fiber_destroy
+    call cjw_fiber_destroy_unwind
     rethrow 0
     end_try
     local.get 2
@@ -134,17 +136,19 @@ cjw_jspi_entry:
     end_function
 
     // void cjw_fiber_import(fiber, importFn, arg). Pivots back to hostSP across the import.
+    // Save the returned hostSP in local 4 so unwind does not leak a throwing import's frame into fiber->hostSP.
     .section .text.cjw_fiber_import,"",@
     .hidden cjw_fiber_import
     .globl cjw_fiber_import
     .type cjw_fiber_import,@function
 cjw_fiber_import:
     .functype cjw_fiber_import (i32, i32, i32) -> ()
-    .local i32
+    .local i32, i32
     local.get 0
     global.get __stack_pointer
     local.tee 3
     call cjw_fiber_suspend
+    local.tee 4
     global.set __stack_pointer
     try
     local.get 2
@@ -152,10 +156,10 @@ cjw_fiber_import:
     call_indirect (i32) -> ()
     catch_all
     local.get 0
-    global.get __stack_pointer
+    local.get 4
     local.get 3
     global.set __stack_pointer
-    call cjw_fiber_resume
+    call cjw_fiber_resume_unwind
     rethrow 0
     end_try
     local.get 0
@@ -259,23 +263,25 @@ cjw_jspi_entry:
     local.get 2
     i32.load 0
     global.set __stack_pointer
-    call cjw_fiber_destroy
+    call cjw_fiber_destroy_unwind
     local.get 3
     throw_ref
     end_function
 
     // void cjw_fiber_import(fiber, importFn, arg) in standard try_table encoding.
+    // Save the returned hostSP in local 4 so unwind does not leak a throwing import's frame into fiber->hostSP.
     .section .text.cjw_fiber_import,"",@
     .hidden cjw_fiber_import
     .globl cjw_fiber_import
     .type cjw_fiber_import,@function
 cjw_fiber_import:
     .functype cjw_fiber_import (i32, i32, i32) -> ()
-    .local i32, exnref
+    .local i32, i32, exnref
     local.get 0
     global.get __stack_pointer
     local.tee 3
     call cjw_fiber_suspend
+    local.tee 4
     global.set __stack_pointer
     block () -> (exnref)
     try_table (catch_all_ref 0)
@@ -290,13 +296,13 @@ cjw_fiber_import:
     call cjw_fiber_resume
     return
     end_block
-    local.set 4
+    local.set 5
     local.get 0
-    global.get __stack_pointer
+    local.get 4
     local.get 3
     global.set __stack_pointer
-    call cjw_fiber_resume
-    local.get 4
+    call cjw_fiber_resume_unwind
+    local.get 5
     throw_ref
     end_function
 "#, options(att_syntax))

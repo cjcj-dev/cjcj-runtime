@@ -495,9 +495,13 @@ public func cjw_selfhost_alloc_redzone(size: UInt32): UInt32 {
         cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
         return 0u32
     }
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     checkRedzones()
     let p = unsafe { cjw_heap_alloc(size + CJW_RZ_BYTES) }
-    if (p == 0u32) { return 0u32 }
+    if (p == 0u32) {
+        if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+        return 0u32
+    }
     let cell = unsafe { cjw_heap_object_bytes(p) }
     if (cell > size) {
         wasmFillMem(p + size, CJW_RZ_FILL, cell - size)
@@ -507,6 +511,7 @@ public func cjw_selfhost_alloc_redzone(size: UInt32): UInt32 {
             let nextCap = if (g_shRzCap != 0u32) { g_shRzCap * 2u32 } else { 256u32 }
             let grown = realloc(CPointer<Unit>(wasmMemPtr(g_shRzEntries)), UIntNative(nextCap) * sizeOf<CjwRedzoneEntry>())
             if (grown.isNull()) {
+                if (WASM_THREADS) { cjw_heap_unlock() }
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return 0u32
             }
@@ -520,6 +525,7 @@ public func cjw_selfhost_alloc_redzone(size: UInt32): UInt32 {
         CPointer<CjwRedzoneEntry>(wasmMemPtr(g_shRzEntries)).write(Int64(g_shRzCount), entry)
         g_shRzCount += 1u32
     }
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
     return p
 }
 

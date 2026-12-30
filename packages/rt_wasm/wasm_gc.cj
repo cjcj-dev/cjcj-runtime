@@ -335,7 +335,10 @@ func ensureGCTibDepth(ti: UInt32, depth: Int32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_ti_ensure_gctib(ti: UInt32): UInt32 {
-    return ensureGCTibDepth(ti, 0i32)
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
+    let res = ensureGCTibDepth(ti, 0i32)
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return res
 }
 
 // ---- GCTib Tracing & Verifier Probes (CjWasmHeap.c:848-993) -------------------
@@ -579,17 +582,27 @@ public func cjw_finalizer_of(obj: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_finalizer_register(obj: UInt32): Unit {
-    if (obj == 0u32 || unsafe { cjw_finalizer_of(obj) } == 0u32) { return }
+    if (obj == 0u32) { return }
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
+    ensureHeap()
+    if (unsafe { cjw_finalizer_of(obj) } == 0u32) {
+        if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+        return
+    }
     unsafe {
         var i: UInt32 = 0u32
         while (i < g_nfinalizers) {
-            if (p_finalizers().read(Int64(i)) == obj) { return }
+            if (p_finalizers().read(Int64(i)) == obj) {
+                if (WASM_THREADS) { cjw_heap_unlock() }
+                return
+            }
             i += 1u32
         }
         if (g_nfinalizers == g_capFinalizers) {
             let cap = if (g_capFinalizers != 0u32) { g_capFinalizers * 2u32 } else { 64u32 }
             let buf = realloc(CPointer<Unit>(p_finalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
+                if (WASM_THREADS) { cjw_heap_unlock() }
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
@@ -603,6 +616,7 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
             while (cap < need) { cap *= 2u32 }
             let buf = realloc(CPointer<Unit>(p_pendingFinalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
+                if (WASM_THREADS) { cjw_heap_unlock() }
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return
             }
@@ -612,6 +626,7 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
         p_finalizers().write(Int64(g_nfinalizers), obj)
         g_nfinalizers += 1u32
     }
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
 }
 
 @NoHeapAlloc
@@ -865,6 +880,7 @@ func updateThreshold(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_enable(): Unit {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     unsafe {
         g_gcEvery = UInt8(cjw_selfhost_env(0u32))
@@ -877,6 +893,7 @@ public func cjw_gc_enable(): Unit {
     }
     g_collecting = 1u8
     refreshFastBudget()
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
 }
 
 @C
@@ -892,10 +909,12 @@ public func cjw_gc_enabled(): Int32 {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_set_auto_threshold(bytes: UInt32): Unit {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     g_fixedThreshold = 1u8
     g_autoThreshold = bytes
     refreshFastBudget()
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
 }
 
 @NoHeapAlloc
@@ -991,8 +1010,11 @@ public func cjw_collect(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_arena_bytes(): UInt32 {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     flushFastBytes()
-    return UInt32(g_stats_liveBytes)
+    let live = UInt32(g_stats_liveBytes)
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
+    return live
 }
 
 // The self-hosted heap has no per-thread buffers to return.
@@ -1037,6 +1059,7 @@ public func cjw_runtime_heap_bytes(): UInt32 { return UInt32(g_stats_heapBytes) 
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_get_stats(out: CPointer<CjwGcStatsAbi>): Unit {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     flushFastBytes()
     var abi = CjwGcStatsAbi()
     abi.heapBytes = UInt32(g_stats_heapBytes)
@@ -1051,6 +1074,7 @@ public func cjw_gc_get_stats(out: CPointer<CjwGcStatsAbi>): Unit {
     abi.collections = g_stats_collections
     abi.chunks = g_stats_chunks
     abi.derivedGCTibs = g_stats_derivedGCTibs
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
     unsafe { out.write(0, abi) }
 }
 
@@ -1060,12 +1084,15 @@ public func cjw_gc_get_stats(out: CPointer<CjwGcStatsAbi>): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStatsAbi>): Unit {
+    if (WASM_THREADS) { unsafe { cjw_heap_lock() } }
     ensureHeap()
     if (g_inGc != 0u8) {
+        if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
         cjwFail(CJW_ERR_INTEGRITY, CJW_RC_GC_INTEGRITY)
         return
     }
     g_inGc = 1u8
+    if (WASM_THREADS) { unsafe { cjw_world_stop() } }
     refreshFastBudget()
     g_gcMemEnd = UInt64(wasmMemorySizePages()) * UInt64(CJW_WASM_PAGE)
     updateStaticTiLimit()
@@ -1106,6 +1133,7 @@ public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStatsAbi>): Unit {
     }
     g_verify = 0u8
     g_inGc = 0u8
+    if (WASM_THREADS) { unsafe { cjw_world_resume() } }
     refreshFastBudget()
     var abi = CjwHeapVerifyStatsAbi()
     abi.objects = UInt32(g_vstats_objects)
@@ -1113,6 +1141,7 @@ public func cjw_gc_verify_heap(out: CPointer<CjwHeapVerifyStatsAbi>): Unit {
     abi.nonHeapRefs = UInt32(g_vstats_nonHeapRefs)
     abi.untraceable = UInt32(g_vstats_untraceable)
     abi.unmarkedHeapWords = UInt32(g_vstats_unmarkedHeapWords)
+    if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
     unsafe { out.write(0, abi) }
 }
 

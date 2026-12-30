@@ -337,10 +337,45 @@ func jspiImportNormal(_: CPointer<Unit>): Unit {
 @NoStackGrow
 @OverflowWrapping
 func jspiImportThrow(data: CPointer<Unit>): Unit {
-    var framePad = VArray<UInt64, $8>(repeat: 0u64)
+    // Allocate a 128-byte frame on the host stack before throwing to verify
+    // cjw_fiber_import restores savedHostSP instead of leaking the frame into fiber->hostSP.
+    var framePad = VArray<UInt64, $16>(repeat: 0u64)
     let p = unsafe { CPointer<UInt64>(inout framePad) }
     unsafe { p.write(0, 9u64) }
+    unsafe { p.write(15, 11u64) }
     unsafe { CJ_MCC_ThrowException(UInt32(data.toUIntNative())) }
+}
+
+var g_jspiCaughtInFiberOk: UInt32 = 0u32
+var g_jspiCaughtInFiberExc: UInt32 = 0u32
+
+@C
+struct CjwFiberCatchCall {
+    var fiber: UInt32 = 0u32
+    var excObj: UInt32 = 0u32
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiInvokeThrowingImport(data: CPointer<Unit>): Unit {
+    let c = unsafe { CPointer<CjwFiberCatchCall>(data).read(0) }
+    unsafe { cjw_jspi_fiber_call(c.fiber, jspiImportThrow, CPointer<Unit>(wasmMemPtr(c.excObj))) }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiCatchImportThrowBody(fiber: UInt32, data: CPointer<Unit>): Unit {
+    var call = CjwFiberCatchCall()
+    call.fiber = fiber
+    call.excObj = UInt32(data.toUIntNative())
+    let ok = unsafe { cjw_call_catching(jspiInvokeThrowingImport, CPointer<Unit>(inout call)) }
+    g_jspiCaughtInFiberOk = if (!ok) { 1u32 } else { 0u32 }
+    g_jspiCaughtInFiberExc = unsafe { cjw_inflight_exception() }
+    unsafe { CJ_MCC_EndCatch() }
 }
 
 @C
@@ -434,7 +469,7 @@ func testJspiFiberPivotAndUnwind(): Unit {
         check(cjw_active_fiber() == 0u32 && cjw_jspi_stack_limit() == 0u32 && cjw_wasm_sp() == hostSp, 72u32)
 
         // 2. Exception unwinding out of fiber body must destroy fiber, restore host SP,
-        //    and leave g_activeFiber == 0 so subsequent fibers work cleanly.
+        //    propagate inFlightException back to host context, and leave g_activeFiber == 0.
         let ti = makeTypeInfo(CJW_KIND_CLASS, 16u32, 0u32)
         let excObj = CJ_MCC_NewObject(ti, 16u32)
         g_jspiFiberSp = 0u32
@@ -443,15 +478,27 @@ func testJspiFiberPivotAndUnwind(): Unit {
         check(!okBodyThrow, 73u32)
         check(g_jspiFiberSp >= g_jspiFiberLimit && g_jspiFiberSp <= g_jspiFiberAddr && g_jspiFiberSp != hostSp, 74u32)
         check(cjw_active_fiber() == 0u32 && cjw_jspi_stack_limit() == 0u32 && cjw_wasm_sp() == hostSp, 75u32)
+        check(cjw_inflight_exception() == excObj, 81u32)
         CJ_MCC_EndCatch()
 
-        // 3. Exception unwinding out of cjw_fiber_import must resume & destroy fiber and restore host SP.
+        // 3. Exception unwinding out of cjw_fiber_import (with 128B host frame) caught INSIDE
+        //    the fiber must propagate inFlightException into the fiber, clear host inFlightException
+        //    (no host leak), and preserve exact hostSP when cjw_jspi_entry returns normally.
+        g_jspiCaughtInFiberOk = 0u32
+        g_jspiCaughtInFiberExc = 0u32
+        cjw_jspi_entry(jspiCatchImportThrowBody, CPointer<Unit>(wasmMemPtr(excObj)))
+        check(g_jspiCaughtInFiberOk == 1u32 && g_jspiCaughtInFiberExc == excObj, 82u32)
+        check(cjw_wasm_sp() == hostSp && cjw_inflight_exception() == 0u32 && cjw_active_fiber() == 0u32, 83u32)
+
+        // 4. Exception unwinding out of cjw_fiber_import all the way out of cjw_jspi_entry
+        //    must resume & destroy fiber, propagate inFlightException back to host, and restore host SP.
         let okImportThrow = cjw_call_catching(jspiRunThrowImportEntry, CPointer<Unit>(wasmMemPtr(excObj)))
         check(!okImportThrow, 76u32)
         check(cjw_active_fiber() == 0u32 && cjw_jspi_stack_limit() == 0u32 && cjw_wasm_sp() == hostSp, 77u32)
+        check(cjw_inflight_exception() == excObj, 84u32)
         CJ_MCC_EndCatch()
 
-        // 4. Subsequent fiber entry still works cleanly (not wedged).
+        // 5. Subsequent fiber entry still works cleanly (not wedged).
         g_jspiFiberAddr = 0u32
         cjw_jspi_entry(jspiNormalBody, CPointer<Unit>())
         check(g_jspiFiberAddr != 0u32 && cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 78u32)
@@ -558,6 +605,7 @@ public func rt_wasm_run_all_tests(): Int32 {
         testJspiFiberPivotAndUnwind()
         testTypeInfoSyncAndMath()
         testConcurrentRootsAndHandles()
+        testConcurrentFinalizersAndVerify()
         testTaskDispatch()
         if (g_failCount == 0i64) {
             let _ = putchar(80i32) // 'P'
@@ -759,5 +807,104 @@ func testConcurrentRootsAndHandles(): Unit {
         let errs = ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_mtErrors), CJW_MEM_ACQUIRE)
         check(errs == 0u32 && g_lastErrorCode == CJW_ERR_NONE && g_ninternal == baseInternal, 80u32)
         CJ_MCC_RemoveExportedRef(pin)
+    }
+}
+
+// T11: Multi-threaded cjw_finalizer_register + cjw_gc_verify_heap + stats under WASM_THREADS
+var g_mtFinTi: UInt32 = 0u32
+var g_mtFinReady: UInt32 = 0u32
+var g_mtFinStart: UInt32 = 0u32
+var g_mtFinDone: UInt32 = 0u32
+var g_mtFinErrors: UInt32 = 0u32
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func mtNoopFinalizer(_: UInt32, _: UInt32): Unit {}
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func mtFinalizerWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    unsafe {
+        let ti = g_mtFinTi
+        var objs = VArray<UInt32, $120>(repeat: 0u32)
+        let base = UInt32(CPointer<UInt32>(inout objs).toUIntNative())
+        var i: UInt32 = 0u32
+        while (i < 120u32) {
+            let obj = CJ_MCC_NewObject(ti, 16u32)
+            if (obj == 0u32) {
+                let _ = ptrAtomicFetchAdd<UInt32>(CPointer<UInt32>(inout g_mtFinErrors), 1u32, CJW_MEM_SEQ_CST)
+            }
+            wasmWriteU32(base + i * 4u32, obj)
+            i += 1u32
+        }
+        let _ = ptrAtomicFetchAdd<UInt32>(CPointer<UInt32>(inout g_mtFinReady), 1u32, CJW_MEM_SEQ_CST)
+        let startP = CPointer<UInt32>(inout g_mtFinStart)
+        while (ptrAtomicLoad<UInt32>(startP, CJW_MEM_ACQUIRE) == 0u32) {
+            cjw_safepoint()
+        }
+        i = 0u32
+        while (i < 120u32) {
+            let obj = wasmReadU32(base + i * 4u32)
+            if (obj != 0u32) {
+                cjw_finalizer_register(obj)
+            }
+            i += 1u32
+        }
+        let _ = cjw_arena_bytes()
+        let _ = ptrAtomicFetchAdd<UInt32>(CPointer<UInt32>(inout g_mtFinDone), 1u32, CJW_MEM_SEQ_CST)
+    }
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func testConcurrentFinalizersAndVerify(): Unit {
+    if (!WASM_THREADS) { return }
+    unsafe {
+        let finFn: CFunc<(UInt32, UInt32) -> Unit> = mtNoopFinalizer
+        let finIdx = UInt32(CPointer<Unit>(finFn).toUIntNative())
+        let ti = makeTypeInfo(CJW_KIND_CLASS, 16u32, 0u32)
+        wasmWriteU8(ti + CJW_TI_FLAG_OFFSET, CJW_FLAG_HAS_FINALIZER_BIT)
+        wasmWriteU32(ti + CJW_TI_SOURCE_GENERIC_OFFSET, finIdx)
+        g_mtFinTi = ti
+        let finBefore = g_nfinalizers
+        g_lastErrorCode = CJW_ERR_NONE
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_mtFinReady), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_mtFinStart), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_mtFinDone), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_mtFinErrors), 0u32, CJW_MEM_RELEASE)
+
+        let workerFn: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit> = mtFinalizerWorker
+        let fnAddr = UInt32(CPointer<Unit>(workerFn).toUIntNative())
+        var spawned: UInt32 = 0u32
+        while (spawned < 4u32) {
+            let tid = CJ_MCC_NewCJThreadNoReturn(fnAddr, 0u32, 0u32, 0u32)
+            if (tid != 0u32) { spawned += 1u32 } else { break }
+        }
+        check(spawned == 4u32, 85u32)
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_mtFinReady), CJW_MEM_ACQUIRE) < spawned) {
+            cjw_safepoint()
+        }
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_mtFinStart), 1u32, CJW_MEM_RELEASE)
+
+        // Concurrently verify heap, query stats, and register finalizers while 4 workers hammer cjw_finalizer_register.
+        var verifyOk = true
+        var vstats = CjwHeapVerifyStatsAbi()
+        var gstats = CjwGcStatsAbi()
+        var pIter: UInt32 = 0u32
+        while (pIter < 12u32) {
+            let o = CJ_MCC_NewObject(ti, 16u32)
+            if (o != 0u32) { cjw_finalizer_register(o) }
+            cjw_gc_verify_heap(inout vstats)
+            cjw_gc_get_stats(inout gstats)
+            if (vstats.objects == 0u32 || gstats.liveBytes == 0u32) { verifyOk = false }
+            pIter += 1u32
+        }
+
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_mtFinDone), CJW_MEM_ACQUIRE) < spawned) {
+            cjw_safepoint()
+        }
+        let errs = ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_mtFinErrors), CJW_MEM_ACQUIRE)
+        // Exact count check: 4*120 + 12 = 492 newly registered finalizers (no lost updates under contention).
+        let added = g_nfinalizers - finBefore
+        check(errs == 0u32 && verifyOk && g_lastErrorCode == CJW_ERR_NONE && added == 492u32, 86u32)
     }
 }

@@ -90,10 +90,22 @@ if [[ "${SKIP_CROSS}" == 0 ]]; then
         cmake --build "${build}" --target cjcj-runtime-wasm --parallel
         echo "  PASS: wasm32-wasi threads=${mode}"
     done
-    if command -v "${WASMTIME_BIN:-wasmtime}" >/dev/null; then
+    wasm_node="${NODE_BIN:-${NODE:-node}}"
+    has_wasm_runner=0
+    if command -v "${wasm_node}" >/dev/null 2>&1; then
+        has_wasm_runner=1
+    else
+        for wt_cand in "${WASMTIME_BIN:-}" "$HOME/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
+            if [[ -n "${wt_cand}" && -x "${wt_cand}" ]] && "${wt_cand}" -W help 2>&1 | grep -q 'exceptions\[=y|n\]'; then
+                has_wasm_runner=1
+                break
+            fi
+        done
+    fi
+    if [[ "${has_wasm_runner}" == 1 ]]; then
         CJC_SDK_DIR="${SDK_DIR}" bash "${ROOT_DIR}/packages/rt_wasm/tests/run_wasm32_test.sh"
     else
-        echo "  Wasm execution skipped because Wasmtime is unavailable"
+        echo "  Wasm execution skipped because neither Node nor an exception-capable Wasmtime is available"
     fi
 else
     echo "[3/4] Cross checks skipped"
