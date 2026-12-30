@@ -4398,6 +4398,8 @@ func schedTrampWqTimerCb(node: UInt64): UInt64 {
 public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UInt64, toHead: Bool): Int32 {
     if (wq == 0u64) { return ERRNO_WQ_DOESNT_EXIST }
     if (ns <= 0) { return ERRNO_WQ_DURATION_INVALID }
+    let curCjt = tlsGetCJThread()
+    if (curCjt == 0u64) { return ERRNO_SCHD_CJTHREAD_NULL }
     var localNode: VArray<UInt64, $6> = VArray<UInt64, $6>(repeat: 0u64)
     var isTimeout: UInt32 = 0u32
     let untimed = ns == LLONG_MAX_I64
@@ -4428,7 +4430,7 @@ public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UIn
         }
     }
     rawWriteU64(node + WQN_OFF_QUEUE, wq)
-    rawWriteU64(node + WQN_OFF_CJT, tlsGetCJThread())
+    rawWriteU64(node + WQN_OFF_CJT, curCjt)
     rawWriteU64(node + WQN_OFF_PREV, 0u64)
     rawWriteU64(node + WQN_OFF_NEXT, 0u64)
     rawWriteU64(node + WQN_OFF_TIMER, 0u64)
@@ -4452,7 +4454,13 @@ public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UIn
     let unlockFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampWqParkUnlock
     let unlockAddr = UInt64(CPointer<Unit>(unlockFn).toUIntNative())
     if (untimed) {
-        let _ = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+        let parkErr = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+        if (parkErr != 0i32) {
+            wqUnlinkNode(wq, node)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+            spinUnlockAddr(wq + WQ_OFF_LOCK)
+            return parkErr
+        }
         return 0i32
     }
     let _ = memAddU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
@@ -4468,7 +4476,24 @@ public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UIn
         return ERRNO_WQ_MALLOC_FAILED
     }
     rawWriteU64(node + WQN_OFF_TIMER, t)
-    let _ = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+    let parkErr = schedLiveCJThreadPark(unlockAddr, 0u32, wq)
+    if (parkErr != 0i32) {
+        if (schedLiveTimerTryStop(t) == 0i32) {
+            wqUnlinkNode(wq, node)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+            let _ = schedLiveTimerRelease(t)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+            schedFree(node)
+        } else {
+            wqUnlinkNode(wq, node)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_NWAIT), 1u32)
+            rawWriteU64(node + WQN_OFF_TIMER, 0u64)
+            let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
+            let _ = schedLiveTimerRelease(t)
+        }
+        spinUnlockAddr(wq + WQ_OFF_LOCK)
+        return parkErr
+    }
     if (isTimeout != 0u32) {
         return WAIT_QUEUE_TIMEOUT_ERR
     }
@@ -5706,13 +5731,13 @@ public var g_rtCmdSlabAddr: UInt64 = 0u64
 public var g_rtCmdSlabBytes: UInt64 = 0u64
 
 // Per-OS-thread fallback table for `threadObject` & `coErrno` when running outside a CJThread
-// (256 slots * 24 bytes = 6144 bytes -> 8192 bytes anon slab: tid@0, threadObj@8, coErrno@16)
-const FALLBACK_TLS_MAX: UInt64 = 256u64
-const FALLBACK_TLS_SLOT_BYTES: UInt64 = 24u64
-const FALLBACK_TLS_SLAB_BYTES: UInt64 = 8192u64
-const FALLBACK_TLS_OFF_TID: UInt64 = 0u64
-const FALLBACK_TLS_OFF_OBJ: UInt64 = 8u64
-const FALLBACK_TLS_OFF_ERRNO: UInt64 = 16u64
+// (2048 slots * 24 bytes = 49152 bytes anon slab: tid@0, threadObj@8, coErrno@16)
+public const FALLBACK_TLS_MAX: UInt64 = 2048u64
+public const FALLBACK_TLS_SLOT_BYTES: UInt64 = 24u64
+const FALLBACK_TLS_SLAB_BYTES: UInt64 = (FALLBACK_TLS_MAX * FALLBACK_TLS_SLOT_BYTES + 4095u64) & (!4095u64)
+public const FALLBACK_TLS_OFF_TID: UInt64 = 0u64
+public const FALLBACK_TLS_OFF_OBJ: UInt64 = 8u64
+public const FALLBACK_TLS_OFF_ERRNO: UInt64 = 16u64
 
 public var g_fallbackTlsSlab: UInt64 = 0u64
 public var g_fallbackTlsLock: UInt32 = 0u32
@@ -5750,12 +5775,34 @@ func ensureFallbackTlsSlot(): UInt64 {
         i = i + 1u64
     }
     if (freeSlot != 0u64) {
-        rawWriteU64(freeSlot + FALLBACK_TLS_OFF_TID, tid)
-        rawWriteU64(freeSlot + FALLBACK_TLS_OFF_OBJ, 0u64)
+        memStU64(u64ToU64Ptr(freeSlot + FALLBACK_TLS_OFF_OBJ), 0u64, MEMORY_ORDER_RELEASE)
         rawWriteU64(freeSlot + FALLBACK_TLS_OFF_ERRNO, 0u64)
+        memStU64(u64ToU64Ptr(freeSlot + FALLBACK_TLS_OFF_TID), tid, MEMORY_ORDER_RELEASE)
     }
     spinUnlockAddr(lockAddr)
     return freeSlot
+}
+
+// Reclaims the calling OS thread's fallback TLS slot on thread detach/exit.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveReleaseFallbackTlsSlot(): Unit {
+    let slab = memLdU64(unsafe { CPointer<UInt64>(inout g_fallbackTlsSlab) }, MEMORY_ORDER_ACQUIRE)
+    if (slab == 0u64) { return }
+    let tid = UInt64(Int64(sysGetTid()))
+    let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_fallbackTlsLock).toUIntNative() })
+    spinLockAddr(lockAddr)
+    var i: UInt64 = 0u64
+    while (i < FALLBACK_TLS_MAX) {
+        let slot = slab + i * FALLBACK_TLS_SLOT_BYTES
+        if (rawReadU64(slot + FALLBACK_TLS_OFF_TID) == tid) {
+            memStU64(u64ToU64Ptr(slot + FALLBACK_TLS_OFF_OBJ), 0u64, MEMORY_ORDER_RELEASE)
+            rawWriteU64(slot + FALLBACK_TLS_OFF_ERRNO, 0u64)
+            memStU64(u64ToU64Ptr(slot + FALLBACK_TLS_OFF_TID), 0u64, MEMORY_ORDER_RELEASE)
+            break
+        }
+        i = i + 1u64
+    }
+    spinUnlockAddr(lockAddr)
 }
 
 // =============================================================================

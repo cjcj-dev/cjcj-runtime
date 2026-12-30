@@ -994,9 +994,9 @@ public func zGlobalsPublishMasks(cfg: ZColorState): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
+public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Bool {
     if (endAddr <= startAddr) {
-        return
+        return false
     }
     let starts = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeStart)) }
     let ends = unsafe { CPointer<UInt64>(CPointer<ZHeapRangeTable100>(inout g_cjHeapRangeEnd)) }
@@ -1008,12 +1008,12 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
                 g_cjHeapStart = startAddr
                 g_cjHeapEnd = endAddr
             }
-            return
+            return true
         }
         i = i + 1u64
     }
-    if (g_cjHeapRangeCount >= 100u64) {
-        return
+    if (g_cjHeapRangeCount >= UInt64(Z_MAX_VIRTUAL_RESERVATIONS)) {
+        return false
     }
     unsafe { starts.write(Int64(g_cjHeapRangeCount), startAddr) }
     unsafe { ends.write(Int64(g_cjHeapRangeCount), endAddr) }
@@ -1025,6 +1025,7 @@ public func zGlobalsPublishHeapRange(startAddr: UInt64, endAddr: UInt64): Unit {
         if (startAddr < g_cjHeapStart) { g_cjHeapStart = startAddr }
         if (endAddr > g_cjHeapEnd) { g_cjHeapEnd = endAddr }
     }
+    return true
 }
 
 @OverflowWrapping

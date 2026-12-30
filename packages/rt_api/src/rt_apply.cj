@@ -2,8 +2,9 @@
 // arguments, sret buffers, and trailing type metadata for the platform N2C stub.
 package rt_api
 
-import rt_asm.{asmReadSp}
-import rt_mem.{rawReadU64, rawReadU32, rawReadU8, rawWriteU64, rawMemCopy}
+import rt_asm.{asmReadSp, asmReadFp}
+import rt_eh.{ehEnterApplyBoundary, ehLeaveApplyBoundary, ehArmRethrowC2R}
+import rt_mem.{atomicLoadAcquireU64, rawReadU64, rawReadU32, rawReadU8, rawWriteU64, rawMemCopy}
 import rt_loader.{
     omMethodIsInitializer, omMethodGetEntryPoint, omMethodGetGenericParameterInfo,
     loaderGetMethodReturnType, loaderGetActualParameterInfo, loaderGetOrCreateTypeInfo,
@@ -12,7 +13,8 @@ import rt_loader.{
     TI_OFF_SUPER, TI_OFF_GCTIB, TI_OFF_FLAG, TI_MODIFIER_UNKNOWN_SIZE, TI_OFF_REFLECT,
     EI_OFF_MODIFIER, omTypeIsEnumCtor, miKnownEnumReceiver,
     omTypeGetReflectionVersion, omTypeGetModifier, omTypeIsZeroSizedEnum,
-    loaderGetEnumConstructorInfoFromAny
+    loaderGetEnumConstructorInfoFromAny, tiIsGenericInstance,
+    META_KIND_RAWARRAY, META_KIND_VARRAY, META_KIND_CPOINTER, TT_OFF_REFLECT_INFO
 }
 import rt_obj.{
     isRefTypeKind, TYPE_KIND_NOTHING, TYPE_KIND_UNIT, TYPE_KIND_BOOL, TYPE_KIND_INT_NATIVE,
@@ -38,6 +40,9 @@ foreign func ApplyCangjieMethodStubFloat32(args: UInt64, stackBytes: UInt64, ent
 
 @FastNative
 foreign func ApplyCangjieMethodStubFloat64(args: UInt64, stackBytes: UInt64, entry: UInt64, tls: UInt64, sret: UInt64): Float64
+
+@FastNative
+foreign func CJ_MCC_ThrowException(ex: UInt64): Unit
 
 @When[arch == "aarch64"]
 const APPLY_GPRS: UInt64 = 8u64
@@ -187,15 +192,25 @@ func rtResolveGenericType(method: UInt64, gti: UInt64, types: UInt64, gcnt: UInt
             }
         }
         let declTi = rawReadU64(method + MI_OFF_DECLARING_TYPE)
-        if (declTi == 0u64 || rawReadU8(declTi + TI_OFF_TYPE_ARGS_NUM) == 0u8) { return 0u64 }
-        let ri = rawReadU64(declTi + TI_OFF_REFLECT)
+        if (declTi == 0u64 || !tiIsGenericInstance(declTi)) { return 0u64 }
+        var ri = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(declTi + TI_OFF_REFLECT)) })
+        if (ri == 0u64) {
+            let src = rawReadU64(declTi + TI_OFF_SOURCE_GENERIC)
+            if (src != 0u64) { ri = rawReadU64(src + TT_OFF_REFLECT_INFO) }
+        }
         let declGti = if (ri != 0u64) { rawReadU64(ri + RI_OFF_DECLARING_GTI) } else { 0u64 }
         if (declGti == 0u64) { return 0u64 }
         let dCnt = UInt64(rawReadU8(declGti + GTI_OFF_ARGS_NUM))
         let dArr = rawReadU64(declGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-        let tArgs = rawReadU64(declTi + TI_OFF_TYPE_ARGS)
+        var tArgs = rawReadU64(declTi + TI_OFF_TYPE_ARGS)
+        var tLimit = dCnt
+        let dKind = Int8(rawReadU8(declTi + UInt64(TI64_TYPE_OFFSET)))
+        if (tArgs == 0u64 && (dKind == META_KIND_RAWARRAY || dKind == META_KIND_CPOINTER || dKind == META_KIND_VARRAY)) {
+            tArgs = declTi + TI_OFF_SUPER
+            tLimit = if (dCnt > 1u64) { 1u64 } else { dCnt }
+        }
         var idx = 0u64
-        while (idx < dCnt && dArr != 0u64 && tArgs != 0u64) {
+        while (idx < tLimit && dArr != 0u64 && tArgs != 0u64) {
             if (rawReadU64(dArr + idx * 8u64) == gti) {
                 return rawReadU64(tArgs + idx * 8u64)
             }
@@ -207,8 +222,8 @@ func rtResolveGenericType(method: UInt64, gti: UInt64, types: UInt64, gcnt: UInt
         let tt = rawReadU64(gti + GTI_OFF_SOURCE_GENERIC)
         let cnt = UInt64(rawReadU8(gti + GTI_OFF_ARGS_NUM))
         let gArr = rawReadU64(gti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-        if (tt == 0u64 || cnt == 0u64 || cnt > 16u64 || gArr == 0u64) { return 0u64 }
-        var resolved = VArray<UInt64, $16>(repeat: 0u64)
+        if (tt == 0u64 || cnt == 0u64 || cnt > 256u64 || gArr == 0u64) { return 0u64 }
+        var resolved = VArray<UInt64, $256>(repeat: 0u64)
         let resolvedPtr = UInt64(unsafe { CPointer<UInt64>(inout resolved).toUIntNative() })
         var idx = 0u64
         while (idx < cnt) {
@@ -274,22 +289,21 @@ func rtSnapshot(frame: UInt64, obj: UInt64, ti: UInt64, layout: UInt64): UInt64 
     return dst
 }
 
-const TT_OFF_REFLECT_INFO: UInt64 = 40u64
-
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtEnumWord(frame: UInt64, obj: UInt64, ti: UInt64, receiver: Bool): UInt64 {
     let sup = rawReadU64(ti + TI_OFF_SUPER)
     let parent = if (omTypeIsEnumCtor(ti) != 0u32 && sup != 0u64) { sup } else { ti }
     if (parent == 0u64) { return APPLY_INVALID }
-    let directInfo = rawReadU64(parent + TI_OFF_REFLECT)
+    let directInfo = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(parent + TI_OFF_REFLECT)) })
+    let isTempEnum = Int8(rawReadU8(parent + UInt64(TI64_TYPE_OFFSET))) == TYPE_KIND_TEMP_ENUM
     var info = directInfo
     if (info == 0u64) {
         let src = rawReadU64(parent + TI_OFF_SOURCE_GENERIC)
         if (src != 0u64) { info = rawReadU64(src + TT_OFF_REFLECT_INFO) }
     }
-    if (info == 0u64) { return APPLY_INVALID }
-    let flags = rawReadU32(info + EI_OFF_MODIFIER)
-    if (omTypeIsZeroSizedEnum(ti) != 0u32) { return 0u64 }
+    if (!isTempEnum && info == 0u64) { return APPLY_INVALID }
+    let flags = if (isTempEnum) { 0x4000u32 } else { rawReadU32(info + EI_OFF_MODIFIER) }
+    if (!isTempEnum && omTypeIsZeroSizedEnum(ti) != 0u32) { return 0u64 }
     if ((flags & 0x2000u32) != 0u32) {
         if (rawReadU32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET)) == 0u32) { return 0u64 }
         return UInt64(rawReadU32(obj + 8u64))
@@ -348,7 +362,8 @@ func rtApply(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt64, 
     // frame[3]: pinned sret object (always unpinned even if callee overwrites frame[2])
     // frame[4]: pointer to off-heap intrusive ZGC root-range node (never stack-allocated,
     //           so an exception unwinding past rtApply never leaves a dangling stack node)
-    var roots = VArray<UInt64, $5>(repeat: 0u64)
+    // frame[5]: escaping exception ref captured at ApplyCangjieMethodStub EH boundary
+    var roots = VArray<UInt64, $6>(repeat: 0u64)
     let frame = UInt64(unsafe { CPointer<UInt64>(inout roots).toUIntNative() })
     let result = rtApplyImpl(method, receiver, generic, actual, thisTi, isStatic, frame)
     let rootNode = rawReadU64(frame + 32u64)
@@ -372,6 +387,13 @@ func rtApply(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt64, 
     if (copy != 0u64) { zRuntimePinArray(copy, false) }
     let sretPin = rawReadU64(frame + 24u64)
     if (sretPin != 0u64) { zRuntimePinArray(sretPin, false) }
+    let escapedEx = rawReadU64(frame + 40u64)
+    if (escapedEx != 0u64) {
+        let tls = unsafe { rtCarrierTls() }
+        if (tls != 0u64) { rawWriteU64(tls + CARRIER_GROW_REQUEST, 0u64) }
+        ehArmRethrowC2R()
+        unsafe { CJ_MCC_ThrowException(escapedEx) }
+    }
     return result
 }
 
@@ -559,7 +581,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
     while (i < argc) {
         let param = loaderGetActualParameterInfo(method, UInt32(i))
         if (param == 0u64) { return 0u64 }
-        let pTi = rawReadU64(param + PI_OFF_TYPE)
+        let pTi = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(param + PI_OFF_TYPE)) })
         if (pTi == 0u64) { return 0u64 }
         let k = Int8(rawReadU8(pTi + UInt64(TI64_TYPE_OFFSET)))
         let obj = zMccReadRefField(0u64, data + i * 8u64)
@@ -626,6 +648,7 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
     }
 
     var result = 0u64
+    let prevApply = ehEnterApplyBoundary(asmReadFp())
     if (!hasSret && (kind == TYPE_KIND_FLOAT16 || kind == TYPE_KIND_FLOAT32)) {
         var f32 = VArray<Float32, $1>(repeat: 0.0f32)
         f32[0] = unsafe { ApplyCangjieMethodStubFloat32(args, spill, entry, tls, sretArg) }
@@ -636,6 +659,11 @@ func rtApplyImpl(method: UInt64, receiver: UInt64, generic: UInt64, actual: UInt
         result = rawReadU64(UInt64(unsafe { CPointer<Float64>(inout f64).toUIntNative() }))
     } else {
         result = unsafe { ApplyCangjieMethodStub(args, spill, entry, tls, sretArg) }
+    }
+    let escapedEx = ehLeaveApplyBoundary(prevApply)
+    if (escapedEx != 0u64) {
+        rawWriteU64(frame + 40u64, escapedEx)
+        return 0u64
     }
 
     if (sret1) {

@@ -147,10 +147,20 @@ public func miValueRecordFootprint(size: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 func fiEnumHasKind(ti: UInt64, modifier: UInt32): Bool {
-    var info = xmEnumInfo(ti)
-    if (omTypeIsEnumCtor(ti) != 0u32) {
-        info = xmEnumInfo(rawReadU64(ti + TI_OFF_SUPER))
+    if (ti == 0u64) {
+        return false
     }
+    var parent = ti
+    if (omTypeIsEnumCtor(ti) != 0u32) {
+        parent = rawReadU64(ti + TI_OFF_SUPER)
+    }
+    if (parent == 0u64) {
+        return false
+    }
+    if (Int8(rawReadU8(parent + TI_OFF_TYPE)) == META_KIND_TEMP_ENUM) {
+        return modifier == FI_MODIFIER_ENUM_KIND1
+    }
+    let info = xmEnumInfo(parent)
     return info != 0u64 && (rawReadU32(info + EI_OFF_MODIFIER) & modifier) != 0u32
 }
 

@@ -284,7 +284,7 @@ func timGenericLookup(mgr: UInt64, tt: UInt64, count: UInt32, args: UInt64): UIn
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timGenericInsert(mgr: UInt64, tt: UInt64, count: UInt32, args: UInt64, ti: UInt64): Unit {
     let table = mgr + TIM_OFF_FAST_TABLE
-    if ((rawReadU64(table + TFM_TABLE_OFF_SIZE) + 1u64) * 10u64 >= TIM_FAST_MAP_CAP * 7u64) { return }
+    if ((rawReadU64(table + TFM_TABLE_OFF_SIZE) + 1u64) * 10u64 >= TIM_FAST_MAP_CAP * 7u64) { return } // BOUNDED_CACHE_OK: misses fall back to growable TIM_OFF_DESCS
     let bytes = UInt64(count) * 8u64
     let extra = if (count > TFM_MAX_INLINE_ARGS) { bytes } else { 0u64 }
     let entry = loaderArenaAlloc(TIM_FAST_ENTRY_BYTES + extra)

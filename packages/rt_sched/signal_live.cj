@@ -62,7 +62,8 @@ const CJ_SIGACT_SIZE = 24u64
 const SIGSET_BYTES = 128u64
 @When[os != "macOS" && os != "iOS"]
 const SIG_NSIG: Int32 = 65i32
-const SIG_MAX_HANDLERS: UInt32 = 16u32
+const SIG_MAX_HANDLERS: UInt32 = 64u32
+const SIG_MAX_HANDLERS_U64: UInt64 = 64u64
 
 const SIG_ILL: Int32 = 4i32
 const SIG_TRAP: Int32 = 5i32
@@ -117,12 +118,13 @@ const CJ_SIGACT_SIZE: UInt64 = 144u64
 const CJ_SIGACT_OFF_FN: UInt64 = 0u64
 const CJ_SIGACT_OFF_MASK: UInt64 = 8u64
 
-// Per-signal `SignalSlot` (16 + 152 + 16*144 = 2472B -> 2480B aligned):
+// Per-signal `SignalSlot` (16 + 152 + SIG_MAX_HANDLERS * CJ_SIGACT_SIZE):
 const SLOT_OFF_MARKED: UInt64 = 0u64         // UInt32 (0 or 1)
-const SLOT_OFF_COUNT: UInt64 = 4u64          // UInt32 (handler stack depth <= 16)
+const SLOT_OFF_COUNT: UInt64 = 4u64          // UInt32 (handler stack depth <= SIG_MAX_HANDLERS)
 const SLOT_OFF_ORIG_ACT: UInt64 = 8u64       // 152B struct sigaction
-const SLOT_OFF_HANDLERS: UInt64 = 160u64     // 16 * 144B SignalAction array
-const SLOT_STRIDE: UInt64 = 160u64 + 16u64 * CJ_SIGACT_SIZE
+const SLOT_OFF_HANDLERS: UInt64 = 160u64     // SIG_MAX_HANDLERS * CJ_SIGACT_SIZE SignalAction array
+const SLOT_STRIDE: UInt64 = 160u64 + SIG_MAX_HANDLERS_U64 * CJ_SIGACT_SIZE
+const SIG_SNAP_BYTES: UInt64 = SIG_MAX_HANDLERS_U64 * CJ_SIGACT_SIZE
 
 // =============================================================================
 // 2. Global Signal State (Zero-Initialized `.bss`, Lock-Free Pending Array)
@@ -147,7 +149,8 @@ func ensureSigSlots(): UInt64 {
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
     ptr = g_sigSlotsPtr
     if (ptr == 0u64) {
-        ptr = schedCalloc(UInt64(SIG_NSIG) * SLOT_STRIDE)
+        // Reserve one trailing off-heap snapshot buffer for the single dispatcher CJThread.
+        ptr = schedCalloc(UInt64(SIG_NSIG) * SLOT_STRIDE + SIG_SNAP_BYTES)
         g_sigSlotsPtr = ptr
     }
     spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
@@ -361,9 +364,8 @@ func dispatchOneSignal(sig: Int32): Unit {
     let slots = g_sigSlotsPtr
     if (slots == 0u64 || sig <= 0i32 || sig >= SIG_NSIG) { return }
     let slot = sigSlotAddr(slots, sig)
-    // Snapshot handler stack under lock (up to 16 entries)
-    var localSnap: VArray<UInt64, $288> = VArray<UInt64, $288>(repeat: 0u64) // 16 * 144 = 2304B
-    let snapAddr = UInt64(unsafe { CPointer<UInt8>(inout localSnap).toUIntNative() })
+    // Snapshot handler stack into the dedicated off-heap dispatcher buffer (no large stack frame).
+    let snapAddr = slots + UInt64(SIG_NSIG) * SLOT_STRIDE
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
     let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
     if (cnt > 0u32) {
@@ -463,17 +465,19 @@ public func schedLiveSignalMarkSig(sig: Int32): UInt64 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSignalAddHandler(sig: Int32, saPtr: UInt64): UInt64 {
-    if (sig <= 0i32 || sig >= SIG_NSIG || saPtr == 0u64) { return 0u64 }
+    if (sig <= 0i32 || sig >= SIG_NSIG || saPtr == 0u64) { return 1u64 }
     let slots = ensureSigSlots()
-    if (slots == 0u64) { return 0u64 }
+    if (slots == 0u64) { return 1u64 }
     let slot = sigSlotAddr(slots, sig)
     var needReg = false
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
     let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
-    if (cnt < SIG_MAX_HANDLERS) {
-        rawMemCopy(slot + SLOT_OFF_HANDLERS + UInt64(cnt) * CJ_SIGACT_SIZE, saPtr, CJ_SIGACT_SIZE)
-        rawWriteU32(slot + SLOT_OFF_COUNT, cnt + 1u32)
+    if (cnt >= SIG_MAX_HANDLERS) {
+        spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
+        return 1u64
     }
+    rawMemCopy(slot + SLOT_OFF_HANDLERS + UInt64(cnt) * CJ_SIGACT_SIZE, saPtr, CJ_SIGACT_SIZE)
+    rawWriteU32(slot + SLOT_OFF_COUNT, cnt + 1u32)
     if (rawReadU32(slot + SLOT_OFF_MARKED) == 0u32) {
         rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
         needReg = true

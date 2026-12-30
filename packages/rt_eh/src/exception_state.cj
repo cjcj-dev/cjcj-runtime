@@ -24,7 +24,7 @@ import rt_mem.{
     rawMemZero
 }
 
-public const EH_MAX_THREADS: Int64 = 2048
+public const EH_MAX_THREADS: Int64 = 8192
 public const EH_MAX_TRACE_FRAMES: Int64 = 64
 
 // Per-thread `ExceptionWrapper` slot layout (640 bytes = 128B header + 64 * 8B trace PCs):
@@ -40,6 +40,8 @@ public const EH_SLOT_OFF_THROW_COUNT: UInt64 = 64u64
 public const EH_SLOT_OFF_TRACE_COUNT: UInt64 = 72u64
 const EH_SLOT_OFF_INIT_RETURN: UInt64 = 80u64
 const EH_SLOT_OFF_SOF_PENDING: UInt64 = 88u64
+const EH_SLOT_OFF_APPLY_FP: UInt64 = 96u64
+const EH_SLOT_OFF_RETHROW_C2R: UInt64 = 104u64
 public const EH_SLOT_OFF_TRACE_PCS: UInt64 = 128u64
 const EH_SAVED_CONTEXT: UInt64 = 640u64
 public const EH_SLOT_BYTES: UInt64 = 896u64
@@ -75,6 +77,7 @@ func ehTableGet(): UInt64 {
     }
     let base = r.valU64()
     futexMutexInit(ehTableLock(base))
+    rawWriteU64(base + 8u64, UInt64(EH_MAX_THREADS))
     let prev = atomicCasValU64(rootSlot, 0u64, base)
     if (prev == 0u64) {
         return base

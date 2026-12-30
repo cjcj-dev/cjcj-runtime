@@ -17,7 +17,7 @@
 package rt_loader
 
 import rt_asm.{asmCallFn3, asmCallFn3WithTls}
-import rt_sys.{osAddrWait32, osAddrWakeAll32, sysSchedYield}
+import rt_sys.{osAddrWait32, osAddrWakeAll32, sysSchedYield, sysMunmap}
 import rt_mem.{
     atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32,
     FutexMutex,
@@ -70,11 +70,11 @@ const PKG_SNAP_OFF_SUBS: UInt64 = 72u64
 const PKG_SNAP_BYTES: UInt64 = 80u64
 
 // Off-heap dynamic-library & package catalog tables.
-const DYN_MAX_LIBS: UInt64 = 256u64
+const DYN_MAX_LIBS: UInt64 = 1024u64
 const DYN_LIB_BYTES: UInt64 = 64u64
-const DYN_MAX_PKGS: UInt64 = 1024u64
+const DYN_MAX_PKGS: UInt64 = 8192u64
 const DYN_PKG_BYTES: UInt64 = 32u64
-const DYN_MAX_SYMS: UInt64 = 512u64
+const DYN_MAX_SYMS: UInt64 = 4096u64
 const DYN_SYM_BYTES: UInt64 = 24u64
 
 // Catalog header offsets (64B).
@@ -313,11 +313,11 @@ func dynIndexImagePackages(hdr: UInt64, libBaseName: UInt64): UInt64 {
                 }
                 k = k + 1u64
             }
-            if (idx == DYN_MAX_PKGS && cnt < DYN_MAX_PKGS) {
+            if (idx == DYN_MAX_PKGS && cnt < DYN_MAX_PKGS) { // BOUNDED_CACHE_OK: 8192-slot package catalog index; slots reused on unload
                 idx = cnt
                 rawWriteU64(cat + DYN_HDR_PKG_COUNT, cnt + 1u64)
             }
-            if (idx < DYN_MAX_PKGS) {
+            if (idx < DYN_MAX_PKGS) { // BOUNDED_CACHE_OK: 8192-slot package catalog index; slots reused on unload
                 let dst = pkgs + idx * DYN_PKG_BYTES
                 rawWriteU64(dst + DYN_P_HDR, hdr)
                 rawWriteU64(dst + DYN_P_PKG_PTR, cur)
@@ -404,28 +404,35 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     let pkgCnt = dynIndexImagePackages(address, 0u64)
     // Only startup images belong to rtPrepareMain. dlopen may run
     // several dependency constructors before the requested image.
-    let slot = loaderImageSlot(address)
-    if (loaderGetRuntimeHook(LOADER_HOOK_DLOPEN) == 0u64) {
-        if (slot != 0u64) {
-            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_INIT_PENDING)
-        }
-        var exists = false
-        var q = 0u64
-        while (q < g_pendingInitCount) {
-            if (g_pendingInitHdrs[Int64(q)] == address) {
-                exists = true
-                break
+    let reg = loaderRegistryPeek()
+    if (reg != 0u64) {
+        let regLock = registryLock(reg)
+        futexMutexLock(regLock)
+        let sIdx = findSlotLocked(reg, address)
+        let slot = if (sIdx >= 0) { loaderSlotAddr(reg, sIdx) } else { 0u64 }
+        if (loaderGetRuntimeHook(LOADER_HOOK_DLOPEN) == 0u64) {
+            if (slot != 0u64) {
+                rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_INIT_PENDING)
             }
-            q += 1u64
+            var exists = false
+            var q = 0u64
+            while (q < g_pendingInitCount) {
+                if (g_pendingInitHdrs[Int64(q)] == address) {
+                    exists = true
+                    break
+                }
+                q += 1u64
+            }
+            if (!exists && g_pendingInitCount < 256u64) {
+                g_pendingInitHdrs[Int64(g_pendingInitCount)] = address
+                g_pendingInitCount += 1u64
+            }
+            g_pendingInitHdr = address
         }
-        if (!exists && g_pendingInitCount < 256u64) {
-            g_pendingInitHdrs[Int64(g_pendingInitCount)] = address
-            g_pendingInitCount += 1u64
+        if (slot != 0u64) {
+            rawWriteU64(slot + SLOT_OFF_PKG_COUNT, pkgCnt)
         }
-        g_pendingInitHdr = address
-    }
-    if (slot != 0u64) {
-        rawWriteU64(slot + SLOT_OFF_PKG_COUNT, pkgCnt)
+        futexMutexUnlock(regLock)
     }
     return 1u64
 }
@@ -436,10 +443,7 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
 @NoWriteBarrierRec
 func loaderRunImageGlobalInits(hdr: UInt64, tls: UInt64): Unit {
     if (hdr == 0u64) { return }
-    let slot = loaderImageSlot(hdr)
-    if (slot != 0u64) {
-        rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) & !SLOT_FLAG_INIT_PENDING)
-    }
+    let _ = loaderSlotUpdateFlags(hdr, 0u64, SLOT_FLAG_INIT_PENDING)
     let count = cjImageGlobalInitCount(hdr)
     var i = 0u64
     while (i < count) {
@@ -458,28 +462,52 @@ func loaderRunImageGlobalInits(hdr: UInt64, tls: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
-    let n = g_pendingInitCount
-    g_pendingInitCount = 0u64
-    g_pendingInitHdr = 0u64
+    var localHdrs = VArray<UInt64, $256>(repeat: 0u64)
+    var n = 0u64
+    let reg = loaderRegistryPeek()
+    if (reg != 0u64) {
+        let regLock = registryLock(reg)
+        futexMutexLock(regLock)
+        n = g_pendingInitCount
+        if (n > 256u64) { n = 256u64 }
+        var c = 0u64
+        while (c < n) {
+            localHdrs[Int64(c)] = g_pendingInitHdrs[Int64(c)]
+            g_pendingInitHdrs[Int64(c)] = 0u64
+            c += 1u64
+        }
+        g_pendingInitCount = 0u64
+        g_pendingInitHdr = 0u64
+        futexMutexUnlock(regLock)
+    }
     var q = 0u64
     while (q < n) {
-        let hdr = g_pendingInitHdrs[Int64(q)]
-        g_pendingInitHdrs[Int64(q)] = 0u64
+        let hdr = localHdrs[Int64(q)]
         if (hdr != 0u64) {
             loaderRunImageGlobalInits(hdr, tls)
         }
         q += 1u64
     }
-    let reg = loaderRegistryPeek()
     if (reg != 0u64) {
-        var i: Int64 = 0
-        while (i < LOADER_MAX_IMAGES) {
-            let slot = loaderSlotAddr(reg, i)
-            let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
-            if (hdr != 0u64 && (rawReadU64(slot + SLOT_OFF_FLAGS) & SLOT_FLAG_INIT_PENDING) != 0u64) {
-                loaderRunImageGlobalInits(hdr, tls)
+        let regLock = registryLock(reg)
+        while (true) {
+            var nextHdr = 0u64
+            futexMutexLock(regLock)
+            var i: Int64 = 0
+            while (i < LOADER_MAX_IMAGES) {
+                let slot = loaderSlotAddr(reg, i)
+                let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
+                let flags = rawReadU64(slot + SLOT_OFF_FLAGS)
+                if (hdr != 0u64 && (flags & SLOT_FLAG_INIT_PENDING) != 0u64) {
+                    rawWriteU64(slot + SLOT_OFF_FLAGS, flags & !SLOT_FLAG_INIT_PENDING)
+                    nextHdr = hdr
+                    break
+                }
+                i += 1
             }
-            i += 1
+            futexMutexUnlock(regLock)
+            if (nextHdr == 0u64) { break }
+            loaderRunImageGlobalInits(nextHdr, tls)
         }
     }
     return 1u64
@@ -532,10 +560,17 @@ public func loaderLibraryOnLoadRetainedV1(address: UInt64, enableGC: UInt32, ret
     if (ok == 0u64) {
         return 0u64
     }
-    let slot = loaderImageSlot(address)
-    if (slot != 0u64) {
-        rawWriteU64(slot + SLOT_OFF_RETAINER_FN, retainer)
-        rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
+    let reg = loaderRegistryPeek()
+    if (reg != 0u64) {
+        let regLock = registryLock(reg)
+        futexMutexLock(regLock)
+        let sIdx = findSlotLocked(reg, address)
+        if (sIdx >= 0) {
+            let slot = loaderSlotAddr(reg, sIdx)
+            rawWriteU64(slot + SLOT_OFF_RETAINER_FN, retainer)
+            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | SLOT_FLAG_RETAINED)
+        }
+        futexMutexUnlock(regLock)
     }
     return 1u64
 }
@@ -550,8 +585,11 @@ public func loaderLibraryOnLoadPending(address: UInt64, enableGC: UInt32, cookie
     if (address == 0u64 || cookieSlot == 0u64) {
         return 0u64
     }
+    if (loaderLibraryOnLoad(address, enableGC) == 0u64) {
+        rawWriteU64(cookieSlot, 0u64)
+        return 0u64
+    }
     rawWriteU64(cookieSlot, address)
-    let _ = loaderLibraryOnLoad(address, enableGC)
     return address
 }
 
@@ -593,12 +631,22 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     if (address == 0u64) {
         return 0u64
     }
-    let slot = loaderImageSlot(address)
-    if (slot == 0u64) {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
         return 0u64
     }
+    let regLock = registryLock(reg)
+    futexMutexLock(regLock)
+    let sIdx = findSlotLocked(reg, address)
+    if (sIdx < 0) {
+        futexMutexUnlock(regLock)
+        return 0u64
+    }
+    let slot = loaderSlotAddr(reg, sIdx)
+    let flags = rawReadU64(slot + SLOT_OFF_FLAGS)
     // Retained images keep their published metadata resident until process exit.
-    if ((rawReadU64(slot + SLOT_OFF_FLAGS) & SLOT_FLAG_RETAINED) != 0u64) {
+    if ((flags & SLOT_FLAG_RETAINED) != 0u64) {
+        futexMutexUnlock(regLock)
         return 0u64
     }
     if (g_pendingInitHdr == address) { g_pendingInitHdr = 0u64 }
@@ -609,7 +657,8 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
         }
         q += 1u64
     }
-    rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) & !SLOT_FLAG_INIT_PENDING)
+    rawWriteU64(slot + SLOT_OFF_FLAGS, flags & !SLOT_FLAG_INIT_PENDING)
+    futexMutexUnlock(regLock)
     let r1 = dynRemovePackagesForImage(address)
     let ok = loaderUnregisterImage(address)
     let r2 = loaderPurgeImageMetadata(address)
@@ -629,6 +678,11 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
 public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64): UInt64 {
     if (libName == 0u64 || rawReadU8(libName) == 0u8) {
         return 0u64
+    }
+    if (hdr != 0u64 && loaderImageSlot(hdr) == 0u64) {
+        if (loaderLibraryOnLoad(hdr, 1u32) == 0u64) {
+            return 0u64
+        }
     }
     let cat = dynCatalog()
     if (cat == 0u64) {
@@ -654,7 +708,7 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
             idx = cnt
             rawWriteU64(cat + DYN_HDR_LIB_COUNT, cnt + 1u64)
         }
-        if (idx >= DYN_MAX_LIBS) {
+        if (idx >= DYN_MAX_LIBS) { // BOUNDED_CACHE_OK: fail-closed; callers check 0u64 return and fail library load
             futexMutexUnlock(lock)
             return 0u64
         }
@@ -668,20 +722,21 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
     }
     if (hdr != 0u64) {
         rawWriteU64(entry + DYN_L_IMAGE_HDR, hdr)
-        let slot = loaderImageSlot(hdr)
-        if (slot != 0u64 && (rawReadU64(slot + SLOT_OFF_FLAGS) & SLOT_FLAG_RETAINED) != 0u64) {
+        if ((loaderSlotGetFlags(hdr) & SLOT_FLAG_RETAINED) != 0u64) {
             rawWriteU64(entry + DYN_L_FLAGS, rawReadU64(entry + DYN_L_FLAGS) | DYN_LIB_FLAG_RETAINED)
         }
     }
+    let bnCopy = rawReadU64(entry + DYN_L_BASE_NAME)
     futexMutexUnlock(lock)
     if (hdr != 0u64) {
-        if (loaderImageSlot(hdr) == 0u64) {
-            let _ = loaderLibraryOnLoad(hdr, 1u32)
-        }
         // Associate image's packages with this library's basename.
-        let bnCopy = rawReadU64(entry + DYN_L_BASE_NAME)
         let pkgCnt = dynAttachPackagesToLib(hdr, bnCopy)
-        rawWriteU64(entry + DYN_L_PKG_CNT, pkgCnt)
+        futexMutexLock(lock)
+        if (rawReadU64(entry + DYN_L_IMAGE_HDR) == hdr &&
+            (rawReadU64(entry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) == 0u64) {
+            rawWriteU64(entry + DYN_L_PKG_CNT, pkgCnt)
+        }
+        futexMutexUnlock(lock)
     }
     return entry
 }
@@ -730,27 +785,35 @@ public func loaderRegisterLibrarySymbol(handle: UInt64, symName: UInt64, symAddr
     futexMutexLock(lock)
     let syms = rawReadU64(cat + DYN_HDR_SYMS)
     let cnt = rawReadU64(cat + DYN_HDR_SYM_COUNT)
+    var freeIdx = DYN_MAX_SYMS
     var i = 0u64
     while (i < cnt) {
         let e = syms + i * DYN_SYM_BYTES
-        if (rawReadU64(e + DYN_S_HANDLE) == handle && omCStrEquals(rawReadU64(e + DYN_S_NAME), symName)) {
+        let h = rawReadU64(e + DYN_S_HANDLE)
+        if (h == 0u64) {
+            if (freeIdx == DYN_MAX_SYMS) { freeIdx = i }
+        } else if (h == handle && omCStrEquals(rawReadU64(e + DYN_S_NAME), symName)) {
             rawWriteU64(e + DYN_S_ADDR, symAddr)
             futexMutexUnlock(lock)
             return 1u64
         }
         i = i + 1u64
     }
-    if (cnt < DYN_MAX_SYMS) {
-        let e = syms + cnt * DYN_SYM_BYTES
-        rawWriteU64(e + DYN_S_HANDLE, handle)
-        rawWriteU64(e + DYN_S_NAME, dynDupCStr(symName))
-        rawWriteU64(e + DYN_S_ADDR, symAddr)
+    var idx = freeIdx
+    if (idx == DYN_MAX_SYMS) {
+        if (cnt >= DYN_MAX_SYMS) { // BOUNDED_CACHE_OK: fail-closed; returns 0u64 status (1u64 on success), slots reused on unload
+            futexMutexUnlock(lock)
+            return 0u64
+        }
+        idx = cnt
         rawWriteU64(cat + DYN_HDR_SYM_COUNT, cnt + 1u64)
-        futexMutexUnlock(lock)
-        return 1u64
     }
+    let e = syms + idx * DYN_SYM_BYTES
+    rawWriteU64(e + DYN_S_HANDLE, handle)
+    rawWriteU64(e + DYN_S_NAME, dynDupCStr(symName))
+    rawWriteU64(e + DYN_S_ADDR, symAddr)
     futexMutexUnlock(lock)
-    return 0u64
+    return 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -816,7 +879,16 @@ public func loaderLoadCJLibrary(libName: UInt64): Int32 {
         return LOADER_E_ARGS
     }
     let meta = dynMetadataHeader(handle)
-    let hdr = if (meta != 0u64 && loaderImageSlot(meta) != 0u64) { meta } else { 0u64 }
+    if (meta != 0u64 && loaderImageSlot(meta) == 0u64) {
+        if (loaderLibraryOnLoad(meta, 1u32) == 0u64) {
+            let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
+            if (dlcloseHook != 0u64) {
+                let _ = asmCallFn3(dlcloseHook, handle, 0u64, 0u64)
+            }
+            return LOADER_E_ARGS
+        }
+    }
+    let hdr = meta
     let entry = loaderBindLibraryImage(libName, handle, hdr)
     if (entry == 0u64) {
         let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
@@ -892,11 +964,8 @@ public func loaderInitCJLibrary(libName: UInt64): Int32 {
 
     let ok = dynRunInitializers(hdr)
     if (hdr != 0u64) {
-        let slot = loaderImageSlot(hdr)
-        if (slot != 0u64) {
-            let status = if (ok) { SLOT_FLAG_INITIALIZED } else { SLOT_FLAG_LOAD_FAILED }
-            rawWriteU64(slot + SLOT_OFF_FLAGS, rawReadU64(slot + SLOT_OFF_FLAGS) | status)
-        }
+        let status = if (ok) { SLOT_FLAG_INITIALIZED } else { SLOT_FLAG_LOAD_FAILED }
+        let _ = loaderSlotUpdateFlags(hdr, status, 0u64)
         if (!ok) {
             let _ = dynRemovePackagesForImage(hdr)
             let _ = loaderPurgeImageMetadata(hdr)
@@ -1041,16 +1110,16 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
     rawWriteU64(entry + DYN_L_FLAGS, flags | DYN_LIB_FLAG_CLOSING)
     futexMutexUnlock(lock)
 
-    var unloaded = 0u64
-    if (hdr != 0u64) {
-        unloaded = loaderLibraryUnLoad(hdr)
-    }
-    // Drain any in-flight loaderFindCJSymbol(dlsym) callers before dlclose.
+    // Drain any in-flight dlsym / buildPackageSnapshot readers before unloading or dlclose.
     let readersPtr = piU32Ptr(entry + DYN_L_SYM_READERS)
     while (atomicLoadAcquireU32(readersPtr) != 0u32) {
         let (safeIn, safeTok) = loaderEnterSafe()
         sysSchedYield()
         loaderLeaveSafe(safeIn, safeTok)
+    }
+    var unloaded = 0u64
+    if (hdr != 0u64) {
+        unloaded = loaderLibraryUnLoad(hdr)
     }
     let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)
     var closeRc = 0u64
@@ -1058,6 +1127,18 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
         closeRc = asmCallFn3(dlcloseHook, handle, 0u64, 0u64)
     }
     futexMutexLock(lock)
+    if (handle != 0u64) {
+        let syms = rawReadU64(cat + DYN_HDR_SYMS)
+        let symCnt = rawReadU64(cat + DYN_HDR_SYM_COUNT)
+        var sIdx = 0u64
+        while (sIdx < symCnt) {
+            let s = syms + sIdx * DYN_SYM_BYTES
+            if (rawReadU64(s + DYN_S_HANDLE) == handle) {
+                rawMemZero(s, DYN_SYM_BYTES)
+            }
+            sIdx = sIdx + 1u64
+        }
+    }
     rawMemZero(entry, DYN_LIB_BYTES)
     futexMutexUnlock(lock)
     if ((unloaded | closeRc) == 0xFFFF_FFFF_FFFF_FFFFu64) {
@@ -1145,21 +1226,27 @@ func buildPackageSnapshot(source: UInt64, depth: UInt32): UInt64 {
     if (rel != 0u64) {
         rawWriteU64(snap + PKG_SNAP_OFF_RELATED, buildPackageSnapshot(rel, depth + 1u32))
     }
-    let tmpSubs = loaderArenaAlloc(64u64 * 8u64)
-    if (tmpSubs != 0u64) {
-        let subCnt = loaderCollectSubPackages(source, tmpSubs, 64u64)
-        rawWriteU32(snap + PKG_SNAP_OFF_SUB_CNT, UInt32(subCnt))
-        if (subCnt > 0u64) {
-            let subArr = loaderArenaAlloc(subCnt * 8u64)
-            if (subArr != 0u64) {
-                var i = 0u64
-                while (i < subCnt) {
-                    let child = rawReadU64(tmpSubs + i * 8u64)
-                    rawWriteU64(subArr + i * 8u64, buildPackageSnapshot(child, depth + 1u32))
-                    i = i + 1u64
+    let subCnt = loaderCollectSubPackages(source, 0u64, 0u64)
+    if (subCnt > 0u64 && subCnt <= 0x1FFF_FFFFu64) {
+        let tmpBytes = subCnt * 8u64
+        let tmpSubs = anonMap(tmpBytes)
+        if (tmpSubs != 0u64) {
+            let written = loaderCollectSubPackages(source, tmpSubs, subCnt)
+            let copyCnt = if (written < subCnt) { written } else { subCnt }
+            if (copyCnt > 0u64) {
+                let subArr = loaderArenaAlloc(copyCnt * 8u64)
+                if (subArr != 0u64) {
+                    rawWriteU32(snap + PKG_SNAP_OFF_SUB_CNT, UInt32(copyCnt))
+                    var i = 0u64
+                    while (i < copyCnt) {
+                        let child = rawReadU64(tmpSubs + i * 8u64)
+                        rawWriteU64(subArr + i * 8u64, buildPackageSnapshot(child, depth + 1u32))
+                        i = i + 1u64
+                    }
+                    rawWriteU64(snap + PKG_SNAP_OFF_SUBS, subArr)
                 }
-                rawWriteU64(snap + PKG_SNAP_OFF_SUBS, subArr)
             }
+            let _ = sysMunmap(tmpSubs, pageRound(tmpBytes))
         }
     }
     return snap
@@ -1232,9 +1319,19 @@ public func loaderLoadPackage(path: UInt64): UInt64 {
         return LOAD_PKG_FAIL
     }
     futexMutexLock(lock)
-    rawWriteU64(libEntry + DYN_L_FLAGS, rawReadU64(libEntry + DYN_L_FLAGS) | DYN_LIB_FLAG_PKG_LOADED)
+    let postEntry = dynFindLibByBaseNameLocked(cat, bn)
+    if (postEntry == 0u64 ||
+        rawReadU64(postEntry + DYN_L_IMAGE_HDR) != hdr ||
+        (rawReadU64(postEntry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) != 0u64) {
+        futexMutexUnlock(lock)
+        return LOAD_PKG_FAIL
+    }
+    rawWriteU64(postEntry + DYN_L_FLAGS, rawReadU64(postEntry + DYN_L_FLAGS) | DYN_LIB_FLAG_PKG_LOADED)
+    let readersPtr = piU32Ptr(postEntry + DYN_L_SYM_READERS)
+    let _ = atomicFetchAddU32(readersPtr, 1u32)
     futexMutexUnlock(lock)
     let snap = buildPackageSnapshot(firstPkg, 0u32)
+    let _ = atomicFetchSubU32(readersPtr, 1u32)
     return if (snap != 0u64) { snap } else { LOAD_PKG_FAIL }
 }
 
@@ -1474,19 +1571,41 @@ public func loaderGetSubPackages(pkg: UInt64, arrayTi: UInt64): UInt64 {
         return 0u64
     }
     var tmpArr = VArray<UInt64, $128>(repeat: 0u64)
-    let tmpBuf = UInt64(unsafe { CPointer<UInt64>(inout tmpArr).toUIntNative() })
-    let subCnt = loaderCollectSubPackages(pkg, tmpBuf, 128u64)
-    let copyCnt = if (subCnt > 128u64) { 128u64 } else { subCnt }
+    let stackBuf = UInt64(unsafe { CPointer<UInt64>(inout tmpArr).toUIntNative() })
+    let subCnt = loaderCollectSubPackages(pkg, stackBuf, 128u64)
+    var tmpBuf = stackBuf
+    var copyCnt = subCnt
+    var mappedBytes = 0u64
+    if (subCnt > 128u64) {
+        if (subCnt > 0x1FFF_FFFFu64) {
+            return 0u64
+        }
+        let reqBytes = subCnt * 8u64
+        let dynBuf = anonMap(reqBytes)
+        if (dynBuf == 0u64) {
+            return 0u64
+        }
+        let written = loaderCollectSubPackages(pkg, dynBuf, subCnt)
+        copyCnt = if (written < subCnt) { written } else { subCnt }
+        tmpBuf = dynBuf
+        mappedBytes = pageRound(reqBytes)
+    }
 
     let rawArrayTi = tlFieldType(arrayTi, 0u32)
     let rawArr = loaderCallHook3(LOADER_HOOK_ALLOC_ARRAY, rawArrayTi, copyCnt, 8u64)
     if (rawArr == 0u64) {
+        if (mappedBytes != 0u64) {
+            let _ = sysMunmap(tmpBuf, mappedBytes)
+        }
         return 0u64
     }
     var idx = 0u64
     while (idx < copyCnt && tmpBuf != 0u64) {
         rawWriteU64(rawArr + 16u64 + idx * 8u64, rawReadU64(tmpBuf + idx * 8u64))
         idx = idx + 1u64
+    }
+    if (mappedBytes != 0u64) {
+        let _ = sysMunmap(tmpBuf, mappedBytes)
     }
     let objSize = UInt64(fiBoxSize(arrayTi))
     let obj = loaderCallHook3(LOADER_HOOK_ALLOC_OBJECT, arrayTi, objSize, 0u64)

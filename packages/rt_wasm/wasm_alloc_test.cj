@@ -108,6 +108,40 @@ func testPayloadBounds(): Unit {
         wasmWriteU32(src + CJW_OBJECT_HEADER_SIZE, 42u32)
         CJ_MCC_AssignGeneric(copy, src, elemTi)
         check(wasmReadU32(copy + CJW_OBJECT_HEADER_SIZE) == 42u32, 53u32)
+
+        // Bug 1: CJ_MCC_WriteGenericPayload / ReadGenericPayload must preserve 8-byte TypeInfo* header
+        // and copy headerless payload to/from obj + CJW_OBJECT_HEADER_SIZE.
+        let boxObj = CJ_MCC_NewObject(ti, CJW_OBJECT_HEADER_SIZE + 16u32)
+        let nativeSrc = wasmAllocStatic(16u32)
+        wasmWriteU32(nativeSrc, 0x11223344u32)
+        wasmWriteU32(nativeSrc + 4u32, 0x55667788u32)
+        wasmWriteU32(nativeSrc + 8u32, 0x99AABBCCu32)
+        wasmWriteU32(nativeSrc + 12u32, 0xDDEEFF00u32)
+        g_lastErrorCode = CJW_ERR_NONE
+        CJ_MCC_WriteGenericPayload(boxObj, nativeSrc, 16u32)
+        check(
+            g_lastErrorCode == CJW_ERR_NONE &&
+            cjwObjTi(boxObj) == ti &&
+            wasmReadU32(boxObj + CJW_OBJECT_HEADER_SIZE) == 0x11223344u32 &&
+            wasmReadU32(boxObj + CJW_OBJECT_HEADER_SIZE + 12u32) == 0xDDEEFF00u32,
+            87u32
+        )
+        let nativeDst = wasmAllocStatic(16u32)
+        wasmWriteU32(nativeDst, 0xAAAAAAAAu32)
+        wasmWriteU32(nativeDst + 12u32, 0xBBBBBBBBu32)
+        CJ_MCC_ReadGenericPayload(nativeDst, boxObj, 16u32)
+        // Also verify null src/dst no-ops do not fault or set error.
+        CJ_MCC_WriteGenericPayload(boxObj, 0u32, 16u32)
+        CJ_MCC_ReadGenericPayload(0u32, boxObj, 16u32)
+        check(
+            g_lastErrorCode == CJW_ERR_NONE &&
+            cjwObjTi(boxObj) == ti &&
+            wasmReadU32(nativeDst) == 0x11223344u32 &&
+            wasmReadU32(nativeDst + 4u32) == 0x55667788u32 &&
+            wasmReadU32(nativeDst + 8u32) == 0x99AABBCCu32 &&
+            wasmReadU32(nativeDst + 12u32) == 0xDDEEFF00u32,
+            88u32
+        )
     }
 }
 
@@ -604,6 +638,9 @@ public func rt_wasm_run_all_tests(): Int32 {
         testExceptions()
         testJspiFiberPivotAndUnwind()
         testTypeInfoSyncAndMath()
+        testTypeInfoSameTypeAndBounds()
+        testP3DeadlineSaturation()
+        testReenterMonitorAndMtWait()
         testConcurrentRootsAndHandles()
         testConcurrentFinalizersAndVerify()
         testTaskDispatch()
@@ -906,5 +943,328 @@ func testConcurrentFinalizersAndVerify(): Unit {
         // Exact count check: 4*120 + 12 = 492 newly registered finalizers (no lost updates under contention).
         let added = g_nfinalizers - finBefore
         check(errs == 0u32 && verifyOk && g_lastErrorCode == CJW_ERR_NONE && added == 492u32, 86u32)
+    }
+}
+
+// T12: sameType for static vs runtime RawArray/CPointer/VArray, null typeArgs guard,
+// and CJ_MCC_GetOrCreateTypeInfo bounds fail-closed check.
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func testTypeInfoSameTypeAndBounds(): Unit {
+    unsafe {
+        let elemTi = makeTypeInfo(CJW_KIND_STRUCT, 8u32, 0u32)
+        let otherElemTi = makeTypeInfo(CJW_KIND_STRUCT, 4u32, 0u32)
+        let argSlot = wasmAllocStatic(4u32)
+        let otherArgSlot = wasmAllocStatic(4u32)
+        wasmWriteU32(argSlot, elemTi)
+        wasmWriteU32(otherArgSlot, otherElemTi)
+
+        // Static RawArray<elemTi> (typeArgNum=0, sourceGeneric=0) vs runtime RawArray<elemTi>.
+        let staticRawArr = makeTypeInfo(CJW_KIND_RAWARRAY, 4u32, elemTi)
+        let rawArrTt = wasmAllocStatic(CJW_TT_STRUCT_SIZE)
+        wasmWriteI8(rawArrTt + CJW_TT_KIND_OFFSET, CJW_KIND_RAWARRAY)
+        let dynRawArr = CJ_MCC_GetOrCreateTypeInfo(rawArrTt, 1u32, argSlot)
+        let dynRawArrOther = CJ_MCC_GetOrCreateTypeInfo(rawArrTt, 1u32, otherArgSlot)
+        check(
+            dynRawArr != 0u32 &&
+            CJ_MCC_IsSubType(staticRawArr, dynRawArr) == 1u8 &&
+            CJ_MCC_IsSubType(dynRawArr, staticRawArr) == 1u8 &&
+            CJ_MCC_IsSubType(staticRawArr, dynRawArrOther) == 0u8,
+            89u32
+        )
+
+        // Static CPointer<elemTi> vs runtime CPointer<elemTi>.
+        let staticCptr = makeTypeInfo(CJW_KIND_CPOINTER, 4u32, elemTi)
+        let cptrTt = wasmAllocStatic(CJW_TT_STRUCT_SIZE)
+        wasmWriteI8(cptrTt + CJW_TT_KIND_OFFSET, CJW_KIND_CPOINTER)
+        wasmWriteU16(cptrTt + CJW_TT_TYPEARGSNUM_OFFSET, 1u16)
+        let dynCptr = CJ_MCC_GetOrCreateTypeInfo(cptrTt, 1u32, argSlot)
+        let dynCptrOther = CJ_MCC_GetOrCreateTypeInfo(cptrTt, 1u32, otherArgSlot)
+        check(
+            dynCptr != 0u32 &&
+            CJ_MCC_IsSubType(staticCptr, dynCptr) == 1u8 &&
+            CJ_MCC_IsSubType(dynCptr, staticCptr) == 1u8 &&
+            CJ_MCC_IsSubType(staticCptr, dynCptrOther) == 0u8,
+            90u32
+        )
+
+        // VArray<elemTi, $4> vs VArray<elemTi, $4>, VArray<elemTi, $5>, VArray<otherElemTi, $4>,
+        // plus nested RawArray<VArray<elemTi, $4>>.
+        let va4a = makeTypeInfo(CJW_KIND_VARRAY, 32u32, elemTi)
+        wasmWriteU16(va4a + CJW_TI_FIELDNUM_OFFSET, 4u16)
+        let va4b = makeTypeInfo(CJW_KIND_VARRAY, 32u32, elemTi)
+        wasmWriteU16(va4b + CJW_TI_FIELDNUM_OFFSET, 4u16)
+        let va5 = makeTypeInfo(CJW_KIND_VARRAY, 40u32, elemTi)
+        wasmWriteU16(va5 + CJW_TI_FIELDNUM_OFFSET, 5u16)
+        let va4Other = makeTypeInfo(CJW_KIND_VARRAY, 16u32, otherElemTi)
+        wasmWriteU16(va4Other + CJW_TI_FIELDNUM_OFFSET, 4u16)
+        let nestedA = makeTypeInfo(CJW_KIND_RAWARRAY, 4u32, va4a)
+        let nestedB = makeTypeInfo(CJW_KIND_RAWARRAY, 4u32, va4b)
+        check(
+            CJ_MCC_IsSubType(va4a, va4b) == 1u8 &&
+            CJ_MCC_IsSubType(va4a, va5) == 0u8 &&
+            CJ_MCC_IsSubType(va4a, va4Other) == 0u8 &&
+            CJ_MCC_IsSubType(nestedA, nestedB) == 1u8,
+            91u32
+        )
+
+        // Null typeArgs guard in sameType: must return false cleanly without dereferencing null.
+        let fakeSg = wasmAllocStatic(CJW_TT_STRUCT_SIZE)
+        let badA = makeTypeInfo(CJW_KIND_STRUCT, 4u32, 0u32)
+        let badB = makeTypeInfo(CJW_KIND_STRUCT, 4u32, 0u32)
+        wasmWriteU8(badA + CJW_TI_TYPEARGNUM_OFFSET, 1u8)
+        wasmWriteU8(badB + CJW_TI_TYPEARGNUM_OFFSET, 1u8)
+        wasmWriteU32(badA + CJW_TI_SOURCE_GENERIC_OFFSET, fakeSg)
+        wasmWriteU32(badB + CJW_TI_SOURCE_GENERIC_OFFSET, fakeSg)
+        wasmWriteU32(badA + CJW_TI_TYPEARGS_OFFSET, 0u32)
+        wasmWriteU32(badB + CJW_TI_TYPEARGS_OFFSET, 0u32)
+        check(CJ_MCC_IsSubType(badA, badB) == 0u8, 92u32)
+
+        // CJ_MCC_GetOrCreateTypeInfo fail-closed when typeArgNum > 255 or fieldNum > 65535.
+        let tupleTt = wasmAllocStatic(CJW_TT_STRUCT_SIZE)
+        wasmWriteI8(tupleTt + CJW_TT_KIND_OFFSET, CJW_KIND_TUPLE)
+        let manyArgs = wasmAllocStatic(256u32 * 4u32)
+        var k: UInt32 = 0u32
+        while (k < 256u32) {
+            wasmWriteU32(manyArgs + k * 4u32, elemTi)
+            k += 1u32
+        }
+        let instBefore = g_instCount
+        g_lastErrorCode = CJW_ERR_NONE
+        let tooMany = CJ_MCC_GetOrCreateTypeInfo(tupleTt, 256u32, manyArgs)
+        check(tooMany == 0u32 && g_lastErrorCode == CJW_ERR_UNSUPPORTED && g_instCount == instBefore, 93u32)
+        g_lastErrorCode = CJW_ERR_NONE
+    }
+}
+
+// T13: WASI P3 p3WaitWordThunk deadline saturation (near UInt64 max must not wrap and spuriously timeout).
+var g_p3SatWord: UInt32 = 0u32
+var g_p3SatSleepNs: UInt64 = 0u64
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func mockP3NowNearMax(): UInt64 {
+    return 0xFFFFFFFFFFFFFF00u64
+}
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func mockP3WaitForFlip(ns: UInt64): UInt32 {
+    g_p3SatSleepNs = ns
+    unsafe { ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_p3SatWord), 1u32, CJW_MEM_SEQ_CST) }
+    return CJW_P3_SUBTASK_RETURNED
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func testP3DeadlineSaturation(): Unit {
+    unsafe {
+        let savedOps = g_p3Ops
+        let savedActive = g_wasip3Active
+        var ops = CjwP3HostOps()
+        ops.monotonicNow = mockP3NowNearMax
+        ops.monotonicWaitFor = mockP3WaitForFlip
+        g_p3Ops = ops
+        g_wasip3Active = 1u8
+        g_p3SatWord = 0u32
+        g_p3SatSleepNs = 0u64
+        let wordAddr = UInt32(CPointer<UInt32>(inout g_p3SatWord).toUIntNative())
+        let ok = cjw_wasip3_wait_word(wordAddr, 0u32, 0x1000i64)
+        g_p3Ops = savedOps
+        g_wasip3Active = savedActive
+        check(ok && g_p3SatSleepNs == 0xFFu64 && g_p3SatWord == 1u32, 98u32)
+    }
+}
+
+// T14: reenterMonitor lost-wakeup fix + default memory.atomic.wait32/notify under WASM_THREADS
+// + concurrent CjwExecContext targeted writes.
+var g_rmMtx: UInt32 = 0u32
+var g_rmHead: UInt32 = 0u32
+var g_rmScopeAddr: UInt32 = 0u32
+var g_rmMainCtx: UInt32 = 0u32
+var g_rmStage: UInt32 = 0u32
+var g_rmDone: UInt32 = 0u32
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func rmRaceWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    unsafe {
+        let mtx = g_rmMtx
+        CJ_MCC_MutexLock(mtx)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_rmStage), 1u32, CJW_MEM_SEQ_CST)
+        // Wait until main has entered reenterMonitor -> CJ_MCC_MutexLock -> cjw_wait_word (activeDepth == 0).
+        while (wasmAtomicLoadU32(g_rmMainCtx + CJW_CTX_ACTIVE_DEPTH_OFF, CJW_MEM_ACQUIRE) != 0u32) {
+            cjw_safepoint()
+        }
+        // Simulate monitorNotifyImpl signaling main's waiter while main is blocked inside CJ_MCC_MutexLock!
+        wasmWriteU32(g_rmHead, 0u32)
+        wasmAtomicStoreU32(g_rmScopeAddr + MON_SCOPE_SIGNALED_OFF, 1u32, CJW_MEM_SEQ_CST)
+        CJ_MCC_MutexUnlock(mtx)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_rmDone), 1u32, CJW_MEM_SEQ_CST)
+    }
+}
+
+var g_syncMon: UInt32 = 0u32
+var g_syncMtx: UInt32 = 0u32
+var g_syncFut: UInt32 = 0u32
+var g_syncMonFlag: UInt32 = 0u32
+var g_syncFutFlag: UInt32 = 0u32
+var g_syncWorkerDone: UInt32 = 0u32
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func syncWaitNotifyWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    unsafe {
+        // Wait until main enters MonitorWait (which releases g_syncMtx and enqueues waiter).
+        while (wasmAtomicLoadU32(g_syncMon + MON_WAITERS_OFF, CJW_MEM_ACQUIRE) == 0u32) {
+            cjw_safepoint()
+        }
+        CJ_MCC_MutexLock(g_syncMtx)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncMonFlag), 1u32, CJW_MEM_SEQ_CST)
+        CJ_MCC_MonitorNotify(g_syncMon)
+        CJ_MCC_MutexUnlock(g_syncMtx)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncFutFlag), 1u32, CJW_MEM_SEQ_CST)
+        CJ_MCC_FutureNotifyAll(g_syncFut)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncWorkerDone), 1u32, CJW_MEM_SEQ_CST)
+    }
+}
+
+var g_ctxWorkerDone: UInt32 = 0u32
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func ctxMutatorWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    unsafe {
+        CJ_MCC_SetCurrentCJThreadObject(0x12345678u32)
+        let _ = ptrAtomicFetchAdd<UInt32>(CPointer<UInt32>(inout g_ctxWorkerDone), 1u32, CJW_MEM_SEQ_CST)
+    }
+}
+
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func testReenterMonitorAndMtWait(): Unit {
+    unsafe {
+        // 1. Deterministic reenterMonitor check (runs in both threads=off and threads=on).
+        let mtx = wasmAllocStatic(64u32)
+        let _ = CJ_MCC_MutexInit(mtx)
+        let head = wasmAllocStatic(4u32)
+        wasmWriteU32(head, 0u32)
+        var sc = CjwMonitorScope()
+        sc.mutex = mtx
+        sc.waitersHeadAddr = head
+        sc.selfWaiter.signaled = 1u32
+        sc.depth = 2u64
+        sc.reentered = 0u8
+        let scPtr = CPointer<CjwMonitorScope>(inout sc)
+        let scAddr = UInt32(scPtr.toUIntNative())
+        reenterMonitor(scPtr)
+        let okBasic = wasmReadU8(scAddr + MON_SCOPE_REENTERED_OFF) == 1u8 &&
+            wasmAtomicLoadU32(scAddr + MON_SCOPE_SIGNALED_OFF, CJW_MEM_SEQ_CST) == 1u32 &&
+            CJ_MCC_MutexCheckStatus(mtx) &&
+            wasmReadI64(mtx + MTX_DEPTH_OFF) == 2i64
+        CJ_MCC_MutexUnlock(mtx)
+        CJ_MCC_MutexUnlock(mtx)
+        check(okBasic, 94u32)
+
+        if (!WASM_THREADS) { return }
+
+        // 2. Exact Bug 4 lost-wakeup race + Bug 3 default memory.atomic.wait32/notify on contended Mutex!
+        let raceMtx = wasmAllocStatic(64u32)
+        let _ = CJ_MCC_MutexInit(raceMtx)
+        let raceHead = wasmAllocStatic(4u32)
+        let scopeBuf = calloc(1, sizeOf<CjwMonitorScope>())
+        let scopeAddr = UInt32(scopeBuf.toUIntNative())
+        let scopePtr = CPointer<CjwMonitorScope>(scopeBuf)
+        var initSc = CjwMonitorScope()
+        initSc.mutex = raceMtx
+        initSc.waitersHeadAddr = raceHead
+        initSc.selfWaiter.next = 0u32
+        initSc.selfWaiter.signaled = 0u32
+        initSc.depth = 2u64
+        initSc.reentered = 0u8
+        scopePtr.write(0, initSc)
+        wasmWriteU32(raceHead, scopeAddr + MON_SCOPE_SELF_OFF)
+
+        g_rmMtx = raceMtx
+        g_rmHead = raceHead
+        g_rmScopeAddr = scopeAddr
+        g_rmMainCtx = cjw_context()
+        g_lastErrorCode = CJW_ERR_NONE
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_rmStage), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_rmDone), 0u32, CJW_MEM_RELEASE)
+
+        let rmFn: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit> = rmRaceWorker
+        let rmTid = CJ_MCC_NewCJThreadNoReturn(UInt32(CPointer<Unit>(rmFn).toUIntNative()), 0u32, 0u32, 0u32)
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_rmStage), CJW_MEM_ACQUIRE) == 0u32) {
+            cjw_safepoint()
+        }
+        reenterMonitor(scopePtr)
+        let sigAfter = wasmAtomicLoadU32(scopeAddr + MON_SCOPE_SIGNALED_OFF, CJW_MEM_SEQ_CST)
+        let reentAfter = wasmReadU8(scopeAddr + MON_SCOPE_REENTERED_OFF)
+        let depthAfter = wasmReadI64(raceMtx + MTX_DEPTH_OFF)
+        CJ_MCC_MutexUnlock(raceMtx)
+        CJ_MCC_MutexUnlock(raceMtx)
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_rmDone), CJW_MEM_ACQUIRE) == 0u32) {
+            cjw_safepoint()
+        }
+        free(scopeBuf)
+        check(
+            rmTid != 0u32 && sigAfter == 1u32 && reentAfter == 1u8 &&
+            depthAfter == 2i64 && g_lastErrorCode == CJW_ERR_NONE,
+            95u32
+        )
+
+        // 3. Contended MonitorWait/MonitorNotify & FutureWait/FutureNotifyAll via default wait32/notify.
+        let sMtx = wasmAllocStatic(64u32)
+        let _ = CJ_MCC_MutexInit(sMtx)
+        let sMon = wasmAllocStatic(64u32)
+        wasmWriteU32(sMon + MON_MUTEX_OFF, sMtx)
+        let _ = CJ_MCC_WaitQueueForMonitorInit(sMon)
+        let sFut = wasmAllocStatic(64u32)
+        CJ_MCC_FutureInit(sFut)
+        g_syncMtx = sMtx
+        g_syncMon = sMon
+        g_syncFut = sFut
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncMonFlag), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncFutFlag), 0u32, CJW_MEM_RELEASE)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_syncWorkerDone), 0u32, CJW_MEM_RELEASE)
+
+        CJ_MCC_MutexLock(sMtx)
+        let syncFn: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit> = syncWaitNotifyWorker
+        let syncTid = CJ_MCC_NewCJThreadNoReturn(UInt32(CPointer<Unit>(syncFn).toUIntNative()), 0u32, 0u32, 0u32)
+        let woken = CJ_MCC_MonitorWait(sMon, 5000000000i64)
+        CJ_MCC_MutexUnlock(sMtx)
+        CJ_MCC_FutureWait(sFut, 5000000000i64)
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_syncWorkerDone), CJW_MEM_ACQUIRE) == 0u32) {
+            cjw_safepoint()
+        }
+        check(
+            syncTid != 0u32 && woken == 1u8 &&
+            CJ_MCC_FutureIsComplete(sFut) == 1u8 &&
+            ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_syncMonFlag), CJW_MEM_ACQUIRE) == 1u32 &&
+            ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_syncFutFlag), CJW_MEM_ACQUIRE) == 1u32 &&
+            g_lastErrorCode == CJW_ERR_NONE,
+            96u32
+        )
+
+        // 4. Bug 2: targeted CjwExecContext writes preserve sibling fields under concurrent detach.
+        let savedObj = CJ_MCC_GetCurrentCJThreadObject()
+        CJ_MCC_SetCurrentCJThreadObject(0xCAFEBABEu32)
+        let nameBuf = wasmAllocStatic(8u32)
+        wasmWriteU8(nameBuf, 109u8); wasmWriteU8(nameBuf + 1u32, 97u8)
+        wasmWriteU8(nameBuf + 2u32, 105u8); wasmWriteU8(nameBuf + 3u32, 110u8); wasmWriteU8(nameBuf + 4u32, 0u8)
+        CJ_MRT_SetCJThreadName(CJ_MRT_GetCurrentCJThread(), nameBuf, 4u32)
+        ptrAtomicStore<UInt32>(CPointer<UInt32>(inout g_ctxWorkerDone), 0u32, CJW_MEM_RELEASE)
+        let ctxFn: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit> = ctxMutatorWorker
+        let ctxFnAddr = UInt32(CPointer<Unit>(ctxFn).toUIntNative())
+        let _ = CJ_MCC_NewCJThreadNoReturn(ctxFnAddr, 0u32, 0u32, 0u32)
+        let _ = CJ_MCC_NewCJThreadNoReturn(ctxFnAddr, 0u32, 0u32, 0u32)
+        while (ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_ctxWorkerDone), CJW_MEM_ACQUIRE) < 2u32) {
+            cjw_safepoint()
+        }
+        let mainCtx = cjw_context()
+        check(
+            CJ_MCC_GetCurrentCJThreadObject() == 0xCAFEBABEu32 &&
+            wasmReadU8(mainCtx + CJW_CTX_NAME_OFF) == 109u8,
+            97u32
+        )
+        CJ_MCC_SetCurrentCJThreadObject(savedObj)
     }
 }

@@ -7,10 +7,18 @@ import rt_sys.{
     osAddrWaitTimed32, SYS_ETIMEDOUT
 }
 import rt_obj.{
-    TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TYPE_KIND_RAWARRAY,
-    TYPE_KIND_CLASS, ARRAY_HEADER_SIZE
+    TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_SOURCE_GENERIC_OFFSET,
+    TI64_FLAG_OFFSET, TI64_GCTIB_OFFSET,
+    TYPE_KIND_RAWARRAY, TYPE_KIND_CLASS, ARRAY_HEADER_SIZE
 }
-import rt_zgc.zU64ToBytePtr
+import rt_sched.{
+    schedLiveMccSetCurrentCJThreadObject, schedLiveMccGetCurrentCJThreadObject,
+    schedLiveReleaseFallbackTlsSlot
+}
+import rt_zgc.{
+    zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
+    zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS
+}
 
 var g_dedupTestTi: UInt64 = 0u64
 var g_dedupTestCand: UInt64 = 0u64
@@ -206,7 +214,7 @@ func ehTableZgcRoot(): Int32 {
 
     let rootSlot = asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE)
     var tbl = atomicLoadAcquireU64(rootSlot)
-    let ehTableBytes = ((64u64 + 2048u64 * 896u64) + 4095u64) & !4095u64
+    let ehTableBytes = ((64u64 + 8192u64 * 896u64) + 4095u64) & !4095u64
     var owned = false
     if (tbl == 0u64) {
         tbl = vmemCommitAnon(ehTableBytes)
@@ -239,6 +247,178 @@ func ehTableZgcRoot(): Int32 {
         atomicStoreReleaseU64(rootSlot, 0u64)
         let _ = vmemRelease(tbl, ehTableBytes)
     }
+    let _ = vmemRelease(ti, 256u64)
+    return rc
+}
+
+var g_localDeepFinCount: UInt64 = 0u64
+
+@C
+func localDeepFinalizerCb(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_localDeepFinCount = g_localDeepFinCount + 1u64
+    return 0u64
+}
+
+// Regression test: >128 nested local regions grow ZLT_FRAMES, mismatched ownerFA
+// never pops an outer live frame, and >4096 local finalizers grow ZLT_FIN_POOL.
+@C
+@OverflowWrapping
+func localRegionDeepNesting(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    let finCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = localDeepFinalizerCb
+    zSt(ti + UInt64(TI64_SOURCE_GENERIC_OFFSET), UInt64(CPointer<Unit>(finCb).toUIntNative()))
+
+    g_localDeepFinCount = 0u64
+    // Push 200 nested frames (> initial 128 cap).
+    var d: UInt64 = 1u64
+    while (d <= 200u64) {
+        let _ = zMccStartLocalRegion(0x10000u64 + d * 16u64)
+        let obj = zMccNewLocalObject(ti, 32u32)
+        if (obj == 0u64 || !zIsLocalAddress(obj)) {
+            let _ = vmemRelease(ti, 256u64)
+            return 3i32
+        }
+        d = d + 1u64
+    }
+    let bytesAt200 = zMccGetAllocatedLocalObjectSize()
+    if (bytesAt200 < 200u64 * 32u64) {
+        let _ = vmemRelease(ti, 256u64)
+        return 4i32
+    }
+
+    // Mismatched EndLocalRegion must NOT pop the live frame 200.
+    let _ = zMccEndLocalRegion(0xDEAD_BEEFu64)
+    if (zMccGetAllocatedLocalObjectSize() != bytesAt200) {
+        let _ = vmemRelease(ti, 256u64)
+        return 5i32
+    }
+
+    // Register 4200 local finalizers (> initial 4096 cap) inside frame 200.
+    var f: UInt64 = 0u64
+    while (f < 4200u64) {
+        let fo = zMccNewLocalFinalizer(ti, 32u32)
+        if (fo == 0u64) {
+            let _ = vmemRelease(ti, 256u64)
+            return 6i32
+        }
+        let _ = zMccAddLocalFinalizer(fo)
+        f = f + 1u64
+    }
+
+    // Unwind all 200 frames in LIFO order.
+    d = 200u64
+    while (d >= 1u64) {
+        let _ = zMccEndLocalRegion(0x10000u64 + d * 16u64)
+        if (d == 200u64 && g_localDeepFinCount != 4200u64) {
+            let _ = vmemRelease(ti, 256u64)
+            return 7i32
+        }
+        d = d - 1u64
+    }
+    if (zMccGetAllocatedLocalObjectSize() != 0u64) {
+        let _ = vmemRelease(ti, 256u64)
+        return 8i32
+    }
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+// Regression test: zMarkObjectGlobal marks directly into global ZMarkStripeSet
+// without touching ZH_DRIVER_TLS, and zGlobalsPublishHeapRange returns false on >100.
+@C
+@OverflowWrapping
+func globalMarkWithoutMutator(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    zSt8(ti + UInt64(TI64_FLAG_OFFSET), 1u64) // TYPE_FLAG_HAS_REF
+    zSt(ti + UInt64(TI64_GCTIB_OFFSET), 0x8000_0000_0000_0001u64)
+
+    let obj = zMccNewObject(ti, 32u32)
+    if (obj == 0u64) {
+        let _ = vmemRelease(ti, 256u64)
+        return 3i32
+    }
+    // Advance young seq to simulate mark start so obj's page is markable (not allocating).
+    let prevSeq = zLd(h + ZH_YOUNG_SEQ)
+    zStRel(h + ZH_YOUNG_SEQ, prevSeq + 1u64)
+    zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
+    let driverYoungTls = zTlsOf(h + ZH_DRIVER_TLS, 0u64)
+    let beforeStripes = zMarkStripeSetPopulation(zMarkSetOf(h, 0u64))
+    zMarkObjectGlobal(h, obj)
+    let afterStripes = zMarkStripeSetPopulation(zMarkSetOf(h, 0u64))
+    zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_IDLE)
+    zStRel(h + ZH_YOUNG_SEQ, prevSeq)
+
+    // Must publish into global stripe set and leave driver TLS untouched.
+    if (!zMarkTlsIsEmpty(driverYoungTls) || afterStripes <= beforeStripes) {
+        let _ = vmemRelease(ti, 256u64)
+        return 4i32
+    }
+
+    // Verify zGlobalsPublishHeapRange rejects range 101 cleanly (returns false).
+    zGlobalsClearHeapRanges()
+    var r: UInt64 = 0u64
+    while (r < UInt64(Z_MAX_VIRTUAL_RESERVATIONS)) {
+        let base = 0x1000_0000u64 + r * 0x10000u64
+        if (!zGlobalsPublishHeapRange(base, base + 0x1000u64)) {
+            let _ = vmemRelease(ti, 256u64)
+            return 5i32
+        }
+        r = r + 1u64
+    }
+    if (zGlobalsPublishHeapRange(0x7000_0000u64, 0x7000_1000u64)) {
+        let _ = vmemRelease(ti, 256u64)
+        return 6i32
+    }
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+// Regression test: FALLBACK_TLS_OFF_OBJ is visited & repinned by ZGC and reclaimed on release.
+@C
+@OverflowWrapping
+func fallbackTlsZgcRoot(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+    g_zPoisonSlab = 1u64
+
+    let ti = vmemCommitAnon(256u64)
+    if (ti == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    var slotBuf = VArray<UInt64, $1>(repeat: 0u64)
+    let slotPtr = UInt64(unsafe { CPointer<UInt64>(inout slotBuf).toUIntNative() })
+    let masked = allocAndStoreOffHeap(ti, slotPtr)
+    if (masked == 0u64) {
+        let _ = vmemRelease(ti, 256u64)
+        return 3i32
+    }
+    let _ = schedLiveMccSetCurrentCJThreadObject(zLd(slotPtr))
+    zSt(slotPtr, 0u64)
+    let _ = scrubHelperStack()
+
+    let _ = zMccInvokeGC(true)
+    let _ = zMccInvokeGC(true)
+
+    let expected = masked ^ ROOT_RANGE_MASK
+    var rc = 0i32
+    if (schedLiveMccGetCurrentCJThreadObject() != expected) { rc = 4i32 }
+    else if (zLd(expected + 8u64) != ROOT_RANGE_MAGIC) { rc = 5i32 }
+
+    schedLiveReleaseFallbackTlsSlot()
+    if (rc == 0i32 && schedLiveMccGetCurrentCJThreadObject() != 0u64) { rc = 6i32 }
     let _ = vmemRelease(ti, 256u64)
     return rc
 }

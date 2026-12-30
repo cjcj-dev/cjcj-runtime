@@ -141,7 +141,10 @@ public func dataRefOffset64(fieldAddr: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func tiIsGenericInstance(tiAddr: UInt64): Bool {
+public func tiIsGenericInstance(tiAddr: UInt64): Bool {
+    if (tiAddr == 0u64) {
+        return false
+    }
     let typeArgsNum = rawReadU8(tiAddr + TI_OFF_TYPE_ARGS_NUM)
     if (typeArgsNum > 0u8) {
         return true
@@ -572,7 +575,7 @@ public func loaderGetInstanceFieldName(fieldInfo: CPointer<Unit>, declaringTi: C
     if (fi == 0u64 || ti == 0u64) {
         return CPointer<UInt8>()
     }
-    let ri = rawReadU64(ti + TI_OFF_REFLECT)
+    let ri = tiFieldReflectInfo(ti)
     if (ri == 0u64) {
         return CPointer<UInt8>()
     }

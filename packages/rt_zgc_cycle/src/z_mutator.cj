@@ -330,7 +330,7 @@ func zPreStoreSlow(h: UInt64, m: UInt64, slot: UInt64, prev: UInt64): Unit {
     if (owner == 0u64) {
         if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
             let addr = zMakeLoadGood(h, prev, zColor(h))
-            if (addr != 0u64) { zMarkObject(h, addr, h + ZH_DRIVER_TLS) }
+            if (addr != 0u64) { zMarkObjectGlobal(h, addr) }
         }
         zRemember(h, slot)
         return

@@ -102,6 +102,16 @@ public func sysGetTid(): Int32 {
     return sysSyscall0(SYS_NR_GETTID).valI32()
 }
 
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func sysGetTidU64(): UInt64 {
+    return UInt64(Int64(sysGetTid()))
+}
+
 // Standalone users can register a getter without linking rt_api.
 var g_carrierTlsGetter = 0u64
 

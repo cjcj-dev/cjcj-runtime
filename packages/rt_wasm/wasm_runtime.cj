@@ -167,9 +167,9 @@ public func CJ_MCC_ReadGeneric(dst: UInt32, _: UInt32, fieldPtr: UInt32, size: U
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_WriteGenericPayload(dst: UInt32, src: UInt32, size: UInt32): Unit {
-    if (size == 0u32) { return }
-    if (src > 0xFFFFFFFFu32 - CJW_OBJECT_HEADER_SIZE || !checkPayloadSize(dst, size)) { return }
-    copyBytes(dst, src + CJW_OBJECT_HEADER_SIZE, size)
+    if (src == 0u32 || size == 0u32) { return }
+    if (!checkPayloadSize(dst, size)) { return }
+    copyBytes(dst + CJW_OBJECT_HEADER_SIZE, src, size)
 }
 
 @C
@@ -177,9 +177,9 @@ public func CJ_MCC_WriteGenericPayload(dst: UInt32, src: UInt32, size: UInt32): 
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_ReadGenericPayload(dst: UInt32, obj: UInt32, size: UInt32): Unit {
-    if (obj == 0u32 || size == 0u32) { return }
-    if (dst > 0xFFFFFFFFu32 - CJW_OBJECT_HEADER_SIZE || !checkPayloadSize(obj, size)) { return }
-    copyBytes(dst + CJW_OBJECT_HEADER_SIZE, obj, size)
+    if (dst == 0u32 || obj == 0u32 || size == 0u32) { return }
+    if (!checkPayloadSize(obj, size)) { return }
+    copyBytes(dst, obj + CJW_OBJECT_HEADER_SIZE, size)
 }
 
 @C

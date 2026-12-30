@@ -400,7 +400,18 @@ func zCacheMark(h: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>, d: UInt64,
     zSt(entry + 16u64, bytes)
 }
 
-// Marks an object if its generation is marking. `pair` holds the caller's mark stacks.
+// Thread-safe global mark helper for unattached threads (`owner == 0`) that must
+// never race on `ZH_DRIVER_TLS`. Publishes directly into the global ZMarkStripeSet.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zMarkObjectGlobal(h: UInt64, addr: UInt64): Unit {
+    zMarkObject(h, addr, 0u64, CPointer<ZMarkStats>())
+}
+
+// Marks an object if its generation is marking. `pair` holds the caller's mark stacks
+// (or 0 to publish directly to the global ZMarkStripeSet in a thread-safe manner).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -447,8 +458,16 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
         let component = zLd(ti + UInt64(TI64_SUPER_OFFSET))
         if (component == 0u64 || (!isRefTypeKind(zTypeKind(component)) && !zTypeHasRefs(component))) { return }
     } else if (!zTypeHasRefs(ti)) { return }
-    let tls = zTlsOf(pair, old)
     let stripe = (off >> 13u64) & (Z_STRIPES - 1u64)
+    if (pair == 0u64) {
+        let stack = zMarkStackCreate(true)
+        if (stack.isNull()) { cjTrap() }
+        if (!zMarkStackPush(stack, ZMarkStackEntry.forObject(off, true, true, true, false))) { cjTrap() }
+        if (!zMarkStripeSetPublish(zMarkSetOf(h, old), stripe, stack, true)) { cjTrap() }
+        zWakeMarkers(h)
+        return
+    }
+    let tls = zTlsOf(pair, old)
     // A replacement of a nonempty local stack publishes the old stack.
     let slot = UInt64(tls.toUIntNative()) + stripe * 8u64
     let previous = zLd(slot)

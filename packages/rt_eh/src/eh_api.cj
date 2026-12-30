@@ -18,7 +18,7 @@
 
 package rt_eh
 
-import rt_sys.sysCarrierTls
+import rt_sys.{sysCarrierTls, vmemCommitAnon, vmemRelease}
 import rt_obj.{rtStackMapDecodeFrameSize, rtStackMapDecodePrologue, stateWordBitsTypeInfoAddr, aarch64ManagedCallerSP, aarch64CalleeSavedByteOffset}
 import rt_asm.{asmReadFp, asmReadSp, asmCallFn3, asmCallFn3WithTls}
 import rt_loader.{loaderFindFunc, loaderFindFuncStart, loaderFindFuncDesc, funcDescStackMap}
@@ -260,21 +260,28 @@ func ehSplitClassAndMethod(
         }
         i = i + 1u64
     }
-    var lastDot: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    var lastSep: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    var sepLen: UInt64 = 0u64
     i = 0u64
     while (i < parenPos) {
-        if (rawReadU8(src + i) == 46u8) { // '.'
-            lastDot = i
+        let c = rawReadU8(src + i)
+        if (c == 46u8) { // '.'
+            lastSep = i
+            sepLen = 1u64
+        } else if (c == 58u8 && i + 1u64 < parenPos && rawReadU8(src + i + 1u64) == 58u8) { // "::"
+            lastSep = i
+            sepLen = 2u64
+            i = i + 1u64
         }
         i = i + 1u64
     }
-    if (lastDot == 0xFFFF_FFFF_FFFF_FFFFu64) {
+    if (lastSep == 0xFFFF_FFFF_FFFF_FFFFu64) {
         let cLen = ehCopyCStr(classDst, classCap, 0u64, 0u64)
         let mLen = ehCopyCStr(methodDst, methodCap, src, srcLen)
         return (cLen, mLen)
     }
-    let cLen = ehCopyCStr(classDst, classCap, src, lastDot)
-    let mStart = lastDot + 1u64
+    let cLen = ehCopyCStr(classDst, classCap, src, lastSep)
+    let mStart = lastSep + sepLen
     let mLen = ehCopyCStr(methodDst, methodCap, src + mStart, srcLen - mStart)
     return (cLen, mLen)
 }
@@ -304,11 +311,11 @@ public func ehMccDecodeStackTraceRaw(
     if (outMeta != 0u64) {
         rawMemZero(outMeta, 32u64)
     }
-    var rawName: VArray<UInt8, $256> = VArray<UInt8, $256>(repeat: 0u8)
+    var rawName: VArray<UInt8, $1024> = VArray<UInt8, $1024>(repeat: 0u8)
     var rawFile: VArray<UInt8, $256> = VArray<UInt8, $256>(repeat: 0u8)
     let rawNamePtr = unsafe { CPointer<UInt8>(inout rawName) }
     let rawFilePtr = unsafe { CPointer<UInt8>(inout rawFile) }
-    let resolvedDesc = unwindDecodePc(ip, rawNamePtr, 256, rawFilePtr, 256)
+    let resolvedDesc = unwindDecodePc(ip, rawNamePtr, 1024, rawFilePtr, 256)
     if (resolvedDesc == 0u64) {
         let _ = ehCopyCStr(outClassBuf, classCap, 0u64, 0u64)
         let _ = ehCopyCStr(outMethodBuf, methodCap, 0u64, 0u64)
@@ -317,7 +324,7 @@ public func ehMccDecodeStackTraceRaw(
     }
     let nameAddr = UInt64(rawNamePtr.toUIntNative())
     let fileAddr = UInt64(rawFilePtr.toUIntNative())
-    let nameLen = ehFindCStrLen(nameAddr, 255u64)
+    let nameLen = ehFindCStrLen(nameAddr, 1023u64)
     let fileLen = ehFindCStrLen(fileAddr, 255u64)
 
     var lineNum: UInt64 = 0u64
@@ -330,22 +337,35 @@ public func ehMccDecodeStackTraceRaw(
         }
     }
 
-    // Attempt pure-Cangjie demangling if symbol looks mangled (`_CN` or `_CG`).
-    var demBuf: VArray<UInt8, $512> = VArray<UInt8, $512>(repeat: 0u8)
+    // Attempt pure-Cangjie demangling if symbol looks mangled (`_CN`, `_CG`, `_CP`, `_CV`).
+    var demBuf: VArray<UInt8, $4096> = VArray<UInt8, $4096>(repeat: 0u8)
     let demAddr = UInt64(unsafe { CPointer<UInt8>(inout demBuf).toUIntNative() })
+    var demOut: VArray<UInt64, $4> = VArray<UInt64, $4>(repeat: 0u64)
+    let outAddr = UInt64(unsafe { CPointer<UInt64>(inout demOut).toUIntNative() })
+    var dynDem = 0u64
+    let dynDemBytes = 16384u64
     var chosenAddr = nameAddr
     var chosenLen = nameLen
     if (nameLen >= 3u64 && rawReadU8(nameAddr) == 95u8 && rawReadU8(nameAddr + 1u64) == 67u8) {
-        let outLen = ehDemangle(nameAddr, nameLen, 0u64, demAddr, 512u64, 0u64)
-        if (outLen > 0u64 && outLen < 512u64) {
-            chosenAddr = demAddr
-            chosenLen = outLen
+        var status = ehDemangle(nameAddr, nameLen, 0u64, demAddr, 4096u64, outAddr)
+        if (status == 0u64) {
+            dynDem = vmemCommitAnon(dynDemBytes)
+            if (dynDem != 0u64) {
+                status = ehDemangle(nameAddr, nameLen, 0u64, dynDem, dynDemBytes, outAddr)
+            }
+        }
+        if (status == 1u64 && demOut[0] != 0u64 && demOut[1] > 0u64) {
+            chosenAddr = demOut[0]
+            chosenLen = demOut[1]
         }
     }
 
     let (cLen, mLen) = ehSplitClassAndMethod(
         chosenAddr, chosenLen, outClassBuf, classCap, outMethodBuf, methodCap
     )
+    if (dynDem != 0u64) {
+        let _ = vmemRelease(dynDem, dynDemBytes)
+    }
     let fLen = ehCopyCStr(outFileBuf, fileCap, fileAddr, fileLen)
     if (outMeta != 0u64) {
         rawWriteU64(outMeta, lineNum)
@@ -354,6 +374,32 @@ public func ehMccDecodeStackTraceRaw(
         rawWriteU64(outMeta + 24u64, fLen)
     }
     return true
+}
+
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func rtEhDecodeStackTraceRaw(
+    ip: UInt64,
+    startPc: UInt64,
+    funcDesc: UInt64,
+    outClassBuf: UInt64,
+    classCap: Int64,
+    outMethodBuf: UInt64,
+    methodCap: Int64,
+    outFileBuf: UInt64,
+    fileCap: Int64,
+    outMeta: UInt64
+): UInt32 {
+    return if (ehMccDecodeStackTraceRaw(
+        ip, startPc, funcDesc,
+        outClassBuf, classCap,
+        outMethodBuf, methodCap,
+        outFileBuf, fileCap,
+        outMeta
+    )) { 1u32 } else { 0u32 }
 }
 
 @When[arch == "aarch64"]
@@ -397,6 +443,39 @@ public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
         return 1u64
     }
     return 0u64
+}
+
+// Cleanup transfer boundary for reflective `ApplyCangjieMethodStub` calls:
+// an escaping exception stops at `ApplyCangjieMethodStub` (whose saved FP is
+// `callerFp`) so `rtApply` can release native buffers/pins/root ranges before
+// rethrowing across the C2R stub to the managed caller.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehEnterApplyBoundary(callerFp: UInt64): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64) { return 0u64 }
+    let prev = rawReadU64(wrapper + EH_SLOT_OFF_APPLY_FP)
+    rawWriteU64(wrapper + EH_SLOT_OFF_APPLY_FP, callerFp)
+    return prev
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehLeaveApplyBoundary(prev: UInt64): UInt64 {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper == 0u64) { return 0u64 }
+    rawWriteU64(wrapper + EH_SLOT_OFF_APPLY_FP, prev)
+    let ex = rawReadU64(wrapper + EH_SLOT_OFF_EX_REF)
+    if (ex != 0u64) {
+        ehClearWrapper(wrapper)
+    }
+    return ex
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ehArmRethrowC2R(): Unit {
+    let wrapper = ehGetThreadWrapper()
+    if (wrapper != 0u64) {
+        rawWriteU64(wrapper + EH_SLOT_OFF_RETHROW_C2R, 1u64)
+    }
 }
 
 const EH_MAX_TRANSFER_STEPS: UInt64 = 524288u64
@@ -555,6 +634,48 @@ func ehFrameAnchor(fp: UInt64, _: UInt64): UInt64 {
     return fp
 }
 
+@When[arch == "aarch64"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindC2RStubFrame(stubFp: UInt64, context: UInt64): Unit {
+    rawWriteU64(context + 8u64, stubFp + 112u64)
+    rawWriteU64(context + 16u64, rawReadU64(stubFp))
+    var r = 0u64
+    while (r < 9u64) {
+        rawWriteU64(context + 24u64 + r * 8u64, rawReadU64(stubFp + 32u64 + r * 8u64))
+        r += 1u64
+    }
+    let tls = sysCarrierTls()
+    rawWriteU64(context + 96u64, if (tls != 0u64) { tls } else { rawReadU64(stubFp + 104u64) })
+}
+
+@When[arch != "aarch64" && os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindC2RStubFrame(stubFp: UInt64, context: UInt64): Unit {
+    rawWriteU64(context + 8u64, stubFp + 16u64)
+    rawWriteU64(context + 16u64, rawReadU64(stubFp))
+    rawWriteU64(context + 24u64, rawReadU64(stubFp - 56u64))
+    rawWriteU64(context + 32u64, rawReadU64(stubFp - 48u64))
+    rawWriteU64(context + 40u64, rawReadU64(stubFp - 40u64))
+    rawWriteU64(context + 48u64, rawReadU64(stubFp - 32u64))
+    rawWriteU64(context + 56u64, rawReadU64(stubFp - 24u64))
+    rawWriteU64(context + 64u64, rawReadU64(stubFp - 16u64))
+    let tls = sysCarrierTls()
+    rawWriteU64(context + 72u64, if (tls != 0u64) { tls } else { rawReadU64(stubFp - 8u64) })
+}
+
+@When[arch != "aarch64" && os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ehUnwindC2RStubFrame(stubFp: UInt64, context: UInt64): Unit {
+    rawWriteU64(context + 8u64, stubFp + 16u64)
+    rawWriteU64(context + 16u64, rawReadU64(stubFp))
+    rawWriteU64(context + 24u64, rawReadU64(stubFp - 40u64))
+    rawWriteU64(context + 32u64, rawReadU64(stubFp - 32u64))
+    rawWriteU64(context + 40u64, rawReadU64(stubFp - 24u64))
+    rawWriteU64(context + 48u64, rawReadU64(stubFp - 16u64))
+    let tls = sysCarrierTls()
+    rawWriteU64(context + 56u64, if (tls != 0u64) { tls } else { rawReadU64(stubFp - 8u64) })
+}
+
 // The throw entry captures the caller's PC, SP, FP, then the callee-saves
 // in StackMap register order. Walk only managed frames. The saved SP for a
 // landing pad is the caller SP at its call site, before any runtime frames.
@@ -567,15 +688,45 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
     if (wrapper == 0u64 || ex == 0u64) { return 0u64 }
     let skipPrologue0 = rawReadU64(wrapper + EH_SLOT_OFF_SOF_PENDING) != 0u64
     rawWriteU64(wrapper + EH_SLOT_OFF_SOF_PENDING, 0u64)
+    let rethrowC2R = rawReadU64(wrapper + EH_SLOT_OFF_RETHROW_C2R) != 0u64
+    rawWriteU64(wrapper + EH_SLOT_OFF_RETHROW_C2R, 0u64)
     let thrownTi = stateWordBitsTypeInfoAddr(rawReadU64(ex))
     rawWriteU64(wrapper + EH_SLOT_OFF_EX_REF, ex)
     rawWriteU64(wrapper + EH_SLOT_OFF_THROW_COUNT, rawReadU64(wrapper + EH_SLOT_OFF_THROW_COUNT) + 1u64)
     var pc = rawReadU64(context)
     var fp = rawReadU64(context + 16u64)
+    if (rethrowC2R) {
+        var walkFp = fp
+        var steps = 0u64
+        var foundManaged = false
+        while (walkFp != 0u64 && (walkFp & 7u64) == 0u64 && steps < 16u64) {
+            let retPc = rawReadU64(walkFp + 8u64)
+            let nextFp = rawReadU64(walkFp)
+            if (retPc != 0u64 && loaderFindFuncDesc(retPc - 1u64) != 0u64) {
+                ehUnwindC2RStubFrame(walkFp, context)
+                pc = retPc
+                fp = nextFp
+                foundManaged = true
+                break
+            }
+            if (nextFp <= walkFp || nextFp - walkFp > UNWIND_MAX_FRAME_STRIDE || (nextFp & 7u64) != 0u64) {
+                break
+            }
+            walkFp = nextFp
+            steps += 1u64
+        }
+        if (!foundManaged) { return 0u64 }
+    }
     rawWriteU64(wrapper + EH_SLOT_OFF_TOP_MANAGED_PC, pc - 1u64)
     var n = 0u64
     while (pc != 0u64 && fp != 0u64 && n < EH_MAX_TRANSFER_STEPS) {
         if (pc == rawReadU64(wrapper + EH_SLOT_OFF_INIT_RETURN)) {
+            rawWriteU64(context + 16u64, fp)
+            return pc
+        }
+        let applyCallerFp = rawReadU64(wrapper + EH_SLOT_OFF_APPLY_FP)
+        if (applyCallerFp != 0u64 && rawReadU64(fp) == applyCallerFp &&
+            loaderFindFuncDesc(pc - 1u64) == 0u64) {
             rawWriteU64(context + 16u64, fp)
             return pc
         }

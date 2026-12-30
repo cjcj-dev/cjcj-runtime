@@ -26,10 +26,11 @@ import rt_zgc.{zU64ToU64Ptr, zU64ToBytePtr, zGlobalsIsHeapAddress}
 
 const ZLOC_DEFAULT_BUDGET: UInt64 = 256u64 * 1024u64 * 1024u64 // 256 MiB
 const ZLOC_DEFAULT_CHUNK_SIZE: UInt64 = 4096u64
-const ZLOC_MAX_THREADS: UInt64 = Z_MAX_MUTATORS
-const ZLOC_MAX_FRAMES_PER_THREAD: UInt64 = 128u64
-const ZLOC_MAX_FIN_NODES: UInt64 = 4096u64
+const ZLOC_MAX_THREADS: UInt64 = 8192u64
+const ZLOC_INIT_FRAMES_PER_THREAD: UInt64 = 128u64
+const ZLOC_INIT_FIN_NODES: UInt64 = 4096u64
 const ZLOC_MAX_ROOT_NODES: UInt64 = 8192u64
+const ZLOC_ROOT_DEDUP_WINDOW: UInt64 = 16u64
 
 // Shared local allocator control block offsets:
 const ZLS_LOCK: UInt64 = 0u64           // SpinLock
@@ -42,9 +43,9 @@ const ZLS_THREAD_TABLE: UInt64 = 128u64 // ZLOC_MAX_THREADS x ZLT_SIZE
 //   +0  tid (UInt64)
 //   +8  headChunk (UInt64)
 //   +16 currentChunk (UInt64)
-//   +24 frameStackBase (UInt64)
+//   +24 framePool (UInt64) -> points to { cap @+0, overflowDepth @+8, frames[cap] @+16 }
 //   +32 frameDepth (UInt64)
-//   +40 finalizerPool (UInt64)
+//   +40 finalizerPool (UInt64) -> points to { cap @+0, reserved @+8, entries[cap] @+16 }
 //   +48 finalizerCount (UInt64)
 //   +56 rootPool (UInt64) -> points to { count @+0, cap @+8, entries[cap] @+16 }
 const ZLT_SIZE: UInt64 = 64u64
@@ -73,6 +74,11 @@ const ZLC_TOP: UInt64 = 24u64
 const ZLC_END: UInt64 = 32u64
 const ZLC_TOTAL: UInt64 = 40u64
 
+// LocalRegionFrame pool header (16 bytes): { cap @+0, overflowDepth @+8 }
+const ZLF_HDR_BYTES: UInt64 = 16u64
+const ZLF_HDR_CAP: UInt64 = 0u64
+const ZLF_HDR_OVERFLOW: UInt64 = 8u64
+
 // LocalRegionFrame (48 bytes):
 //   +0  ownerFA (UInt64)
 //   +8  snapChunk (UInt64)
@@ -87,6 +93,10 @@ const ZLF_SNAP_TOP: UInt64 = 16u64
 const ZLF_SNAP_FIN: UInt64 = 24u64
 const ZLF_SNAP_ROOT: UInt64 = 32u64
 const ZLF_SNAP_BYTES: UInt64 = 40u64
+
+// Finalizer pool header (16 bytes): { cap @+0, reserved @+8 }
+const ZLFIN_HDR_BYTES: UInt64 = 16u64
+const ZLFIN_HDR_CAP: UInt64 = 0u64
 
 // Finalizer entry (16 bytes): { obj @+0, state @+8 (0=PENDING, 1=RUNNING, 2=DONE) }
 const ZLFIN_ENTRY_BYTES: UInt64 = 16u64
@@ -181,16 +191,22 @@ func zLocalThreadData(create: Bool): UInt64 {
             return td
         }
         if (t == 0u64 || t == ZRT_RETIRED_TID) {
-            let frames = vmemCommitAnon(zAlign(ZLOC_MAX_FRAMES_PER_THREAD * ZLF_SIZE, 4096u64))
-            let fins = vmemCommitAnon(zAlign(ZLOC_MAX_FIN_NODES * ZLFIN_ENTRY_BYTES, 4096u64))
-            let roots = vmemCommitAnon(zAlign(ZLROOT_HDR_BYTES + ZLOC_MAX_ROOT_NODES * ZLROOT_ENTRY_BYTES, 4096u64))
+            let framesBytes = zAlign(ZLF_HDR_BYTES + ZLOC_INIT_FRAMES_PER_THREAD * ZLF_SIZE, 4096u64)
+            let finsBytes = zAlign(ZLFIN_HDR_BYTES + ZLOC_INIT_FIN_NODES * ZLFIN_ENTRY_BYTES, 4096u64)
+            let rootsBytes = zAlign(ZLROOT_HDR_BYTES + ZLOC_MAX_ROOT_NODES * ZLROOT_ENTRY_BYTES, 4096u64)
+            let frames = vmemCommitAnon(framesBytes)
+            let fins = vmemCommitAnon(finsBytes)
+            let roots = vmemCommitAnon(rootsBytes)
             if (frames == 0u64 || fins == 0u64 || roots == 0u64) {
-                if (frames != 0u64) { let _ = vmemRelease(frames, zAlign(ZLOC_MAX_FRAMES_PER_THREAD * ZLF_SIZE, 4096u64)) }
-                if (fins != 0u64) { let _ = vmemRelease(fins, zAlign(ZLOC_MAX_FIN_NODES * ZLFIN_ENTRY_BYTES, 4096u64)) }
-                if (roots != 0u64) { let _ = vmemRelease(roots, zAlign(ZLROOT_HDR_BYTES + ZLOC_MAX_ROOT_NODES * ZLROOT_ENTRY_BYTES, 4096u64)) }
+                if (frames != 0u64) { let _ = vmemRelease(frames, framesBytes) }
+                if (fins != 0u64) { let _ = vmemRelease(fins, finsBytes) }
+                if (roots != 0u64) { let _ = vmemRelease(roots, rootsBytes) }
                 zLocalUnlock(s)
                 return 0u64
             }
+            zSt(frames + ZLF_HDR_CAP, ZLOC_INIT_FRAMES_PER_THREAD)
+            zSt(frames + ZLF_HDR_OVERFLOW, 0u64)
+            zSt(fins + ZLFIN_HDR_CAP, ZLOC_INIT_FIN_NODES)
             zSt(roots, 0u64)
             zSt(roots + 8u64, ZLOC_MAX_ROOT_NODES)
             zSt(td + ZLT_HEAD_CHUNK, 0u64)
@@ -238,11 +254,11 @@ func zLocalShutdownThread(s: UInt64, td: UInt64): Unit {
     }
     let frames = zLd(td + ZLT_FRAMES)
     if (frames != 0u64) {
-        let _ = vmemRelease(frames, zAlign(ZLOC_MAX_FRAMES_PER_THREAD * ZLF_SIZE, 4096u64))
+        let _ = vmemRelease(frames, zAlign(ZLF_HDR_BYTES + zLd(frames + ZLF_HDR_CAP) * ZLF_SIZE, 4096u64))
     }
     let fins = zLd(td + ZLT_FIN_POOL)
     if (fins != 0u64) {
-        let _ = vmemRelease(fins, zAlign(ZLOC_MAX_FIN_NODES * ZLFIN_ENTRY_BYTES, 4096u64))
+        let _ = vmemRelease(fins, zAlign(ZLFIN_HDR_BYTES + zLd(fins + ZLFIN_HDR_CAP) * ZLFIN_ENTRY_BYTES, 4096u64))
     }
     let roots = zLd(td + ZLT_ROOT_POOL)
     if (roots != 0u64) {
@@ -379,7 +395,9 @@ func zLocalAddRoot(td: UInt64, owner: UInt64, fieldSlot: UInt64): Unit {
     }
     let count = zLd(roots)
     let cap = zLd(roots + 8u64)
-    var i: UInt64 = 0u64
+    // Bound duplicate check to the recent tail window to avoid O(N^2) scans;
+    // duplicate local root slots are idempotent during GC and cleared on frame exit.
+    var i: UInt64 = if (count > ZLOC_ROOT_DEDUP_WINDOW) { count - ZLOC_ROOT_DEDUP_WINDOW } else { 0u64 }
     while (i < count) {
         if (zLd(roots + ZLROOT_HDR_BYTES + i * ZLROOT_ENTRY_BYTES + 8u64) == fieldSlot) {
             return
@@ -507,12 +525,35 @@ public func zMccStartLocalRegion(ownerFA: UInt64): UInt64 {
     if (s == 0u64 || td == 0u64) {
         return 0u64
     }
-    let depth = zLd(td + ZLT_FRAME_DEPTH)
-    if (depth >= ZLOC_MAX_FRAMES_PER_THREAD) {
+    var frames = zLd(td + ZLT_FRAMES)
+    if (frames == 0u64) {
         return 0u64
     }
-    let frames = zLd(td + ZLT_FRAMES)
-    let frame = frames + depth * ZLF_SIZE
+    let overflow = zLd(frames + ZLF_HDR_OVERFLOW)
+    if (overflow > 0u64) {
+        zSt(frames + ZLF_HDR_OVERFLOW, overflow + 1u64)
+        return 0u64
+    }
+    let depth = zLd(td + ZLT_FRAME_DEPTH)
+    let cap = zLd(frames + ZLF_HDR_CAP)
+    if (depth >= cap) {
+        let newCap = cap * 2u64
+        let oldBytes = ZLF_HDR_BYTES + cap * ZLF_SIZE
+        let newBytes = zAlign(ZLF_HDR_BYTES + newCap * ZLF_SIZE, 4096u64)
+        let next = vmemCommitAnon(newBytes)
+        if (next == 0u64) {
+            // OOM growing frame stack: track overflow depth so the matching
+            // EndLocalRegion consumes it instead of popping an outer live frame.
+            zSt(frames + ZLF_HDR_OVERFLOW, overflow + 1u64)
+            return 0u64
+        }
+        rawMemCopy(next, frames, oldBytes)
+        zSt(next + ZLF_HDR_CAP, newCap)
+        zStRel(td + ZLT_FRAMES, next)
+        let _ = vmemRelease(frames, zAlign(oldBytes, 4096u64))
+        frames = next
+    }
+    let frame = frames + ZLF_HDR_BYTES + depth * ZLF_SIZE
     let curChunk = zLd(td + ZLT_CUR_CHUNK)
     let curTop = if (curChunk != 0u64) { zLd(curChunk + ZLC_TOP) } else { 0u64 }
     let roots = zLd(td + ZLT_ROOT_POOL)
@@ -531,21 +572,22 @@ public func zMccStartLocalRegion(ownerFA: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zRunFinalizersFrom(td: UInt64, fromIdx: UInt64): Unit {
-    let fins = zLd(td + ZLT_FIN_POOL)
     let count = zLd(td + ZLT_FIN_COUNT)
-    if (fins == 0u64 || count <= fromIdx) {
+    if (zLd(td + ZLT_FIN_POOL) == 0u64 || count <= fromIdx) {
         return
     }
     // Run pending finalizers in LIFO order before memory rollback.
     var i = count
     while (i > fromIdx) {
         i = i - 1u64
-        let entry = fins + i * ZLFIN_ENTRY_BYTES
+        let fins = zLd(td + ZLT_FIN_POOL)
+        let entry = fins + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES
         if (zLd(entry + 8u64) == ZLFIN_PENDING) {
             let obj = zLd(entry)
             zSt(entry + 8u64, ZLFIN_RUNNING)
             let _ = zMccReferenceInvokeFinalize(obj)
-            zSt(entry + 8u64, ZLFIN_DONE)
+            let finsAfter = zLd(td + ZLT_FIN_POOL)
+            zSt(finsAfter + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES + 8u64, ZLFIN_DONE)
         }
     }
     zSt(td + ZLT_FIN_COUNT, fromIdx)
@@ -561,13 +603,24 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
     if (s == 0u64 || td == 0u64) {
         return 0u64
     }
+    let frames = zLd(td + ZLT_FRAMES)
+    if (frames == 0u64) {
+        return 0u64
+    }
+    let overflow = zLd(frames + ZLF_HDR_OVERFLOW)
+    if (overflow > 0u64) {
+        zSt(frames + ZLF_HDR_OVERFLOW, overflow - 1u64)
+        return 0u64
+    }
     let depth = zLd(td + ZLT_FRAME_DEPTH)
     if (depth == 0u64) {
         return 0u64
     }
-    let frames = zLd(td + ZLT_FRAMES)
-    let frame = frames + (depth - 1u64) * ZLF_SIZE
-    let _ = ownerFA
+    let frame = frames + ZLF_HDR_BYTES + (depth - 1u64) * ZLF_SIZE
+    if (zLd(frame + ZLF_OWNER_FA) != ownerFA) {
+        // Never pop an outer live frame on ownerFA mismatch.
+        return 0u64
+    }
 
     // 1. Run pending local finalizers registered in this region.
     zRunFinalizersFrom(td, zLd(frame + ZLF_SNAP_FIN))
@@ -625,14 +678,28 @@ public func zMccAddLocalFinalizer(obj: UInt64): UInt64 {
     if (td == 0u64) {
         return 0u64
     }
-    let fins = zLd(td + ZLT_FIN_POOL)
-    let count = zLd(td + ZLT_FIN_COUNT)
-    if (fins != 0u64 && count < ZLOC_MAX_FIN_NODES) {
-        let entry = fins + count * ZLFIN_ENTRY_BYTES
-        zSt(entry, obj)
-        zSt(entry + 8u64, ZLFIN_PENDING)
-        zSt(td + ZLT_FIN_COUNT, count + 1u64)
+    var fins = zLd(td + ZLT_FIN_POOL)
+    if (fins == 0u64) {
+        return 0u64
     }
+    let count = zLd(td + ZLT_FIN_COUNT)
+    let cap = zLd(fins + ZLFIN_HDR_CAP)
+    if (count >= cap) {
+        let newCap = cap * 2u64
+        let oldBytes = ZLFIN_HDR_BYTES + cap * ZLFIN_ENTRY_BYTES
+        let newBytes = zAlign(ZLFIN_HDR_BYTES + newCap * ZLFIN_ENTRY_BYTES, 4096u64)
+        let next = vmemCommitAnon(newBytes)
+        if (next == 0u64) { cjTrap() }
+        rawMemCopy(next, fins, oldBytes)
+        zSt(next + ZLFIN_HDR_CAP, newCap)
+        zStRel(td + ZLT_FIN_POOL, next)
+        let _ = vmemRelease(fins, zAlign(oldBytes, 4096u64))
+        fins = next
+    }
+    let entry = fins + ZLFIN_HDR_BYTES + count * ZLFIN_ENTRY_BYTES
+    zSt(entry, obj)
+    zSt(entry + 8u64, ZLFIN_PENDING)
+    zSt(td + ZLT_FIN_COUNT, count + 1u64)
     return 0u64
 }
 
@@ -655,11 +722,12 @@ public func zMccRemoveLocalFinalizer(obj: UInt64): UInt64 {
     }
     var i: UInt64 = 0u64
     while (i < count) {
-        let entry = fins + i * ZLFIN_ENTRY_BYTES
+        let entry = fins + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES
         if (zLd(entry) == obj && zLd(entry + 8u64) == ZLFIN_PENDING) {
             zSt(entry + 8u64, ZLFIN_RUNNING)
             let _ = zMccReferenceInvokeFinalize(obj)
-            zSt(entry + 8u64, ZLFIN_DONE)
+            let finsAfter = zLd(td + ZLT_FIN_POOL)
+            zSt(finsAfter + ZLFIN_HDR_BYTES + i * ZLFIN_ENTRY_BYTES + 8u64, ZLFIN_DONE)
             return 0u64
         }
         i = i + 1u64

@@ -15,6 +15,8 @@ cp "$root/tests/soundness/spinner.cj" "$build/src/packages/rt_sync/src/"
 cp "$root/tests/soundness/zgc_checks.cj" "$build/src/packages/rt_zgc_cycle/src/"
 cp "$root/tests/soundness/loader_checks.cj" "$build/src/packages/rt_loader/src/"
 python3 "$root/tests/soundness/layout.py" "$build/src/packages"
+python3 "$root/tests/soundness/static_guards.py" --root "$root" --no-siblings
+python3 "$root/formal/verify_formal.py"
 # All platform N2CStub implementations must pin via MRT_SetNativeStackPin,
 # never MRT_SetStackGrow (which disables stable-stack growth inside @C callbacks).
 python3 - "$root/packages/rt_asm/src/asm" <<'PY'
@@ -238,7 +240,11 @@ for name in heapLayout threadLayout schedulerLayout \
     sockBufDoubleClose osAddrWaitTimeout semMultiPermit \
     multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak \
     stackGuardDeepRearm loaderSubPkgNoArenaLeak poisonPreservesCarrierContext \
-    rtApplyOffHeapRootNode enumCtorConcurrentParse timGenericDescGrowth; do
+    rtApplyOffHeapRootNode enumCtorConcurrentParse timGenericDescGrowth \
+    buildPkgSnapshotOver64 timOuterTiRawArray recursiveOptionEnumKind \
+    ehDemangleStackTraceFix pkgInitPurgeRevalidate \
+    localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
+    waitqueueParkNoCjthread signalHandlerCapError; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

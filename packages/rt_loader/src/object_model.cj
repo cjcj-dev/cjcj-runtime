@@ -528,10 +528,11 @@ public func omTypeIsEnumCtor(ti: UInt64): UInt32 {
 @NoWriteBarrierRec
 @Frozen
 public func omTypeGetFinalizeMethod(ti: UInt64): UInt64 {
-    if (rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM) == 0u8) {
+    if (!tiIsGenericInstance(ti)) {
         return rawReadU64(ti + OM_TI_OFF_FINALIZER)
     }
-    return rawReadU64(rawReadU64(ti + TI_OFF_SOURCE_GENERIC) + OM_TT_OFF_FINALIZER)
+    let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
+    return if (source != 0u64) { rawReadU64(source + OM_TT_OFF_FINALIZER) } else { 0u64 }
 }
 
 // `TypeInfo::GetNumOfInstanceFieldInfos`

@@ -766,6 +766,19 @@ public func sysGetTid(): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
+public func sysGetTidU64(): UInt64 {
+    var tid = 0u64
+    let r = unsafe { pthread_threadid_np(0u64, CPointer<UInt64>(inout tid)) }
+    if (r != 0i32) { return 0u64 }
+    return tid
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
 public func sysMachAbsoluteTicks(): UInt64 { return unsafe { mach_absolute_time() } }
 
 @When[os == "macOS" || os == "iOS"]

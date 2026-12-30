@@ -589,15 +589,11 @@ struct CjwFinalizerRootFrame {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_selfhost_invoke_finalizer(obj: UInt32, method: UInt32): Unit {
-    let ctx = cjwContextPtr()
+    let ctxAddr = unsafe { cjw_context() }
     var savedExc: UInt32 = 0u32
-    if (!ctx.isNull()) {
-        unsafe {
-            savedExc = ctx.read(0).inFlightException
-            var cv = ctx.read(0)
-            cv.inFlightException = 0u32
-            ctx.write(0, cv)
-        }
+    if (ctxAddr != 0u32) {
+        savedExc = wasmReadU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF)
+        wasmWriteU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, 0u32)
     }
     var rootFrame = CjwFinalizerRootFrame()
     rootFrame.prev = unsafe { cjw_get_root_top() }
@@ -611,12 +607,8 @@ public func cjw_selfhost_invoke_finalizer(obj: UInt32, method: UInt32): Unit {
     call.method = method
     let _ = unsafe { cjw_call_catching(invokeFinalizeThunk, CPointer<Unit>(inout call)) }
     unsafe { cjw_set_root_top(rootFrame.prev) }
-    if (!ctx.isNull()) {
-        unsafe {
-            var cv = ctx.read(0)
-            cv.inFlightException = rootFrame.savedExc
-            ctx.write(0, cv)
-        }
+    if (ctxAddr != 0u32) {
+        wasmWriteU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, rootFrame.savedExc)
     }
 }
 

@@ -68,11 +68,11 @@ const PI_STATUS_INITIALIZED: UInt32 = 2u32
 const PI_STATUS_FAILED: UInt32 = 3u32
 
 // Off-heap coordinator slab layout (power-of-two table capacities).
-const PI_MAX_UNITS: UInt64 = 4096u64
+const PI_MAX_UNITS: UInt64 = 16384u64
 const PI_UNIT_BYTES: UInt64 = 64u64
-const PI_MAX_WAITERS: UInt64 = 512u64
+const PI_MAX_WAITERS: UInt64 = 4096u64
 const PI_WAITER_BYTES: UInt64 = 16u64
-const PI_MAX_TOKENS: UInt64 = 512u64
+const PI_MAX_TOKENS: UInt64 = 4096u64
 const PI_TOKEN_BYTES: UInt64 = 16u64
 
 // Coordinator header offsets (size = 64B).
@@ -217,7 +217,7 @@ func piFindWaiterEdge(coord: UInt64, caller: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func piSetWaiterEdge(coord: UInt64, caller: UInt64, stateAddr: UInt64): Unit {
+func piSetWaiterEdge(coord: UInt64, caller: UInt64, stateAddr: UInt64): Bool {
     let waiters = rawReadU64(coord + PI_HDR_WAITERS_ADDR)
     var freeSlot = 0u64
     var i = 0u64
@@ -226,7 +226,7 @@ func piSetWaiterEdge(coord: UInt64, caller: UInt64, stateAddr: UInt64): Unit {
         let c = rawReadU64(e + PI_W_CALLER)
         if (c == caller) {
             rawWriteU64(e + PI_W_STATE, stateAddr)
-            return
+            return true
         }
         if (c == 0u64 && freeSlot == 0u64) {
             freeSlot = e
@@ -236,7 +236,9 @@ func piSetWaiterEdge(coord: UInt64, caller: UInt64, stateAddr: UInt64): Unit {
     if (freeSlot != 0u64) {
         rawWriteU64(freeSlot + PI_W_CALLER, caller)
         rawWriteU64(freeSlot + PI_W_STATE, stateAddr)
+        return true
     }
+    return false
 }
 
 @OverflowWrapping
@@ -314,6 +316,18 @@ func piBindToken(coord: UInt64, token: UInt64, stateAddr: UInt64): Bool {
     return false
 }
 
+// Resets a unit slot's fields while keeping PI_U_FUTEX monotonically increasing
+// so a waiter racing with purge/reuse never observes a recycled futex sequence
+// and sleeps indefinitely in osAddrWait32.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func piResetUnitPreserveFutex(u: UInt64): Unit {
+    rawMemZero(u, PI_U_FUTEX)
+    rawMemZero(u + PI_U_IMAGE_HDR, PI_UNIT_BYTES - PI_U_IMAGE_HDR)
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -339,13 +353,13 @@ func piFindOrCreateUnit(coord: UInt64, packageEntry: UInt64, unitEntry: UInt64, 
     }
     var dst = freeSlot
     if (dst == 0u64) {
-        if (count >= PI_MAX_UNITS) {
+        if (count >= PI_MAX_UNITS) { // BOUNDED_CACHE_OK: fail-closed; loaderPackageInitBegin maps 0u64 to PKG_INIT_UNAVAILABLE
             return 0u64
         }
         dst = units + count * PI_UNIT_BYTES
         rawWriteU64(coord + PI_HDR_UNIT_COUNT, count + 1u64)
     }
-    rawMemZero(dst, PI_UNIT_BYTES)
+    piResetUnitPreserveFutex(dst)
     rawWriteU64(dst + PI_U_PACKAGE, packageEntry)
     rawWriteU64(dst + PI_U_UNIT, unitEntry)
     rawWriteU32(dst + PI_U_PHASE, phase)
@@ -391,7 +405,10 @@ public func loaderPackageInitBegin(
         }
         let futexPtr = piU32Ptr(stateAddr + PI_U_FUTEX)
         let seq = atomicLoadAcquireU32(futexPtr)
-        piSetWaiterEdge(coord, caller, stateAddr)
+        if (!piSetWaiterEdge(coord, caller, stateAddr)) {
+            futexMutexUnlock(lock)
+            return PKG_INIT_UNAVAILABLE
+        }
         futexMutexUnlock(lock)
         if (atomicLoadAcquireU32(piU32Ptr(stateAddr + PI_U_STATUS)) == PI_STATUS_INITIALIZING) {
             let (safeIn, safeTok) = loaderEnterSafe()
@@ -400,6 +417,12 @@ public func loaderPackageInitBegin(
         }
         futexMutexLock(lock)
         piClearWaiterEdge(coord, caller)
+        if (rawReadU64(stateAddr + PI_U_PACKAGE) != packageEntry ||
+            rawReadU64(stateAddr + PI_U_UNIT) != unitEntry ||
+            rawReadU32(stateAddr + PI_U_PHASE) != phase) {
+            futexMutexUnlock(lock)
+            return PKG_INIT_UNAVAILABLE
+        }
     }
     let st = atomicLoadAcquireU32(piU32Ptr(stateAddr + PI_U_STATUS))
     if (st == PI_STATUS_INITIALIZING) {
@@ -552,7 +575,10 @@ public func loaderPackageInitPurgeImage(hdr: UInt64): UInt64 {
         if (rawReadU64(u + PI_U_PACKAGE) != 0u64 &&
             rawReadU64(u + PI_U_IMAGE_HDR) == hdr &&
             atomicLoadAcquireU32(piU32Ptr(u + PI_U_STATUS)) != PI_STATUS_INITIALIZING) {
-            rawMemZero(u, PI_UNIT_BYTES)
+            piResetUnitPreserveFutex(u)
+            let futexPtr = piU32Ptr(u + PI_U_FUTEX)
+            let _ = atomicFetchAddU32(futexPtr, 1u32)
+            let _ = osAddrWakeAll32(futexPtr)
             purged = purged + 1u64
         }
         i = i + 1u64
@@ -655,24 +681,33 @@ public func loaderPreInitializePackage(address: UInt64): UInt64 {
     if (address == 0u64) {
         return 0u64
     }
-    let slot = loaderImageSlot(address)
-    if (slot == 0u64) {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
         return 0u64
     }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
+    let idx = findSlotLocked(reg, address)
+    if (idx < 0) {
+        futexMutexUnlock(lock)
+        return 0u64
+    }
+    let slot = loaderSlotAddr(reg, idx)
     let flags = rawReadU64(slot + SLOT_OFF_FLAGS)
     if ((flags & SLOT_FLAG_COMPATIBLE) != 0u64) {
+        futexMutexUnlock(lock)
         return 1u64
     }
+    let gcStatus = rawReadU64(slot + SLOT_OFF_GCFLAGS_STATUS)
+    futexMutexUnlock(lock)
     // Verify the header is valid and carries a non-null SDK version string if present.
     if (!cjHeaderIsValid(address)) {
         let _ = loaderCallHook3(LOADER_HOOK_THROW_EXCEPTION, 1u64, address, 0u64)
         return 0u64
     }
-    let gcStatus = rawReadU64(slot + SLOT_OFF_GCFLAGS_STATUS)
     if (gcStatus != 0u64) {
         let _ = loaderCallHook3(LOADER_HOOK_THROW_EXCEPTION, 1u64, address, gcStatus)
         return 0u64
     }
-    rawWriteU64(slot + SLOT_OFF_FLAGS, flags | SLOT_FLAG_COMPATIBLE)
-    return 1u64
+    return if (loaderSlotUpdateFlags(address, SLOT_FLAG_COMPATIBLE, 0u64)) { 1u64 } else { 0u64 }
 }

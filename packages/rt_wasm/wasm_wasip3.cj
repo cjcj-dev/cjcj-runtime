@@ -539,7 +539,17 @@ func p3WaitWordThunk(data: CPointer<Unit>): Unit {
     let wp = CPointer<CjwP3WordWait>(data)
     var wv = unsafe { wp.read(0) }
     let timed = wv.ns >= 0i64 && wv.ns != 0x7FFFFFFFFFFFFFFFi64
-    let deadline = if (timed) { unsafe { cjw_wasip3_monotonic_now() } + UInt64(wv.ns) } else { 0u64 }
+    let deadline = if (timed) {
+        let now0 = unsafe { cjw_wasip3_monotonic_now() }
+        let delta = UInt64(wv.ns)
+        if (delta > 0xFFFFFFFFFFFFFFFFu64 - now0) {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            now0 + delta
+        }
+    } else {
+        0u64
+    }
     while (true) {
         let changed = wasmAtomicLoadU32(wv.wordAddr, CJW_MEM_SEQ_CST) != wv.expected
         wv.changed = if (changed) { 1u8 } else { 0u8 }
@@ -601,13 +611,10 @@ func p3InvokeFiberThunk(data: CPointer<Unit>): Unit {
 @NoStackGrow
 @OverflowWrapping
 func p3LeaveFiberThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
-    let exc = unsafe { cjwContextPtr().read(0).inFlightException }
+    let exc = wasmReadU32(unsafe { cjw_context() } + CJW_CTX_IN_FLIGHT_EXC_OFF)
     if (unwinding && exc != 0u32) {
         let host = unsafe { CPointer<CjwP3FiberCall>(data).read(0).hostCtx }
-        let hp = ctxPtr(host)
-        var hv = unsafe { hp.read(0) }
-        hv.inFlightException = exc
-        unsafe { hp.write(0, hv) }
+        wasmWriteU32(host + CJW_CTX_IN_FLIGHT_EXC_OFF, exc)
     }
 }
 
@@ -657,10 +664,8 @@ public func cjw_wasip3_run(): Int32 {
     if (g_hasWasmCtorsHook != 0u8) {
         unsafe { g_wasmCtorsHook() }
     }
-    let cp = cjwContextPtr()
-    var cv = unsafe { cp.read(0) }
-    cv.carrier = 1u8
-    unsafe { cp.write(0, cv) }
+    let ctxAddr = unsafe { cjw_context() }
+    wasmWriteU8(ctxAddr + CJW_CTX_CARRIER_OFF, 1u8)
     g_p3InsideRun = 1u8
     unsafe { cjw_wasip3_run_fiber(p3RunMainThunk, CPointer<Unit>()) }
     if (g_p3WaitSet != 0u32 && !CPointer<Unit>(g_p3Ops.wsDrop).isNull()) {

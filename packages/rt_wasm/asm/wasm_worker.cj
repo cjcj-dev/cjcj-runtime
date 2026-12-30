@@ -54,6 +54,23 @@ cjw_default_spawn:
     call cjw_host_spawn
     end_function
 
+    .globl cjw_default_atomic_wait32
+cjw_default_atomic_wait32:
+    .functype cjw_default_atomic_wait32 (i32, i32, i64) -> (i32)
+    local.get 0
+    local.get 1
+    local.get 2
+    memory.atomic.wait32 0
+    end_function
+
+    .globl cjw_default_atomic_notify
+cjw_default_atomic_notify:
+    .functype cjw_default_atomic_notify (i32, i32) -> (i32)
+    local.get 0
+    local.get 1
+    memory.atomic.notify 0
+    end_function
+
     .section .tbss.cjw_worker,"T",@
 "#, options(att_syntax))
 

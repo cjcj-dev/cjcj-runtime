@@ -106,15 +106,17 @@ const GTD_OFF_PENDING_UUID: UInt64 = 48u64
 const GTD_BYTES: UInt64 = 64u64
 
 // The bucket is fixed at publication, even if a previously unresolved
-// target gains a UUID later. Each bucket has one bit per catalog slot
-// and a summary word indicating which of its 64 words are nonempty.
+// target gains a UUID later. Each outer-extension slab has a 32-byte header
+// `{cap, totalBytes, nextRetired, pad}` immediately preceding `list` so
+// lock-free readers acquire `(list, cap)` atomically in one pointer load.
+// Each bucket holds `cap/4096` summary words followed by `cap/64` bit-words.
 const OEXT_OFF_HDR: UInt64 = 0u64
 const OEXT_OFF_ED: UInt64 = 8u64
 const OEXT_OFF_BUCKET: UInt64 = 16u64
 const OEXT_BYTES: UInt64 = 24u64
 const OEXT_BUCKETS = 256u64
 const OEXT_FALLBACK = OEXT_BUCKETS * 2u64
-const OEXT_BUCKET_BYTES = 8u64 + TIM_MAX_OUTER_EXTS / 8u64
+const OEXT_SLAB_HDR_BYTES: UInt64 = 32u64
 
 // TypeInfo / TypeTemplate catalog entry `{ hdr: UInt64, ptr: UInt64 }` (16B).
 const CAT_OFF_HDR: UInt64 = 0u64
@@ -206,8 +208,7 @@ func timManager(): UInt64 {
     let fastSlotsBytes = TIM_FAST_MAP_CAP * 8u64
     let tisBytes = TIM_MAX_STATIC_TIS * CAT_BYTES
     let ttsBytes = TIM_MAX_TTS * CAT_BYTES
-    let extsBytes = TIM_MAX_OUTER_EXTS * OEXT_BYTES + (OEXT_FALLBACK + 1u64) * OEXT_BUCKET_BYTES
-    let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + tisBytes + ttsBytes + extsBytes
+    let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + tisBytes + ttsBytes
     let mem = anonMap(totalBytes)
     if (mem == 0u64) {
         return 0u64
@@ -218,13 +219,18 @@ func timManager(): UInt64 {
         let _ = sysMunmap(mem, pageRound(totalBytes))
         return 0u64
     }
+    let exts = timAllocOuterSlab(TIM_MAX_OUTER_EXTS)
+    if (exts == 0u64) {
+        let _ = sysMunmap(descs, pageRound(descsBytes))
+        let _ = sysMunmap(mem, pageRound(totalBytes))
+        return 0u64
+    }
     futexMutexInit(timLockPtr(mem))
     rawWriteU32(mem + TIM_OFF_TI_UUID, 1u32)
     rawWriteU32(mem + TIM_OFF_TT_UUID, 1u32)
     let fastSlots = mem + TIM_HDR_BYTES
     let tis = fastSlots + fastSlotsBytes
     let tts = tis + tisBytes
-    let exts = tts + ttsBytes
     // Wire `GenericTiDescFastMap` & its initial `Table` matching `type_info_fast_map.cj`.
     let tableAddr = mem + TIM_OFF_FAST_TABLE
     rawWriteU64(tableAddr + TFM_TABLE_OFF_CAPACITY, TIM_FAST_MAP_CAP)
@@ -236,11 +242,13 @@ func timManager(): UInt64 {
     rawWriteU64(mem + TIM_OFF_DESC_CAP, TIM_INIT_DESCS)
     rawWriteU64(mem + TIM_OFF_TI_LIST, tis)
     rawWriteU64(mem + TIM_OFF_TT_LIST, tts)
-    rawWriteU64(mem + TIM_OFF_EXT_LIST, exts)
+    atomicStoreReleaseU64(timU64Ptr(mem + TIM_OFF_EXT_LIST), exts)
     let prev = atomicCasValU64(slotPtr, 0u64, mem)
     if (prev == 0u64) {
         return mem
     }
+    let extSlab = exts - OEXT_SLAB_HDR_BYTES
+    let _ = sysMunmap(extSlab, pageRound(rawReadU64(extSlab + 8u64)))
     let _ = sysMunmap(descs, pageRound(descsBytes))
     let _ = sysMunmap(mem, pageRound(totalBytes))
     return prev
@@ -306,9 +314,18 @@ func timGetOrAssignTtUuid(mgr: UInt64, tt: UInt64): UInt32 {
     if (existing != 0u32) {
         return existing
     }
-    let id = atomicFetchAddU32(timU32Ptr(mgr + TIM_OFF_TT_UUID), 1u32)
-    atomicStoreReleaseU32(word, before | (id << 16u32))
-    return id & 0xFFFFu32
+    let counter = timU32Ptr(mgr + TIM_OFF_TT_UUID)
+    while (true) {
+        let id = atomicLoadAcquireU32(counter)
+        if (id >= 0xFFFFu32) {
+            return 0u32
+        }
+        if (atomicCasValU32(counter, id, id + 1u32) == id) {
+            atomicStoreReleaseU32(word, before | (id << 16u32))
+            return id
+        }
+    }
+    return 0u32
 }
 
 @OverflowWrapping
@@ -415,7 +432,7 @@ func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
     }
     var idx = freeIdx
     if (idx == TIM_MAX_STATIC_TIS) {
-        if (count >= TIM_MAX_STATIC_TIS) {
+        if (count >= TIM_MAX_STATIC_TIS) { // BOUNDED_CACHE_OK: 262144-slot name catalog; exact lookups fall back to loaderFindRecordByName
             return
         }
         idx = count
@@ -452,7 +469,7 @@ func timRecordTtLocked(mgr: UInt64, hdr: UInt64, tt: UInt64): Unit {
     }
     var idx = freeIdx
     if (idx == TIM_MAX_TTS) {
-        if (count >= TIM_MAX_TTS) {
+        if (count >= TIM_MAX_TTS) { // BOUNDED_CACHE_OK: 16384-slot template catalog; exact lookups fall back to loaderFindRecordByName
             return
         }
         idx = count
@@ -463,11 +480,36 @@ func timRecordTtLocked(mgr: UInt64, hdr: UInt64, tt: UInt64): Unit {
     if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_TT_COUNT), count + 1u64) }
 }
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timAllocOuterSlab(cap: UInt64): UInt64 {
+    if (cap < 4096u64 || (cap & 4095u64) != 0u64) {
+        return 0u64
+    }
+    let bucketBytes = ((cap >> 12u64) + (cap >> 6u64)) * 8u64
+    let entriesBytes = cap * OEXT_BYTES
+    if (entriesBytes / OEXT_BYTES != cap) {
+        return 0u64
+    }
+    let totalBytes = OEXT_SLAB_HDR_BYTES + entriesBytes + (OEXT_FALLBACK + 1u64) * bucketBytes
+    if (totalBytes < entriesBytes) {
+        return 0u64
+    }
+    let slab = anonMap(totalBytes)
+    if (slab == 0u64) {
+        return 0u64
+    }
+    rawWriteU64(slab, cap)
+    rawWriteU64(slab + 8u64, totalBytes)
+    rawWriteU64(slab + 16u64, 0u64)
+    return slab + OEXT_SLAB_HDR_BYTES
+}
+
 @Frozen @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timOuterBucket(list: UInt64, uuid: UInt32, template: Bool): UInt64 {
+func timOuterBucket(list: UInt64, cap: UInt64, uuid: UInt32, template: Bool): UInt64 {
     let base = if (template) { OEXT_BUCKETS } else { 0u64 }
     let key = if (uuid == 0u32) { OEXT_FALLBACK } else { base + (UInt64(uuid) & (OEXT_BUCKETS - 1u64)) }
-    return list + TIM_MAX_OUTER_EXTS * OEXT_BYTES + key * OEXT_BUCKET_BYTES
+    let bucketBytes = ((cap >> 12u64) + (cap >> 6u64)) * 8u64
+    return list + cap * OEXT_BYTES + key * bucketBytes
 }
 
 @Frozen @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -479,64 +521,121 @@ func timTemplateUuid(tt: UInt64): UInt32 {
 // Writers hold the manager lock. Readers may observe a stale bit, but
 // always acquire the catalog slot and recheck its target before use.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timOuterBit(bucket: UInt64, idx: UInt64, add: Bool): Unit {
+func timOuterBit(bucket: UInt64, cap: UInt64, idx: UInt64, add: Bool): Unit {
+    let sumWords = cap >> 12u64
     let group = idx >> 6u64
-    let word = bucket + 8u64 + group * 8u64
+    let sumIdx = group >> 6u64
+    let sumBit = 1u64 << (group & 63u64)
+    let word = bucket + (sumWords + group) * 8u64
     let bit = 1u64 << (idx & 63u64)
-    let mask = 1u64 << group
     let bits = timAcquire(word)
     let updated = if (add) { bits | bit } else { bits & !bit }
     atomicStoreReleaseU64(timU64Ptr(word), updated)
-    let groups = timAcquire(bucket)
-    atomicStoreReleaseU64(timU64Ptr(bucket), if (updated == 0u64) { groups & !mask } else { groups | mask })
+    let sumAddr = bucket + sumIdx * 8u64
+    let groups = timAcquire(sumAddr)
+    atomicStoreReleaseU64(timU64Ptr(sumAddr), if (updated == 0u64) { groups & !sumBit } else { groups | sumBit })
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func timPublishOuter(list: UInt64, idx: UInt64, hdr: UInt64, ed: UInt64): Unit {
+func timPublishOuter(list: UInt64, cap: UInt64, idx: UInt64, hdr: UInt64, ed: UInt64): Unit {
     if (ed == 0u64) { return }
     let target = rawReadU64(ed + ED_OFF_TARGET)
     let template = rawReadU32(ed + ED_OFF_ARG_NUM) != 0u32
     let uuid = if (template) { timTemplateUuid(target) }
         else if (target != 0u64) { timTiUuid(target) } else { 0u32 }
-    let bucket = timOuterBucket(list, uuid, template)
+    let bucket = timOuterBucket(list, cap, uuid, template)
     let dst = list + idx * OEXT_BYTES
     rawWriteU64(dst + OEXT_OFF_HDR, hdr)
     rawWriteU64(dst + OEXT_OFF_BUCKET, bucket)
     atomicStoreReleaseU64(timU64Ptr(dst + OEXT_OFF_ED), ed)
-    timOuterBit(bucket, idx, true)
+    timOuterBit(bucket, cap, idx, true)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timGrowOuterLocked(mgr: UInt64, retiredHead: CPointer<UInt64>): UInt64 {
+    let oldList = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    if (oldList == 0u64) { return 0u64 }
+    let oldSlab = oldList - OEXT_SLAB_HDR_BYTES
+    let oldCap = rawReadU64(oldSlab)
+    let newCap = oldCap * 2u64
+    if (oldCap == 0u64 || newCap <= oldCap) { return 0u64 }
+    let newList = timAllocOuterSlab(newCap)
+    if (newList == 0u64) { return 0u64 }
+    let count = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
+    var i = 0u64
+    while (i < count) {
+        let e = oldList + i * OEXT_BYTES
+        let ed = rawReadU64(e + OEXT_OFF_ED)
+        if (ed != 0u64) {
+            timPublishOuter(newList, newCap, i, rawReadU64(e + OEXT_OFF_HDR), ed)
+        }
+        i += 1u64
+    }
+    atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_EXT_LIST), newList)
+    rawWriteU64(oldSlab + 16u64, unsafe { retiredHead.read() })
+    unsafe { retiredHead.write(oldSlab) }
+    return newList
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timReleaseRetiredOuterSlabs(mgr: UInt64, retiredHead: UInt64): Unit {
+    if (retiredHead == 0u64) { return }
+    if (atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 0u64) != 0u64) {
+        while (timAcquire(mgr + TIM_OFF_READERS) != 0u64) {
+            let (safeIn, safeTok) = loaderEnterSafe()
+            sysSchedYield()
+            loaderLeaveSafe(safeIn, safeTok)
+        }
+    }
+    var slab = retiredHead
+    while (slab != 0u64) {
+        let next = rawReadU64(slab + 16u64)
+        let bytes = rawReadU64(slab + 8u64)
+        let _ = sysMunmap(slab, pageRound(bytes))
+        slab = next
+    }
 }
 
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func timRecordOuterLocked(mgr: UInt64, hdr: UInt64, ed: UInt64): UInt64 {
+func timRecordOuterLocked(mgr: UInt64, hdr: UInt64, ed: UInt64, retiredHead: CPointer<UInt64>): UInt64 {
     if (ed == 0u64) {
         return 0u64
     }
-    let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    var list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    if (list == 0u64) {
+        return 0u64
+    }
+    var cap = rawReadU64(list - OEXT_SLAB_HDR_BYTES)
     let count = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
     var i = 0u64
-    var freeIdx = TIM_MAX_OUTER_EXTS
+    var freeIdx = cap
     while (i < count) {
         let e = list + i * OEXT_BYTES
         let cur = rawReadU64(e + OEXT_OFF_ED)
         if (cur == ed) {
             return 1u64
         }
-        if (cur == 0u64 && freeIdx == TIM_MAX_OUTER_EXTS) {
+        if (cur == 0u64 && freeIdx == cap) {
             freeIdx = i
         }
         i = i + 1u64
     }
     var idx = freeIdx
-    if (idx == TIM_MAX_OUTER_EXTS) {
-        if (count >= TIM_MAX_OUTER_EXTS) {
-            return 0u64
+    if (idx == cap) {
+        if (count >= cap) {
+            let grown = timGrowOuterLocked(mgr, retiredHead)
+            if (grown == 0u64) {
+                return 0u64
+            }
+            list = grown
+            cap = rawReadU64(list - OEXT_SLAB_HDR_BYTES)
         }
         idx = count
     }
-    timPublishOuter(list, idx, hdr, ed)
+    timPublishOuter(list, cap, idx, hdr, ed)
     if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_EXT_COUNT), count + 1u64) }
     return 2u64
 }
@@ -553,13 +652,15 @@ public func loaderTimRegisterOuterExtension(hdr: UInt64, ed: UInt64): UInt64 {
     if (mgr == 0u64) {
         return 0u64
     }
+    var retiredHead = 0u64
     let lock = timLockPtr(mgr)
     futexMutexLock(lock)
-    let status = timRecordOuterLocked(mgr, hdr, ed)
+    let status = timRecordOuterLocked(mgr, hdr, ed, unsafe { CPointer<UInt64>(inout retiredHead) })
     if (status == 2u64) {
         timInvalidate()
     }
     futexMutexUnlock(lock)
+    timReleaseRetiredOuterSlabs(mgr, retiredHead)
     return if (status != 0u64) { 1u64 } else { 0u64 }
 }
 
@@ -638,7 +739,8 @@ func xmEnumInfoParsed(ti: UInt64): UInt64 {
         if ((mod & (EI_MODIFIER_PARSED | OM_MODIFIER_ENUM_CTOR)) != 0u32) {
             return ei
         }
-        if ((mod & EI_MODIFIER_PARSING) != 0u32 || loaderIsStaticTypeInfo(ti)) {
+        if ((mod & EI_MODIFIER_PARSING) != 0u32 || loaderIsStaticTypeInfo(ti) ||
+            rawReadU64(ti + TI_OFF_SOURCE_GENERIC) != 0u64) {
             timParseStaticEnumCtor(ti)
             return atomicLoadAcquireU64(timU64Ptr(ti + TI_OFF_REFLECT))
         }
@@ -666,6 +768,7 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
     if (mgr == 0u64) {
         return 0u64
     }
+    var retiredHead = 0u64
     let lock = timLockPtr(mgr)
     futexMutexLock(lock)
     let nTt = cjImageRecordCount(hdr, LOADER_KIND_TYPE_TEMPLATE)
@@ -688,12 +791,13 @@ public func loaderIndexImageMetadata(hdr: UInt64): UInt64 {
         let rel = rawReadU32(slot)
         if (rel != 0u32) {
             let ed = extRelativeRef(slot)
-            let _ = timRecordOuterLocked(mgr, hdr, ed)
+            let _ = timRecordOuterLocked(mgr, hdr, ed, unsafe { CPointer<UInt64>(inout retiredHead) })
         }
         i = i + 1u64
     }
     timInvalidate()
     futexMutexUnlock(lock)
+    timReleaseRetiredOuterSlabs(mgr, retiredHead)
     return nTi + nTt
 }
 
@@ -821,14 +925,15 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
     }
     timRetireGenerics(mgr)
     let extList = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+    let extCap = if (extList != 0u64) { rawReadU64(extList - OEXT_SLAB_HDR_BYTES) } else { 0u64 }
     let extCnt = rawReadU64(mgr + TIM_OFF_EXT_COUNT)
     i = 0u64
-    while (i < extCnt) {
+    while (i < extCnt && extList != 0u64) {
         let e = extList + i * OEXT_BYTES
         if (rawReadU64(e + OEXT_OFF_HDR) == hdr) {
             rawWriteU64(e + OEXT_OFF_HDR, 0u64)
             atomicStoreReleaseU64(timU64Ptr(e + OEXT_OFF_ED), 0u64)
-            timOuterBit(rawReadU64(e + OEXT_OFF_BUCKET), i, false)
+            timOuterBit(rawReadU64(e + OEXT_OFF_BUCKET), extCap, i, false)
         }
         i = i + 1u64
     }
@@ -1221,8 +1326,10 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     let mgr = timManager()
     if (mgr == 0u64) { return 0u64 }
     let epoch = timEpoch()
+    let genAddr = mgr + TIM_OFF_FAST_MAP + TFM_MAP_OFF_GENERATION
+    let genBefore = timAcquire(genAddr)
     let existing = timGenericLookup(mgr, tt, argSize, typeArgs)
-    if (existing != 0u64) {
+    if (existing != 0u64 && timAcquire(genAddr) == genBefore) {
         timRememberGeneric(epoch, tt, argSize, typeArgs, existing)
         return existing
     }
@@ -1268,7 +1375,10 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
     var dIdx = 0u64
     while (dIdx < descCnt) {
         let d = descs + dIdx * GTD_BYTES
-        if (rawReadU32(d + GTD_OFF_HASH) == keyHash &&
+        if (rawReadU32(d + GTD_OFF_STATUS) != 0u32 &&
+            rawReadU64(d + GTD_OFF_TYPE_INFO) != 0u64 &&
+            rawReadU64(d + GTD_OFF_TT) == tt &&
+            rawReadU32(d + GTD_OFF_HASH) == keyHash &&
             rawReadU32(d + GTD_OFF_TT_UUID) == ttUuid &&
             rawReadU32(d + GTD_OFF_ARG_SIZE) == argSize &&
             tiKeyIdsEqual(rawReadU64(d + GTD_OFF_ARG_UUIDS), uuidsBuf, argSize) != 0u32) {
@@ -1646,28 +1756,37 @@ func timFirstBit(bits: UInt64): UInt64 {
 func timFindOuterExtension(ti: UInt64, itf: UInt64, unstable: CPointer<UInt64>): UInt64 {
     let mgr = timManagerPeek()
     if (mgr == 0u64) { return 0u64 }
-    let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
-    let exact = timOuterBucket(list, timTiUuid(ti), false)
-    let generic = timOuterBucket(list, timTemplateUuid(rawReadU64(ti + TI_OFF_SOURCE_GENERIC)), true)
-    let fallback = timOuterBucket(list, 0u32, false)
-    var groups = timAcquire(exact) | timAcquire(generic) | timAcquire(fallback)
-    while (groups != 0u64) {
-        let group = timFirstBit(groups)
-        groups = groups & (groups - 1u64)
-        let off = 8u64 + group * 8u64
-        var bits = timAcquire(exact + off) | timAcquire(generic + off) | timAcquire(fallback + off)
-        while (bits != 0u64) {
-            let i = group * 64u64 + timFirstBit(bits)
-            bits = bits & (bits - 1u64)
-            let ed = timAcquire(list + i * OEXT_BYTES + OEXT_OFF_ED)
-            if (!edTargetMatchesTi(ed, ti)) { continue }
-            let fixed = extensionInterfaceType(ed)
-            if (fixed != 0u64 && fixed != itf && !timSameType(fixed, itf)) { continue }
-            if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
-            if (!edMatchesWhere(ed, ti)) { continue }
-            let edItf = if (fixed != 0u64) { fixed } else { edResolveInterface(ed, ti) }
-            if (edItf == itf || timSameType(edItf, itf)) { return ed }
+    let list = timAcquire(mgr + TIM_OFF_EXT_LIST)
+    if (list == 0u64) { return 0u64 }
+    let cap = rawReadU64(list - OEXT_SLAB_HDR_BYTES)
+    let sumWords = cap >> 12u64
+    let exact = timOuterBucket(list, cap, timTiUuid(ti), false)
+    let generic = timOuterBucket(list, cap, timTemplateUuid(rawReadU64(ti + TI_OFF_SOURCE_GENERIC)), true)
+    let fallback = timOuterBucket(list, cap, 0u32, false)
+    var s = 0u64
+    while (s < sumWords) {
+        let sOff = s * 8u64
+        var groups = timAcquire(exact + sOff) | timAcquire(generic + sOff) | timAcquire(fallback + sOff)
+        while (groups != 0u64) {
+            let gBit = timFirstBit(groups)
+            groups = groups & (groups - 1u64)
+            let group = s * 64u64 + gBit
+            let off = (sumWords + group) * 8u64
+            var bits = timAcquire(exact + off) | timAcquire(generic + off) | timAcquire(fallback + off)
+            while (bits != 0u64) {
+                let i = group * 64u64 + timFirstBit(bits)
+                bits = bits & (bits - 1u64)
+                let ed = timAcquire(list + i * OEXT_BYTES + OEXT_OFF_ED)
+                if (!edTargetMatchesTi(ed, ti)) { continue }
+                let fixed = extensionInterfaceType(ed)
+                if (fixed != 0u64 && fixed != itf && !timSameType(fixed, itf)) { continue }
+                if (rawReadU64(ed + ED_OFF_WHERE_COND_FN) != 0u64) { unsafe { unstable.write(1u64) } }
+                if (!edMatchesWhere(ed, ti)) { continue }
+                let edItf = if (fixed != 0u64) { fixed } else { edResolveInterface(ed, ti) }
+                if (edItf == itf || timSameType(edItf, itf)) { return ed }
+            }
         }
+        s += 1u64
     }
     return 0u64
 }
@@ -1734,6 +1853,8 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
             var source = itfExt
             let sup = rawReadU64(ti + TI_OFF_SUPER)
             if (sup != 0u64) {
+                let mgr = timManagerPeek()
+                if (mgr != 0u64) { let _ = atomicFetchAddU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64) }
                 var ignored = 0u64
                 let supEd = timFindExtensionDataAny(sup, itf, unsafe { CPointer<UInt64>(inout ignored) })
                 if (supEd != 0u64 && supEd != ed) {
@@ -1744,6 +1865,7 @@ public func loaderUpdateVMT(ti: UInt64, itf: UInt64, ed: UInt64): UInt64 {
                         source = supEd
                     }
                 }
+                if (mgr != 0u64) { let _ = atomicFetchSubU64(timU64Ptr(mgr + TIM_OFF_READERS), 1u64) }
             }
             let hasOuterFast = (rawReadU8(ed + ED_OFF_FLAG) & ED_FLAG_OUTER_TI_FAST_PATH) != 0u8
             let tableBytes = itfFtSize * 8u64
@@ -1869,7 +1991,7 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64, unstable: CP
             hops += 1u64
         }
     }
-    if (!tiIsGeneric(child) && tiTypeArgCount(child) == 0u64) {
+    if (!tiIsGeneric(child) && !tiIsGenericInstance(child)) {
         return entry
     }
     // Generic receiver: `OuterTiUnion.outerTiFunc(childTi)` (`ExtensionData.h:98`).
@@ -2066,7 +2188,7 @@ func timFindTypeInfoByExactName(name: UInt64): UInt64 {
         let reg = loaderRegistryPeek()
         if (reg != 0u64) {
             var len = 0u64
-            while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+            while (rawReadU8(name + len) != 0u8 && len < 65536u64) {
                 len = len + 1u64
             }
             found = loaderFindRecordByName(LOADER_KIND_TYPE_INFO, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
@@ -2108,7 +2230,7 @@ func timFindTypeTemplateByExactName(name: UInt64): UInt64 {
         let reg = loaderRegistryPeek()
         if (reg != 0u64) {
             var len = 0u64
-            while (rawReadU8(name + len) != 0u8 && len < 4096u64) {
+            while (rawReadU8(name + len) != 0u8 && len < 65536u64) {
                 len = len + 1u64
             }
             found = loaderFindRecordByName(LOADER_KIND_TYPE_TEMPLATE, unsafe { CPointer<UInt8>() + Int64(name) }, Int64(len))
@@ -2133,10 +2255,25 @@ public func loaderGetTypeByQualifiedName(qualifiedName: UInt64): UInt64 {
     if (direct != 0u64) {
         return direct
     }
-    var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
-    let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
-    let _ = timNormalizeQualifiedName(qualifiedName, scratch, 512u64)
-    return timFindTypeInfoByExactName(scratch)
+    var nameLen = 0u64
+    while (rawReadU8(qualifiedName + nameLen) != 0u8 && nameLen < 65536u64) {
+        nameLen += 1u64
+    }
+    if (nameLen < 512u64) {
+        var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
+        let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
+        let _ = timNormalizeQualifiedName(qualifiedName, scratch, 512u64)
+        return timFindTypeInfoByExactName(scratch)
+    }
+    let bufCap = nameLen + 1u64
+    let tmp = anonMap(bufCap)
+    if (tmp == 0u64) {
+        return 0u64
+    }
+    let _ = timNormalizeQualifiedName(qualifiedName, tmp, bufCap)
+    let found = timFindTypeInfoByExactName(tmp)
+    let _ = sysMunmap(tmp, pageRound(bufCap))
+    return found
 }
 
 // `CJ_MCC_GetTypeByMangledName(mangledName)` (`CompilerCalls.cpp:1702-1708`)
@@ -2161,10 +2298,25 @@ public func loaderGetTypeTemplate(name: UInt64): UInt64 {
     if (direct != 0u64) {
         return direct
     }
-    var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
-    let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
-    let _ = timNormalizeQualifiedName(name, scratch, 512u64)
-    return timFindTypeTemplateByExactName(scratch)
+    var nameLen = 0u64
+    while (rawReadU8(name + nameLen) != 0u8 && nameLen < 65536u64) {
+        nameLen += 1u64
+    }
+    if (nameLen < 512u64) {
+        var scratchBuf = VArray<UInt8, $512>(repeat: 0u8)
+        let scratch = UInt64(unsafe { CPointer<UInt8>(inout scratchBuf).toUIntNative() })
+        let _ = timNormalizeQualifiedName(name, scratch, 512u64)
+        return timFindTypeTemplateByExactName(scratch)
+    }
+    let bufCap = nameLen + 1u64
+    let tmp = anonMap(bufCap)
+    if (tmp == 0u64) {
+        return 0u64
+    }
+    let _ = timNormalizeQualifiedName(name, tmp, bufCap)
+    let found = timFindTypeTemplateByExactName(tmp)
+    let _ = sysMunmap(tmp, pageRound(bufCap))
+    return found
 }
 
 // ---------------------------------------------------------------------------
@@ -2221,10 +2373,10 @@ func timEnumInterfacesImpl(ti: UInt64, wantIdx: UInt32): UInt64 {
     var hops = 0u64
     while (cur != 0u64 && hops < 65536u64 && !seen.failed) {
         seen.addInner(cur)
+        seen.addOuter(cur)
         cur = rawReadU64(cur + TI_OFF_SUPER)
         hops += 1u64
     }
-    seen.addOuter(ti)
     let result = if (seen.failed) { 0u64 } else if (wantIdx == 0xFFFF_FFFFu32) {
         seen.count
     } else if (UInt64(wantIdx) < seen.count) {
@@ -2299,10 +2451,13 @@ struct TimBoundList {
     mut func addOuter(ti: UInt64): Unit {
         let mgr = timManagerPeek()
         if (mgr == 0u64) { return }
-        let list = rawReadU64(mgr + TIM_OFF_EXT_LIST)
+        let list = timAcquire(mgr + TIM_OFF_EXT_LIST)
+        if (list == 0u64) { return }
+        let cap = rawReadU64(list - OEXT_SLAB_HDR_BYTES)
         let n = timAcquire(mgr + TIM_OFF_EXT_COUNT)
+        let limit = if (n < cap) { n } else { cap }
         var i = 0u64
-        while (i < n && !failed) {
+        while (i < limit && !failed) {
             let ed = timAcquire(list + i * OEXT_BYTES + OEXT_OFF_ED)
             if (ed != 0u64 && edTargetMatchesTi(ed, ti)) { addExtension(ed, ti) }
             i += 1u64

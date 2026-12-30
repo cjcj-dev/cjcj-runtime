@@ -316,6 +316,14 @@ func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
     return 0u64
 }
 
+// 2-level demand-paged stream slot directory (matching schdfd.cj):
+// 2048 L1 pointers (16 KiB) -> lazy 1024 * ST_SIZE (128 KiB) L2 chunks per fd range.
+const ST_L1_COUNT: UInt64 = 2048u64
+const ST_L1_BYTES: UInt64 = ST_L1_COUNT * 8u64
+const ST_L2_BITS: UInt64 = 10u64
+const ST_L2_COUNT: UInt64 = 1u64 << ST_L2_BITS
+const ST_L2_BYTES: UInt64 = ST_L2_COUNT * ST_SIZE
+
 @When[os == "Linux" && env != "android" && env != "ohos"]
 var g_streamTable = 0u64
 
@@ -324,19 +332,35 @@ var g_streamTable = 0u64
 func ensureStreams(): Bool {
     let ptr = unsafe { CPointer<UInt64>(inout g_streamTable) }
     if (atomicLoadAcquireU64(ptr) != 0u64) { return true }
-    let bytes = (UInt64(SCHDFD_MAX_FD) + 1u64) * ST_SIZE
-    let table = vmemCommitAnon(bytes)
-    if (table == 0u64) { return false }
-    if (!atomicCasBoolU64(ptr, 0u64, table)) { let _ = vmemRelease(table, bytes) }
+    let l1 = vmemCommitAnon(ST_L1_BYTES)
+    if (l1 == 0u64) { return false }
+    if (!atomicCasBoolU64(ptr, 0u64, l1)) { let _ = vmemRelease(l1, ST_L1_BYTES) }
     return true
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func streamSlot(fd: Int32): UInt64 {
+func streamSlot(fd: Int32, create: Bool): UInt64 {
     if (fd < 0i32 || fd > SCHDFD_MAX_FD) { return 0u64 }
-    let base = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_streamTable) })
-    return if (base == 0u64) { 0u64 } else { base + UInt64(fd) * ST_SIZE }
+    let l1 = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_streamTable) })
+    if (l1 == 0u64) { return 0u64 }
+    let idx1 = UInt64(fd) >> ST_L2_BITS
+    let idx2 = UInt64(fd) & (ST_L2_COUNT - 1u64)
+    let l2Slot = netU64Ptr(l1 + idx1 * 8u64)
+    var l2 = atomicLoadAcquireU64(l2Slot)
+    if (l2 == 0u64) {
+        if (!create) { return 0u64 }
+        let fresh = vmemCommitAnon(ST_L2_BYTES)
+        if (fresh == 0u64) { return 0u64 }
+        let prev = atomicCasValU64(l2Slot, 0u64, fresh)
+        if (prev == 0u64) {
+            l2 = fresh
+        } else {
+            let _ = vmemRelease(fresh, ST_L2_BYTES)
+            l2 = prev
+        }
+    }
+    return l2 + idx2 * ST_SIZE
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -480,7 +504,7 @@ func resetStreamHints(_: Int32): Unit {}
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func resetStreamHints(fd: Int32): Unit {
-    let st = streamSlot(fd)
+    let st = streamSlot(fd, false)
     if (st == 0u64) { return }
     streamLock(st + ST_LOCK)
     if (rawReadU64(st + ST_OWNER) == 0u64) {
@@ -499,8 +523,7 @@ func noteReadMiss(_: Int32, _: Int32): Unit {}
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func noteReadMiss(fd: Int32, flags: Int32): Unit {
-    var st = streamSlot(fd)
-    if (st == 0u64) {
+    if (!hasStreamTable()) {
         // A client may never have called accept. Probe once, without
         // setting up any worker resources until the caller really waits.
         let bits = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ringCaps) })
@@ -508,9 +531,9 @@ func noteReadMiss(fd: Int32, flags: Int32): Unit {
         let caps = ioUringProbeCapabilities()
         if (!caps.forced || !caps.supported || !caps.hasBufRing ||
             (caps.features & IORING_FEAT_NODROP) == 0u32 || !ensureStreams()) { return }
-        st = streamSlot(fd)
-        if (st == 0u64) { return }
     }
+    let st = streamSlot(fd, true)
+    if (st == 0u64) { return }
     streamLock(st + ST_LOCK)
     if (rawReadU64(st + ST_OWNER) == 0u64) {
         rawWriteU32(st + ST_FLAGS, if ((flags & !NET_MSG_DONTWAIT) == 0i32) { ST_SPLIT } else { 0u32 })
@@ -550,7 +573,7 @@ func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, 
     // Out-of-band and error-queue reads have independent kernel queues.
     if ((flags & 0x2001i32) != 0i32) { return IO_FALLBACK }
     let state = if (kind == IO_ACCEPT && start) { workerRing() } else { 0u64 }
-    let st = streamSlot(fd)
+    let st = streamSlot(fd, kind == IO_ACCEPT && state != 0u64)
     if (st == 0u64) { return IO_FALLBACK }
     streamLock(st + ST_LOCK)
     let owner = rawReadU64(st + ST_OWNER)
@@ -608,7 +631,7 @@ func streamWait(_: Int32, _: UInt64, _: Bool): Int32 { return IO_FALLBACK }
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
     let state = if (arm && ns != 0u64) { workerRing() } else { 0u64 }
-    let st = streamSlot(fd)
+    let st = streamSlot(fd, false)
     if (st == 0u64) { return IO_FALLBACK }
     let slot = if (state == 0u64) { schedWorkerIOState() } else { 0u64 }
     streamLock(st + ST_LOCK)
@@ -697,7 +720,13 @@ func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32):
     var node = 0u64
     if (kind == IO_ACCEPT && got) {
         if (result <= SCHDFD_MAX_FD) {
-            node = streamSlot(result) + ST_ACCEPT_NODE
+            let childSt = streamSlot(result, true)
+            if (childSt != 0u64) {
+                node = childSt + ST_ACCEPT_NODE
+            } else {
+                let _ = sysClose(result)
+                rawWriteU32(st + ST_ERROR, UInt32(-ERRNO_SOCK_FD_NUM_OVER_LIMIT))
+            }
         } else {
             let _ = sysClose(result)
             rawWriteU32(st + ST_ERROR, UInt32(-ERRNO_SOCK_FD_NUM_OVER_LIMIT))

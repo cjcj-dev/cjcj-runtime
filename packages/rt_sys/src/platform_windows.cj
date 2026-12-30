@@ -721,6 +721,14 @@ public func sysGetPid(): Int32 { return Int32(unsafe { GetCurrentProcessId() }) 
 @Frozen
 public func sysGetTid(): Int32 { return Int32(unsafe { GetCurrentThreadId() }) }
 
+@When[os == "Windows"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+public func sysGetTidU64(): UInt64 { return UInt64(unsafe { GetCurrentThreadId() }) }
+
 // =============================================================================
 // 7. Address-Based Futex (`WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`)
 // =============================================================================

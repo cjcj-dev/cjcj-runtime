@@ -119,6 +119,22 @@ func alignUpU32(v: UInt32, a: UInt32): UInt32 {
 func sameType(a: UInt32, b: UInt32): Bool {
     if (a == b) { return true }
     if (a == 0u32 || b == 0u32) { return false }
+    let kA = cjwTiKind(a)
+    let kB = cjwTiKind(b)
+    if (kA != kB) { return false }
+    if (kA == CJW_KIND_RAWARRAY || kA == CJW_KIND_CPOINTER) {
+        let elemA = cjwTiSuper(a)
+        let elemB = cjwTiSuper(b)
+        return elemA != 0u32 && elemB != 0u32 && sameType(elemA, elemB)
+    }
+    if (kA == CJW_KIND_VARRAY) {
+        if (wasmReadU16(a + CJW_TI_FIELDNUM_OFFSET) != wasmReadU16(b + CJW_TI_FIELDNUM_OFFSET)) {
+            return false
+        }
+        let elemA = cjwTiSuper(a)
+        let elemB = cjwTiSuper(b)
+        return elemA != 0u32 && elemB != 0u32 && sameType(elemA, elemB)
+    }
     let nA = wasmReadU8(a + CJW_TI_TYPEARGNUM_OFFSET)
     let nB = wasmReadU8(b + CJW_TI_TYPEARGNUM_OFFSET)
     if (nA == 0u8 || nA != nB) { return false }
@@ -127,6 +143,7 @@ func sameType(a: UInt32, b: UInt32): Bool {
     if (sgA == 0u32 || sgA != sgB) { return false }
     let argsA = wasmReadU32(a + CJW_TI_TYPEARGS_OFFSET)
     let argsB = wasmReadU32(b + CJW_TI_TYPEARGS_OFFSET)
+    if (argsA == 0u32 || argsB == 0u32) { return false }
     var i: UInt32 = 0u32
     while (i < UInt32(nA)) {
         if (!sameType(wasmReadU32(argsA + i * 4u32), wasmReadU32(argsB + i * 4u32))) {
@@ -347,12 +364,50 @@ public func CJ_MCC_GetOrCreateTypeInfo(typeTemplate: UInt32, argSize: UInt32, ty
         cjwFail(CJW_ERR_UNSUPPORTED, CJW_RC_TYPEQUERY)
         return 0u32
     }
+    var fieldNum = UInt32(wasmReadU16(typeTemplate + CJW_TT_FIELDSNUM_OFFSET))
+    var typeArgNum = UInt32(wasmReadU16(typeTemplate + CJW_TT_TYPEARGSNUM_OFFSET))
+    if (ttKind == CJW_KIND_CFUNC) {
+        typeArgNum = argSize
+    } else if (ttKind == CJW_KIND_TUPLE || ttKind == CJW_KIND_FUNC || ttKind == CJW_KIND_RAWARRAY) {
+        fieldNum = argSize
+        typeArgNum = argSize
+    }
+    if (typeArgNum > 255u32 || fieldNum > 65535u32) {
+        unsafe { cjw_heap_unlock() }
+        cjwFail(CJW_ERR_UNSUPPORTED, CJW_RC_TYPEQUERY)
+        return 0u32
+    }
+    let needsFields = ttKind != CJW_KIND_RAWARRAY && ttKind != CJW_KIND_CPOINTER && ttKind != CJW_KIND_CFUNC
     let tiPtr = unsafe { calloc(1, UIntNative(CJW_TI_STRUCT_SIZE)) }
     let argCountAlloc = if (argSize != 0u32) { argSize } else { 1u32 }
     let argCopyPtr = unsafe { calloc(UIntNative(argCountAlloc), 4) }
-    if (tiPtr.isNull() || argCopyPtr.isNull()) {
-        unsafe { cjw_heap_unlock() }
+    var offsPtr = CPointer<Unit>()
+    var fldsPtr = CPointer<Unit>()
+    if (needsFields) {
+        let fAlloc = if (fieldNum != 0u32) { fieldNum } else { 1u32 }
+        offsPtr = unsafe { calloc(UIntNative(fAlloc), 4) }
+        fldsPtr = unsafe { calloc(UIntNative(fAlloc), 4) }
+    }
+    if (tiPtr.isNull() || argCopyPtr.isNull() || (needsFields && (offsPtr.isNull() || fldsPtr.isNull()))) {
+        unsafe {
+            if (!tiPtr.isNull()) { free(tiPtr) }
+            if (!argCopyPtr.isNull()) { free(argCopyPtr) }
+            if (!offsPtr.isNull()) { free(offsPtr) }
+            if (!fldsPtr.isNull()) { free(fldsPtr) }
+            cjw_heap_unlock()
+        }
         cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+        return 0u32
+    }
+    let nameAddr = buildInstName(typeTemplate, argSize, typeArgs)
+    if (nameAddr == 0u32) {
+        unsafe {
+            free(tiPtr)
+            free(argCopyPtr)
+            if (!offsPtr.isNull()) { free(offsPtr) }
+            if (!fldsPtr.isNull()) { free(fldsPtr) }
+            cjw_heap_unlock()
+        }
         return 0u32
     }
     let ti = UInt32(tiPtr.toUIntNative())
@@ -360,23 +415,48 @@ public func CJ_MCC_GetOrCreateTypeInfo(typeTemplate: UInt32, argSize: UInt32, ty
     if (argSize != 0u32) {
         unsafe { let _ = memcpy(argCopyPtr, CPointer<Unit>(wasmMemPtr(typeArgs)), UIntNative(argSize * 4u32)) }
     }
-    wasmWriteU32(ti + CJW_TI_NAME_OFFSET, buildInstName(typeTemplate, argSize, typeArgs))
+    wasmWriteU32(ti + CJW_TI_NAME_OFFSET, nameAddr)
     wasmWriteI8(ti + CJW_TI_KIND_OFFSET, ttKind)
     var flag = wasmReadU8(typeTemplate + CJW_TT_FLAG_OFFSET)
     if (wasmReadU32(typeTemplate + CJW_TT_FINALIZER_OFFSET) != 0u32) {
         flag |= CJW_FLAG_HAS_FINALIZER_BIT
     }
     wasmWriteU8(ti + CJW_TI_FLAG_OFFSET, flag)
+    wasmWriteU16(ti + CJW_TI_FIELDNUM_OFFSET, UInt16(fieldNum))
+    wasmWriteU8(ti + CJW_TI_TYPEARGNUM_OFFSET, UInt8(typeArgNum))
     wasmWriteU16(ti + CJW_TI_INHERITNUM_OFFSET, wasmReadU16(typeTemplate + CJW_TT_INHERITNUM_OFFSET))
     wasmWriteU32(ti + CJW_TI_EXTDEF_OFFSET, wasmReadU32(typeTemplate + CJW_TT_EXTDEF_OFFSET))
     wasmWriteU32(ti + CJW_TI_SOURCE_GENERIC_OFFSET, typeTemplate)
     wasmWriteU32(ti + CJW_TI_TYPEARGS_OFFSET, argCopy)
+    var offsAddr: UInt32 = 0u32
+    var fldsAddr: UInt32 = 0u32
+    if (needsFields) {
+        offsAddr = UInt32(offsPtr.toUIntNative())
+        fldsAddr = UInt32(fldsPtr.toUIntNative())
+        wasmWriteU32(ti + CJW_TI_OFFSETS_OFFSET, offsAddr)
+        wasmWriteU32(ti + CJW_TI_FIELDS_OFFSET, fldsAddr)
+    }
 
     unsafe {
+        let buckets = ensureInstBuckets()
+        if (buckets.isNull()) {
+            free(CPointer<Unit>(wasmMemPtr(nameAddr)))
+            free(tiPtr)
+            free(argCopyPtr)
+            if (!offsPtr.isNull()) { free(offsPtr) }
+            if (!fldsPtr.isNull()) { free(fldsPtr) }
+            cjw_heap_unlock()
+            return 0u32
+        }
         if (g_instCount == g_instCap) {
             let nextCap = if (g_instCap != 0u32) { g_instCap * 2u32 } else { 64u32 }
             let grown = realloc(CPointer<Unit>(wasmMemPtr(g_insts)), UIntNative(nextCap) * sizeOf<CjwInstEntry>())
             if (grown.isNull()) {
+                free(CPointer<Unit>(wasmMemPtr(nameAddr)))
+                free(tiPtr)
+                free(argCopyPtr)
+                if (!offsPtr.isNull()) { free(offsPtr) }
+                if (!fldsPtr.isNull()) { free(fldsPtr) }
                 cjw_heap_unlock()
                 cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
                 return 0u32
@@ -384,7 +464,6 @@ public func CJ_MCC_GetOrCreateTypeInfo(typeTemplate: UInt32, argSize: UInt32, ty
             g_insts = UInt32(grown.toUIntNative())
             g_instCap = nextCap
         }
-        let buckets = ensureInstBuckets()
         let bucket = Int64(exactHash & (CJW_INST_BUCKETS - 1u32))
         var entry = CjwInstEntry()
         entry.tt = typeTemplate
@@ -398,19 +477,9 @@ public func CJ_MCC_GetOrCreateTypeInfo(typeTemplate: UInt32, argSize: UInt32, ty
         buckets.write(bucket, g_instCount)
     }
 
-    var fieldNum = UInt32(wasmReadU16(typeTemplate + CJW_TT_FIELDSNUM_OFFSET))
-    var typeArgNum = UInt32(wasmReadU16(typeTemplate + CJW_TT_TYPEARGSNUM_OFFSET))
-    if (ttKind == CJW_KIND_CFUNC) {
-        typeArgNum = argSize
-    } else if (ttKind == CJW_KIND_TUPLE || ttKind == CJW_KIND_FUNC || ttKind == CJW_KIND_RAWARRAY) {
-        fieldNum = argSize
-        typeArgNum = argSize
-    }
-    wasmWriteU16(ti + CJW_TI_FIELDNUM_OFFSET, UInt16(fieldNum))
-    wasmWriteU8(ti + CJW_TI_TYPEARGNUM_OFFSET, UInt8(typeArgNum))
-
     if (ttKind == CJW_KIND_RAWARRAY || ttKind == CJW_KIND_CPOINTER) {
-        wasmWriteU32(ti + CJW_TI_SUPER_OFFSET, wasmReadU32(typeArgs))
+        let elemTi = if (argSize != 0u32 && typeArgs != 0u32) { wasmReadU32(typeArgs) } else { 0u32 }
+        wasmWriteU32(ti + CJW_TI_SUPER_OFFSET, elemTi)
         wasmWriteU32(ti + CJW_TI_SIZE_OFFSET, 4u32)
         wasmWriteU8(ti + CJW_TI_ALIGN_OFFSET, 4u8)
         unsafe { cjw_heap_unlock() }
@@ -422,19 +491,6 @@ public func CJ_MCC_GetOrCreateTypeInfo(typeTemplate: UInt32, argSize: UInt32, ty
         unsafe { cjw_heap_unlock() }
         return ti
     }
-
-    let fAlloc = if (fieldNum != 0u32) { fieldNum } else { 1u32 }
-    let offsPtr = unsafe { calloc(UIntNative(fAlloc), 4) }
-    let fldsPtr = unsafe { calloc(UIntNative(fAlloc), 4) }
-    if (offsPtr.isNull() || fldsPtr.isNull()) {
-        unsafe { cjw_heap_unlock() }
-        cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
-        return 0u32
-    }
-    let offsAddr = UInt32(offsPtr.toUIntNative())
-    let fldsAddr = UInt32(fldsPtr.toUIntNative())
-    wasmWriteU32(ti + CJW_TI_OFFSETS_OFFSET, offsAddr)
-    wasmWriteU32(ti + CJW_TI_FIELDS_OFFSET, fldsAddr)
 
     var offset: UInt32 = 0u32
     var align: UInt32 = 1u32

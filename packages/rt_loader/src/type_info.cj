@@ -13,7 +13,7 @@
 
 package rt_loader
 
-import rt_mem.{rawReadU8, rawReadU32, rawReadU64}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64, futexMutexLock, futexMutexUnlock}
 
 public const TYPE_INFO_BYTES: UInt64 = 96u64
 public const TYPE_TEMPLATE_BYTES: UInt64 = 64u64
@@ -140,7 +140,7 @@ func tiVExtensionDataStart(ti: UInt64): UInt64 {
         return if (source == 0u64) { 0u64 } else { rawReadU64(source + TT_OFF_VEXT) }
     }
     let direct = timAcquire(ti + TI_OFF_VEXT)
-    if (direct != 0u64 || rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM) == 0u8) {
+    if (direct != 0u64 || !tiIsGenericInstance(ti)) {
         return direct
     }
     let source = rawReadU64(ti + TI_OFF_SOURCE_GENERIC)
@@ -216,7 +216,7 @@ func findExtensionDataInHierarchy(ti: UInt64, itf: UInt64): UInt64 {
         // Do not walk into a superclass when `cur` itself has generic/conditional
         // extensions that `findDirectExtensionData` skips; otherwise a superclass
         // extension would shadow a matching conditional subclass override.
-        if (tiTypeArgCount(cur) != 0u64) {
+        if (tiIsGenericInstance(cur)) {
             return 0u64
         }
         let entries = tiVExtensionDataStart(cur)
@@ -527,7 +527,7 @@ public func loaderTypeInfoGetMethodOuterTI(ti: UInt64, itf: UInt64, index: UInt6
     }
     let size = UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE)) |
         (UInt64(rawReadU8(ed + ED_OFF_FUNC_TABLE_SIZE + 1u64)) << 8u64)
-    if (index >= size || tiIsGeneric(ti) || tiTypeArgCount(ti) != 0u64) {
+    if (index >= size || tiIsGeneric(ti) || tiIsGenericInstance(ti)) {
         return 0u64
     }
     return rawReadU64(rawReadU64(ed + ED_OFF_FUNC_TABLE) + size * 8u64 + index * 8u64)
@@ -640,17 +640,21 @@ public func loaderFindRecordByName(kind: Int32, name: CPointer<UInt8>, len: Int6
     if (reg == 0u64) {
         return 0u64
     }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
     var i: Int64 = 0
     while (i < LOADER_MAX_IMAGES) {
         let hdr = rawReadU64(loaderSlotAddr(reg, i) + SLOT_OFF_HEADER)
         if (hdr != 0u64) {
             let rec = cjImageFindRecordByName(hdr, kind, name, len)
             if (rec != 0u64) {
+                futexMutexUnlock(lock)
                 return rec
             }
         }
         i = i + 1
     }
+    futexMutexUnlock(lock)
     return 0u64
 }
 
@@ -664,17 +668,21 @@ public func loaderIsStaticTypeInfo(addr: UInt64): Bool {
     if (reg == 0u64 || addr == 0u64) {
         return false
     }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
     var i: Int64 = 0
     while (i < LOADER_MAX_IMAGES) {
         let hdr = rawReadU64(loaderSlotAddr(reg, i) + SLOT_OFF_HEADER)
         if (hdr != 0u64) {
             let r = cjHeaderTable(hdr, CJ_TABLE_TYPE_INFO)
             if (r.contains(addr) && (addr - r.begin) % TYPE_INFO_BYTES == 0u64) {
+                futexMutexUnlock(lock)
                 return true
             }
         }
         i = i + 1
     }
+    futexMutexUnlock(lock)
     return false
 }
 

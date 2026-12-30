@@ -32,7 +32,7 @@ import rt_mem.{
     rawMemZero
 }
 
-public const LOADER_MAX_IMAGES: Int64 = 256
+public const LOADER_MAX_IMAGES: Int64 = 1024
 public const LOADER_SLOT_BYTES: UInt64 = 256u64
 public const LOADER_TABLE_HDR_BYTES: UInt64 = 512u64
 public const LOADER_FUNC_RANGE_BYTES: UInt64 = 24u64
@@ -404,37 +404,51 @@ public func loaderSlotContainsAddr(slot: UInt64, addr: UInt64): Bool {
     if (slot == 0u64 || addr == 0u64) {
         return false
     }
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64) {
+        return false
+    }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
     let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
     if (hdr == 0u64) {
+        futexMutexUnlock(lock)
         return false
     }
     if (addr >= hdr && addr < hdr + CJ_HDR_SIZE_V2) {
+        futexMutexUnlock(lock)
         return true
     }
     let cb = rawReadU64(slot + SLOT_OFF_CODE_BEGIN)
     let ce = rawReadU64(slot + SLOT_OFF_CODE_END)
     if (cb != 0u64 && cb <= addr && addr < ce) {
+        futexMutexUnlock(lock)
         return true
     }
     let mb = rawReadU64(slot + SLOT_OFF_META_BEGIN)
     let me = rawReadU64(slot + SLOT_OFF_META_END)
     if (mb != 0u64 && mb <= addr && addr < me) {
+        futexMutexUnlock(lock)
         return true
     }
     if (lookupInSlot(slot, addr) != 0u64) {
+        futexMutexUnlock(lock)
         return true
     }
     let sdk = cjHeaderSdkVersion(hdr)
     if (sdk.contains(addr)) {
+        futexMutexUnlock(lock)
         return true
     }
     var i: Int64 = 0
     while (i < CJ_TABLE_COUNT) {
         if (cjHeaderTable(hdr, i).contains(addr)) {
+            futexMutexUnlock(lock)
             return true
         }
         i = i + 1
     }
+    futexMutexUnlock(lock)
     return false
 }
 
@@ -896,6 +910,48 @@ public func loaderImageSlot(hdr: UInt64): UInt64 {
         return 0u64
     }
     return loaderSlotAddr(reg, idx)
+}
+
+// Updates `SLOT_OFF_FLAGS` keyed by `hdr` under `registryLock(reg)` so
+// concurrent unregister+register cannot tag a different image's slot.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderSlotUpdateFlags(hdr: UInt64, setMask: UInt64, clearMask: UInt64): Bool {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64 || hdr == 0u64) {
+        return false
+    }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
+    let idx = findSlotLocked(reg, hdr)
+    if (idx < 0) {
+        futexMutexUnlock(lock)
+        return false
+    }
+    let slot = loaderSlotAddr(reg, idx)
+    let cur = rawReadU64(slot + SLOT_OFF_FLAGS)
+    rawWriteU64(slot + SLOT_OFF_FLAGS, (cur & !clearMask) | setMask)
+    futexMutexUnlock(lock)
+    return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderSlotGetFlags(hdr: UInt64): UInt64 {
+    let reg = loaderRegistryPeek()
+    if (reg == 0u64 || hdr == 0u64) {
+        return 0u64
+    }
+    let lock = registryLock(reg)
+    futexMutexLock(lock)
+    let idx = findSlotLocked(reg, hdr)
+    let flags = if (idx >= 0) { rawReadU64(loaderSlotAddr(reg, idx) + SLOT_OFF_FLAGS) } else { 0u64 }
+    futexMutexUnlock(lock)
+    return flags
 }
 
 @OverflowWrapping

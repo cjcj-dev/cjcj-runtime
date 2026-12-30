@@ -71,17 +71,28 @@ func xmEnumInfo(ti: UInt64): UInt64 {
 @NoWriteBarrierRec
 @Frozen
 public func omTypeIsOptionLikeRefEnum(ti: UInt64): UInt32 {
-    if (!omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+    if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u32
     }
-    var info = xmEnumInfo(ti)
+    var parent = ti
     if (omTypeIsEnumCtor(ti) != 0u32) {
-        info = xmEnumInfo(rawReadU64(ti + TI_OFF_SUPER))
+        parent = rawReadU64(ti + TI_OFF_SUPER)
     }
+    if (parent == 0u64 || Int8(rawReadU8(parent + TI_OFF_TYPE)) == META_KIND_TEMP_ENUM) {
+        return 0u32
+    }
+    let info = xmEnumInfo(parent)
     if (info == 0u64 || (rawReadU32(info + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) == 0u32) {
         return 0u32
     }
-    let first = rawReadU64(rawReadU64(ti + TI_OFF_FIELDS))
+    let fields = rawReadU64(ti + TI_OFF_FIELDS)
+    if (fields == 0u64) {
+        return 0u32
+    }
+    let first = rawReadU64(fields)
+    if (first == 0u64) {
+        return 0u32
+    }
     return omFlag(rawReadU8(first + TI_OFF_TYPE) != XM_KIND_BOOL)
 }
 
@@ -91,11 +102,14 @@ public func omTypeIsOptionLikeRefEnum(ti: UInt64): UInt32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func omTypeIsZeroSizedEnum(ti: UInt64): UInt32 {
-    if (!omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
+    if (ti == 0u64 || !omIsEnumKind(rawReadU8(ti + TI_OFF_TYPE))) {
         return 0u32
     }
     if (omTypeIsEnumCtor(ti) != 0u32) {
         return omFlag(rawReadU32(ti + TI_OFF_INSTANCE_SIZE) == 0u32)
+    }
+    if (Int8(rawReadU8(ti + TI_OFF_TYPE)) == META_KIND_TEMP_ENUM) {
+        return 0u32
     }
     let info = xmEnumInfoParsed(ti)
     if (info == 0u64 || (rawReadU32(info + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND0) == 0u32) {
@@ -104,7 +118,14 @@ public func omTypeIsZeroSizedEnum(ti: UInt64): UInt32 {
     if (rawReadU32(info + EI_OFF_CTOR_CNT) != 1u32) {
         return 0u32
     }
-    let ctorTi = rawReadU64(dataRefOffset64(info + EI_OFF_CTORS) + XM_ECI_OFF_TYPE_INFO)
+    let ctors = dataRefOffset64(info + EI_OFF_CTORS)
+    if (ctors == 0u64) {
+        return 0u32
+    }
+    let ctorTi = rawReadU64(ctors + XM_ECI_OFF_TYPE_INFO)
+    if (ctorTi == 0u64) {
+        return 0u32
+    }
     return omFlag(rawReadU32(ctorTi + TI_OFF_INSTANCE_SIZE) == 0u32)
 }
 

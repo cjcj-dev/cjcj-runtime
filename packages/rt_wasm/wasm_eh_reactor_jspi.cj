@@ -502,23 +502,16 @@ public func CJ_MCC_PackageInitBegin(pkg: UInt32, unit: UInt32, phase: UInt32, ow
             unsafe { cjw_heap_unlock() }
             return CJW_PI_REENTRANT
         }
-        let w = unsafe { ctxPtr(c).read(0).waitingForInit }
+        let w = wasmReadU32(c + CJW_CTX_WAITING_INIT_OFF)
         c = if (w != 0u32) { wasmReadU32(w + 16u32) } else { 0u32 }
     }
-    let cp = ctxPtr(ctxAddr)
-    var cv = unsafe { cp.read(0) }
-    cv.waitingForInit = slot
-    unsafe {
-        cp.write(0, cv)
-        cjw_heap_unlock()
-    }
+    wasmWriteU32(ctxAddr + CJW_CTX_WAITING_INIT_OFF, slot)
+    unsafe { cjw_heap_unlock() }
     while (wasmAtomicLoadU32(stateAddr, CJW_MEM_SEQ_CST) == CJW_ST_RUNNING) {
         let _ = unsafe { cjw_wait_word(stateAddr, CJW_ST_RUNNING, -1i64) }
     }
     unsafe { cjw_heap_lock() }
-    var cv2 = unsafe { cp.read(0) }
-    cv2.waitingForInit = 0u32
-    unsafe { cp.write(0, cv2) }
+    wasmWriteU32(ctxAddr + CJW_CTX_WAITING_INIT_OFF, 0u32)
     let finalSt = wasmAtomicLoadU32(stateAddr, CJW_MEM_SEQ_CST)
     unsafe { cjw_heap_unlock() }
     return if (finalSt == CJW_ST_DONE) { CJW_PI_READY } else { CJW_PI_FAILED }
@@ -1372,18 +1365,15 @@ func jspiEnterSuspend(recAddr: UInt32): Unit {
     unsafe { cjw_heap_lock() }
     let ctxAddr = unsafe { cjw_context() }
     g_hostSuspension = recAddr
-    let cp = ctxPtr(ctxAddr)
-    var cv = unsafe { cp.read(0) }
     let rp = CPointer<CjwJspiSuspension>(wasmMemPtr(recAddr))
     var rv = CjwJspiSuspension()
     rv.owner = ctxAddr
     rv.rootTop = workerGet(WORKER_ROOT)
-    rv.inFlightException = cv.inFlightException
+    rv.inFlightException = wasmReadU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF)
     rv.next = g_suspendedList
     g_suspendedList = recAddr
     workerSet(WORKER_ROOT, 0u32)
-    cv.inFlightException = 0u32
-    unsafe { cp.write(0, cv) }
+    wasmWriteU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, 0u32)
     rv.activeDepth = unsafe { cjw_park_activity() }
     rv.hostTop = unsafe { cjw_enter_host(recAddr + 4u32) } // &record->rootTop
     unsafe {
@@ -1425,11 +1415,8 @@ func jspiExitSuspend(recAddr: UInt32): Unit {
         wasmWriteU32(prev, rv.next)
     }
     workerSet(WORKER_ROOT, rv.rootTop)
-    let cp = ctxPtr(rv.owner)
-    var cv = unsafe { cp.read(0) }
-    if (cv.inFlightException == 0u32) {
-        cv.inFlightException = rv.inFlightException
-        unsafe { cp.write(0, cv) }
+    if (wasmReadU32(rv.owner + CJW_CTX_IN_FLIGHT_EXC_OFF) == 0u32) {
+        wasmWriteU32(rv.owner + CJW_CTX_IN_FLIGHT_EXC_OFF, rv.inFlightException)
     }
     unsafe { rp.write(0, CjwJspiSuspension()) }
     g_hostSuspension = 0u32

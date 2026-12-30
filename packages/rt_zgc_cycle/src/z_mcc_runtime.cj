@@ -15,7 +15,11 @@
 
 package rt_zgc_cycle
 
-import rt_sched.{schedCarrierWait, schedMonotonicNanos}
+import rt_sched.{
+    schedCarrierWait, schedMonotonicNanos,
+    g_fallbackTlsSlab, FALLBACK_TLS_MAX, FALLBACK_TLS_SLOT_BYTES,
+    FALLBACK_TLS_OFF_TID, FALLBACK_TLS_OFF_OBJ, schedLiveReleaseFallbackTlsSlot
+}
 import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls, asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysInstallCarrierTlsGetter, TLD_OFFSET_MUTATOR, sysWrite,
@@ -219,7 +223,7 @@ public func zRuntimeHeapBind(h: UInt64, m: UInt64): UInt64 {
     if (h != 0u64) {
         let base = zLd(h + ZH_HEAP_BASE)
         let vsize = zLd(h + ZH_VIRTUAL_SIZE)
-        zGlobalsPublishHeapRange(base, base + vsize)
+        if (!zGlobalsPublishHeapRange(base, base + vsize)) { cjTrap() }
         zGlobalsPublishMasks(zColor(h))
         if (m != 0u64) {
             let tid = UInt64(Int64(sysGetTid()))
@@ -278,10 +282,10 @@ public func zRuntimeHeapInit(maxCapacity: UInt64, virtualSize: UInt64, tenuringT
         let start = g_cjHeapStart
         let end = g_cjHeapEnd
         zGlobalsClearHeapRanges()
-        zGlobalsPublishHeapRange(base, base + vsize)
-        zGlobalsPublishHeapRange(start, end)
+        if (!zGlobalsPublishHeapRange(base, base + vsize)) { cjTrap() }
+        if (!zGlobalsPublishHeapRange(start, end)) { cjTrap() }
     } else {
-        zGlobalsPublishHeapRange(base, base + vsize)
+        if (!zGlobalsPublishHeapRange(base, base + vsize)) { cjTrap() }
     }
     zGlobalsPublishMasks(zColor(h))
     let tid = UInt64(Int64(sysGetTid()))
@@ -347,6 +351,7 @@ public func zRuntimeDetach(m: UInt64): Unit {
     zSt(m + ZM_TLAB, 0u64)
     zUnlock(h, ZH_ALLOC_LOCK)
     zLocalDetach()
+    schedLiveReleaseFallbackTlsSlot()
     zSt(m + ZM_TASK, 0u64)
     zSt(m + ZM_THREAD_SLOT, 0u64)
     zSt(m + ZM_STACK_BASE, 0u64)
@@ -1182,7 +1187,11 @@ public func zMccStringDedupCanonical(arrayInfo: UInt64, candidate: UInt64): UInt
         } else if (eHash == hash && zLd(eRef + 8u64) == len &&
                    zBytesEqual(eRef + UInt64(ARRAY_HEADER_SIZE), dataPtr, len)) {
             if (zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK) {
-                if (m != 0u64) { zMarkObject(h, eRef, m + ZM_TLS) }
+                if (m != 0u64) {
+                    zMarkObject(h, eRef, m + ZM_TLS)
+                } else {
+                    zMarkObjectGlobal(h, eRef)
+                }
             }
             zRtUnlock(s, ZRS_DEDUP_LOCK)
             return eRef
@@ -1237,8 +1246,10 @@ public func zRuntimeUnregisterRootRange(node: UInt64): Unit {
 }
 
 // Off-heap non-M:N carrier EH table layout (`packages/rt_eh/src/exception_state.cj`).
-const Z_EH_MAX_THREADS: UInt64 = 2048u64
+const Z_EH_DEFAULT_MAX_THREADS: UInt64 = 8192u64
+const Z_EH_MAX_CAP_GUARD: UInt64 = 65536u64
 const Z_EH_TABLE_HDR_BYTES: UInt64 = 64u64
+const Z_EH_TABLE_OFF_CAP: UInt64 = 8u64
 const Z_EH_SLOT_BYTES: UInt64 = 896u64
 const Z_EH_SLOT_OFF_TID: UInt64 = 0u64
 const Z_EH_SLOT_OFF_EX_REF: UInt64 = 8u64
@@ -1247,8 +1258,10 @@ const Z_EH_SLOT_OFF_EX_REF: UInt64 = 8u64
 func zVisitEhTableRoots(h: UInt64, mark: Bool, old: UInt64): Unit {
     let tbl = atomicLoadAcquireU64(asmRtRootSlot(RT_ROOT_SLOT_EH_TABLE))
     if (tbl == 0u64) { return }
+    let hdrCap = zLdAcq(tbl + Z_EH_TABLE_OFF_CAP)
+    let maxSlots = if (hdrCap > 0u64 && hdrCap <= Z_EH_MAX_CAP_GUARD) { hdrCap } else { Z_EH_DEFAULT_MAX_THREADS }
     var i = 0u64
-    while (i < Z_EH_MAX_THREADS) {
+    while (i < maxSlots) {
         let slot = tbl + Z_EH_TABLE_HDR_BYTES + i * Z_EH_SLOT_BYTES
         if (atomicLoadAcquireU64(CPointer<UInt64>(zU64ToBytePtr(slot + Z_EH_SLOT_OFF_TID))) != 0u64) {
             let exSlot = slot + Z_EH_SLOT_OFF_EX_REF
@@ -1257,6 +1270,27 @@ func zVisitEhTableRoots(h: UInt64, mark: Bool, old: UInt64): Unit {
                     zScanWords(h, exSlot, exSlot + 8u64, h + ZH_DRIVER_TLS, CPointer<ZMarkStats>())
                 } else {
                     zRepinWords(h, exSlot, exSlot + 8u64, old)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zVisitFallbackTlsRoots(h: UInt64, mark: Bool, old: UInt64): Unit {
+    let slab = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_fallbackTlsSlab) })
+    if (slab == 0u64) { return }
+    var i = 0u64
+    while (i < FALLBACK_TLS_MAX) {
+        let slot = slab + i * FALLBACK_TLS_SLOT_BYTES
+        if (atomicLoadAcquireU64(CPointer<UInt64>(zU64ToBytePtr(slot + FALLBACK_TLS_OFF_TID))) != 0u64) {
+            let objSlot = slot + FALLBACK_TLS_OFF_OBJ
+            if (zLdAcq(objSlot) != 0u64) {
+                if (mark) {
+                    zScanWords(h, objSlot, objSlot + 8u64, h + ZH_DRIVER_TLS, CPointer<ZMarkStats>())
+                } else {
+                    zRepinWords(h, objSlot, objSlot + 8u64, old)
                 }
             }
         }
@@ -1276,6 +1310,7 @@ func zRepinRuntimeRootRanges(h: UInt64, old: UInt64): Unit {
     }
     zRtUnlock(s, ZRS_EXPORT_LOCK)
     zVisitEhTableRoots(h, false, old)
+    zVisitFallbackTlsRoots(h, false, old)
 }
 
 // =============================================================================
@@ -1326,6 +1361,7 @@ func zVisitRuntimeRoots(h: UInt64, mark: Bool): Unit {
 
     if (mark) {
         zVisitEhTableRoots(h, true, 0u64)
+        zVisitFallbackTlsRoots(h, true, 0u64)
     }
 
     // Never hold the barrier registry lock while entering the loader.

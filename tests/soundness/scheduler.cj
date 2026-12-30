@@ -536,3 +536,64 @@ func poisonPreservesCarrierContext(): Int32 {
     }
     return 0i32
 }
+
+// Regression test: schedLiveWaitqueuePark with null CJThread returns
+// ERRNO_SCHD_CJTHREAD_NULL without locking or deadlocking the waitqueue.
+@C
+func waitqueueParkNoCjthread(): Int32 {
+    let get: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = getTestTls
+    g_getTlsFunc = UInt64(CPointer<Unit>(get).toUIntNative())
+    tlsSetCJThread(0u64)
+
+    var wqBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let wq = UInt64(unsafe { CPointer<UInt64>(inout wqBuf).toUIntNative() })
+    if (schedLiveWaitqueueNew(wq) != 0i32) { return 1i32 }
+
+    // Untimed park without CJThread must fail immediately and leave wq unlocked & empty.
+    if (schedLiveWaitqueuePark(wq, LLONG_MAX_I64, 0u64, 0u64, false) != ERRNO_SCHD_CJTHREAD_NULL) {
+        return 2i32
+    }
+    if (rawReadU32(wq + WQ_OFF_LOCK) != 0u32 || rawReadU32(wq + WQ_OFF_NWAIT) != 0u32 ||
+        rawReadU64(wq + WQ_OFF_HEAD_NEXT) != 0u64) {
+        return 3i32
+    }
+
+    // Timed park without CJThread must also fail immediately without locking wq.
+    if (schedLiveWaitqueuePark(wq, 1_000_000i64, 0u64, 0u64, true) != ERRNO_SCHD_CJTHREAD_NULL) {
+        return 4i32
+    }
+    if (rawReadU32(wq + WQ_OFF_LOCK) != 0u32 || rawReadU32(wq + WQ_OFF_NWAIT) != 0u32) {
+        return 5i32
+    }
+
+    // Must be able to acquire wq lock cleanly via WakeAll (no deadlock).
+    if (schedLiveWaitqueueWakeAll(wq, 0u64, 0u64) != 0i32) { return 6i32 }
+    return 0i32
+}
+
+// Regression test: SIG_MAX_HANDLERS raised to 64 and overflow returns explicit error.
+@C
+func signalHandlerCapError(): Int32 {
+    var sa = VArray<UInt64, $20>(repeat: 0u64)
+    let saAddr = UInt64(unsafe { CPointer<UInt64>(inout sa).toUIntNative() })
+    let testSig = 10i32 // SIGUSR1
+    var i: UInt32 = 0u32
+    while (i < 64u32) {
+        rawWriteU64(saAddr, 0x1000u64 + UInt64(i) * 8u64)
+        if (schedLiveSignalAddHandler(testSig, saAddr) != 0u64) { return 1i32 }
+        i = i + 1u32
+    }
+    if (schedLiveSignalHandlerCount(testSig) != 64u32) { return 2i32 }
+    // 65th registration must fail with explicit non-zero error code.
+    rawWriteU64(saAddr, 0x9000u64)
+    if (schedLiveSignalAddHandler(testSig, saAddr) == 0u64) { return 3i32 }
+    if (schedLiveSignalHandlerCount(testSig) != 64u32) { return 4i32 }
+    // Remove all 64 handlers and verify count returns to 0.
+    i = 0u32
+    while (i < 64u32) {
+        let _ = schedLiveSignalRemoveHandler(testSig, 0x1000u64 + UInt64(i) * 8u64)
+        i = i + 1u32
+    }
+    if (schedLiveSignalHandlerCount(testSig) != 0u32) { return 5i32 }
+    return 0i32
+}

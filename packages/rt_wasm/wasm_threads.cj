@@ -28,6 +28,20 @@ public struct CjwExecContext {
     public var name: VArray<UInt8, $32> = VArray<UInt8, $32>(repeat: 0u8)
 }
 
+// Verified byte offsets of CjwExecContext (76 bytes, align 4).
+public const CJW_CTX_NEXT_OFF: UInt32 = 0u32
+public const CJW_CTX_ROOT_TOP_OFF: UInt32 = 4u32
+public const CJW_CTX_PARKED_TOP_OFF: UInt32 = 8u32
+public const CJW_CTX_PARKED_DEPTH_OFF: UInt32 = 12u32
+public const CJW_CTX_IN_FLIGHT_EXC_OFF: UInt32 = 16u32
+public const CJW_CTX_THREAD_OBJ_OFF: UInt32 = 20u32
+public const CJW_CTX_TASK_ROOT_OFF: UInt32 = 24u32
+public const CJW_CTX_WAITING_INIT_OFF: UInt32 = 28u32
+public const CJW_CTX_ID_OFF: UInt32 = 32u32
+public const CJW_CTX_ACTIVE_DEPTH_OFF: UInt32 = 36u32
+public const CJW_CTX_CARRIER_OFF: UInt32 = 40u32
+public const CJW_CTX_NAME_OFF: UInt32 = 44u32
+
 // std.core.ThreadSnapshotInfo returned indirectly (sret) on wasm32 (32 bytes, CjWasmSync.h:47-52)
 @C
 public struct CjwThreadSnapshot {
@@ -199,14 +213,9 @@ func allocThreadId(): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 func registerContext(ctxAddr: UInt32): Unit {
-    unsafe {
-        let p = ctxPtr(ctxAddr)
-        var cv = p.read(0)
-        cv.id = allocThreadId()
-        cv.next = g_contextsHead
-        p.write(0, cv)
-        g_contextsHead = ctxAddr
-    }
+    wasmWriteU32(ctxAddr + CJW_CTX_ID_OFF, allocThreadId())
+    wasmWriteU32(ctxAddr + CJW_CTX_NEXT_OFF, g_contextsHead)
+    g_contextsHead = ctxAddr
 }
 
 @NoHeapAlloc
@@ -217,19 +226,14 @@ func unregisterContext(ctxAddr: UInt32): Unit {
     var cur = g_contextsHead
     while (cur != 0u32 && cur != ctxAddr) {
         prev = cur
-        cur = unsafe { ctxPtr(cur).read(0).next }
+        cur = wasmReadU32(cur + CJW_CTX_NEXT_OFF)
     }
     if (cur == 0u32) { return }
-    let next = unsafe { ctxPtr(cur).read(0).next }
+    let next = wasmReadU32(cur + CJW_CTX_NEXT_OFF)
     if (prev == 0u32) {
         g_contextsHead = next
     } else {
-        unsafe {
-            let pp = ctxPtr(prev)
-            var pv = pp.read(0)
-            pv.next = next
-            pp.write(0, pv)
-        }
+        wasmWriteU32(prev + CJW_CTX_NEXT_OFF, next)
     }
 }
 
@@ -238,19 +242,14 @@ func unregisterContext(ctxAddr: UInt32): Unit {
 @OverflowWrapping
 func attachContext(ctxAddr: UInt32, depth: UInt32): Unit {
     lockRegistry()
-    unsafe {
-        let p = ctxPtr(ctxAddr)
-        var cv = p.read(0)
-        if (cv.id == 0u32) {
-            cv.id = allocThreadId()
-            cv.next = g_contextsHead
-            g_contextsHead = ctxAddr
-        }
-        cv.activeDepth = depth
-        cv.rootTop = cjw_root_top_addr()
-        p.write(0, cv)
-        workerSet(WORKER_CONTEXT, ctxAddr)
+    if (wasmReadU32(ctxAddr + CJW_CTX_ID_OFF) == 0u32) {
+        wasmWriteU32(ctxAddr + CJW_CTX_ID_OFF, allocThreadId())
+        wasmWriteU32(ctxAddr + CJW_CTX_NEXT_OFF, g_contextsHead)
+        g_contextsHead = ctxAddr
     }
+    wasmWriteU32(ctxAddr + CJW_CTX_ACTIVE_DEPTH_OFF, depth)
+    wasmWriteU32(ctxAddr + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
+    workerSet(WORKER_CONTEXT, ctxAddr)
     unlockRegistry()
     unsafe { cjw_safepoint() }
 }
@@ -327,11 +326,8 @@ public func cjw_host_context(): UInt32 {
 public func cjw_park_activity(): UInt32 {
     let cur = unsafe { cjw_context() }
     lockRegistry()
-    let p = ctxPtr(cur)
-    var cv = unsafe { p.read(0) }
-    let depth = cv.activeDepth
-    cv.activeDepth = 0u32
-    unsafe { p.write(0, cv) }
+    let depth = wasmReadU32(cur + CJW_CTX_ACTIVE_DEPTH_OFF)
+    wasmWriteU32(cur + CJW_CTX_ACTIVE_DEPTH_OFF, 0u32)
     unlockRegistry()
     return depth
 }
@@ -353,17 +349,11 @@ public func cjw_restore_activity(depth: UInt32): Unit {
     while (true) {
         lockRegistry()
         if (unsafe { ptrAtomicLoad<UInt32>(CPointer<UInt32>(inout g_stopping), CJW_MEM_SEQ_CST) } != 0u32) {
-            let p = ctxPtr(cur)
-            var cv = unsafe { p.read(0) }
-            cv.activeDepth = 0u32
-            unsafe { p.write(0, cv) }
+            wasmWriteU32(cur + CJW_CTX_ACTIVE_DEPTH_OFF, 0u32)
             unlockRegistry()
             continue
         }
-        let p = ctxPtr(cur)
-        var cv = unsafe { p.read(0) }
-        cv.activeDepth = depth
-        unsafe { p.write(0, cv) }
+        wasmWriteU32(cur + CJW_CTX_ACTIVE_DEPTH_OFF, depth)
         unlockRegistry()
         return
     }
@@ -391,29 +381,22 @@ public func cjw_switch_context(nextAddr: UInt32, finishing: Bool): UInt32 {
         if (finishing) {
             unregisterContext(prevAddr)
         } else {
-            let pp = ctxPtr(prevAddr)
-            var pv = unsafe { pp.read(0) }
-            pv.parkedTop = workerGet(WORKER_ROOT)
-            // Offset of parkedTop in CjwExecContext is +8
-            pv.rootTop = prevAddr + 8u32
-            pv.parkedDepth = pv.activeDepth
-            pv.activeDepth = 0u32
-            unsafe { pp.write(0, pv) }
+            wasmWriteU32(prevAddr + CJW_CTX_PARKED_TOP_OFF, workerGet(WORKER_ROOT))
+            wasmWriteU32(prevAddr + CJW_CTX_ROOT_TOP_OFF, prevAddr + CJW_CTX_PARKED_TOP_OFF)
+            wasmWriteU32(prevAddr + CJW_CTX_PARKED_DEPTH_OFF, wasmReadU32(prevAddr + CJW_CTX_ACTIVE_DEPTH_OFF))
+            wasmWriteU32(prevAddr + CJW_CTX_ACTIVE_DEPTH_OFF, 0u32)
         }
     }
-    let np = ctxPtr(nextAddr)
-    var nv = unsafe { np.read(0) }
-    if (nv.id == 0u32) {
-        nv.id = allocThreadId()
-        nv.next = g_contextsHead
+    if (wasmReadU32(nextAddr + CJW_CTX_ID_OFF) == 0u32) {
+        wasmWriteU32(nextAddr + CJW_CTX_ID_OFF, allocThreadId())
+        wasmWriteU32(nextAddr + CJW_CTX_NEXT_OFF, g_contextsHead)
         g_contextsHead = nextAddr
-        nv.parkedDepth = 1u32
+        wasmWriteU32(nextAddr + CJW_CTX_PARKED_DEPTH_OFF, 1u32)
     }
-    workerSet(WORKER_ROOT, nv.parkedTop)
-    nv.parkedTop = 0u32
-    nv.rootTop = unsafe { cjw_root_top_addr() }
-    nv.activeDepth = nv.parkedDepth
-    unsafe { np.write(0, nv) }
+    workerSet(WORKER_ROOT, wasmReadU32(nextAddr + CJW_CTX_PARKED_TOP_OFF))
+    wasmWriteU32(nextAddr + CJW_CTX_PARKED_TOP_OFF, 0u32)
+    wasmWriteU32(nextAddr + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
+    wasmWriteU32(nextAddr + CJW_CTX_ACTIVE_DEPTH_OFF, wasmReadU32(nextAddr + CJW_CTX_PARKED_DEPTH_OFF))
     workerSet(WORKER_CONTEXT, nextAddr)
     unlockRegistry()
     return prevAddr
@@ -425,15 +408,13 @@ public func cjw_switch_context(nextAddr: UInt32, finishing: Bool): UInt32 {
 @OverflowWrapping
 public func cjw_enter_host(ownerTop: UInt32): UInt32 {
     let loc = localCtxAddr()
-    if (workerGet(WORKER_CONTEXT) == loc || wasmReadU32(loc + 4u32) == 0u32) { return 0u32 }
+    if (workerGet(WORKER_CONTEXT) == loc || wasmReadU32(loc + CJW_CTX_ROOT_TOP_OFF) == 0u32) { return 0u32 }
     lockRegistry()
-    let hostTop = wasmReadU32(loc + 4u32)
-    wasmWriteU32(loc + 4u32, unsafe { cjw_root_top_addr() })
-    if (workerGet(WORKER_CONTEXT) != 0u32) {
-        let cp = ctxPtr(workerGet(WORKER_CONTEXT))
-        var cv = unsafe { cp.read(0) }
-        cv.rootTop = ownerTop
-        unsafe { cp.write(0, cv) }
+    let hostTop = wasmReadU32(loc + CJW_CTX_ROOT_TOP_OFF)
+    wasmWriteU32(loc + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
+    let curCtx = workerGet(WORKER_CONTEXT)
+    if (curCtx != 0u32) {
+        wasmWriteU32(curCtx + CJW_CTX_ROOT_TOP_OFF, ownerTop)
     }
     workerSet(WORKER_CONTEXT, loc)
     unlockRegistry()
@@ -446,11 +427,8 @@ public func cjw_enter_host(ownerTop: UInt32): UInt32 {
 @OverflowWrapping
 public func cjw_leave_host(ownerAddr: UInt32, hostTop: UInt32): Unit {
     lockRegistry()
-    wasmWriteU32(localCtxAddr() + 4u32, hostTop)
-    let op = ctxPtr(ownerAddr)
-    var ov = unsafe { op.read(0) }
-    ov.rootTop = unsafe { cjw_root_top_addr() }
-    unsafe { op.write(0, ov) }
+    wasmWriteU32(localCtxAddr() + CJW_CTX_ROOT_TOP_OFF, hostTop)
+    wasmWriteU32(ownerAddr + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
     workerSet(WORKER_CONTEXT, ownerAddr)
     unlockRegistry()
 }
@@ -584,14 +562,15 @@ public func cjw_trace_contexts(
 @NoStackGrow
 @OverflowWrapping
 public func cjw_thread_detach(): Unit {
-    if (workerGet(WORKER_CONTEXT) == 0u32) { return }
+    let cur = workerGet(WORKER_CONTEXT)
+    if (cur == 0u32) { return }
     unsafe {
         cjw_heap_lock()
-        cjw_tlab_return(workerGet(WORKER_CONTEXT))
+        cjw_tlab_return(cur)
     }
     lockRegistry()
-    unregisterContext(workerGet(WORKER_CONTEXT))
-    unsafe { ctxPtr(workerGet(WORKER_CONTEXT)).write(0, CjwExecContext()) }
+    unregisterContext(cur)
+    wasmZeroMem(cur, UInt32(unsafe { sizeOf<CjwExecContext>() }))
     workerSet(WORKER_CONTEXT, 0u32)
     workerSet(WORKER_ROOT, 0u32)
     unlockRegistry()
@@ -604,10 +583,8 @@ public func cjw_thread_detach(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_SetCurrentCJThreadObject(obj: UInt32): Unit {
-    let p = cjwContextPtr()
-    var cv = unsafe { p.read(0) }
-    cv.currentThreadObj = obj
-    unsafe { p.write(0, cv) }
+    let ctxAddr = unsafe { cjw_context() }
+    wasmWriteU32(ctxAddr + CJW_CTX_THREAD_OBJ_OFF, obj)
 }
 
 @C
@@ -890,6 +867,39 @@ public func CJ_MCC_ExclusiveScope(execute: UInt32, closure: UInt32): Unit {
 }
 
 // ---- Futex Word Wait / Notify & JS Thread Spawn Hook -------------------------
+@When[cjw_threads == "on"]
+@FastNative
+foreign func cjw_default_atomic_wait32(wordAddr: UInt32, expected: UInt32, ns: Int64): Int32
+
+@When[cjw_threads == "on"]
+@FastNative
+foreign func cjw_default_atomic_notify(wordAddr: UInt32, count: Int32): Int32
+
+@When[cjw_threads == "on"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultAtomicWait32(wordAddr: UInt32, expected: UInt32, ns: Int64): Int32 {
+    let timeout = if (ns < 0i64 || ns == 0x7FFFFFFFFFFFFFFFi64) { -1i64 } else { ns }
+    return unsafe { cjw_default_atomic_wait32(wordAddr, expected, timeout) }
+}
+
+@When[cjw_threads != "on"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultAtomicWait32(_: UInt32, _: UInt32, _: Int64): Int32 {
+    return 2i32
+}
+
+@When[cjw_threads == "on"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultAtomicNotify(wordAddr: UInt32, count: Int32): Int32 {
+    return unsafe { cjw_default_atomic_notify(wordAddr, count) }
+}
+
+@When[cjw_threads != "on"]
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func defaultAtomicNotify(_: UInt32, _: Int32): Int32 {
+    return 0i32
+}
+
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -897,6 +907,8 @@ public func CJ_MCC_ExclusiveScope(execute: UInt32, closure: UInt32): Unit {
 public func cjw_notify_word(wordAddr: UInt32, count: Int32): Unit {
     if (g_hasAtomicWaitHook != 0u8) {
         unsafe { let _ = g_atomicNotifyHook(wordAddr, count) }
+    } else if (WASM_THREADS) {
+        let _ = defaultAtomicNotify(wordAddr, count)
     }
 }
 
@@ -962,6 +974,12 @@ public func cjw_wait_word(wordAddr: UInt32, expected: UInt32, ns: Int64): Bool {
     if (g_hasAtomicWaitHook != 0u8) {
         let depth = unsafe { cjw_park_activity() }
         let status = unsafe { g_atomicWaitHook(wordAddr, expected, ns) }
+        unsafe { cjw_restore_activity(depth) }
+        return status != 2i32
+    }
+    if (WASM_THREADS) {
+        let depth = unsafe { cjw_park_activity() }
+        let status = defaultAtomicWait32(wordAddr, expected, ns)
         unsafe { cjw_restore_activity(depth) }
         return status != 2i32
     }
@@ -1084,6 +1102,15 @@ struct CjwMonitorScope {
     var reentered: UInt8 = 0u8
 }
 
+// Verified byte offsets of CjwMonitorScope (40 bytes, align 8).
+const MON_SCOPE_MUTEX_OFF: UInt32 = 0u32
+const MON_SCOPE_WAITERS_OFF: UInt32 = 4u32
+const MON_SCOPE_SELF_OFF: UInt32 = 8u32
+const MON_SCOPE_SIGNALED_OFF: UInt32 = 12u32
+const MON_SCOPE_DEPTH_OFF: UInt32 = 16u32
+const MON_SCOPE_NS_OFF: UInt32 = 24u32
+const MON_SCOPE_REENTERED_OFF: UInt32 = 32u32
+
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
@@ -1136,14 +1163,16 @@ func monitorNotifyImpl(mutex: UInt32, waitersHeadAddr: UInt32, notifyAll: Bool):
 @NoStackGrow
 @OverflowWrapping
 func reenterMonitor(scopePtr: CPointer<CjwMonitorScope>): Unit {
-    var sc = unsafe { scopePtr.read(0) }
-    unsafe { CJ_MCC_MutexLock(sc.mutex) }
-    wasmWriteI64(sc.mutex + MTX_DEPTH_OFF, Int64(sc.depth))
-    sc.reentered = 1u8
-    unsafe { scopePtr.write(0, sc) }
-    let selfAddr = UInt32(scopePtr.toUIntNative()) + 8u32 // selfWaiter @ +8
-    if (wasmAtomicLoadU32(selfAddr + 4u32, CJW_MEM_SEQ_CST) != 0u32) { return }
-    var linkAddr = sc.waitersHeadAddr
+    let scopeAddr = UInt32(scopePtr.toUIntNative())
+    let mutex = wasmReadU32(scopeAddr + MON_SCOPE_MUTEX_OFF)
+    let waitersHeadAddr = wasmReadU32(scopeAddr + MON_SCOPE_WAITERS_OFF)
+    let depth = wasmReadI64(scopeAddr + MON_SCOPE_DEPTH_OFF)
+    unsafe { CJ_MCC_MutexLock(mutex) }
+    wasmWriteI64(mutex + MTX_DEPTH_OFF, depth)
+    wasmWriteU8(scopeAddr + MON_SCOPE_REENTERED_OFF, 1u8)
+    let selfAddr = scopeAddr + MON_SCOPE_SELF_OFF
+    if (wasmAtomicLoadU32(scopeAddr + MON_SCOPE_SIGNALED_OFF, CJW_MEM_SEQ_CST) != 0u32) { return }
+    var linkAddr = waitersHeadAddr
     while (wasmReadU32(linkAddr) != 0u32 && wasmReadU32(linkAddr) != selfAddr) {
         linkAddr = wasmReadU32(linkAddr)
     }
@@ -1158,9 +1187,9 @@ func reenterMonitor(scopePtr: CPointer<CjwMonitorScope>): Unit {
 @OverflowWrapping
 func awaitMonitorThunk(data: CPointer<Unit>): Unit {
     let scopePtr = CPointer<CjwMonitorScope>(data)
-    let sc = unsafe { scopePtr.read(0) }
-    let selfSigAddr = UInt32(scopePtr.toUIntNative()) + 12u32 // selfWaiter.signaled @ +8+4
-    awaitSignalWord(selfSigAddr, sc.ns)
+    let scopeAddr = UInt32(scopePtr.toUIntNative())
+    let ns = wasmReadI64(scopeAddr + MON_SCOPE_NS_OFF)
+    awaitSignalWord(scopeAddr + MON_SCOPE_SIGNALED_OFF, ns)
     reenterMonitor(scopePtr)
 }
 
@@ -1170,7 +1199,8 @@ func awaitMonitorThunk(data: CPointer<Unit>): Unit {
 @OverflowWrapping
 func leaveMonitorThunk(data: CPointer<Unit>, _: Bool): Unit {
     let scopePtr = CPointer<CjwMonitorScope>(data)
-    if (unsafe { scopePtr.read(0).reentered } != 0u8) { return }
+    let scopeAddr = UInt32(scopePtr.toUIntNative())
+    if (wasmReadU8(scopeAddr + MON_SCOPE_REENTERED_OFF) != 0u8) { return }
     workerSet(WORKER_EXCLUSIVE_DEPTH, workerGet(WORKER_EXCLUSIVE_DEPTH) + 1u32)
     reenterMonitor(scopePtr)
     if (workerGet(WORKER_EXCLUSIVE_DEPTH) > 0u32) { workerSet(WORKER_EXCLUSIVE_DEPTH, workerGet(WORKER_EXCLUSIVE_DEPTH) - 1u32) }
@@ -1351,10 +1381,7 @@ func finishTaskThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
     let taskPtr = CPointer<CjwTask>(wasmMemPtr(sc.taskAddr))
     let tExc = unsafe { taskPtr.read(0).ctx.inFlightException }
     if (unwinding && sc.parentAddr != 0u32 && tExc != 0u32) {
-        let pp = ctxPtr(sc.parentAddr)
-        var pv = unsafe { pp.read(0) }
-        pv.inFlightException = tExc
-        unsafe { pp.write(0, pv) }
+        wasmWriteU32(sc.parentAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, tExc)
     }
     unsafe {
         cjw_thread_detach()
@@ -1363,13 +1390,8 @@ func finishTaskThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
     if (sc.parentAddr != 0u32) {
         workerSet(WORKER_CONTEXT, sc.parentAddr)
         workerSet(WORKER_ROOT, sc.parentTop)
-        let pp = ctxPtr(sc.parentAddr)
-        var pv = unsafe { pp.read(0) }
-        pv.rootTop = unsafe { cjw_root_top_addr() }
-        unsafe {
-            pp.write(0, pv)
-            cjw_restore_activity(sc.parentDepth)
-        }
+        wasmWriteU32(sc.parentAddr + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
+        unsafe { cjw_restore_activity(sc.parentDepth) }
     }
 }
 
@@ -1381,12 +1403,13 @@ func runTask(taskAddr: UInt32): Unit {
     scope.taskAddr = taskAddr
     scope.parentAddr = workerGet(WORKER_CONTEXT)
     scope.parentTop = workerGet(WORKER_ROOT)
-    if (workerGet(WORKER_CONTEXT) != 0u32) {
+    let curCtx = workerGet(WORKER_CONTEXT)
+    if (curCtx != 0u32) {
         scope.parentDepth = unsafe { cjw_park_activity() }
-        let pp = ctxPtr(workerGet(WORKER_CONTEXT))
-        var pv = unsafe { pp.read(0) }
-        pv.rootTop = UInt32(unsafe { CPointer<CjwTaskScope>(inout scope).toUIntNative() }) + 12u32 // &scope.parentTop
-        unsafe { pp.write(0, pv) }
+        wasmWriteU32(
+            curCtx + CJW_CTX_ROOT_TOP_OFF,
+            UInt32(unsafe { CPointer<CjwTaskScope>(inout scope).toUIntNative() }) + 12u32 // &scope.parentTop
+        )
     }
     workerSet(WORKER_ROOT, 0u32)
     // ctx starts at offset 12 in CjwTask (3 * u32)

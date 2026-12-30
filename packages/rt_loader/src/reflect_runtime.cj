@@ -18,6 +18,9 @@ package rt_loader
 
 import rt_asm.{asmCallFn3}
 import rt_mem.{
+    atomicLoadAcquireU64,
+    atomicStoreReleaseU32,
+    atomicStoreReleaseU64,
     rawReadU8,
     rawReadU32,
     rawReadU64,
@@ -396,7 +399,10 @@ public func omTypeIsOptionLikeUnassociatedCtor(ti: UInt64): UInt32 {
         return 0u32
     }
     let sup = rawReadU64(ti + TI_OFF_SUPER)
-    let ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
+    if (sup == 0u64 || Int8(rawReadU8(sup + TI_OFF_TYPE)) == META_KIND_TEMP_ENUM) {
+        return 0u32
+    }
+    let ei = xmEnumInfoParsed(sup)
     if (ei == 0u64 || (rawReadU32(ei + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) == 0u32) {
         return 0u32
     }
@@ -471,15 +477,19 @@ public func loaderGetEnumTag(obj: UInt64, ti: UInt64): Int32 {
     if (obj == 0u64 || ti == 0u64) {
         return 0i32
     }
-    var ei = xmEnumInfoParsed(ti)
+    var parent = ti
     if (omTypeIsEnumCtor(ti) != 0u32) {
-        let sup = rawReadU64(ti + TI_OFF_SUPER)
-        ei = if (sup != 0u64) { xmEnumInfoParsed(sup) } else { 0u64 }
+        parent = rawReadU64(ti + TI_OFF_SUPER)
     }
+    if (parent == 0u64) {
+        return 0i32
+    }
+    let ei = xmEnumInfoParsed(parent)
     if (ei == 0u64 || omTypeIsZeroSizedEnum(ti) != 0u32) {
         return 0i32
     }
-    if (omTypeIsOptionLikeRefEnum(ti) != 0u32) {
+    let isTempEnum = Int8(rawReadU8(parent + TI_OFF_TYPE)) == META_KIND_TEMP_ENUM
+    if (!isTempEnum && omTypeIsOptionLikeRefEnum(ti) != 0u32) {
         let ctorNum = rawReadU32(ei + EI_OFF_CTOR_CNT)
         let ctorsBase = dataRefOffset64(ei + EI_OFF_CTORS)
         let fieldRef = refReadOop(obj, obj + 8u64)
@@ -494,7 +504,7 @@ public func loaderGetEnumTag(obj: UInt64, ti: UInt64): Int32 {
         }
         return 0i32
     }
-    if ((rawReadU32(ei + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) != 0u32) {
+    if (!isTempEnum && (rawReadU32(ei + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) != 0u32) {
         return Int32(Int8(rawReadU8(obj + 8u64)))
     }
     return Int32(rawReadU32(obj + 8u64))
@@ -615,21 +625,33 @@ func methodResolveGenericType(mi: UInt64, gti: UInt64, genericArgs: UInt64): UIn
             idx = idx + 1u32
         }
     }
-    if (kind == META_KIND_GENERIC_TI && genericArgs == 0u64) {
+    if (kind == META_KIND_GENERIC_TI) {
         let declTi = rawReadU64(mi + TL_MI_OFF_DECLARING_TYPE)
         if (declTi == 0u64 || !tiIsGenericInstance(declTi)) {
             return 0u64
         }
-        let ri = rawReadU64(declTi + TI_OFF_REFLECT)
+        var ri = atomicLoadAcquireU64(timU64Ptr(declTi + TI_OFF_REFLECT))
+        if (ri == 0u64) {
+            let src = rawReadU64(declTi + TI_OFF_SOURCE_GENERIC)
+            if (src != 0u64) {
+                ri = rawReadU64(src + TT_OFF_REFLECT_INFO)
+            }
+        }
         let declGti = if (ri != 0u64) { rawReadU64(ri + RI_OFF_DECLARING_GTI) } else { 0u64 }
         if (declGti == 0u64) {
             return 0u64
         }
         let gCnt = UInt64(rawReadU8(declGti + GTI_OFF_ARGS_NUM))
         let gArr = rawReadU64(declGti + GTI_OFF_ARGS_OR_CONSTRAINTS)
-        let tArgs = rawReadU64(declTi + TI_OFF_TYPE_ARGS)
+        var tArgs = rawReadU64(declTi + TI_OFF_TYPE_ARGS)
+        var tLimit = gCnt
+        let dKind = Int8(rawReadU8(declTi + TI_OFF_TYPE))
+        if (tArgs == 0u64 && (dKind == META_KIND_RAWARRAY || dKind == META_KIND_CPOINTER || dKind == META_KIND_VARRAY)) {
+            tArgs = declTi + TI_OFF_SUPER
+            tLimit = if (gCnt > 1u64) { 1u64 } else { gCnt }
+        }
         var idx = 0u64
-        while (idx < gCnt && gArr != 0u64 && tArgs != 0u64) {
+        while (idx < tLimit && gArr != 0u64 && tArgs != 0u64) {
             if (rawReadU64(gArr + idx * 8u64) == gti) {
                 return rawReadU64(tArgs + idx * 8u64)
             }
@@ -702,7 +724,7 @@ public func loaderGetActualParameterInfo(mi: UInt64, index: UInt32): UInt64 {
     if (declTi == 0u64) {
         return pi
     }
-    let paramTi = rawReadU64(pi + PI_OFF_TYPE)
+    let paramTi = atomicLoadAcquireU64(timU64Ptr(pi + PI_OFF_TYPE))
     if (paramTi == 0u64 || !tiIsGeneric(paramTi)) {
         return pi
     }
@@ -713,9 +735,9 @@ public func loaderGetActualParameterInfo(mi: UInt64, index: UInt32): UInt64 {
             omTypeGetReflectionVersion(resolved) != 0u32 &&
             (omTypeGetModifier(resolved) & TI_MODIFIER_UNKNOWN_SIZE) == 0u32
         if (isBareGeneric || !isKnownStruct) {
-            rawWriteU32(pi + PI_OFF_IS_GENERIC, 1u32)
+            atomicStoreReleaseU32(timU32Ptr(pi + PI_OFF_IS_GENERIC), 1u32)
         }
-        rawWriteU64(pi + PI_OFF_TYPE, resolved)
+        atomicStoreReleaseU64(timU64Ptr(pi + PI_OFF_TYPE), resolved)
     }
     return pi
 }
