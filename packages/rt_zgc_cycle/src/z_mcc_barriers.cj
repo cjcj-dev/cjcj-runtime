@@ -151,6 +151,8 @@ public func zMccLoadBarrierOnWeakOopFieldPreloaded(o: UInt64, p: UInt64): UInt64
         let m = zRuntimeCurrentMutator(h)
         if (m != 0u64) {
             zMarkObject(h, addr, m + ZM_TLS)
+        } else {
+            zMarkObjectGlobal(h, addr)
         }
     }
     if (p != 0u64 && (o & cfg.loadBadMask) != 0u64) {
@@ -242,6 +244,8 @@ func zStoreNativeSlot(h: UInt64, slot: UInt64, ref: UInt64): Unit {
             let m = zRuntimeCurrentMutator(h)
             if (m != 0u64) {
                 zMarkObject(h, prev, m + ZM_TLS)
+            } else {
+                zMarkObjectGlobal(h, prev)
             }
         }
     }
@@ -1291,16 +1295,19 @@ public func zMccAtomicSwapReference(ref: UInt64, _: UInt64, field: UInt64, _: In
     if (prevRaw == 0u64) {
         return 0u64
     }
-    if (!inHeap && zGlobalsIsHeapAddress(prevRaw)) {
-        return prevRaw
+    let prevAddr = if (!inHeap && zGlobalsIsHeapAddress(prevRaw)) {
+        prevRaw
+    } else {
+        zMakeLoadGood(h, prevRaw, cfg)
     }
-    let prevAddr = zMakeLoadGood(h, prevRaw, cfg)
     // Keep previous value alive during active marking (SATB).
     let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
     if (marking && prevAddr != 0u64) {
         let m = zRuntimeCurrentMutator(h)
         if (m != 0u64) {
             zMarkObject(h, prevAddr, m + ZM_TLS)
+        } else {
+            zMarkObjectGlobal(h, prevAddr)
         }
     }
     return prevAddr
@@ -1339,8 +1346,21 @@ public func zMccAtomicCompareSwapReference(oldRef: UInt64, newRef: UInt64, _: UI
         }
         if (inHeap) {
             let _ = zMccStoreBarrierOnHeapField(field)
-        } else if (newRef != 0u64 && zGlobalsIsHeapAddress(newRef)) {
-            zStaticRootRegister(field)
+        } else {
+            if (curAddr != 0u64 && zGlobalsIsHeapAddress(curAddr)) {
+                let marking = zLdAcq(h + ZH_YOUNG_PHASE) == Z_PHASE_MARK || zLdAcq(h + ZH_OLD_PHASE) == Z_PHASE_MARK
+                if (marking) {
+                    let m = zRuntimeCurrentMutator(h)
+                    if (m != 0u64) {
+                        zMarkObject(h, curAddr, m + ZM_TLS)
+                    } else {
+                        zMarkObjectGlobal(h, curAddr)
+                    }
+                }
+            }
+            if (newRef != 0u64 && zGlobalsIsHeapAddress(newRef)) {
+                zStaticRootRegister(field)
+            }
         }
         let freshCfg = zColor(h)
         let desired = if (newRef == 0u64) {

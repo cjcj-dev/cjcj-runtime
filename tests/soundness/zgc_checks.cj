@@ -520,8 +520,62 @@ func localRegionFormalFixes(): Int32 {
     return 0i32
 }
 
+var g_satbHeap: UInt64 = 0u64
+var g_satbObjWeak: UInt64 = 0u64
+var g_satbObjNative: UInt64 = 0u64
+var g_satbObjSwap: UInt64 = 0u64
+var g_satbObjCas: UInt64 = 0u64
+var g_satbExportHandle: UInt64 = 0u64
+var g_satbSlots: UInt64 = 0u64
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func satbUnattachedWorker(_: UInt64): UInt64 {
+    let h = g_satbHeap
+    // Verify this pthread genuinely has no bound mutator (unattached path!).
+    if (zRuntimeCurrentMutator(h) != 0u64) { return 1u64 }
+    let cfg = zColor(h)
+    let markSet = zMarkSetOf(h, 0u64)
+
+    // 1. zMccLoadBarrierOnWeakOopFieldPreloaded (unattached -> zMarkObjectGlobal)
+    let p0 = zMarkStripeSetPopulation(markSet)
+    let weakColored = cfg.storeGood(ZAddress.make(g_satbObjWeak)).raw
+    let _ = zMccLoadBarrierOnWeakOopFieldPreloaded(weakColored, 0u64)
+    let p1 = zMarkStripeSetPopulation(markSet)
+    if (p1 <= p0) { return 2u64 }
+
+    // 2. zStoreNativeSlot (unattached -> zMarkObjectGlobal)
+    let slotNative = g_satbSlots
+    zStRel(slotNative, cfg.storeGood(ZAddress.make(g_satbObjNative)).raw)
+    zStoreNativeSlot(h, slotNative, 0u64)
+    let p2 = zMarkStripeSetPopulation(markSet)
+    if (p2 <= p1) { return 3u64 }
+
+    // 3. zMccAtomicSwapReference (unattached -> zMarkObjectGlobal)
+    let slotSwap = g_satbSlots + 8u64
+    zStRel(slotSwap, cfg.storeGood(ZAddress.make(g_satbObjSwap)).raw)
+    let _ = zMccAtomicSwapReference(0u64, 0u64, slotSwap, 0i32)
+    let p3 = zMarkStripeSetPopulation(markSet)
+    if (p3 <= p2) { return 4u64 }
+
+    // 4. zMccAtomicCompareSwapReference on static/non-heap slot (unattached -> zMarkObjectGlobal)
+    let slotCas = g_satbSlots + 16u64
+    zStRel(slotCas, cfg.storeGood(ZAddress.make(g_satbObjCas)).raw)
+    if (!zMccAtomicCompareSwapReference(g_satbObjCas, 0u64, 0u64, slotCas, 0i32, 0i32)) { return 5u64 }
+    let p4 = zMarkStripeSetPopulation(markSet)
+    if (p4 <= p3) { return 6u64 }
+
+    // 5. zMccCrossAccessBarrier (unattached -> zMarkObjectGlobal)
+    let _ = zMccCrossAccessBarrier(g_satbExportHandle)
+    let p5 = zMarkStripeSetPopulation(markSet)
+    if (p5 <= p4) { return 7u64 }
+
+    return 0u64
+}
+
 // Regression test: zMarkObjectGlobal marks directly into global ZMarkStripeSet
-// without touching ZH_DRIVER_TLS, and zGlobalsPublishHeapRange returns false on >100.
+// without touching ZH_DRIVER_TLS, unattached SATB barriers (FV-14) fall back
+// to zMarkObjectGlobal, and zGlobalsPublishHeapRange returns false on >100.
 @C
 @OverflowWrapping
 func globalMarkWithoutMutator(): Int32 {
@@ -536,11 +590,24 @@ func globalMarkWithoutMutator(): Int32 {
     zSt(ti + UInt64(TI64_GCTIB_OFFSET), 0x8000_0000_0000_0001u64)
 
     let obj = zMccNewObject(ti, 32u32)
-    if (obj == 0u64) {
+    let oWeak = zMccNewObject(ti, 32u32)
+    let oNative = zMccNewObject(ti, 32u32)
+    let oSwap = zMccNewObject(ti, 32u32)
+    let oCas = zMccNewObject(ti, 32u32)
+    let oCross = zMccNewObject(ti, 32u32)
+    let slots = vmemCommitAnon(4096u64)
+    if (obj == 0u64 || oWeak == 0u64 || oNative == 0u64 || oSwap == 0u64 ||
+        oCas == 0u64 || oCross == 0u64 || slots == 0u64) {
         let _ = vmemRelease(ti, 256u64)
         return 3i32
     }
-    // Advance young seq to simulate mark start so obj's page is markable (not allocating).
+    let expHandle = zMccCreateExportHandle(oCross)
+    if (expHandle == Z_INVALID_EXPORT_HANDLE) {
+        let _ = vmemRelease(slots, 4096u64)
+        let _ = vmemRelease(ti, 256u64)
+        return 3i32
+    }
+    // Advance young seq to simulate mark start so pages are markable (not allocating).
     let prevSeq = zLd(h + ZH_YOUNG_SEQ)
     zStRel(h + ZH_YOUNG_SEQ, prevSeq + 1u64)
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
@@ -548,13 +615,51 @@ func globalMarkWithoutMutator(): Int32 {
     let beforeStripes = zMarkStripeSetPopulation(zMarkSetOf(h, 0u64))
     zMarkObjectGlobal(h, obj)
     let afterStripes = zMarkStripeSetPopulation(zMarkSetOf(h, 0u64))
+
+    // Temporarily saturate ZRS_TID_MAP so the fresh pthread's zRuntimeCurrentMutator(h) == 0u64.
+    let s = zRtState()
+    var k: UInt64 = 0u64
+    while (k < ZRT_TID_SLOTS) {
+        let entry = s + ZRS_TID_MAP + k * 16u64
+        if (zLd(entry) == 0u64) {
+            zStRel(entry, 0xFFFF_0000u64 + k)
+        }
+        k += 1u64
+    }
+
+    // Run all 5 FV-14 unattached SATB keep-alive paths on a fresh unattached pthread.
+    g_satbHeap = h
+    g_satbObjWeak = oWeak
+    g_satbObjNative = oNative
+    g_satbObjSwap = oSwap
+    g_satbObjCas = oCas
+    g_satbExportHandle = expHandle
+    g_satbSlots = slots
+    var tid = 0u64
+    var workerRc = 99u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, satbUnattachedWorker, 0u64) } == 0i32) {
+        let _ = unsafe { pthread_join(tid, UInt64(CPointer<UInt64>(inout workerRc).toUIntNative())) }
+    }
+    k = 0u64
+    while (k < ZRT_TID_SLOTS) {
+        let entry = s + ZRS_TID_MAP + k * 16u64
+        if (zLd(entry) == 0xFFFF_0000u64 + k) {
+            zStRel(entry, 0u64)
+        }
+        k += 1u64
+    }
     zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_IDLE)
     zStRel(h + ZH_YOUNG_SEQ, prevSeq)
+    let _ = vmemRelease(slots, 4096u64)
 
     // Must publish into global stripe set and leave driver TLS untouched.
     if (!zMarkTlsIsEmpty(driverYoungTls) || afterStripes <= beforeStripes) {
         let _ = vmemRelease(ti, 256u64)
         return 4i32
+    }
+    if (workerRc != 0u64) {
+        let _ = vmemRelease(ti, 256u64)
+        return Int32(10u64 + workerRc)
     }
 
     // Verify zGlobalsPublishHeapRange rejects range 101 cleanly (returns false).

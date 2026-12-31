@@ -839,6 +839,8 @@ public func zMccCrossAccessBarrier(handle: UInt64): UInt64 {
             let m = zRuntimeCurrentMutator(h)
             if (m != 0u64) {
                 zMarkObject(h, addr, m + ZM_TLS)
+            } else {
+                zMarkObjectGlobal(h, addr)
             }
         }
     }
