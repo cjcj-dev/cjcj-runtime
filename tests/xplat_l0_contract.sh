@@ -25,9 +25,9 @@ grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/poller.cj" || fail 'L
 grep -Fq '@When[os == "macOS"]' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin target gate missing'
 grep -Fq '@When[os == "Windows"]' "$SYS_DIR/platform_windows.cj" || fail 'Windows target gate missing'
 grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 Mach-O text section missing'
-grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/aarch64_darwin.cj" || fail 'Darwin arm64 Mach-O text section missing'
+grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/aarch64.cj" || fail 'Darwin arm64 Mach-O text section missing'
 grep -Fq '_\name:' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 underscore prefix missing'
-grep -Fq '_cj_ctx_swap' "$ASM_DIR/asm/aarch64_darwin.cj" || fail 'Darwin arm64 underscore prefix missing'
+grep -Fq 'A64Func cj_ctx_swap' "$ASM_DIR/asm/aarch64.cj" && grep -Fxq '_\name:' "$ASM_DIR/asm/00_context.cj" || fail 'Darwin arm64 underscore prefix missing'
 grep -Fq '%gs:0x30, %rax' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 TEB TLS base inline-asm invariant missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 shadow-space invariant missing'
 for xmm in 6 7 8 9 10 11 12 13 14 15; do
@@ -46,12 +46,12 @@ grep -Fq 'handle > WIN_MAX_SIGNED_HANDLE' "$SYS_DIR/platform_windows.cj" || fail
 grep -Fq 'let kq = unsafe { kqueue() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kqueue result capture missing'
 grep -Fq 'return if (r == -1i32) { sysDarwinErrno() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin errno normalization missing'
 grep -Fq 'let r = unsafe { kevent(kq' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kevent result capture missing'
-darwin_x28_restore_line="$(grep -nF 'ldr x28,      [sp, #0xf0]' "$ASM_DIR/asm/aarch64_darwin.cj" | cut -d: -f1)"
-darwin_fp_restore_line="$(grep -nF 'ldp x29, x30, [sp, #0x00]' "$ASM_DIR/asm/aarch64_darwin.cj" | cut -d: -f1)"
+darwin_x28_restore_line="$(grep -nF 'ldr x28,      [sp, #0xf0]' "$ASM_DIR/asm/aarch64.cj" | cut -d: -f1)"
+darwin_fp_restore_line="$(grep -nF 'ldp x29, x30, [sp, #0x00]' "$ASM_DIR/asm/aarch64.cj" | cut -d: -f1)"
 [[ -n "$darwin_x28_restore_line" && -n "$darwin_fp_restore_line" &&
     "$darwin_x28_restore_line" -lt "$darwin_fp_restore_line" ]] ||
     fail 'Darwin caller x29/x30 restore order missing'
-if grep -Fq 'ldp x28, x29, [sp, #0xf0]' "$ASM_DIR/asm/aarch64_darwin.cj"; then
+if grep -Fq 'ldp x28, x29, [sp, #0xf0]' "$ASM_DIR/asm/aarch64.cj"; then
     fail 'Darwin temporary safepoint x29 restore regression'
 fi
 
@@ -67,7 +67,7 @@ grep -Eq 'movq +%fs:0, ' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Linux FS TLS missi
 grep -Fq 'lock cmpxchg\s %\d, (%rdi)' "$x64" || fail 'x86 CAS missing'
 grep -Fq 'LeafOp  cj_read_sp, leaq 8(%rsp), %rax' "$x64" || fail 'x86 readSp caller-SP contract missing'
 x64_hook="$(sed -n '/^\.macro HookCall /,/^\.endm/p' "$x64" | grep -vE '[.](if|endif)|%r8' | tr -s ' ' | sed 's/^ /    /')"
-a64_hook="$(sed -n '/^cj_sync_hook_call:/,/cfi_endproc/p' "$a64")"
+a64_hook="$(sed -n '/A64Raw cj_sync_hook_call$/,/cfi_endproc/p' "$a64")"
 [[ "$x64_hook" == *$'movq %rsi, %rdi\n    movq %rdx, %rsi\n    movq %rcx, %rdx\n    callq *%rax'* ]] ||
     fail 'x86 sync hook arguments missing'
 [[ "$a64_hook" == *$'mov x0, x1\n    mov x1, x2\n    mov x2, x3\n    blr x9'* ]] ||
@@ -101,7 +101,7 @@ declare -a MATRIX=(
     'linux-x86_64|x86_64-unknown-linux-gnu|x86_64.cj'
     'linux-aarch64|aarch64-unknown-linux-gnu|aarch64.cj'
     'darwin-x64|x86_64-apple-darwin|x86_64.cj'
-    'darwin-arm64|aarch64-apple-darwin|aarch64_darwin.cj'
+    'darwin-arm64|aarch64-apple-darwin|aarch64.cj'
     'windows-x64|x86_64-w64-mingw32|x86_64_win.cj'
 )
 

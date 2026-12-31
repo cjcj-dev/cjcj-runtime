@@ -4,8 +4,8 @@
 //
 // See https://cangjie-lang.cn/pages/LICENSE for license information.
 //
-// Layer 0a (`rt_asm`) — Irreducible Linux AArch64 Runtime Assembly Stubs.
-// Zero C++ / zero C-header dependencies; standalone ELF AAPCS64 LP64 ABI
+// Layer 0a (`rt_asm`) — Irreducible AArch64 Runtime Assembly Stubs (ELF and Mach-O).
+// Zero C++ / zero C-header dependencies, AAPCS64 LP64 ABI
 // (x28 = ThreadLocalData*).
 //
 // Ported from runtime/src/arch/aarch64_linux/:
@@ -33,7 +33,7 @@ globalAsm(".equ .Landroid, 1", options(att_syntax))
 @When[asm_os == "ohos"]
 globalAsm(".equ .Lohos, 1", options(att_syntax))
 
-@When[asm_arch == "aarch64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+@When[asm_arch == "aarch64"]
 globalAsm(#"
 // Shared AArch64 Register-Save Layout (inlined from Common/Aarch64StubLayout.h)
 // =============================================================================
@@ -63,18 +63,13 @@ C2NStubFrameSize:
     .endif
 
     .text
-    .p2align 2
-    .global CJ_MCC_C2NStub
-    .type   CJ_MCC_C2NStub, %function
-CJ_MCC_C2NStub:
+    A64Entry CJ_MCC_C2NStub
     // x10 = cpStackSize, x9 = calleeAddr
     ldp     x9, x10, [sp]
     add     sp, sp, #.LC2N_ARGS_PAIR_OFFSET
 
     .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64SignLr
     stp     x29, x30, [sp, #-.LC2N_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LC2N_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
@@ -82,58 +77,25 @@ CJ_MCC_C2NStub:
     mov     x29, sp
     .cfi_def_cfa_register x29
 
-    stp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
-    .cfi_rel_offset x19, .Lmrt_a64_callee_x19
-    .cfi_rel_offset x20, .Lmrt_a64_callee_x20
-    stp     x21, x22, [sp, #.Lmrt_a64_callee_x21]
-    .cfi_rel_offset x21, .Lmrt_a64_callee_x21
-    .cfi_rel_offset x22, .Lmrt_a64_callee_x22
-    stp     x23, x24, [sp, #.Lmrt_a64_callee_x23]
-    .cfi_rel_offset x23, .Lmrt_a64_callee_x23
-    .cfi_rel_offset x24, .Lmrt_a64_callee_x24
-    stp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
-    .cfi_rel_offset x25, .Lmrt_a64_callee_x25
-    .cfi_rel_offset x26, .Lmrt_a64_callee_x26
-    stp     x27, x28, [sp, #.Lmrt_a64_callee_x27]
-    .cfi_rel_offset x27, .Lmrt_a64_callee_x27
-    .cfi_rel_offset x28, .Lmrt_a64_callee_x28
+    A64StpCfi x19, x20, .Lmrt_a64_callee_x19
+    A64StpCfi x21, x22, .Lmrt_a64_callee_x21
+    A64StpCfi x23, x24, .Lmrt_a64_callee_x23
+    A64StpCfi x25, x26, .Lmrt_a64_callee_x25
+    A64StpCfi x27, x28, .Lmrt_a64_callee_x27
 
-    .ifdef .LENABLE_FORWARD_PTRAUTH_CFI
-    mov     x16, sp
-    mov     x17, x9
-    pacia1716
-    mov     x9, x17
-    .endif
-    stp     x8, x9, [sp, #.LC2N_CALLEE_SAVE_BASE+0x50]
-    .cfi_rel_offset x8, .LC2N_CALLEE_SAVE_BASE+0x50
-    .cfi_rel_offset x9, .LC2N_CALLEE_SAVE_BASE+0x58
+    A64SignX9
+    A64Stp  x8, x9, .LC2N_CALLEE_SAVE_BASE+0x50
 
-    stp     q0, q1, [sp, #.LC2N_CALLEE_SAVE_BASE+0x60]
-    .cfi_rel_offset q0, .LC2N_CALLEE_SAVE_BASE+0x60
-    .cfi_rel_offset q1, .LC2N_CALLEE_SAVE_BASE+0x70
-    stp     q2, q3, [sp, #.LC2N_CALLEE_SAVE_BASE+0x80]
-    .cfi_rel_offset q2, .LC2N_CALLEE_SAVE_BASE+0x80
-    .cfi_rel_offset q3, .LC2N_CALLEE_SAVE_BASE+0x90
-    stp     q4, q5, [sp, #.LC2N_CALLEE_SAVE_BASE+0xa0]
-    .cfi_rel_offset q4, .LC2N_CALLEE_SAVE_BASE+0xa0
-    .cfi_rel_offset q5, .LC2N_CALLEE_SAVE_BASE+0xb0
-    stp     q6, q7, [sp, #.LC2N_CALLEE_SAVE_BASE+0xc0]
-    .cfi_rel_offset q6, .LC2N_CALLEE_SAVE_BASE+0xc0
-    .cfi_rel_offset q7, .LC2N_CALLEE_SAVE_BASE+0xd0
+    A64StpQ q0, q1, .LC2N_CALLEE_SAVE_BASE+0x60
+    A64StpQ q2, q3, .LC2N_CALLEE_SAVE_BASE+0x80
+    A64StpQ q4, q5, .LC2N_CALLEE_SAVE_BASE+0xa0
+    A64StpQ q6, q7, .LC2N_CALLEE_SAVE_BASE+0xc0
 
-    .global unwindPCForC2NStubStart
-unwindPCForC2NStubStart:
-    mov     x20, x0
-    mov     x21, x1
-    mov     x22, x2
-    mov     x23, x3
-    mov     x24, x4
-    mov     x25, x5
-    mov     x26, x6
-    mov     x27, x7
+    A64Label unwindPCForC2NStubStart
+    A64StashArgs
     mov     x19, x10
 
-    bl      CJ_CJThreadStackGuardGet
+    A64Call CJ_CJThreadStackGuardGet
     add     x0, x19, x0
     mov     x1, sp
     cmp     x1, x0
@@ -145,10 +107,9 @@ unwindPCForC2NStubStart:
     add     x19, x28, x19
 
     mov     x1, x29
-    adr     x0, unwindPCForC2NStub
-    .global unwindPCForC2NStub
-unwindPCForC2NStub:
-    bl      MRT_C2N_Enter
+    A64Adr x0, unwindPCForC2NStub
+    A64Label unwindPCForC2NStub
+    A64Call MRT_C2N_Enter
     str     x0, [sp, #.LC2N_SAFE_STATE_OFFSET]
     .ifdef .Lohos
     mov     x0, sp
@@ -157,27 +118,14 @@ unwindPCForC2NStub:
     .endif
 
     ldp     x8, x9, [sp, #.LC2N_CALLEE_SAVE_BASE+0x50]
-    .ifdef .LENABLE_FORWARD_PTRAUTH_CFI
-    mov     x16, sp
-    mov     x17, x9
-    autia1716
-    mov     x9, x17
-    .endif
-    .cfi_restore x8
-    .cfi_restore x9
+    A64AuthX9
+    A64Cfi  restore x8
+    A64Cfi  restore x9
 
-    ldp     q0, q1, [sp, #.LC2N_CALLEE_SAVE_BASE+0x60]
-    .cfi_restore q0
-    .cfi_restore q1
-    ldp     q2, q3, [sp, #.LC2N_CALLEE_SAVE_BASE+0x80]
-    .cfi_restore q2
-    .cfi_restore q3
-    ldp     q4, q5, [sp, #.LC2N_CALLEE_SAVE_BASE+0xa0]
-    .cfi_restore q4
-    .cfi_restore q5
-    ldp     q6, q7, [sp, #.LC2N_CALLEE_SAVE_BASE+0xc0]
-    .cfi_restore q6
-    .cfi_restore q7
+    A64Ldp  q0, q1, .LC2N_CALLEE_SAVE_BASE+0x60
+    A64Ldp  q2, q3, .LC2N_CALLEE_SAVE_BASE+0x80
+    A64Ldp  q4, q5, .LC2N_CALLEE_SAVE_BASE+0xa0
+    A64Ldp  q6, q7, .LC2N_CALLEE_SAVE_BASE+0xc0
 
     .ifdef .Lohos
     cbz     x0, .L_c2n_copy
@@ -192,14 +140,7 @@ unwindPCForC2NStub:
     b       .L_c2n_copy
 .L_c2n_copy_end:
 
-    mov     x0, x20
-    mov     x1, x21
-    mov     x2, x22
-    mov     x3, x23
-    mov     x4, x24
-    mov     x5, x25
-    mov     x6, x26
-    mov     x7, x27
+    A64UnstashArgs
     blr     x9
 
     mov     x21, x0
@@ -207,7 +148,14 @@ unwindPCForC2NStub:
     mov     x23, x2
     mov     x24, x3
     mov     x25, x8
-
+    .ifdef .Ldarwin
+    mov  sp, x29
+    .cfi_def_cfa_register sp
+    stp  d0, d1, [sp, #0x80]
+    stp  d2, d3, [sp, #0x90]
+    ldr  x0, [x29, #0x10]
+    mov  x1, xzr
+    .else
     stp     d0, d1, [x29, #.LC2N_CALLEE_SAVE_BASE+0x60]
     .cfi_rel_offset d0, .LC2N_CALLEE_SAVE_BASE+0x60
     .cfi_rel_offset d1, .LC2N_CALLEE_SAVE_BASE+0x68
@@ -218,7 +166,8 @@ unwindPCForC2NStub:
     mov     sp, x29
     .cfi_def_cfa_register sp
     ldp     x0, x1, [x29, #.LC2N_SAFE_STATE_OFFSET]
-    bl      MRT_C2N_Leave
+    .endif
+    A64Call MRT_C2N_Leave
     .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
     .global unwindPCForC2NStubExceptionReturn
 unwindPCForC2NStubExceptionReturn:
@@ -231,53 +180,35 @@ unwindPCForC2NStubExceptionReturn:
     mov     x3, x24
     mov     x8, x25
 
-    .global unwindPCForC2NStubEnd
-unwindPCForC2NStubEnd:
+    A64Label unwindPCForC2NStubEnd
     .cfi_remember_state
-    ldp     d0, d1, [sp, #.LC2N_CALLEE_SAVE_BASE+0x60]
-    .cfi_restore d0
-    .cfi_restore d1
-    ldp     d2, d3, [sp, #.LC2N_CALLEE_SAVE_BASE+0x70]
-    .cfi_restore d2
-    .cfi_restore d3
+    A64Ldp  d0, d1, .LC2N_CALLEE_SAVE_BASE+0x60
+    A64Ldp  d2, d3, .LC2N_CALLEE_SAVE_BASE+0x70
 
 .L_c2n_stack_restore:
-    ldp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp     x21, x22, [sp, #.Lmrt_a64_callee_x21]
-    .cfi_restore x21
-    .cfi_restore x22
-    ldp     x23, x24, [sp, #.Lmrt_a64_callee_x23]
-    .cfi_restore x23
-    .cfi_restore x24
-    ldp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
-    .cfi_restore x25
-    .cfi_restore x26
-    ldp     x27, x28, [sp, #.Lmrt_a64_callee_x27]
-    .cfi_restore x27
-    .cfi_restore x28
+    A64LdpCfi x19, x20, .Lmrt_a64_callee_x19
+    A64LdpCfi x21, x22, .Lmrt_a64_callee_x21
+    A64LdpCfi x23, x24, .Lmrt_a64_callee_x23
+    A64LdpCfi x25, x26, .Lmrt_a64_callee_x25
+    A64LdpCfi x27, x28, .Lmrt_a64_callee_x27
 
     ldp     x29, x30, [sp], #.LC2N_STUB_FRAME_SIZE
     .cfi_adjust_cfa_offset -.LC2N_STUB_FRAME_SIZE
     .cfi_restore x29
     .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64AuthLr
     ret
     .cfi_restore_state
-    .global unwindPCForC2NFailureStart
-unwindPCForC2NFailureStart:
+    A64Label unwindPCForC2NFailureStart
 .L_c2n_stack_check_fail:
     mov     x0, sp
     mov     x1, x19
-    bl      MRT_C2N_TryGrowStack
+    A64Call MRT_C2N_TryGrowStack
     cbnz    x0, .L_c2n_stack_ok
     mov     w0, #0
-    bl      .LMCC_ThrowStackOverflowError
+    A64CallRt MCC_ThrowStackOverflowError
     cbnz    x0, .L_c2n_throw_sof
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_callee_x28]
     b       .L_c2n_stack_restore
 .L_c2n_throw_sof:
@@ -287,89 +218,53 @@ unwindPCForC2NFailureStart:
     ldp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
     ldp     x27, x28, [sp, #.Lmrt_a64_callee_x27]
     ldp     x29, x30, [sp], #.LC2N_STUB_FRAME_SIZE
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
-    b       CJ_MCC_ThrowException
-    .global unwindPCForC2NFailureEnd
-unwindPCForC2NFailureEnd:
-    .cfi_endproc
-    .size   CJ_MCC_C2NStub, .-CJ_MCC_C2NStub
+    A64AuthLr
+    A64Jump CJ_MCC_ThrowException
+    A64Label unwindPCForC2NFailureEnd
+    A64End CJ_MCC_C2NStub
 
 // =============================================================================
 // 2. N2CStub & Native-to-Managed Entry Stubs
 // =============================================================================
+    .ifdef .Ldarwin
+    .equ .LN2C_STUB_FRAME_SIZE, (8 * 38)
+    .equ .LN2C_CALLEE_SAVE_BASE, (8 * 10)
+    .else
     .equ .LN2C_STUB_FRAME_SIZE, (8 * 40)
     .equ .LN2C_CALLEE_SAVE_BASE, (8 * 12)
+    .endif
     .equ .LN2C_ARGS_PAIR_OFFSET, (8 * 2)
     .equ .LN2C_SAFE_STATE_OFFSET, (8 * 8)
     .equ .LN2C_TLD_OFFSET, (8 * 10)
 
-    .p2align 2
-    .global CJ_MCC_N2CStub
-    .type   CJ_MCC_N2CStub, %function
+    A64Entry CJ_MCC_N2CStub
 .L_n2c_range_start:
-CJ_MCC_N2CStub:
     ldp     x9, x10, [sp]
     add     sp, sp, #.LN2C_ARGS_PAIR_OFFSET
 
     .cfi_startproc
     add     x30, x30, #2
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64SignLr
     stp     x29, x30, [sp, #-.LN2C_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LN2C_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
     .cfi_rel_offset x30, 8
 
-    stp     x19, x20, [sp, #.LN2C_CALLEE_SAVE_BASE]
-    .cfi_rel_offset x19, .LN2C_CALLEE_SAVE_BASE
-    .cfi_rel_offset x20, .LN2C_CALLEE_SAVE_BASE+8
-    stp     x21, x22, [sp, #.LN2C_CALLEE_SAVE_BASE+0x10]
-    .cfi_rel_offset x21, .LN2C_CALLEE_SAVE_BASE+0x10
-    .cfi_rel_offset x22, .LN2C_CALLEE_SAVE_BASE+0x18
-    stp     x23, x24, [sp, #.LN2C_CALLEE_SAVE_BASE+0x20]
-    .cfi_rel_offset x23, .LN2C_CALLEE_SAVE_BASE+0x20
-    .cfi_rel_offset x24, .LN2C_CALLEE_SAVE_BASE+0x28
-    stp     x25, x26, [sp, #.LN2C_CALLEE_SAVE_BASE+0x30]
-    .cfi_rel_offset x25, .LN2C_CALLEE_SAVE_BASE+0x30
-    .cfi_rel_offset x26, .LN2C_CALLEE_SAVE_BASE+0x38
-    stp     x27, x28, [sp, #.LN2C_CALLEE_SAVE_BASE+0x40]
-    .cfi_rel_offset x27, .LN2C_CALLEE_SAVE_BASE+0x40
-    .cfi_rel_offset x28, .LN2C_CALLEE_SAVE_BASE+0x48
+    A64StpCfi x19, x20, .LN2C_CALLEE_SAVE_BASE
+    A64StpCfi x21, x22, .LN2C_CALLEE_SAVE_BASE+0x10
+    A64StpCfi x23, x24, .LN2C_CALLEE_SAVE_BASE+0x20
+    A64StpCfi x25, x26, .LN2C_CALLEE_SAVE_BASE+0x30
+    A64StpCfi x27, x28, .LN2C_CALLEE_SAVE_BASE+0x40
 
-    .ifdef .LENABLE_FORWARD_PTRAUTH_CFI
-    mov     x16, sp
-    mov     x17, x9
-    pacia1716
-    mov     x9, x17
-    .endif
-    stp     x8, x9, [sp, #.LN2C_CALLEE_SAVE_BASE+0x50]
-    .cfi_rel_offset x8, .LN2C_CALLEE_SAVE_BASE+0x50
-    .cfi_rel_offset x9, .LN2C_CALLEE_SAVE_BASE+0x58
+    A64SignX9
+    A64Stp  x8, x9, .LN2C_CALLEE_SAVE_BASE+0x50
 
-    stp     q0, q1, [sp, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_rel_offset q0, .LN2C_CALLEE_SAVE_BASE+0x60
-    .cfi_rel_offset q1, .LN2C_CALLEE_SAVE_BASE+0x70
-    stp     q2, q3, [sp, #.LN2C_CALLEE_SAVE_BASE+0x80]
-    .cfi_rel_offset q2, .LN2C_CALLEE_SAVE_BASE+0x80
-    .cfi_rel_offset q3, .LN2C_CALLEE_SAVE_BASE+0x90
-    stp     q4, q5, [sp, #.LN2C_CALLEE_SAVE_BASE+0xa0]
-    .cfi_rel_offset q4, .LN2C_CALLEE_SAVE_BASE+0xa0
-    .cfi_rel_offset q5, .LN2C_CALLEE_SAVE_BASE+0xb0
-    stp     q6, q7, [sp, #.LN2C_CALLEE_SAVE_BASE+0xc0]
-    .cfi_rel_offset q6, .LN2C_CALLEE_SAVE_BASE+0xc0
-    .cfi_rel_offset q7, .LN2C_CALLEE_SAVE_BASE+0xd0
+    A64StpQ q0, q1, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64StpQ q2, q3, .LN2C_CALLEE_SAVE_BASE+0x80
+    A64StpQ q4, q5, .LN2C_CALLEE_SAVE_BASE+0xa0
+    A64StpQ q6, q7, .LN2C_CALLEE_SAVE_BASE+0xc0
 
-    mov     x20, x0
-    mov     x21, x1
-    mov     x22, x2
-    mov     x23, x3
-    mov     x24, x4
-    mov     x25, x5
-    mov     x26, x6
-    mov     x27, x7
+    A64StashArgs
 
     add     x28, sp, #.LN2C_STUB_FRAME_SIZE
     add     x19, x28, x10
@@ -377,17 +272,18 @@ CJ_MCC_N2CStub:
     mov     x29, sp
     .cfi_def_cfa_register x29
 
-    bl      MRT_NewForeignCJThread
+    A64Call MRT_NewForeignCJThread
     str     x0, [sp, #.LN2C_SAFE_STATE_OFFSET+0x8]
 
-    bl      MRT_LeaveSaferegion
+    A64Call MRT_LeaveSaferegion
     str     x0, [sp, #.LN2C_SAFE_STATE_OFFSET]
 
     mov     x0, x29
-    bl      MRT_SaveTopManagedContextToN2CStub
+    A64Call MRT_SaveTopManagedContextToN2CStub
     mov     x0, #0x0
-    bl      MRT_SetNativeStackPin
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_SetNativeStackPin
+    A64Call MRT_GetThreadLocalData
+    .ifndef .Ldarwin
     str     x0, [sp, #.LN2C_TLD_OFFSET]
     .ifdef .Lohos
     bl      CJ_GetUIThreadStackTop
@@ -398,35 +294,26 @@ CJ_MCC_N2CStub:
     ldr     x0, [sp, #.LN2C_TLD_OFFSET+0x8]
 .L_n2c_setstack_end:
     .endif
+    .endif
 
     ldp     x8, x9, [sp, #.LN2C_CALLEE_SAVE_BASE+0x50]
-    .ifdef .LENABLE_FORWARD_PTRAUTH_CFI
-    mov     x16, sp
-    mov     x17, x9
-    autia1716
-    mov     x9, x17
-    .endif
-    .cfi_restore x8
-    .cfi_restore x9
+    A64AuthX9
+    A64Cfi  restore x8
+    A64Cfi  restore x9
 
-    ldp     q0, q1, [sp, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_restore q0
-    .cfi_restore q1
-    ldp     q2, q3, [sp, #.LN2C_CALLEE_SAVE_BASE+0x80]
-    .cfi_restore q2
-    .cfi_restore q3
-    ldp     q4, q5, [sp, #.LN2C_CALLEE_SAVE_BASE+0xa0]
-    .cfi_restore q4
-    .cfi_restore q5
-    ldp     q6, q7, [sp, #.LN2C_CALLEE_SAVE_BASE+0xc0]
-    .cfi_restore q6
-    .cfi_restore q7
-
+    A64Ldp  q0, q1, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64Ldp  q2, q3, .LN2C_CALLEE_SAVE_BASE+0x80
+    A64Ldp  q4, q5, .LN2C_CALLEE_SAVE_BASE+0xa0
+    A64Ldp  q6, q7, .LN2C_CALLEE_SAVE_BASE+0xc0
+    .ifdef .Ldarwin
+    sub  x10, x19, x28
+    .else
     .ifdef .Lohos
     mov     x1, x0
     ldr     x0, [sp, #.LN2C_TLD_OFFSET]
     cbz     x1, .L_n2c_copy
     mov     sp, x1
+    .endif
     .endif
 
 .L_n2c_copy:
@@ -439,18 +326,15 @@ CJ_MCC_N2CStub:
     mov     x19, x10
     mov     x28, x0
 
-    mov     x0, x20
-    mov     x1, x21
-    mov     x2, x22
-    mov     x3, x23
-    mov     x4, x24
-    mov     x5, x25
-    mov     x6, x26
-    mov     x7, x27
+    A64UnstashArgs
     blr     x9
-    .global unwindPCForN2CStub
-unwindPCForN2CStub:
-
+    A64Label unwindPCForN2CStub
+    .ifdef .Ldarwin
+    adr  x16, .L_n2c_range_start
+    cmp  x0, x16
+    b.lo .L_n2c_ret_ok
+    adr  x16, .Ln2c_range_end
+    .else
     // EH resume may leave landing-pad PC in x0 (inside this stub). Null it so
     // C callers do not observe a code address as a return value.
     adrp    x16, .L_n2c_range_start
@@ -459,6 +343,7 @@ unwindPCForN2CStub:
     b.lo    .L_n2c_ret_ok
     adrp    x16, .L_n2c_range_end
     add     x16, x16, :lo12:.L_n2c_range_end
+    .endif
     cmp     x0, x16
     b.hs    .L_n2c_ret_ok
     mov     x0, xzr
@@ -471,9 +356,12 @@ unwindPCForN2CStub:
     mov     x24, x3
     mov     x25, x8
     stp     d0, d1, [x29, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_rel_offset d0, .LN2C_CALLEE_SAVE_BASE+0x60
-    .cfi_rel_offset d1, .LN2C_CALLEE_SAVE_BASE+0x68
+    A64Cfi  rel_offset d0, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64Cfi  rel_offset d1, .LN2C_CALLEE_SAVE_BASE+0x68
     stp     d2, d3, [x29, #.LN2C_CALLEE_SAVE_BASE+0x70]
+    .ifdef .Ldarwin
+    mov  sp, x29
+    .else
     .cfi_rel_offset d2, .LN2C_CALLEE_SAVE_BASE+0x70
     .cfi_rel_offset d3, .LN2C_CALLEE_SAVE_BASE+0x78
 
@@ -489,24 +377,33 @@ unwindPCForN2CStub:
     mov     sp, x29
     .cfi_def_cfa_register sp
 .L_n2c_restore_sp_end:
+    .endif
 
     mov     x0, #0x1
-    bl      MRT_SetNativeStackPin
+    A64Call MRT_SetNativeStackPin
 
     mov     x0, x29
-    bl      MRT_RestoreTopManagedContextFromN2CStub
+    A64Call MRT_RestoreTopManagedContextFromN2CStub
     ldr     x0, [x29, #.LN2C_SAFE_STATE_OFFSET+0x8]
+    .ifdef .Ldarwin
+    cbz  x0, .L_n2c_no_need_end
+    .else
     cmp     x0, #0
     beq     .L_n2c_no_need_end
-    bl      MRT_EndForeignCJThread
+    .endif
+    A64Call MRT_EndForeignCJThread
     cmp     x0, #1
     beq     .L_n2c_none_enter
 .L_n2c_no_need_end:
     ldr     x0, [x29, #.LN2C_SAFE_STATE_OFFSET]
+    .ifdef .Ldarwin
+    cbz  x0, .L_n2c_none_enter
+    .else
     cmp     x0, #0
     beq     .L_n2c_none_enter
+    .endif
     mov     x0, #0
-    bl      MRT_EnterSaferegion
+    A64Call MRT_EnterSaferegion
 .L_n2c_none_enter:
 
     mov     x0, x21
@@ -515,76 +412,63 @@ unwindPCForN2CStub:
     mov     x3, x24
     mov     x8, x25
 
-    ldp     d0, d1, [sp, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_restore d0
-    .cfi_restore d1
-    ldp     d2, d3, [sp, #.LN2C_CALLEE_SAVE_BASE+0x70]
-    .cfi_restore d2
-    .cfi_restore d3
+    A64Ldp  d0, d1, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64Ldp  d2, d3, .LN2C_CALLEE_SAVE_BASE+0x70
 
     mov     sp, x29
     .cfi_def_cfa_register sp
 
-    ldp     x19, x20, [sp, #.LN2C_CALLEE_SAVE_BASE]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp     x21, x22, [sp, #.LN2C_CALLEE_SAVE_BASE+0x10]
-    .cfi_restore x21
-    .cfi_restore x22
-    ldp     x23, x24, [sp, #.LN2C_CALLEE_SAVE_BASE+0x20]
-    .cfi_restore x23
-    .cfi_restore x24
-    ldp     x25, x26, [sp, #.LN2C_CALLEE_SAVE_BASE+0x30]
-    .cfi_restore x25
-    .cfi_restore x26
-    ldp     x27, x28, [sp, #.LN2C_CALLEE_SAVE_BASE+0x40]
-    .cfi_restore x27
-    .cfi_restore x28
+    A64LdpCfi x19, x20, .LN2C_CALLEE_SAVE_BASE
+    A64LdpCfi x21, x22, .LN2C_CALLEE_SAVE_BASE+0x10
+    A64LdpCfi x23, x24, .LN2C_CALLEE_SAVE_BASE+0x20
+    A64LdpCfi x25, x26, .LN2C_CALLEE_SAVE_BASE+0x30
+    A64LdpCfi x27, x28, .LN2C_CALLEE_SAVE_BASE+0x40
 
     ldp     x29, x30, [sp], #.LN2C_STUB_FRAME_SIZE
     .cfi_adjust_cfa_offset -.LN2C_STUB_FRAME_SIZE
     .cfi_restore x29
     .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64AuthLr
     sub     x30, x30, #2
     ret
-    .cfi_endproc
-    .size   CJ_MCC_N2CStub, .-CJ_MCC_N2CStub
+    .ifdef .Ldarwin
+.Ln2c_range_end:
+    .endif
+    A64End CJ_MCC_N2CStub
 
+    .ifdef .Ldarwin
+    A64Func ExecuteCangjieStub
+    .else
     .p2align 2
     .global ExecuteCangjieStub
     .type   ExecuteCangjieStub, %function
 .L_n2c_range_end:
 ExecuteCangjieStub:
     .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
+    A64SignLr
     .endif
     stp     x28, x30, [sp, #-16]!
-    .cfi_adjust_cfa_offset 16
-    .cfi_rel_offset x28, 0
-    .cfi_rel_offset x30, 8
+    A64Cfi  adjust_cfa_offset 16
+    A64Cfi  rel_offset x28, 0
+    A64Cfi  rel_offset x30, 8
     mov     x28, x4
     mov     x8, x5
     blr     x3
     ldp     x28, x30, [sp], #16
-    .cfi_adjust_cfa_offset -16
-    .cfi_restore x28
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64Cfi  adjust_cfa_offset -16
+    A64Cfi  restore x28
+    A64Cfi  restore x30
+    A64AuthLr
     ret
+    .ifdef .Ldarwin
+    A64End ExecuteCangjieStub
+    .else
     .cfi_endproc
-    .size   ExecuteCangjieStub, .-ExecuteCangjieStub
+    A64Size ExecuteCangjieStub
+    .endif
 
-    .p2align 2
-    .global InitCJLibraryStub
-    .type   InitCJLibraryStub, %function
-InitCJLibraryStub:
-    .cfi_startproc
+    .ifndef .Ldarwin
+    A64Func InitCJLibraryStub
     stp     x29, x30, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
     .cfi_rel_offset x29, 0
@@ -593,20 +477,15 @@ InitCJLibraryStub:
     mov     x9, x0
     mov     x10, #0
     stp     x9, x10, [sp, #-16]!
-    bl      CJ_MCC_N2CStub
+    A64Call CJ_MCC_N2CStub
     ldp     x29, x30, [sp], #16
     .cfi_adjust_cfa_offset -16
     .cfi_restore x29
     .cfi_restore x30
     ret
-    .cfi_endproc
-    .size   InitCJLibraryStub, .-InitCJLibraryStub
+    A64End InitCJLibraryStub
 
-    .p2align 2
-    .global ResolveCycleRefStub
-    .type   ResolveCycleRefStub, %function
-ResolveCycleRefStub:
-    .cfi_startproc
+    A64Func ResolveCycleRefStub
     stp     x29, x30, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
     .cfi_rel_offset x29, 0
@@ -616,14 +495,14 @@ ResolveCycleRefStub:
     mov     x10, #0
     mov     x8, x3
     stp     x9, x10, [sp, #-16]!
-    bl      CJ_MCC_N2CStub
+    A64Call CJ_MCC_N2CStub
     ldp     x29, x30, [sp], #16
     .cfi_adjust_cfa_offset -16
     .cfi_restore x29
     .cfi_restore x30
     ret
-    .cfi_endproc
-    .size   ResolveCycleRefStub, .-ResolveCycleRefStub
+    A64End ResolveCycleRefStub
+    .endif
 
     .ifdef .Lohos
     .p2align 2
@@ -648,6 +527,14 @@ CJ_MRT_ARKTS_CreateEngineStub:
     .endif
 
     .p2align 2
+    .ifdef .Ldarwin
+    .globl _ApplyCangjieMethodStub
+    .globl _ApplyCangjieMethodStubFloat32
+    .globl _ApplyCangjieMethodStubFloat64
+_ApplyCangjieMethodStub:
+_ApplyCangjieMethodStubFloat32:
+_ApplyCangjieMethodStubFloat64:
+    .else
     .global ApplyCangjieMethodStub
     .type   ApplyCangjieMethodStub, %function
     .global ApplyCangjieMethodStubFloat32
@@ -657,47 +544,26 @@ CJ_MRT_ARKTS_CreateEngineStub:
 ApplyCangjieMethodStub:
 ApplyCangjieMethodStubFloat32:
 ApplyCangjieMethodStubFloat64:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
     .endif
+    .cfi_startproc
+    A64SignLr
     stp     x29, x30, [sp, #-.LN2C_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LN2C_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
     .cfi_rel_offset x30, 8
 
-    stp     x19, x20, [sp, #.LN2C_CALLEE_SAVE_BASE]
-    .cfi_rel_offset x19, .LN2C_CALLEE_SAVE_BASE
-    .cfi_rel_offset x20, .LN2C_CALLEE_SAVE_BASE+8
-    stp     x21, x22, [sp, #.LN2C_CALLEE_SAVE_BASE+0x10]
-    .cfi_rel_offset x21, .LN2C_CALLEE_SAVE_BASE+0x10
-    .cfi_rel_offset x22, .LN2C_CALLEE_SAVE_BASE+0x18
-    stp     x23, x24, [sp, #.LN2C_CALLEE_SAVE_BASE+0x20]
-    .cfi_rel_offset x23, .LN2C_CALLEE_SAVE_BASE+0x20
-    .cfi_rel_offset x24, .LN2C_CALLEE_SAVE_BASE+0x28
-    stp     x25, x26, [sp, #.LN2C_CALLEE_SAVE_BASE+0x30]
-    .cfi_rel_offset x25, .LN2C_CALLEE_SAVE_BASE+0x30
-    .cfi_rel_offset x26, .LN2C_CALLEE_SAVE_BASE+0x38
-    stp     x27, x28, [sp, #.LN2C_CALLEE_SAVE_BASE+0x40]
-    .cfi_rel_offset x27, .LN2C_CALLEE_SAVE_BASE+0x40
-    .cfi_rel_offset x28, .LN2C_CALLEE_SAVE_BASE+0x48
+    A64Stp  x19, x20, .LN2C_CALLEE_SAVE_BASE
+    A64Stp  x21, x22, .LN2C_CALLEE_SAVE_BASE+0x10
+    A64Stp  x23, x24, .LN2C_CALLEE_SAVE_BASE+0x20
+    A64Stp  x25, x26, .LN2C_CALLEE_SAVE_BASE+0x30
+    A64Stp  x27, x28, .LN2C_CALLEE_SAVE_BASE+0x40
 
-    stp     x8, x9, [sp, #.LN2C_CALLEE_SAVE_BASE+0x50]
-    .cfi_rel_offset x8, .LN2C_CALLEE_SAVE_BASE+0x50
-    .cfi_rel_offset x9, .LN2C_CALLEE_SAVE_BASE+0x58
+    A64Stp  x8, x9, .LN2C_CALLEE_SAVE_BASE+0x50
 
-    stp     q0, q1, [sp, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_rel_offset q0, .LN2C_CALLEE_SAVE_BASE+0x60
-    .cfi_rel_offset q1, .LN2C_CALLEE_SAVE_BASE+0x70
-    stp     q2, q3, [sp, #.LN2C_CALLEE_SAVE_BASE+0x80]
-    .cfi_rel_offset q2, .LN2C_CALLEE_SAVE_BASE+0x80
-    .cfi_rel_offset q3, .LN2C_CALLEE_SAVE_BASE+0x90
-    stp     q4, q5, [sp, #.LN2C_CALLEE_SAVE_BASE+0xa0]
-    .cfi_rel_offset q4, .LN2C_CALLEE_SAVE_BASE+0xa0
-    .cfi_rel_offset q5, .LN2C_CALLEE_SAVE_BASE+0xb0
-    stp     q6, q7, [sp, #.LN2C_CALLEE_SAVE_BASE+0xc0]
-    .cfi_rel_offset q6, .LN2C_CALLEE_SAVE_BASE+0xc0
-    .cfi_rel_offset q7, .LN2C_CALLEE_SAVE_BASE+0xd0
+    A64StpQ q0, q1, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64StpQ q2, q3, .LN2C_CALLEE_SAVE_BASE+0x80
+    A64StpQ q4, q5, .LN2C_CALLEE_SAVE_BASE+0xa0
+    A64StpQ q6, q7, .LN2C_CALLEE_SAVE_BASE+0xc0
 
     mov     x29, sp
     .cfi_def_cfa_register x29
@@ -709,6 +575,11 @@ ApplyCangjieMethodStubFloat64:
     mov     x8,  x4                // sret
 
     add     x21, x21, #15
+    .ifdef .Ldarwin
+    and  x21, x21, #-16
+    add  x0, x20, #128
+    add  x1, x0, x21
+    .else
     and     x21, x21, #0xFFFFFFFFFFFFFFF0
 
     mov     x0, x20
@@ -716,6 +587,7 @@ ApplyCangjieMethodStubFloat64:
     mov     x1, x20
     add     x1, x1, #128
     add     x1, x1, x21
+    .endif
 
 .L_apply_copy_args:
     cmp     x1, x0
@@ -746,11 +618,11 @@ ApplyCangjieMethodStubFloat64:
     mov     x24, x3
     mov     x25, x8
     stp     d0, d1, [x29, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_rel_offset d0, .LN2C_CALLEE_SAVE_BASE+0x60
-    .cfi_rel_offset d1, .LN2C_CALLEE_SAVE_BASE+0x68
+    A64Cfi  rel_offset d0, .LN2C_CALLEE_SAVE_BASE+0x60
+    A64Cfi  rel_offset d1, .LN2C_CALLEE_SAVE_BASE+0x68
     stp     d2, d3, [x29, #.LN2C_CALLEE_SAVE_BASE+0x70]
-    .cfi_rel_offset d2, .LN2C_CALLEE_SAVE_BASE+0x70
-    .cfi_rel_offset d3, .LN2C_CALLEE_SAVE_BASE+0x78
+    A64Cfi  rel_offset d2, .LN2C_CALLEE_SAVE_BASE+0x70
+    A64Cfi  rel_offset d3, .LN2C_CALLEE_SAVE_BASE+0x78
 
     mov     x0, x21
     mov     x1, x22
@@ -759,41 +631,29 @@ ApplyCangjieMethodStubFloat64:
     mov     x8, x25
 
     ldp     d0, d1, [x29, #.LN2C_CALLEE_SAVE_BASE+0x60]
-    .cfi_restore d0
-    .cfi_restore d1
+    A64Cfi  restore d0
+    A64Cfi  restore d1
     ldp     d2, d3, [x29, #.LN2C_CALLEE_SAVE_BASE+0x70]
-    .cfi_restore d2
-    .cfi_restore d3
+    A64Cfi  restore d2
+    A64Cfi  restore d3
 
     mov     sp, x29
     .cfi_def_cfa_register sp
 
-    ldp     x19, x20, [sp, #.LN2C_CALLEE_SAVE_BASE]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp     x21, x22, [sp, #.LN2C_CALLEE_SAVE_BASE+0x10]
-    .cfi_restore x21
-    .cfi_restore x22
-    ldp     x23, x24, [sp, #.LN2C_CALLEE_SAVE_BASE+0x20]
-    .cfi_restore x23
-    .cfi_restore x24
-    ldp     x25, x26, [sp, #.LN2C_CALLEE_SAVE_BASE+0x30]
-    .cfi_restore x25
-    .cfi_restore x26
-    ldp     x27, x28, [sp, #.LN2C_CALLEE_SAVE_BASE+0x40]
-    .cfi_restore x27
-    .cfi_restore x28
+    A64Ldp  x19, x20, .LN2C_CALLEE_SAVE_BASE
+    A64Ldp  x21, x22, .LN2C_CALLEE_SAVE_BASE+0x10
+    A64Ldp  x23, x24, .LN2C_CALLEE_SAVE_BASE+0x20
+    A64Ldp  x25, x26, .LN2C_CALLEE_SAVE_BASE+0x30
+    A64Ldp  x27, x28, .LN2C_CALLEE_SAVE_BASE+0x40
 
     ldp     x29, x30, [sp], #.LN2C_STUB_FRAME_SIZE
     .cfi_adjust_cfa_offset -.LN2C_STUB_FRAME_SIZE
-    .cfi_restore x29
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64Cfi  restore x29
+    A64Cfi  restore x30
+    A64AuthLr
     ret
     .cfi_endproc
-    .size   ApplyCangjieMethodStub, .-ApplyCangjieMethodStub
+    A64Size ApplyCangjieMethodStub
 
 // =============================================================================
 // 3. I2NStub (CJ_MCC_I2NStub, CJ_MCC_I2NStubEnd)
@@ -801,14 +661,8 @@ ApplyCangjieMethodStubFloat64:
     .equ .LI2N_STUB_FRAME_SIZE, (8 * 26)
     .equ .LI2N_SAFE_STATE_OFFSET, 0xC0
 
-    .p2align 2
-    .global CJ_MCC_I2NStub
-    .type   CJ_MCC_I2NStub, %function
-CJ_MCC_I2NStub:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64Func CJ_MCC_I2NStub
+    A64SignLr
     stp     x29, x30, [sp, #-.LI2N_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LI2N_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
@@ -834,10 +688,10 @@ CJ_MCC_I2NStub:
     adr     x0, .L_i2n_unwind_pc
 .L_i2n_unwind_pc:
     mov     x2, x28
-    bl      MRT_SaveC2NContext
+    A64Call MRT_SaveC2NContext
 
     mov     x0, #0
-    bl      MRT_EnterSaferegion
+    A64Call MRT_EnterSaferegion
     and     x0, x0, #0xff
     str     x0, [sp, #.LI2N_SAFE_STATE_OFFSET]
 
@@ -859,14 +713,14 @@ CJ_MCC_I2NStub:
 
     ldr     x9, [sp, #.LI2N_SAFE_STATE_OFFSET]
     cbz     x9, .L_i2n_no_leave
-    bl      MRT_LeaveNative
+    A64Call MRT_LeaveNative
 .L_i2n_no_leave:
 
-    bl      MRT_GetThreadLocalData
-    bl      MRT_DeleteC2NContext
+    A64Call MRT_GetThreadLocalData
+    A64Call MRT_DeleteC2NContext
 
     mov     x0, #0
-    bl      MRT_ThrowPendingException
+    A64Call MRT_ThrowPendingException
 
     ldp     x0, x1, [sp, #0x20]
     ldp     x2, x3, [sp, #0x30]
@@ -880,18 +734,40 @@ CJ_MCC_I2NStub:
     .cfi_adjust_cfa_offset -.LI2N_STUB_FRAME_SIZE
     .cfi_restore x29
     .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64AuthLr
+    ret
+    A64End CJ_MCC_I2NStub
+
+    A64Entry CJ_MCC_I2NStubEnd, 0
+    nop
+    A64Size CJ_MCC_I2NStubEnd
+
+    .ifdef .Ldarwin
+    A64Func __cj_personality_v0$, 4
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov x29, sp
+    mov x0, #0
+    ldp x29, x30, [sp], #16
+    ret
+    A64End __cj_personality_v0$
+
+    .p2align 4
+    .globl l___cj_personality_v0$
+l___cj_personality_v0$:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov x29, sp
+    mov x0, #0
+    ldp x29, x30, [sp], #16
     ret
     .cfi_endproc
-    .size   CJ_MCC_I2NStub, .-CJ_MCC_I2NStub
-
-    .global CJ_MCC_I2NStubEnd
-    .type   CJ_MCC_I2NStubEnd, %function
-CJ_MCC_I2NStubEnd:
-    nop
-    .size   CJ_MCC_I2NStubEnd, .-CJ_MCC_I2NStubEnd
+    .endif
 
 // =============================================================================
 // 4. CalleeSavedStub & LocalRegionStub (C2R range)
@@ -904,41 +780,29 @@ CJ_MCC_I2NStubEnd:
 CalleeSavedStubFrameSize:
     .quad .LC2R_STUB_FRAME_SIZE
     .endif
-
-    .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0, throwRet=0
-    .p2align 2
-    .global \funcNameStub
-    .type   \funcNameStub, %function
-\funcNameStub:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+// region=1 passes the caller frame, ext=1 names a public callee instead of a bound MCC_* one.
+.macro C2RStub pub, target, allocation=0, throwRet=0, ext=0, region=0
+    A64Func \pub
+    A64SignLr
     stp     x29, x30, [sp, #-.LC2R_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LC2R_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
     .cfi_rel_offset x30, 8
-
     mov     x29, sp
-    .cfi_def_cfa_register sp
-
-    stp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
-    .cfi_rel_offset x19, .Lmrt_a64_callee_x19
-    .cfi_rel_offset x20, .Lmrt_a64_callee_x20
-    stp     x21, x22, [sp, #.Lmrt_a64_callee_x21]
-    .cfi_rel_offset x21, .Lmrt_a64_callee_x21
-    .cfi_rel_offset x22, .Lmrt_a64_callee_x22
-    stp     x23, x24, [sp, #.Lmrt_a64_callee_x23]
-    .cfi_rel_offset x23, .Lmrt_a64_callee_x23
-    .cfi_rel_offset x24, .Lmrt_a64_callee_x24
-    stp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
-    .cfi_rel_offset x25, .Lmrt_a64_callee_x25
-    .cfi_rel_offset x26, .Lmrt_a64_callee_x26
-    stp     x27, x28, [sp, #.Lmrt_a64_callee_x27]
-    .cfi_rel_offset x27, .Lmrt_a64_callee_x27
-    .cfi_rel_offset x28, .Lmrt_a64_callee_x28
-
-    bl      \funcName
+    A64Cfi  def_cfa_register sp
+    A64Stp  x19, x20, .Lmrt_a64_callee_x19
+    A64Stp  x21, x22, .Lmrt_a64_callee_x21
+    A64Stp  x23, x24, .Lmrt_a64_callee_x23
+    A64Stp  x25, x26, .Lmrt_a64_callee_x25
+    A64Stp  x27, x28, .Lmrt_a64_callee_x27
+    .if \region
+    ldr     x0, [x29]
+    .endif
+    A64CallRt \target, \ext
+    .if \region
+    A64Call MRT_GetThreadLocalData
+    mov     x28, x0
+    .else
     .ifdef .Llinux
     adrp    x9, :gottprel:cj_carrier_tls_slot
     ldr     x9, [x9, #:gottprel_lo12:cj_carrier_tls_slot]
@@ -946,352 +810,193 @@ CalleeSavedStubFrameSize:
     ldr     x28, [x28, x9]
     .else
     str     x0, [sp, #.Lmrt_a64_callee_x28]
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_GetThreadLocalData
     mov     x28, x0
+    .ifndef .Ldarwin
     ldr     x0, [sp, #.Lmrt_a64_callee_x28]
     .cfi_restore x0
     .endif
-
-    ldp     x19, x20, [sp, #.Lmrt_a64_callee_x19]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp     x21, x22, [sp, #.Lmrt_a64_callee_x21]
-    .cfi_restore x21
-    .cfi_restore x22
-    ldp     x23, x24, [sp, #.Lmrt_a64_callee_x23]
-    .cfi_restore x23
-    .cfi_restore x24
-    ldp     x25, x26, [sp, #.Lmrt_a64_callee_x25]
-    .cfi_restore x25
-    .cfi_restore x26
+    .endif
+    .endif
+    A64Ldp  x19, x20, .Lmrt_a64_callee_x19
+    A64Ldp  x21, x22, .Lmrt_a64_callee_x21
+    A64Ldp  x23, x24, .Lmrt_a64_callee_x23
+    A64Ldp  x25, x26, .Lmrt_a64_callee_x25
     ldr     x27, [sp, #.Lmrt_a64_callee_x27]
-    .cfi_restore x27
-
+    A64Cfi  restore x27
+    .ifdef .Ldarwin
+    .if \region == 0
+    ldr     x0, [sp, #.Lmrt_a64_callee_x28]
+    .endif
+    .endif
     ldp     x29, x30, [sp], #.LC2R_STUB_FRAME_SIZE
     .cfi_adjust_cfa_offset -.LC2R_STUB_FRAME_SIZE
-    .cfi_restore x29
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64Cfi  restore x29
+    A64Cfi  restore x30
+    A64AuthLr
     .ifdef .Ldirect_throw
     .if \allocation
     cbnz    x0, 9f
     stp     x29, x30, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
-    bl      _CN5rt_eh19ehAllocationFailureHv
+    A64Call _CN5rt_eh19ehAllocationFailureHv
     ldp     x29, x30, [sp], #16
     .cfi_adjust_cfa_offset -16
-    b       CJ_MCC_ThrowException
+    A64Jump CJ_MCC_ThrowException
 9:
     .endif
     .if \throwRet
     cbz     x0, 9f
-    b       CJ_MCC_ThrowException
+    A64Jump CJ_MCC_ThrowException
 9:
     .endif
     .endif
     ret
-    .cfi_endproc
-    .size   \funcNameStub, .-\funcNameStub
-    .endm
+    A64End  \pub
+.endm
 
-    .macro LocalRegionStub, funcName, funcNameStub
-    .p2align 2
-    .global \funcNameStub
-    .type   \funcNameStub, %function
-\funcNameStub:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
-    stp     x29, x30, [sp, #-.LC2R_STUB_FRAME_SIZE]!
-    .cfi_adjust_cfa_offset .LC2R_STUB_FRAME_SIZE
-    .cfi_rel_offset x29, 0
-    .cfi_rel_offset x30, 8
-
-    mov     x29, sp
-    .cfi_def_cfa_register sp
-
-    stp     x19, x20, [sp, #.LC2R_CALLEE_SAVE_BASE]
-    .cfi_rel_offset x19, .LC2R_CALLEE_SAVE_BASE
-    .cfi_rel_offset x20, .LC2R_CALLEE_SAVE_BASE+8
-    stp     x21, x22, [sp, #.LC2R_CALLEE_SAVE_BASE+0x10]
-    .cfi_rel_offset x21, .LC2R_CALLEE_SAVE_BASE+0x10
-    .cfi_rel_offset x22, .LC2R_CALLEE_SAVE_BASE+0x18
-    stp     x23, x24, [sp, #.LC2R_CALLEE_SAVE_BASE+0x20]
-    .cfi_rel_offset x23, .LC2R_CALLEE_SAVE_BASE+0x20
-    .cfi_rel_offset x24, .LC2R_CALLEE_SAVE_BASE+0x28
-    stp     x25, x26, [sp, #.LC2R_CALLEE_SAVE_BASE+0x30]
-    .cfi_rel_offset x25, .LC2R_CALLEE_SAVE_BASE+0x30
-    .cfi_rel_offset x26, .LC2R_CALLEE_SAVE_BASE+0x38
-    stp     x27, x28, [sp, #.LC2R_CALLEE_SAVE_BASE+0x40]
-    .cfi_rel_offset x27, .LC2R_CALLEE_SAVE_BASE+0x40
-    .cfi_rel_offset x28, .LC2R_CALLEE_SAVE_BASE+0x48
-
-    ldr     x0, [x29]
-    bl      \funcName
-
-    bl      MRT_GetThreadLocalData
-    mov     x28, x0
-
-    ldp     x19, x20, [sp, #.LC2R_CALLEE_SAVE_BASE]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp     x21, x22, [sp, #.LC2R_CALLEE_SAVE_BASE+0x10]
-    .cfi_restore x21
-    .cfi_restore x22
-    ldp     x23, x24, [sp, #.LC2R_CALLEE_SAVE_BASE+0x20]
-    .cfi_restore x23
-    .cfi_restore x24
-    ldp     x25, x26, [sp, #.LC2R_CALLEE_SAVE_BASE+0x30]
-    .cfi_restore x25
-    .cfi_restore x26
-    ldr     x27, [sp, #.LC2R_CALLEE_SAVE_BASE+0x40]
-    .cfi_restore x27
-
-    ldp     x29, x30, [sp], #.LC2R_STUB_FRAME_SIZE
-    .cfi_adjust_cfa_offset -.LC2R_STUB_FRAME_SIZE
-    .cfi_restore x29
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
-    ret
-    .cfi_endproc
-    .size   \funcNameStub, .-\funcNameStub
-    .endm
-
-    .global unwindPCForC2RStubStart
-unwindPCForC2RStubStart:
-    CalleeSavedRegistersStub .LMCC_PackageInitBegin CJ_MCC_PackageInitBegin
-    CalleeSavedRegistersStub .LMCC_PackageInitComplete CJ_MCC_PackageInitComplete
-    CalleeSavedRegistersStub .LMCC_PackageInitFail CJ_MCC_PackageInitFail
-    CalleeSavedRegistersStub .LMCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub .LMCC_NewObject CJ_MCC_NewObject 1
-    CalleeSavedRegistersStub .LMCC_NewWeakRefObject CJ_MCC_NewWeakRefObject 1
-    CalleeSavedRegistersStub .LMCC_NewObjArray CJ_MCC_NewObjArray 1
-    CalleeSavedRegistersStub .LMCC_NewArray CJ_MCC_NewArray 1
-    CalleeSavedRegistersStub .LMCC_NewArray8 CJ_MCC_NewArray8 1
-    CalleeSavedRegistersStub .LMCC_NewArray16 CJ_MCC_NewArray16 1
-    CalleeSavedRegistersStub .LMCC_NewArray32 CJ_MCC_NewArray32 1
-    CalleeSavedRegistersStub .LMCC_NewArray64 CJ_MCC_NewArray64 1
-    CalleeSavedRegistersStub .LMCC_InvokeGCImpl CJ_MCC_InvokeGC
-    CalleeSavedRegistersStub .LMCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
-    CalleeSavedRegistersStub .LMCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
-    CalleeSavedRegistersStub .LMCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
-    CalleeSavedRegistersStub .LMCC_FillInStackTraceImpl CJ_MCC_FillInStackTrace
-    .global CJ_MCC_FillInStackTraceImpl
-    .set    CJ_MCC_FillInStackTraceImpl, CJ_MCC_FillInStackTrace
-    CalleeSavedRegistersStub .LMCC_StringDedupCanonicalImpl CJ_MCC_StringDedupCanonical
-    .global CJ_MCC_StringDedupCanonicalImpl
-    .set    CJ_MCC_StringDedupCanonicalImpl, CJ_MCC_StringDedupCanonical
-    CalleeSavedRegistersStub .LMCC_DecodeStackTraceImpl CJ_MCC_DecodeStackTrace
-    CalleeSavedRegistersStub .LMCC_GetAllThreadSnapshotImpl CJ_MCC_GetAllThreadSnapshot
-    CalleeSavedRegistersStub .LMCC_GetCurrentThreadSnapshotImpl CJ_MCC_GetCurrentThreadSnapshot
-    CalleeSavedRegistersStub CJ_SchedulePreemptCheck CJ_SchedulePreemptCheckStub
-    CalleeSavedRegistersStub .LMCC_AcquireRawData CJ_MCC_AcquireRawData
-    CalleeSavedRegistersStub MRT_FutureWait CJ_MCC_FutureWait
-    CalleeSavedRegistersStub .LMCC_MutexLock CJ_MCC_MutexLock
-    CalleeSavedRegistersStub .LMCC_MutexLockSlowPath CJ_MCC_MutexLockSlowPath
-    CalleeSavedRegistersStub .LMCC_MonitorWait CJ_MCC_MonitorWait
-    CalleeSavedRegistersStub .LMCC_MultiConditionMonitorWait CJ_MCC_MultiConditionMonitorWait
-    CalleeSavedRegistersStub MRT_Sleep CJ_MRT_Sleep
-    CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
-    CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
-    CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
-    CalleeSavedRegistersStub .LMCC_NewPinnedObject CJ_MCC_NewPinnedObject 1
-    CalleeSavedRegistersStub .LMCC_NewCJThread CJ_MCC_NewCJThread
-    CalleeSavedRegistersStub .LMCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
-    CalleeSavedRegistersStub .LMCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod
-    CalleeSavedRegistersStub .LMCC_ApplyCJStaticMethod CJ_MCC_ApplyCJStaticMethod
-    CalleeSavedRegistersStub .LMCC_ApplyCJGenericInstanceMethod CJ_MCC_ApplyCJGenericInstanceMethod
-    CalleeSavedRegistersStub .LMCC_ApplyCJGenericStaticMethod CJ_MCC_ApplyCJGenericStaticMethod
-    CalleeSavedRegistersStub .LMCC_GetMethodAnnotations CJ_MCC_GetMethodAnnotations
-    CalleeSavedRegistersStub .LMCC_GetInstanceFieldAnnotations CJ_MCC_GetInstanceFieldAnnotations
-    CalleeSavedRegistersStub .LMCC_GetStaticFieldAnnotations CJ_MCC_GetStaticFieldAnnotations
-    CalleeSavedRegistersStub .LMCC_GetParameterAnnotations CJ_MCC_GetParameterAnnotations
-    CalleeSavedRegistersStub .LMCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
-    CalleeSavedRegistersStub .LMCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
-    CalleeSavedRegistersStub .LMCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
-    CalleeSavedRegistersStub .LMCC_NewArrayGeneric CJ_MCC_NewArrayGeneric 1
-    CalleeSavedRegistersStub .LMCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
-    CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject 1
-    CalleeSavedRegistersStub .LMCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
-    .ifndef .Ldirect_throw
-    CalleeSavedRegistersStub .LMCC_ThrowException CJ_MCC_ThrowException
-    .endif
-    CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError CJ_MCC_ThrowStackOverflowError 0 1
-    LocalRegionStub .LMCC_StartLocalRegion CJ_MCC_StartLocalRegion
-    LocalRegionStub .LMCC_EndLocalRegion CJ_MCC_EndLocalRegion
-    CalleeSavedRegistersStub .LMCC_NewLocalObject CJ_MCC_NewLocalObject
-    CalleeSavedRegistersStub .LMCC_NewLocalFinalizer CJ_MCC_NewLocalFinalizer
-    CalleeSavedRegistersStub .LMCC_NewLocalArray CJ_MCC_NewLocalArray
-    CalleeSavedRegistersStub .LMCC_NewLocalObjArray CJ_MCC_NewLocalObjArray
-    CalleeSavedRegistersStub .LMCC_NewLocalArray8 CJ_MCC_NewLocalArray8
-    CalleeSavedRegistersStub .LMCC_NewLocalArray16 CJ_MCC_NewLocalArray16
-    CalleeSavedRegistersStub .LMCC_NewLocalArray32 CJ_MCC_NewLocalArray32
-    CalleeSavedRegistersStub .LMCC_NewLocalArray64 CJ_MCC_NewLocalArray64
-    CalleeSavedRegistersStub .LMCC_NewLocalGenericObject CJ_MCC_NewLocalGenericObject
-    CalleeSavedRegistersStub .LMCC_NewLocalGenericArray CJ_MCC_NewLocalGenericArray
-    CalleeSavedRegistersStub .LMCC_NewLocalWeakRefObject CJ_MCC_NewLocalWeakRefObject
-    CalleeSavedRegistersStub .LMCC_AddLocalFinalizer CJ_MCC_AddLocalFinalizer
-    CalleeSavedRegistersStub .LMCC_RemoveLocalFinalizer CJ_MCC_RemoveLocalFinalizer
-    CalleeSavedRegistersStub .LMCC_LoadPackage CJ_MCC_LoadPackage
-    CalleeSavedRegistersStub .LMCC_GetSubPackages CJ_MCC_GetSubPackages
-    CalleeSavedRegistersStub .LMCC_StartCpuProfiling CJ_MCC_StartCpuProfiling
-    CalleeSavedRegistersStub .LMCC_StopCpuProfiling CJ_MCC_StopCpuProfiling
-    CalleeSavedRegistersStub .LMCC_SetReferenceMethods CJ_MCC_SetReferenceMethods
-    CalleeSavedRegistersStub MRT_PreInitializePackage CJ_MRT_PreInitializePackage
-    .global unwindPCForC2RStubEnd
-unwindPCForC2RStubEnd:
-
-// =============================================================================
-// 5. HandleSafepointStub & HandleReturnSafepointStub
-// =============================================================================
-    .macro A64AllRegsSave
-    stp     x0,  x1,  [sp, #.Lmrt_a64_all_x0]
-    .cfi_rel_offset x0,  .Lmrt_a64_all_x0
-    .cfi_rel_offset x1,  .Lmrt_a64_all_x1
-    stp     x2,  x3,  [sp, #.Lmrt_a64_all_x2]
-    .cfi_rel_offset x2,  .Lmrt_a64_all_x2
-    .cfi_rel_offset x3,  .Lmrt_a64_all_x3
-    stp     x4,  x5,  [sp, #.Lmrt_a64_all_x4]
-    .cfi_rel_offset x4,  .Lmrt_a64_all_x4
-    .cfi_rel_offset x5,  .Lmrt_a64_all_x5
-    stp     x6,  x7,  [sp, #.Lmrt_a64_all_x6]
-    .cfi_rel_offset x6,  .Lmrt_a64_all_x6
-    .cfi_rel_offset x7,  .Lmrt_a64_all_x7
-    stp     x8,  x9,  [sp, #.Lmrt_a64_all_x8]
-    .cfi_rel_offset x8,  .Lmrt_a64_all_x8
-    .cfi_rel_offset x9,  .Lmrt_a64_all_x9
-    stp     x10, x11, [sp, #.Lmrt_a64_all_x10]
-    .cfi_rel_offset x10, .Lmrt_a64_all_x10
-    .cfi_rel_offset x11, .Lmrt_a64_all_x11
-    stp     x12, x13, [sp, #.Lmrt_a64_all_x12]
-    .cfi_rel_offset x12, .Lmrt_a64_all_x12
-    .cfi_rel_offset x13, .Lmrt_a64_all_x13
-    stp     x14, x15, [sp, #.Lmrt_a64_all_x14]
-    .cfi_rel_offset x14, .Lmrt_a64_all_x14
-    .cfi_rel_offset x15, .Lmrt_a64_all_x15
-    stp     x16, x17, [sp, #.Lmrt_a64_all_x16]
-    .cfi_rel_offset x16, .Lmrt_a64_all_x16
-    .cfi_rel_offset x17, .Lmrt_a64_all_x17
-    stp     x18, x19, [sp, #.Lmrt_a64_all_x18]
-    .cfi_rel_offset x18, .Lmrt_a64_all_x18
-    .cfi_rel_offset x19, .Lmrt_a64_all_x19
-    stp     x20, x21, [sp, #.Lmrt_a64_all_x20]
-    .cfi_rel_offset x20, .Lmrt_a64_all_x20
-    .cfi_rel_offset x21, .Lmrt_a64_all_x21
-    stp     x22, x23, [sp, #.Lmrt_a64_all_x22]
-    .cfi_rel_offset x22, .Lmrt_a64_all_x22
-    .cfi_rel_offset x23, .Lmrt_a64_all_x23
-    stp     x24, x25, [sp, #.Lmrt_a64_all_x24]
-    .cfi_rel_offset x24, .Lmrt_a64_all_x24
-    .cfi_rel_offset x25, .Lmrt_a64_all_x25
-    stp     x26, x27, [sp, #.Lmrt_a64_all_x26]
-    .cfi_rel_offset x26, .Lmrt_a64_all_x26
-    .cfi_rel_offset x27, .Lmrt_a64_all_x27
-    stp     x28, x29, [sp, #.Lmrt_a64_all_x28]
-    .cfi_rel_offset x28, .Lmrt_a64_all_x28
-    .cfi_rel_offset x29, .Lmrt_a64_all_x29
+.macro A64AllRegsSave
+    A64XRegs A64Stp
+    A64Stp  x18, x19, 0xa0
+    A64HighRegs A64Stp
+    A64Stp  x28, x29, 0xf0
     mrs     x30, nzcv
     str     x30, [sp, #0x100]
-    stp     q0,  q1,  [sp, #0x110]
-    stp     q2,  q3,  [sp, #0x130]
-    stp     q4,  q5,  [sp, #0x150]
-    stp     q6,  q7,  [sp, #0x170]
-    stp     q8,  q9,  [sp, #0x190]
-    stp     q10, q11, [sp, #0x1b0]
-    stp     q12, q13, [sp, #0x1d0]
-    stp     q14, q15, [sp, #0x1f0]
-    stp     q16, q17, [sp, #0x210]
-    stp     q18, q19, [sp, #0x230]
-    stp     q20, q21, [sp, #0x250]
-    stp     q22, q23, [sp, #0x270]
-    stp     q24, q25, [sp, #0x290]
-    stp     q26, q27, [sp, #0x2b0]
-    stp     q28, q29, [sp, #0x2d0]
-    stp     q30, q31, [sp, #0x2f0]
-    .endm
+    A64QRegs stp
+.endm
 
-    .macro A64AllRegsRestore
-    ldp     q0,  q1,  [sp, #0x110]
-    ldp     q2,  q3,  [sp, #0x130]
-    ldp     q4,  q5,  [sp, #0x150]
-    ldp     q6,  q7,  [sp, #0x170]
-    ldp     q8,  q9,  [sp, #0x190]
-    ldp     q10, q11, [sp, #0x1b0]
-    ldp     q12, q13, [sp, #0x1d0]
-    ldp     q14, q15, [sp, #0x1f0]
-    ldp     q16, q17, [sp, #0x210]
-    ldp     q18, q19, [sp, #0x230]
-    ldp     q20, q21, [sp, #0x250]
-    ldp     q22, q23, [sp, #0x270]
-    ldp     q24, q25, [sp, #0x290]
-    ldp     q26, q27, [sp, #0x2b0]
-    ldp     q28, q29, [sp, #0x2d0]
-    ldp     q30, q31, [sp, #0x2f0]
-    ldp     x0,  x1,  [sp, #.Lmrt_a64_all_x0]
-    .cfi_restore x0
-    .cfi_restore x1
-    ldp     x2,  x3,  [sp, #.Lmrt_a64_all_x2]
-    .cfi_restore x2
-    .cfi_restore x3
-    ldp     x4,  x5,  [sp, #.Lmrt_a64_all_x4]
-    .cfi_restore x4
-    .cfi_restore x5
-    ldp     x6,  x7,  [sp, #.Lmrt_a64_all_x6]
-    .cfi_restore x6
-    .cfi_restore x7
-    ldp     x8,  x9,  [sp, #.Lmrt_a64_all_x8]
-    .cfi_restore x8
-    .cfi_restore x9
-    ldp     x10, x11, [sp, #.Lmrt_a64_all_x10]
-    .cfi_restore x10
-    .cfi_restore x11
-    ldp     x12, x13, [sp, #.Lmrt_a64_all_x12]
-    .cfi_restore x12
-    .cfi_restore x13
-    ldp     x14, x15, [sp, #.Lmrt_a64_all_x14]
-    .cfi_restore x14
-    .cfi_restore x15
-    ldp     x16, x17, [sp, #.Lmrt_a64_all_x16]
-    .cfi_restore x16
-    .cfi_restore x17
-    ldp     x18, x19, [sp, #.Lmrt_a64_all_x18]
-    .cfi_restore x18
-    .cfi_restore x19
-    ldp     x20, x21, [sp, #.Lmrt_a64_all_x20]
-    .cfi_restore x20
-    .cfi_restore x21
-    ldp     x22, x23, [sp, #.Lmrt_a64_all_x22]
-    .cfi_restore x22
-    .cfi_restore x23
-    ldp     x24, x25, [sp, #.Lmrt_a64_all_x24]
-    .cfi_restore x24
-    .cfi_restore x25
-    ldp     x26, x27, [sp, #.Lmrt_a64_all_x26]
-    .cfi_restore x26
-    .cfi_restore x27
-    ldp     x28, x29, [sp, #.Lmrt_a64_all_x28]
-    .cfi_restore x28
-    .cfi_restore x29
+// Darwin reloads nzcv first and leaves the platform-reserved x18 alone.
+.macro A64AllRegsRestore
+    A64QRegs ldp
+    .ifdef .Ldarwin
     ldr     x30, [sp, #0x100]
     msr     nzcv, x30
+    A64XRegs A64Ldp
+    ldr     x19, [sp, #0xa8]
+    A64HighRegs A64Ldp
+    ldr     x28, [sp, #0xf0]
+    .else
+    A64XRegs A64Ldp
+    A64Ldp  x18, x19, 0xa0
+    A64HighRegs A64Ldp
+    A64Ldp  x28, x29, 0xf0
+    ldr     x30, [sp, #0x100]
+    msr     nzcv, x30
+    .endif
     ldp     x29, x30, [sp]
     .cfi_restore x29
     .cfi_restore x30
-    .endm
+.endm
 
-    .p2align 2
-    .global CJ_MCC_HandleSafepoint
-    .type   CJ_MCC_HandleSafepoint, %function
-CJ_MCC_HandleSafepoint:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
+    A64Raw unwindPCForC2RStubStart
+    C2RStub CJ_MCC_PackageInitBegin, MCC_PackageInitBegin
+    C2RStub CJ_MCC_PackageInitComplete, MCC_PackageInitComplete
+    C2RStub CJ_MCC_PackageInitFail, MCC_PackageInitFail
+    C2RStub CJ_MCC_PackageInitAbort, MCC_PackageInitAbort
+    C2RStub CJ_MCC_NewObject, MCC_NewObject, 1
+    C2RStub CJ_MCC_NewWeakRefObject, MCC_NewWeakRefObject, 1
+    C2RStub CJ_MCC_NewObjArray, MCC_NewObjArray, 1
+    C2RStub CJ_MCC_NewArray, MCC_NewArray, 1
+    C2RStub CJ_MCC_NewArray8, MCC_NewArray8, 1
+    C2RStub CJ_MCC_NewArray16, MCC_NewArray16, 1
+    C2RStub CJ_MCC_NewArray32, MCC_NewArray32, 1
+    C2RStub CJ_MCC_NewArray64, MCC_NewArray64, 1
+    C2RStub CJ_MCC_InvokeGC, MCC_InvokeGCImpl
+    C2RStub CJ_MCC_ReferenceInvokeFinalize, MCC_ReferenceInvokeFinalize
+    C2RStub CJ_MCC_ReferenceWaitPending, MCC_ReferenceWaitPending
+    C2RStub CJ_MCC_OnFinalizerCreated, MCC_OnFinalizerCreated
+    C2RStub CJ_MCC_FillInStackTrace, MCC_FillInStackTraceImpl
+    .ifdef .Ldarwin
+    .globl _CJ_MCC_FillInStackTraceImpl
+    .set _CJ_MCC_FillInStackTraceImpl, _CJ_MCC_FillInStackTrace
+    C2RStub CJ_MCC_StringDedupCanonical, MCC_StringDedupCanonicalImpl
+    .globl _CJ_MCC_StringDedupCanonicalImpl
+    .set _CJ_MCC_StringDedupCanonicalImpl, _CJ_MCC_StringDedupCanonical
+    .else
+    .global CJ_MCC_FillInStackTraceImpl
+    .set    CJ_MCC_FillInStackTraceImpl, CJ_MCC_FillInStackTrace
+    C2RStub CJ_MCC_StringDedupCanonical, MCC_StringDedupCanonicalImpl
+    .global CJ_MCC_StringDedupCanonicalImpl
+    .set    CJ_MCC_StringDedupCanonicalImpl, CJ_MCC_StringDedupCanonical
     .endif
+    C2RStub CJ_MCC_DecodeStackTrace, MCC_DecodeStackTraceImpl
+    C2RStub CJ_MCC_GetAllThreadSnapshot, MCC_GetAllThreadSnapshotImpl
+    C2RStub CJ_MCC_GetCurrentThreadSnapshot, MCC_GetCurrentThreadSnapshotImpl
+    C2RStub CJ_SchedulePreemptCheckStub, CJ_SchedulePreemptCheck, ext=1
+    C2RStub CJ_MCC_AcquireRawData, MCC_AcquireRawData
+    C2RStub CJ_MCC_FutureWait, MRT_FutureWait, ext=1
+    C2RStub CJ_MCC_MutexLock, MCC_MutexLock
+    C2RStub CJ_MCC_MutexLockSlowPath, MCC_MutexLockSlowPath
+    C2RStub CJ_MCC_MonitorWait, MCC_MonitorWait
+    C2RStub CJ_MCC_MultiConditionMonitorWait, MCC_MultiConditionMonitorWait
+    C2RStub CJ_MRT_Sleep, MRT_Sleep, ext=1
+    C2RStub CJ_MRT_ThreadWait, MRT_ThreadWait, ext=1
+    C2RStub CJ_MRT_ThreadResumeAndWait, MRT_ThreadResumeAndWait, ext=1
+    C2RStub CJ_MRT_ThreadReady, MRT_ThreadReady, ext=1
+    C2RStub CJ_MCC_NewPinnedObject, MCC_NewPinnedObject, 1
+    C2RStub CJ_MCC_NewCJThread, MCC_NewCJThread
+    C2RStub CJ_MCC_NewCJThreadNoReturn, MCC_NewCJThreadNoReturn
+    C2RStub CJ_MCC_ApplyCJInstanceMethod, MCC_ApplyCJInstanceMethod
+    C2RStub CJ_MCC_ApplyCJStaticMethod, MCC_ApplyCJStaticMethod
+    C2RStub CJ_MCC_ApplyCJGenericInstanceMethod, MCC_ApplyCJGenericInstanceMethod
+    C2RStub CJ_MCC_ApplyCJGenericStaticMethod, MCC_ApplyCJGenericStaticMethod
+    C2RStub CJ_MCC_GetMethodAnnotations, MCC_GetMethodAnnotations
+    C2RStub CJ_MCC_GetInstanceFieldAnnotations, MCC_GetInstanceFieldAnnotations
+    C2RStub CJ_MCC_GetStaticFieldAnnotations, MCC_GetStaticFieldAnnotations
+    C2RStub CJ_MCC_GetParameterAnnotations, MCC_GetParameterAnnotations
+    C2RStub CJ_MCC_GetTypeInfoAnnotations, MCC_GetTypeInfoAnnotations
+    C2RStub CJ_MCC_GetInstanceFieldValue, MCC_GetInstanceFieldValue
+    C2RStub CJ_MCC_GetStaticFieldValue, MCC_GetStaticFieldValue
+    C2RStub CJ_MCC_NewArrayGeneric, MCC_NewArrayGeneric, 1
+    C2RStub CJ_MCC_DumpCJHeapData, MCC_DumpCJHeapData
+    C2RStub CJ_MCC_NewAndInitEnumTupleObject, MCC_NewAndInitEnumTupleObject, 1
+    C2RStub CJ_MCC_GetAssociatedValues, MCC_GetAssociatedValues
+    .ifndef .Ldarwin
+    .ifndef .Ldirect_throw
+    C2RStub CJ_MCC_ThrowException, MCC_ThrowException
+    .endif
+    C2RStub CJ_MCC_ThrowStackOverflowError, MCC_ThrowStackOverflowError, 0 1
+    .endif
+    C2RStub CJ_MCC_StartLocalRegion, MCC_StartLocalRegion, region=1
+    C2RStub CJ_MCC_EndLocalRegion, MCC_EndLocalRegion, region=1
+    C2RStub CJ_MCC_NewLocalObject, MCC_NewLocalObject
+    C2RStub CJ_MCC_NewLocalFinalizer, MCC_NewLocalFinalizer
+    C2RStub CJ_MCC_NewLocalArray, MCC_NewLocalArray
+    C2RStub CJ_MCC_NewLocalObjArray, MCC_NewLocalObjArray
+    C2RStub CJ_MCC_NewLocalArray8, MCC_NewLocalArray8
+    C2RStub CJ_MCC_NewLocalArray16, MCC_NewLocalArray16
+    C2RStub CJ_MCC_NewLocalArray32, MCC_NewLocalArray32
+    C2RStub CJ_MCC_NewLocalArray64, MCC_NewLocalArray64
+    C2RStub CJ_MCC_NewLocalGenericObject, MCC_NewLocalGenericObject
+    C2RStub CJ_MCC_NewLocalGenericArray, MCC_NewLocalGenericArray
+    C2RStub CJ_MCC_NewLocalWeakRefObject, MCC_NewLocalWeakRefObject
+    C2RStub CJ_MCC_AddLocalFinalizer, MCC_AddLocalFinalizer
+    C2RStub CJ_MCC_RemoveLocalFinalizer, MCC_RemoveLocalFinalizer
+    .ifndef .Ldarwin
+    C2RStub CJ_MCC_LoadPackage, MCC_LoadPackage
+    C2RStub CJ_MCC_GetSubPackages, MCC_GetSubPackages
+    C2RStub CJ_MCC_StartCpuProfiling, MCC_StartCpuProfiling
+    C2RStub CJ_MCC_StopCpuProfiling, MCC_StopCpuProfiling
+    C2RStub CJ_MCC_SetReferenceMethods, MCC_SetReferenceMethods
+    C2RStub CJ_MRT_PreInitializePackage, MRT_PreInitializePackage, ext=1
+    .endif
+
+    .ifdef .Ldarwin
+    C2RStub CJ_MCC_ThrowStackOverflowError, MCC_ThrowStackOverflowError, 0, 1
+    C2RStub CJ_MCC_LoadPackage, MCC_LoadPackage
+    C2RStub CJ_MCC_GetSubPackages, MCC_GetSubPackages
+    C2RStub CJ_MCC_StartCpuProfiling, MCC_StartCpuProfiling
+    C2RStub CJ_MCC_StopCpuProfiling, MCC_StopCpuProfiling
+    C2RStub CJ_MCC_SetReferenceMethods, MCC_SetReferenceMethods
+    C2RStub CJ_MRT_PreInitializePackage, MRT_PreInitializePackage, ext=1
+    A64Raw unwindPCForC2RStubEnd
+
+    .else
+    A64Raw unwindPCForC2RStubEnd
+    .endif
+
+    A64Func CJ_MCC_HandleSafepoint
+    A64SignLr
     sub     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset .LSTUB_FRAME_BYTES
     stp     x29, x30, [sp]
@@ -1302,44 +1007,31 @@ CJ_MCC_HandleSafepoint:
 
     A64AllRegsSave
 
-    .global unwindPCForSafepointHandlerStubStart
-unwindPCForSafepointHandlerStubStart:
+    A64Label unwindPCForSafepointHandlerStubStart
     mov     x1, x29
     mov     x2, #3
-    adr     x0, unwindPCForSafepointHandlerStub
+    A64Adr x0, unwindPCForSafepointHandlerStub
     mov     x3, x28
-    bl      MRT_UpdateUwContext
+    A64Call MRT_UpdateUwContext
 
     mov     x0, x28
-    bl      HandleSafepoint
-    .global unwindPCForSafepointHandlerStub
-unwindPCForSafepointHandlerStub:
-    bl      MRT_GetThreadLocalData
+    A64Call HandleSafepoint
+    A64Label unwindPCForSafepointHandlerStub
+    A64Call MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_all_x28]
-    bl      MRT_DeleteC2NContext
+    A64Call MRT_DeleteC2NContext
 
-    .global unwindPCForSafepointHandlerStubEnd
-unwindPCForSafepointHandlerStubEnd:
+    A64Label unwindPCForSafepointHandlerStubEnd
     A64AllRegsRestore
     add     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset -.LSTUB_FRAME_BYTES
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64AuthLr
     ret
-    .global unwindPCForSafepointStubEnd
-unwindPCForSafepointStubEnd:
-    .cfi_endproc
-    .size   CJ_MCC_HandleSafepoint, .-CJ_MCC_HandleSafepoint
+    A64Label unwindPCForSafepointStubEnd
+    A64End CJ_MCC_HandleSafepoint
 
-    .p2align 2
-    .global CJ_MCC_HandleReturnSafepoint
-    .type   CJ_MCC_HandleReturnSafepoint, %function
-CJ_MCC_HandleReturnSafepoint:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64Func CJ_MCC_HandleReturnSafepoint
+    A64SignLr
     sub     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset .LSTUB_FRAME_BYTES
     stp     x29, x30, [sp]
@@ -1350,44 +1042,33 @@ CJ_MCC_HandleReturnSafepoint:
 
     A64AllRegsSave
 
-    .global unwindPCForReturnSafepointHandlerStubStart
-unwindPCForReturnSafepointHandlerStubStart:
+    A64Label unwindPCForReturnSafepointHandlerStubStart
     mov     x1, x29
     mov     x2, #3
-    adr     x0, unwindPCForReturnSafepointHandlerStub
+    A64Adr x0, unwindPCForReturnSafepointHandlerStub
     mov     x3, x28
-    bl      MRT_UpdateUwContext
+    A64Call MRT_UpdateUwContext
 
     mov     x0, x28
-    bl      HandleReturnSafepoint
-    .global unwindPCForReturnSafepointHandlerStub
-unwindPCForReturnSafepointHandlerStub:
-    bl      MRT_GetThreadLocalData
+    A64Call HandleReturnSafepoint
+    A64Label unwindPCForReturnSafepointHandlerStub
+    A64Call MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_all_x28]
-    bl      MRT_DeleteC2NContext
+    A64Call MRT_DeleteC2NContext
 
-    .global unwindPCForReturnSafepointHandlerStubEnd
-unwindPCForReturnSafepointHandlerStubEnd:
+    A64Label unwindPCForReturnSafepointHandlerStubEnd
     A64AllRegsRestore
     add     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset -.LSTUB_FRAME_BYTES
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64AuthLr
     ret
-    .global unwindPCForReturnSafepointStubEnd
-unwindPCForReturnSafepointStubEnd:
-    .cfi_endproc
-    .size   CJ_MCC_HandleReturnSafepoint, .-CJ_MCC_HandleReturnSafepoint
+    A64Label unwindPCForReturnSafepointStubEnd
+    A64End CJ_MCC_HandleReturnSafepoint
 
 // =============================================================================
 // 6. StackGrowStub (CJ_MCC_StackGrowStub)
 // =============================================================================
-    .p2align 2
-    .global CJ_MCC_StackGrowStub
-    .type   CJ_MCC_StackGrowStub, %function
-CJ_MCC_StackGrowStub:
-    .cfi_startproc
+    A64Func CJ_MCC_StackGrowStub
     .cfi_return_column x30
     sub     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset .LSTUB_FRAME_BYTES
@@ -1399,63 +1080,62 @@ CJ_MCC_StackGrowStub:
 
     A64AllRegsSave
 
-    .global unwindPCForStackGrowStubStart
-unwindPCForStackGrowStubStart:
+    A64Label unwindPCForStackGrowStubStart
     mov     x1, x29
     mov     x2, #1
-    adr     x0, unwindPCForStackGrowStub
+    A64Adr x0, unwindPCForStackGrowStub
     mov     x3, x28
-    bl      MRT_UpdateUwContext
+    A64Call MRT_UpdateUwContext
 
     mov     x0, x29
     ldur    x1, [sp, #.Lmrt_a64_all_x9] // adjustedSize passed in x9
     ldr     x2, [sp, #0x8]              // return address
-    bl      MRT_StackGrow
-    .global unwindPCForStackGrowStub
-unwindPCForStackGrowStub:
+    A64Call MRT_StackGrow
+    A64Label unwindPCForStackGrowStub
     cmn     x0, #1
     b.eq    .Lstack_grow_overflow
 
     add     x29, x29, x0
     add     sp, sp, x0
-    bl      MRT_FreeOldStack
+    A64Call MRT_FreeOldStack
 
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_all_x28]
-    bl      MRT_DeleteC2NContext
+    A64Call MRT_DeleteC2NContext
 
-    .global unwindPCForStackGrowStubEnd
-unwindPCForStackGrowStubEnd:
+    A64Label unwindPCForStackGrowStubEnd
     A64AllRegsRestore
     add     sp, sp, #.LSTUB_FRAME_BYTES
     .cfi_adjust_cfa_offset -.LSTUB_FRAME_BYTES
     ret
 
 .Lstack_grow_overflow:
-    bl      MRT_GetThreadLocalData
+    .ifdef .Ldarwin
+    A64Call rtCarrierTls
+    str  x0, [sp, #0xf0]
+    A64Call rtDeleteC2N
+    .else
+    A64Call MRT_GetThreadLocalData
     str     x0, [sp, #.Lmrt_a64_all_x28]
-    bl      MRT_DeleteC2NContext
-    bl      _CN5rt_eh25ehTakeStackOverflowObjectHv
+    A64Call MRT_DeleteC2NContext
+    .endif
+    A64Call _CN5rt_eh25ehTakeStackOverflowObjectHv
     str     x0, [sp, #.Lmrt_a64_all_x0]
     A64AllRegsRestore
     add     sp, sp, #.LSTUB_FRAME_BYTES
-    b       CJ_MCC_ThrowException
-    .cfi_endproc
-    .size   CJ_MCC_StackGrowStub, .-CJ_MCC_StackGrowStub
+    .ifdef .Ldarwin
+    .cfi_adjust_cfa_offset -0x310
+    .endif
+    A64Jump CJ_MCC_ThrowException
+    A64End CJ_MCC_StackGrowStub
 
 // =============================================================================
 // 7. ExclusiveScope (CJ_MCC_ExclusiveScope, ExecuteExclusiveCangjieStub)
 // =============================================================================
     .equ .LEXC_STUB_FRAME_SIZE, (16 * 16)
 
-    .p2align 2
-    .global CJ_MCC_ExclusiveScope
-    .type   CJ_MCC_ExclusiveScope, %function
-CJ_MCC_ExclusiveScope:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64Func CJ_MCC_ExclusiveScope
+    A64SignLr
     stp     x29, x30, [sp, #-.LEXC_STUB_FRAME_SIZE]!
     .cfi_adjust_cfa_offset .LEXC_STUB_FRAME_SIZE
     .cfi_rel_offset x29, 0
@@ -1464,37 +1144,43 @@ CJ_MCC_ExclusiveScope:
     .cfi_def_cfa_register x29
 
     stp     x19, x20, [x29, #.Lmrt_a64_callee_x19]
-    .cfi_rel_offset x19, .Lmrt_a64_callee_x19
-    .cfi_rel_offset x20, .Lmrt_a64_callee_x20
+    A64Cfi  rel_offset x19, .Lmrt_a64_callee_x19
+    A64Cfi  rel_offset x20, .Lmrt_a64_callee_x20
     stp     x21, x22, [x29, #.Lmrt_a64_callee_x21]
-    .cfi_rel_offset x21, .Lmrt_a64_callee_x21
-    .cfi_rel_offset x22, .Lmrt_a64_callee_x22
+    A64Cfi  rel_offset x21, .Lmrt_a64_callee_x21
+    A64Cfi  rel_offset x22, .Lmrt_a64_callee_x22
     stp     x23, x24, [x29, #.Lmrt_a64_callee_x23]
-    .cfi_rel_offset x23, .Lmrt_a64_callee_x23
-    .cfi_rel_offset x24, .Lmrt_a64_callee_x24
+    A64Cfi  rel_offset x23, .Lmrt_a64_callee_x23
+    A64Cfi  rel_offset x24, .Lmrt_a64_callee_x24
     stp     x25, x26, [x29, #.Lmrt_a64_callee_x25]
-    .cfi_rel_offset x25, .Lmrt_a64_callee_x25
-    .cfi_rel_offset x26, .Lmrt_a64_callee_x26
+    A64Cfi  rel_offset x25, .Lmrt_a64_callee_x25
+    A64Cfi  rel_offset x26, .Lmrt_a64_callee_x26
     stp     x27, x28, [x29, #.Lmrt_a64_callee_x27]
-    .cfi_rel_offset x27, .Lmrt_a64_callee_x27
-    .cfi_rel_offset x28, .Lmrt_a64_callee_x28
+    A64Cfi  rel_offset x27, .Lmrt_a64_callee_x27
+    A64Cfi  rel_offset x28, .Lmrt_a64_callee_x28
 
     stp     d8,  d9,  [x29, #0x70]
     stp     d10, d11, [x29, #0x80]
     stp     d12, d13, [x29, #0x90]
     stp     d14, d15, [x29, #0xa0]
 
-    .global unwindPCForExclusiveStubStart
-unwindPCForExclusiveStubStart:
+    A64Label unwindPCForExclusiveStubStart
     mov     x19, x0                // executeClosure
     mov     x20, x1                // closurePtr
 
-    bl      CJ_CJThreadGetHandle
+    A64Call CJ_CJThreadGetHandle
+    .ifdef .Ldarwin
+    cbz  x0, .Lexc_direct
+    str  x0, [x29, #0xe8]
+    ldr  x1, [x0, #LCJT_OFF_THREAD]
+    cbz  x1, .Lexc_direct
+    .else
     cbz     x0, .L_exc_no_cjthread
     str     x0, [x29, #0xe8]       // oldCJThread
 
     ldr     x1, [x0, #LCJT_OFF_THREAD]
     cbz     x1, .L_exc_no_thread
+    .endif
     str     x1, [x29, #0xf0]       // thread
 
     ldr     x2, [x1, #LTHR_OFF_PROCESSOR]
@@ -1503,19 +1189,22 @@ unwindPCForExclusiveStubStart:
     mov     x0, x19
     mov     x1, x20
     mov     x2, xzr
-    bl      .LMCC_NewExclusiveCJThread
+    A64CallRt MCC_NewExclusiveCJThread
+    .ifdef .Ldarwin
+    cbz  x0, .Lexc_direct
+    .else
     cbz     x0, .L_exc_no_thread
+    .endif
     str     x0, [x29, #0xe0]       // newCJThread
 
-    .global unwindPCForExclusiveStub
-unwindPCForExclusiveStub:
-    adr     x0, unwindPCForExclusiveStub
+    A64Label unwindPCForExclusiveStub
+    A64Adr x0, unwindPCForExclusiveStub
     mov     x1, x29
     mov     x2, x28
-    bl      MRT_SaveC2NContext
+    A64Call MRT_SaveC2NContext
 
     mov     x0, #0
-    bl      MRT_EnterSaferegion
+    A64Call MRT_EnterSaferegion
     str     x0, [x29, #0xc0]       // enterSafe
     mov     x0, sp
     str     x0, [x29, #0xc8]       // saved sp
@@ -1523,7 +1212,22 @@ unwindPCForExclusiveStub:
     ldr     x22, [x29, #0xe8]
     ldr     x23, [x29, #0xf0]
     add     x26, x22, #LCJT_OFF_CONTEXT
-
+    .ifdef .Ldarwin
+    stp  x18, x19, [x26, #LA64_CTX_X18]
+    stp  x20, x21, [x26, #LA64_CTX_X20]
+    stp  x22, x23, [x26, #LA64_CTX_X22]
+    stp  x24, x25, [x26, #LA64_CTX_X24]
+    stp  x26, x27, [x26, #LA64_CTX_X26]
+    stp  x28, x29, [x26, #LA64_CTX_X28]
+    adr  x0, .Lexc_return_point
+    stp  x30, x0,  [x26, #LA64_CTX_X30_LR]
+    mov  x0, sp
+    str  x0,       [x26, #LA64_CTX_SP]
+    stp  d8,  d9,  [x26, #LA64_CTX_D8]
+    stp  d10, d11, [x26, #LA64_CTX_D10]
+    stp  d12, d13, [x26, #LA64_CTX_D12]
+    stp  d14, d15, [x26, #LA64_CTX_D14]
+    .else
     str     x18, [x26, #LA64_CTX_X18]
     str     x19, [x26, #LA64_CTX_X19]
     str     x20, [x26, #LA64_CTX_X20]
@@ -1550,19 +1254,34 @@ unwindPCForExclusiveStub:
     str     d13, [x26, #LA64_CTX_D13]
     str     d14, [x26, #LA64_CTX_D14]
     str     d15, [x26, #LA64_CTX_D15]
+    .endif
     mrs     x0, fpcr
     str     w0, [x26, #LA64_CTX_FPCR]
 
     ldr     x0, [x29, #0xe8]
-    bl      IsExclusiveCJThread
+    A64Call IsExclusiveCJThread
+    .ifdef .Ldarwin
+    cbnz w0, .Lexc_skip_switch
+    mov  x0, x23
+    A64Call ExclusiveGetThreadContext
+    cbz  x0, .Lexc_skip_switch
+    mov  x27, x0
+    ldr  x0, [x27, #LA64_CTX_SP]
+    cbz  x0, .Lexc_skip_switch
+    tst  x0, x0
+    bmi  .Lexc_skip_switch
+    cmp  x0, #0x1000
+    b.lo .Lexc_skip_switch
+    .else
     cbnz    x0, .L_exc_skip_stack_switch
 
     mov     x0, x23
-    bl      ExclusiveGetThreadContext
+    A64Call ExclusiveGetThreadContext
     cbz     x0, .L_exc_skip_stack_switch
     mov     x27, x0
     ldr     x0, [x27, #LA64_CTX_SP]
     cbz     x0, .L_exc_skip_stack_switch
+    .endif
     mov     sp, x0
     ldr     w0, [x27, #LA64_CTX_FPCR]
     msr     fpcr, x0
@@ -1571,18 +1290,24 @@ unwindPCForExclusiveStub:
     mov     x0, sp
     bic     x0, x0, #0xF
     mov     sp, x0
-
+    .ifdef .Ldarwin
+.Lexc_skip_switch:
+    ldr  x0, [x29, #0xf0]
+    ldr  x1, [x29, #0xe0]
+    A64Call ExclusiveExecutor
+    .else
     ldr     x0, [x29, #0xf0]
     ldr     x1, [x29, #0xe0]
-    bl      ExclusiveExecutor
+    A64Call ExclusiveExecutor
     b       .L_exc_after_executor
 
 .L_exc_skip_stack_switch:
     ldr     x0, [x29, #0xf0]
     ldr     x1, [x29, #0xe0]
-    bl      ExclusiveExecutor
+    A64Call ExclusiveExecutor
 
 .L_exc_after_executor:
+    .endif
     ldr     x0, [x29, #0xc8]
     mov     sp, x0
 
@@ -1590,16 +1315,36 @@ unwindPCForExclusiveStub:
     ldr     x1, [x29, #0xf0]
     ldr     x2, [x29, #0xe0]
     ldr     x3, [x29, #0xf8]
-    bl      ExclusiveRestore
-
+    A64Call ExclusiveRestore
+    .ifdef .Ldarwin
+.Lexc_return_point:
+    ldr  x0, [x29, #0xc8]
+    mov  sp, x0
+    ldr  x0, [x29, #0xc0]
+    cbz  x0, .Lexc_skip_leave
+    A64Call MRT_LeaveNative
+    A64Call MRT_GetThreadLocalData
+    mov  x19, x0
+    b    .Lexc_do_delete
+.Lexc_skip_leave:
+    mov  x19, x28
+.Lexc_do_delete:
+    mov  x0, x19
+    A64Call MRT_DeleteC2NContext
+    b    .Lexc_return_zero
+.Lexc_direct:
+    // Standalone carrier: AArch64 passes (closureObj, 0, executeClosure, tls, sret).
+    A64Call MRT_GetThreadLocalData
+    cbz  x0, L_unwindPCForExclusiveStubEnd
+    .else
 .L_exc_return_point:
     ldr     x0, [x29, #0xc8]
     mov     sp, x0
 
     ldr     x0, [x29, #0xc0]
     cbz     x0, .L_exc_skip_leave
-    bl      MRT_LeaveNative
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_LeaveNative
+    A64Call MRT_GetThreadLocalData
     mov     x19, x0
     b       .L_exc_do_delete
 
@@ -1608,14 +1353,15 @@ unwindPCForExclusiveStub:
 
 .L_exc_do_delete:
     mov     x0, x19
-    bl      MRT_DeleteC2NContext
+    A64Call MRT_DeleteC2NContext
     b       .L_exc_return_zero
 
 .L_exc_no_cjthread:
 .L_exc_no_thread:
     // Standalone carrier: AArch64 passes (closureObj, 0, executeClosure, tls, sret).
-    bl      MRT_GetThreadLocalData
+    A64Call MRT_GetThreadLocalData
     cbz     x0, .L_exc_cleanup
+    .endif
     mov     x3, x0
     mov     x0, x20
     mov     x1, xzr
@@ -1623,53 +1369,49 @@ unwindPCForExclusiveStub:
     add     x4, x29, #0xc0         // sret slot points to 16-byte Unit scratch
     add     x9, x29, #0xb0
     str     x9, [x4]
-    bl      ExecuteExclusiveCangjieStub
+    A64Call ExecuteExclusiveCangjieStub
+    .ifdef .Ldarwin
+.Lexc_return_zero:
+    mov  x0, xzr
+    A64Label unwindPCForExclusiveStubEnd
+    .else
 .L_exc_return_zero:
     mov     x0, xzr
 
-    .global unwindPCForExclusiveStubEnd
-unwindPCForExclusiveStubEnd:
+    A64Label unwindPCForExclusiveStubEnd
 .L_exc_cleanup:
+    .endif
     ldp     d8,  d9,  [x29, #0x70]
     ldp     d10, d11, [x29, #0x80]
     ldp     d12, d13, [x29, #0x90]
     ldp     d14, d15, [x29, #0xa0]
 
     ldp     x19, x20, [x29, #.Lmrt_a64_callee_x19]
-    .cfi_restore x19
-    .cfi_restore x20
+    A64Cfi  restore x19
+    A64Cfi  restore x20
     ldp     x21, x22, [x29, #.Lmrt_a64_callee_x21]
-    .cfi_restore x21
-    .cfi_restore x22
+    A64Cfi  restore x21
+    A64Cfi  restore x22
     ldp     x23, x24, [x29, #.Lmrt_a64_callee_x23]
-    .cfi_restore x23
-    .cfi_restore x24
+    A64Cfi  restore x23
+    A64Cfi  restore x24
     ldp     x25, x26, [x29, #.Lmrt_a64_callee_x25]
-    .cfi_restore x25
-    .cfi_restore x26
+    A64Cfi  restore x25
+    A64Cfi  restore x26
     ldp     x27, x28, [x29, #.Lmrt_a64_callee_x27]
-    .cfi_restore x27
-    .cfi_restore x28
+    A64Cfi  restore x27
+    A64Cfi  restore x28
 
     ldp     x29, x30, [sp], #.LEXC_STUB_FRAME_SIZE
     .cfi_adjust_cfa_offset -.LEXC_STUB_FRAME_SIZE
-    .cfi_restore x29
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64Cfi  restore x29
+    A64Cfi  restore x30
+    A64AuthLr
     ret
-    .cfi_endproc
-    .size   CJ_MCC_ExclusiveScope, .-CJ_MCC_ExclusiveScope
+    A64End CJ_MCC_ExclusiveScope
 
-    .p2align 2
-    .global ExecuteExclusiveCangjieStub
-    .type   ExecuteExclusiveCangjieStub, %function
-ExecuteExclusiveCangjieStub:
-    .cfi_startproc
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    paciasp
-    .endif
+    A64Func ExecuteExclusiveCangjieStub
+    A64SignLr
     stp     x29, x30, [sp, #-112]!
     .cfi_adjust_cfa_offset 112
     .cfi_rel_offset x29, 0
@@ -1677,14 +1419,10 @@ ExecuteExclusiveCangjieStub:
     mov     x29, sp
     .cfi_def_cfa_register x29
 
-    stp     x19, x20, [sp, #0x48]
-    .cfi_rel_offset x19, 0x48
-    .cfi_rel_offset x20, 0x50
+    A64Stp  x19, x20, 0x48
     str     x21, [sp, #0x58]
-    .cfi_rel_offset x21, 0x58
-    stp     x27, x28, [sp, #0x60]
-    .cfi_rel_offset x27, 0x60
-    .cfi_rel_offset x28, 0x68
+    A64Cfi  rel_offset x21, 0x58
+    A64Stp  x27, x28, 0x60
 
     str     x0, [sp, #0x30]
     str     x2, [sp, #0x38]
@@ -1692,7 +1430,7 @@ ExecuteExclusiveCangjieStub:
 
     mov     x28, x3
     mov     x0, x29
-    bl      MRT_SaveTopManagedContextToN2CStub
+    A64Call MRT_SaveTopManagedContextToN2CStub
 
     ldr     x19, [sp, #0x30]
     ldr     x20, [sp, #0x38]
@@ -1704,49 +1442,37 @@ ExecuteExclusiveCangjieStub:
     ldr     x9, [x20, #8]
     blr     x9
 
-    .global unwindPCForExclusiveStubFull
-unwindPCForExclusiveStubFull:
+    A64Label unwindPCForExclusiveStubFull
     mov     x19, x0
     mov     x0, x29
-    bl      MRT_RestoreTopManagedContextFromN2CStub
+    A64Call MRT_RestoreTopManagedContextFromN2CStub
     mov     x0, x19
 
-    ldp     x19, x20, [sp, #0x48]
-    .cfi_restore x19
-    .cfi_restore x20
+    A64Ldp  x19, x20, 0x48
     ldr     x21, [sp, #0x58]
-    .cfi_restore x21
-    ldp     x27, x28, [sp, #0x60]
-    .cfi_restore x27
-    .cfi_restore x28
+    A64Cfi  restore x21
+    A64Ldp  x27, x28, 0x60
 
     ldp     x29, x30, [sp], #112
     .cfi_adjust_cfa_offset -112
-    .cfi_restore x29
-    .cfi_restore x30
-    .ifdef .LENABLE_BACKWARD_PTRAUTH_CFI
-    autiasp
-    .endif
+    A64Cfi  restore x29
+    A64Cfi  restore x30
+    A64AuthLr
     ret
-    .cfi_endproc
-    .size   ExecuteExclusiveCangjieStub, .-ExecuteExclusiveCangjieStub
+    A64End ExecuteExclusiveCangjieStub
 
 // =============================================================================
 // 8. RestoreContextForEH (EH Unwind Transfer)
 // =============================================================================
     .equ .LEH_CONTEXT_SIZE, (8 * 28)
 
-    .p2align 2
-    .global RestoreContextForEH
-    .type   RestoreContextForEH, %function
-RestoreContextForEH:
-    .cfi_startproc
+    A64Func RestoreContextForEH
     mov     x1, sp
     sub     sp, sp, #.LEH_CONTEXT_SIZE
     stp     x29, x1, [sp, #208]
     .cfi_def_cfa sp, 224
     .cfi_offset x30, -8
-    bl      MRT_GetTopManagedPC
+    A64Call MRT_GetTopManagedPC
     ldr     x1, [sp, #216]
     str     x0, [sp, #216]
 
@@ -1763,7 +1489,7 @@ RestoreContextForEH:
     str     x1,       [sp, #160]
 
     mov     x0, sp
-    bl      MRT_RestoreContext
+    A64Call MRT_RestoreContext
     mov     x9, x0
 
     ldp     x19, x20, [sp, #0]
@@ -1793,17 +1519,50 @@ RestoreContextForEH:
     fmov    d0, xzr
     fmov    d1, xzr
     br      x9
-    .cfi_endproc
-    .size   RestoreContextForEH, .-RestoreContextForEH
+    A64End RestoreContextForEH
 
+    .ifdef .Ldarwin
+    A64Func CJ_MCC_ThrowException
+    mov  x2, sp
+    sub  sp, sp, #192
+    .cfi_adjust_cfa_offset 192
+    stp  x30, x2, [sp]
+    .cfi_offset x30, -192
+    str  x29, [sp, #16]
+    stp  x19, x20, [sp, #24]
+    stp  x21, x22, [sp, #40]
+    stp  x23, x24, [sp, #56]
+    stp  x25, x26, [sp, #72]
+    stp  x27, x28, [sp, #88]
+    stp  d8, d9, [sp, #120]
+    stp  d10, d11, [sp, #136]
+    stp  d12, d13, [sp, #152]
+    stp  d14, d15, [sp, #168]
+    mov  x1, sp
+    A64Call _CN5rt_eh17ehPrepareTransferHmm
+    cbz  x0, .Ldarwin_a64_throw_abort
+    ldp  x2, x29, [sp, #8]
+    ldp  x19, x20, [sp, #24]
+    ldp  x21, x22, [sp, #40]
+    ldp  x23, x24, [sp, #56]
+    ldp  x25, x26, [sp, #72]
+    ldp  x27, x28, [sp, #88]
+    ldp  d8, d9, [sp, #120]
+    ldp  d10, d11, [sp, #136]
+    ldp  d12, d13, [sp, #152]
+    ldp  d14, d15, [sp, #168]
+    mov  sp, x2
+    br   x0
+.Ldarwin_a64_throw_abort:
+    brk #1
+    A64End CJ_MCC_ThrowException
+    .endif
+
+    .ifndef .Ldarwin
 // =============================================================================
 // 9. CJThread Syscall Wrappers (Syscall3, Syscall6)
 // =============================================================================
-    .p2align 2
-    .global Syscall3
-    .type   Syscall3, %function
-Syscall3:
-    .cfi_startproc
+    A64Func Syscall3
     uxtw    x8, w0
     stp     x29, x30, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
@@ -1814,7 +1573,7 @@ Syscall3:
     stp     x2, x3, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
 
-    bl      CJ_SyscallEnter
+    A64Call CJ_SyscallEnter
 
     ldp     x1, x2, [sp], #16
     .cfi_adjust_cfa_offset -16
@@ -1823,7 +1582,7 @@ Syscall3:
     svc     #0
     str     x0, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
-    bl      CJ_SyscallExit
+    A64Call CJ_SyscallExit
     ldr     x0, [sp], #16
     .cfi_adjust_cfa_offset -16
     cmn     x0, #4095
@@ -1846,14 +1605,9 @@ Syscall3:
     .cfi_restore x29
     .cfi_restore x30
     ret
-    .cfi_endproc
-    .size   Syscall3, .-Syscall3
+    A64End Syscall3
 
-    .p2align 2
-    .global Syscall6
-    .type   Syscall6, %function
-Syscall6:
-    .cfi_startproc
+    A64Func Syscall6
     uxtw    x8, w0
     stp     x29, x30, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
@@ -1868,7 +1622,7 @@ Syscall6:
     str     x6, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
 
-    bl      CJ_SyscallEnter
+    A64Call CJ_SyscallEnter
 
     ldr     x5, [sp], #16
     .cfi_adjust_cfa_offset -16
@@ -1882,7 +1636,7 @@ Syscall6:
     svc     #0
     str     x0, [sp, #-16]!
     .cfi_adjust_cfa_offset 16
-    bl      CJ_SyscallExit
+    A64Call CJ_SyscallExit
     ldr     x0, [sp], #16
     .cfi_adjust_cfa_offset -16
 
@@ -1906,8 +1660,8 @@ Syscall6:
     .cfi_restore x29
     .cfi_restore x30
     ret
-    .cfi_endproc
-    .size   Syscall6, .-Syscall6
+    A64End Syscall6
 
     .section .note.GNU-stack,"",@progbits
+    .endif
 "#, options(att_syntax))

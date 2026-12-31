@@ -11,6 +11,11 @@ package rt_asm
 
 @When[asm_arch == "aarch64" && asm_os == "darwin"]
 globalAsm(#"
+    .macro CjSectionRange segment, section
+    .quad section$start$\segment\()$\section
+    .quad section$end$\segment\()$\section
+    .endm
+
     .text
     .globl __CJ_Init_Start
     .p2align 2
@@ -53,50 +58,28 @@ L_CJMetadataHeader:
     .long 0x12345678
     .long 0x80000001
     .quad 3 // flags: CJ_HEADER_FLAG_MANAGED_CODE_MAP | CJ_HEADER_FLAG_COMPACT_FUNC_MAP
-    .quad section$start$__DATA_CONST$__cjsdkversion
-    .quad section$end$__DATA_CONST$__cjsdkversion
-    .quad section$start$__DATA_CONST$__cjmethodinfo
-    .quad section$end$__DATA_CONST$__cjmethodinfo
-    .quad section$start$__DATA_CONST$__cjglobalFunc
-    .quad section$end$__DATA_CONST$__cjglobalFunc
-    .quad section$start$__DATA_CONST$__cjstrpooldict
-    .quad section$end$__DATA_CONST$__cjstrpooldict
-    .quad section$start$__DATA_CONST$__cjstrpool
-    .quad section$end$__DATA_CONST$__cjstrpool
-    .quad section$start$__DATA_CONST$__cjstackmap
-    .quad section$end$__DATA_CONST$__cjstackmap
-    .quad section$start$__DATA_CONST$__cjgctib
-    .quad section$end$__DATA_CONST$__cjgctib
-    .quad section$start$__DATA_CONST$__cjgcroots
-    .quad section$end$__DATA_CONST$__cjgcroots
-    .quad section$start$__CJ_METADATA$__cjtemplate
-    .quad section$end$__CJ_METADATA$__cjtemplate
-    .quad section$start$__CJ_METADATA$__cjtypeinfo
-    .quad section$end$__CJ_METADATA$__cjtypeinfo
-    .quad section$start$__DATA_CONST$__cj_fields
-    .quad section$end$__DATA_CONST$__cj_fields
-    .quad section$start$__CJ_METADATA$__cjmtable
-    .quad section$end$__CJ_METADATA$__cjmtable
-    .quad section$start$__DATA_CONST$__cjinnerty_eds
-    .quad section$end$__DATA_CONST$__cjinnerty_eds
-    .quad section$start$__DATA_CONST$__cjouterty_eds
-    .quad section$end$__DATA_CONST$__cjouterty_eds
-    .quad section$start$__DATA_CONST$__cjstatic_gi
-    .quad section$end$__DATA_CONST$__cjstatic_gi
-    .quad section$start$__DATA_CONST$__cjgcflags
-    .quad section$end$__DATA_CONST$__cjgcflags
-    .quad section$start$__DATA_CONST$__cjref_pkginfo
-    .quad section$end$__DATA_CONST$__cjref_pkginfo
-    .quad section$start$__CJ_METADATA$__cjref_gv
-    .quad section$end$__CJ_METADATA$__cjref_gv
-    .quad section$start$__DATA_CONST$__cjref_gi
-    .quad section$end$__DATA_CONST$__cjref_gi
-    .quad section$start$__DATA_CONST$__cjtype_ext
-    .quad section$end$__DATA_CONST$__cjtype_ext
-    .quad section$start$__CJ_METADATA$__cjfuncmap
-    .quad section$end$__CJ_METADATA$__cjfuncmap
-    .quad section$start$__DATA_CONST$__cjfuncmap3
-    .quad section$end$__DATA_CONST$__cjfuncmap3
+    CjSectionRange __DATA_CONST, __cjsdkversion
+    CjSectionRange __DATA_CONST, __cjmethodinfo
+    CjSectionRange __DATA_CONST, __cjglobalFunc
+    CjSectionRange __DATA_CONST, __cjstrpooldict
+    CjSectionRange __DATA_CONST, __cjstrpool
+    CjSectionRange __DATA_CONST, __cjstackmap
+    CjSectionRange __DATA_CONST, __cjgctib
+    CjSectionRange __DATA_CONST, __cjgcroots
+    CjSectionRange __CJ_METADATA, __cjtemplate
+    CjSectionRange __CJ_METADATA, __cjtypeinfo
+    CjSectionRange __DATA_CONST, __cj_fields
+    CjSectionRange __CJ_METADATA, __cjmtable
+    CjSectionRange __DATA_CONST, __cjinnerty_eds
+    CjSectionRange __DATA_CONST, __cjouterty_eds
+    CjSectionRange __DATA_CONST, __cjstatic_gi
+    CjSectionRange __DATA_CONST, __cjgcflags
+    CjSectionRange __DATA_CONST, __cjref_pkginfo
+    CjSectionRange __CJ_METADATA, __cjref_gv
+    CjSectionRange __DATA_CONST, __cjref_gi
+    CjSectionRange __DATA_CONST, __cjtype_ext
+    CjSectionRange __CJ_METADATA, __cjfuncmap
+    CjSectionRange __DATA_CONST, __cjfuncmap3
 
     // Public exact-image witness used by Mach-O metadata lookup and retention.
     .section __DATA_CONST,__const

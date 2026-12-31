@@ -24,19 +24,36 @@ from pathlib import Path
 import re, sys
 
 asm_dir = Path(sys.argv[1])
-n2c_files = 0
+n2c_targets = 0
 for p in sorted(asm_dir.glob("*.cj")):
     text = p.read_text()
     if "MRT_SetStackGrow" in text:
         sys.exit(f"FAIL n2cStackPinGuard: forbidden MRT_SetStackGrow reference in {p.name}")
     if "CJ_MCC_N2CStub" in text:
-        n2c_files += 1
         pins = len(re.findall(r"\b_?MRT_SetNativeStackPin\b", text))
+        shared_map = {
+            "rt_stubs_aarch64.cj": ("aarch64 ELF", "aarch64 Mach-O"),
+            "rt_stubs_x86_64.cj": ("x86_64 ELF", "x86_64 Mach-O"),
+        }
+        targets = shared_map.get(p.name, (p.name,))
+        n2c_targets += len(targets)
+        if len(targets) == 2:
+            # Both object formats share this file. Pin calls must stay in shared
+            # code, outside every .ifdef/.ifndef .Ldarwin arm.
+            pins, gates = 0, []
+            for line in text.splitlines():
+                word = line.split("//")[0].split()
+                if word and word[0].startswith(".if"):
+                    gates.append(".Ldarwin" in word or "darwin" in line)
+                elif word and word[0] == ".endif":
+                    gates.pop()
+                elif not any(gates) and re.search(r"\bMRT_SetNativeStackPin\b", line.split("//")[0]):
+                    pins += 1
         if pins < 2:
             sys.exit(f"FAIL n2cStackPinGuard: {p.name} has {pins} MRT_SetNativeStackPin calls (need >= 2)")
-if n2c_files < 4:
-    sys.exit(f"FAIL n2cStackPinGuard: expected >= 4 N2CStub asm files, found {n2c_files}")
-print(f"PASS n2cStackPinGuard ({n2c_files} asm targets)")
+if n2c_targets < 5:
+    sys.exit(f"FAIL n2cStackPinGuard: expected >= 5 N2CStub asm targets, found {n2c_targets}")
+print(f"PASS n2cStackPinGuard ({n2c_targets} asm targets)")
 PY
 # Under `cjc --freestanding`, package init functions are pruned; non-literal top-level
 # `var` initializers (const refs, shifts, expressions, calls) are silently zeroed into `.bss`.

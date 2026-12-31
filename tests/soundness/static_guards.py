@@ -571,10 +571,11 @@ def main():
 
     darwin_macro_findings = []
     asm_dir = root / "packages" / "rt_asm" / "src" / "asm"
-    # Darwin x86_64 is built from the sources it shares with ELF.
+    # Darwin x86_64 and arm64 are built from the sources shared with ELF.
     shared = [asm_dir / name for name in (
-        "00_x86_64.cj", "x86_64.cj", "rt_stubs_x86_64.cj", "cpu_gate_x86_64.cj")]
-    for asm_path in sorted(asm_dir.glob("*darwin*.cj")) + shared:
+        "00_x86_64.cj", "x86_64.cj", "rt_stubs_x86_64.cj", "cpu_gate_x86_64.cj",
+        "00_context.cj", "aarch64.cj", "rt_stubs_aarch64.cj")]
+    for asm_path in sorted([*asm_dir.glob("*darwin*.cj"), *shared]):
         rel = asm_path.relative_to(root)
         in_paramless_macro = None
         for lineno, line in enumerate(asm_path.read_text(encoding="utf-8").splitlines(), 1):
