@@ -232,6 +232,9 @@ struct IoUringRing {
     var count: UInt32 = 0
     var group: UInt16 = 0
     var sqFlags: UInt64 = 0
+    var sqLocalTail: UInt32 = 0
+    var sqCachedHead: UInt32 = 0
+    var sqBatchDepth: UInt32 = 0
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -301,6 +304,9 @@ func ringSetup(entries: UInt32, flags: UInt32): SysResult {
     r.sqHead = r.sq + UInt64(params.sqOff.head)
     r.sqTail = r.sq + UInt64(params.sqOff.tail)
     r.sqMask = rawReadU32(r.sq + UInt64(params.sqOff.ringMask))
+    r.sqLocalTail = rawReadU32(r.sqTail)
+    r.sqCachedHead = ringLoad(r.sqHead)
+    r.sqBatchDepth = 0u32
     r.cqHead = r.cq + UInt64(params.cqOff.head)
     r.cqTail = r.cq + UInt64(params.cqOff.tail)
     r.cqMask = rawReadU32(r.cq + UInt64(params.cqOff.ringMask))
@@ -464,16 +470,25 @@ public func ioUringProbeCapabilities(): IoUringCaps {
 }
 
 // LP64 Linux SQE offsets. Clear every union on reuse, including the
-// reserved words. Publish only after the last store to the mapped slot.
+// reserved words. Inside a batch (`sqBatchDepth > 0`), advance `sqLocalTail`
+// locally and defer the atomic release publish to `sqTail` until commit/submit.
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
     opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool): Bool {
     if (ring == 0u64) { return false }
-    let r = unsafe { ringPtr(ring).read() }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
     if (selectBuffer && r.buffers == 0u64) { return false }
-    let tail = rawReadU32(r.sqTail)
-    if (tail - ringLoad(r.sqHead) > r.sqMask) { return false }
+    let tail = r.sqLocalTail
+    if (tail - r.sqCachedHead > r.sqMask) {
+        let kHead = ringLoad(r.sqHead)
+        r.sqCachedHead = kHead
+        if (tail - kHead > r.sqMask) {
+            unsafe { rp.write(r) }
+            return false
+        }
+    }
     let slot = r.sqes + UInt64(tail & r.sqMask) * 64u64
     let flags = if (selectBuffer) { IOSQE_BUFFER_SELECT } else { 0u8 }
     rawWriteU32(slot, UInt32(opcode) | (UInt32(flags) << 8u32) | (UInt32(priority) << 16u32))
@@ -486,8 +501,83 @@ func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt
     rawWriteU64(slot + 40u64, if (selectBuffer) { UInt64(r.group) } else { 0u64 })
     rawWriteU64(slot + 48u64, 0u64)
     rawWriteU64(slot + 56u64, 0u64)
-    ringStore(r.sqTail, tail + 1u32)
+    r.sqLocalTail = tail + 1u32
+    unsafe { rp.write(r) }
+    if (r.sqBatchDepth == 0u32) {
+        ringStore(r.sqTail, tail + 1u32)
+    }
     return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ringRetractTail(ring: UInt64, tail: UInt32): Unit {
+    if (ring == 0u64) { return }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    r.sqLocalTail = tail
+    unsafe { rp.write(r) }
+    ringStore(r.sqTail, tail)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringBatchBegin(ring: UInt64): Unit {
+    if (ring == 0u64) { return }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    r.sqBatchDepth += 1u32
+    unsafe { rp.write(r) }
+}
+
+// Publishes any staged SQEs to the shared kernel SQ tail with one release store
+// and returns the total unsubmitted SQE count.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFlushSq(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    let localTail = r.sqLocalTail
+    if (localTail != rawReadU32(r.sqTail)) {
+        ringStore(r.sqTail, localTail)
+    }
+    let kHead = ringLoad(r.sqHead)
+    r.sqCachedHead = kHead
+    unsafe { rp.write(r) }
+    return localTail - kHead
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringBatchCommit(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    if (r.sqBatchDepth > 0u32) {
+        r.sqBatchDepth -= 1u32
+        unsafe { rp.write(r) }
+    }
+    if (r.sqBatchDepth == 0u32) {
+        return ioUringFlushSq(ring)
+    }
+    return r.sqLocalTail - ringLoad(r.sqHead)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPendingSqes(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    let r = unsafe { ringPtr(ring).read() }
+    return r.sqLocalTail - ringLoad(r.sqHead)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringReadyCqes(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    let r = unsafe { ringPtr(ring).read() }
+    return ringLoad(r.cqTail) - rawReadU32(r.cqHead)
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -626,10 +716,32 @@ public func ioUringRecycleBuf(ring: UInt64, id: UInt16): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmit(ring: UInt64): Int32 {
     if (ring == 0u64) { return -SYS_EBADF }
-    let r = unsafe { ringPtr(ring).read() }
-    let pending = rawReadU32(r.sqTail) - ringLoad(r.sqHead)
+    let pending = ioUringFlushSq(ring)
     if (pending == 0u32) { return 0i32 }
+    let r = unsafe { ringPtr(ring).read() }
     return sysIoUringEnter(r.fd, pending, 0u32, 0u32, 0u64, 0u64).valI32()
+}
+
+// Submits all staged/pending SQEs and optionally harvests deferred task work
+// in a single `io_uring_enter` syscall. Skips the syscall entirely when SQ is
+// empty, non-blocking, and neither `IORING_SQ_TASKRUN` nor `CQ_OVERFLOW` is set.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringSubmitBatch(ring: UInt64, minComplete: UInt32, timeoutNs: UInt64, getEvents: Bool): Int32 {
+    if (ring == 0u64) { return -SYS_EBADF }
+    let pending = ioUringFlushSq(ring)
+    let r = unsafe { ringPtr(ring).read() }
+    if (minComplete == 0u32) {
+        if (pending == 0u32) {
+            if (!getEvents || (ringLoad(r.sqFlags) & 6u32) == 0u32) { // IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN
+                return 0i32
+            }
+            return sysIoUringEnter(r.fd, 0u32, 0u32, IORING_ENTER_GETEVENTS, 0u64, 0u64).valI32()
+        }
+        let flags = if (getEvents) { IORING_ENTER_GETEVENTS } else { 0u32 }
+        return sysIoUringEnter(r.fd, pending, 0u32, flags, 0u64, 0u64).valI32()
+    }
+    return ioUringSubmitAndWait(ring, minComplete, timeoutNs)
 }
 
 // Returns submitted count or negative errno. GETEVENTS with minComplete=0
@@ -640,9 +752,9 @@ public func ioUringSubmit(ring: UInt64): Int32 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmitAndWait(ring: UInt64, minComplete: UInt32, timeoutNs: UInt64): Int32 {
     if (ring == 0u64) { return -SYS_EBADF }
+    let pending = ioUringFlushSq(ring)
     let r = unsafe { ringPtr(ring).read() }
     if (minComplete > r.cqMask + 1u32) { return -SYS_EINVAL }
-    let pending = rawReadU32(r.sqTail) - ringLoad(r.sqHead)
     if (minComplete == 0u32) {
         return sysIoUringEnter(r.fd, pending, 0u32, IORING_ENTER_GETEVENTS, 0u64, 0u64).valI32()
     }
@@ -663,6 +775,28 @@ public func ioUringSubmitAndWait(ring: UInt64, minComplete: UInt32, timeoutNs: U
     let result = sysIoUringEnter(r.fd, pending, minComplete, flags, arg, bytes)
     syncLeaveSaferegion(token)
     return result.valI32()
+}
+
+// Pipelined submit-and-drain: publishes any batched SQEs, submits and/or waits
+// in at most one `io_uring_enter` syscall (zero syscalls when SQ is empty and
+// CQ already satisfies `minComplete` with no pending taskrun/overflow), then
+// drains up to `maxOut` CQEs in one pass. Returns drained count or negative errno.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringSubmitAndDrain(ring: UInt64, minComplete: UInt32, timeoutNs: UInt64,
+    outUserData: UInt64, outRes: UInt64, outFlags: UInt64, maxOut: UInt32): Int32 {
+    if (ring == 0u64) { return -SYS_EBADF }
+    if (maxOut == 0u32 || outUserData == 0u64 || outRes == 0u64 || outFlags == 0u64) { return 0i32 }
+    let pending = ioUringFlushSq(ring)
+    let r = unsafe { ringPtr(ring).read() }
+    let ready = ringLoad(r.cqTail) - rawReadU32(r.cqHead)
+    let needTaskrun = (ringLoad(r.sqFlags) & 6u32) != 0u32
+    let needWait = minComplete > ready
+    if (pending > 0u32 || needWait || (ready == 0u32 && needTaskrun)) {
+        let rc = ioUringSubmitBatch(ring, if (needWait) { minComplete } else { 0u32 }, timeoutNs, true)
+        if (rc < 0i32 && ready == 0u32) { return rc }
+    }
+    return Int32(ioUringDrainCqes(ring, outUserData, outRes, outFlags, maxOut))
 }
 
 // Single consumer. Output arrays hold maxOut UInt64, Int32 and UInt32

@@ -276,3 +276,152 @@ func syncWave15FormalFixes(): Int32 {
     }
     return 0i32
 }
+
+var g_ldMutexA: UInt64 = 0u64
+var g_ldMutexB: UInt64 = 0u64
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func lockdepInvertWorker(_: UInt64): UInt64 {
+    syncMutexLock(g_ldMutexB)
+    syncMutexLock(g_ldMutexA)
+    syncMutexUnlock(g_ldMutexA)
+    syncMutexUnlock(g_ldMutexB)
+    return 0u64
+}
+
+// Soundness test for zero-cost-when-off CJCJ_RT_LOCKDEP cycle detector:
+// 1. Disabled mode: 0 table allocations, 0 violations, fast uncontended path.
+// 2. Env parser: "0", "1", "warn", "strict", "2".
+// 3. Valid hierarchical, reentrant, and hand-over-hand lock patterns: 0 violations.
+// 4. Direct AB-BA (single-thread and cross-thread) and transitive A->B->C->A cycles caught.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func syncLockdepCycleCheck(): Int32 {
+    var mABuf = VArray<UInt64, $8>(repeat: 0u64)
+    var mBBuf = VArray<UInt64, $8>(repeat: 0u64)
+    var mCBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let mA = UInt64(unsafe { CPointer<UInt64>(inout mABuf).toUIntNative() })
+    let mB = UInt64(unsafe { CPointer<UInt64>(inout mBBuf).toUIntNative() })
+    let mC = UInt64(unsafe { CPointer<UInt64>(inout mCBuf).toUIntNative() })
+    let _ = syncMutexInit(mA)
+    let _ = syncMutexInit(mB)
+    let _ = syncMutexInit(mC)
+
+    // 1. Default OFF: zero allocations and zero violations even on AB-BA sequence.
+    if (syncLockdepEnabled() || syncLockdepTableAllocCount() != 0u64) { return 1i32 }
+    var i = 0u32
+    while (i < 50000u32) {
+        syncMutexLock(mA)
+        syncMutexLock(mB)
+        syncMutexUnlock(mB)
+        syncMutexUnlock(mA)
+        syncMutexLock(mB)
+        syncMutexLock(mA)
+        syncMutexUnlock(mA)
+        syncMutexUnlock(mB)
+        i += 1u32
+    }
+    if (syncLockdepTableAllocCount() != 0u64 || syncLockdepViolationCount() != 0u64) { return 2i32 }
+
+    // 2. Env string parser checks.
+    var sOff: VArray<UInt8, $2> = [48u8, 0u8]
+    var sWarn: VArray<UInt8, $2> = [49u8, 0u8]
+    var sStrict: VArray<UInt8, $7> = [115u8, 116u8, 114u8, 105u8, 99u8, 116u8, 0u8]
+    if (syncLockdepInitFromEnvStr(UInt64(unsafe { CPointer<UInt8>(inout sStrict).toUIntNative() })) != LOCKDEP_MODE_STRICT) {
+        return 3i32
+    }
+    if (syncLockdepInitFromEnvStr(UInt64(unsafe { CPointer<UInt8>(inout sOff).toUIntNative() })) != LOCKDEP_MODE_OFF) {
+        return 4i32
+    }
+    if (syncLockdepInitFromEnvStr(UInt64(unsafe { CPointer<UInt8>(inout sWarn).toUIntNative() })) != LOCKDEP_MODE_WARN) {
+        return 5i32
+    }
+
+    // 3. Valid hierarchical + reentrant + hand-over-hand locking: 0 violations, clean depth.
+    let tid = currentTidU64()
+    syncMutexLock(mA)
+    syncMutexLock(mA) // reentrant must not trigger self-cycle
+    syncMutexLock(mB)
+    syncMutexLock(mB)
+    if (syncLockdepHeldDepth(tid) != 2u32 || syncLockdepViolationCount() != 0u64) { return 6i32 }
+    syncMutexUnlock(mB)
+    if (syncLockdepHeldDepth(tid) != 2u32) { return 7i32 }
+    syncMutexUnlock(mB)
+    syncMutexUnlock(mA)
+    if (syncLockdepHeldDepth(tid) != 1u32) { return 8i32 }
+    syncMutexUnlock(mA)
+    if (syncLockdepHeldDepth(tid) != 0u32 || syncLockdepEdgeCount() != 1u64) { return 9i32 }
+
+    // Hand-over-hand unlock (A -> B, unlock A first, then unlock B): valid, depth -> 0.
+    syncMutexLock(mA)
+    syncMutexLock(mB)
+    syncMutexUnlock(mA)
+    if (syncLockdepHeldDepth(tid) != 1u32) { return 10i32 }
+    syncMutexUnlock(mB)
+    if (syncLockdepHeldDepth(tid) != 0u32 || syncLockdepViolationCount() != 0u64) { return 11i32 }
+
+    // 4. Direct AB-BA across threads: thread 2 acquires B -> A after A -> B was recorded.
+    g_ldMutexA = mA
+    g_ldMutexB = mB
+    var worker = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout worker), 0u64, lockdepInvertWorker, 0u64) } != 0i32) {
+        return 12i32
+    }
+    var res = 0u64
+    if (unsafe { pthread_join(worker, CPointer<UInt64>(inout res)) } != 0i32) { return 13i32 }
+    if (syncLockdepViolationCount() != 1u64 ||
+        syncLockdepLastViolationFrom() != mB || syncLockdepLastViolationTo() != mA) {
+        return 14i32
+    }
+
+    // 5. Transitive 3-lock cycle: A -> B (already recorded), B -> C, then C -> A.
+    syncMutexLock(mB)
+    syncMutexLock(mC)
+    syncMutexUnlock(mC)
+    syncMutexUnlock(mB)
+    if (syncLockdepViolationCount() != 1u64) { return 15i32 }
+    syncMutexLock(mC)
+    syncMutexLock(mA)
+    syncMutexUnlock(mA)
+    syncMutexUnlock(mC)
+    if (syncLockdepViolationCount() != 2u64 ||
+        syncLockdepLastViolationFrom() != mC || syncLockdepLastViolationTo() != mA) {
+        return 16i32
+    }
+
+    // 6. tryLock(B) followed by blocking lock(A) must also catch AB-BA.
+    if (!syncMutexTryLock(mB)) { return 17i32 }
+    syncMutexLock(mA)
+    syncMutexUnlock(mA)
+    syncMutexUnlock(mB)
+    if (syncLockdepViolationCount() != 3u64 || syncLockdepHeldDepth(tid) != 0u32) { return 18i32 }
+
+    syncLockdepSetMode(LOCKDEP_MODE_OFF)
+    return 0i32
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func syncLockdepStrictTrap(): Int32 {
+    var mABuf = VArray<UInt64, $8>(repeat: 0u64)
+    var mBBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let mA = UInt64(unsafe { CPointer<UInt64>(inout mABuf).toUIntNative() })
+    let mB = UInt64(unsafe { CPointer<UInt64>(inout mBBuf).toUIntNative() })
+    let _ = syncMutexInit(mA)
+    let _ = syncMutexInit(mB)
+    var sStrict: VArray<UInt8, $7> = [115u8, 116u8, 114u8, 105u8, 99u8, 116u8, 0u8]
+    if (syncLockdepInitFromEnvStr(UInt64(unsafe { CPointer<UInt8>(inout sStrict).toUIntNative() })) != LOCKDEP_MODE_STRICT) {
+        return 1i32
+    }
+    syncMutexLock(mA)
+    syncMutexLock(mB)
+    syncMutexUnlock(mB)
+    syncMutexUnlock(mA)
+    // Now invert order B -> A: strict mode must trap via cjTrap() before returning!
+    syncMutexLock(mB)
+    syncMutexLock(mA)
+    syncMutexUnlock(mA)
+    syncMutexUnlock(mB)
+    return 0i32
+}

@@ -528,146 +528,155 @@ const THR_POLL_READY = THR_IO_STATE + 8u64
 const THR_RAND = THR_POLL_READY + 512u64 * 8u64
 const THR_TOTAL_ALLOC: UInt64 = THR_RAND + 8u64
 
-// Private Processor layout padded to 128-byte cache lines (Apple Silicon & x86 spatial
-// prefetchers). Publishing into the single runnext slot displaces its previous task into
-// the FIFO ring shared with thieves.
-const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
-const PROC_OFF_RUNNEXT: UInt64 = 16u64            // UInt64 atomic (CJThread*)
+// Private Processor layout padded to 128-byte cache lines (Apple Silicon 128B lines
+// & x86 2x64B spatial prefetchers). Read-mostly identity, hot runnext, P-local state,
+// cross-P handoff/idle links, cross-P slab reclaim, and Chase-Lev deque head/tail each
+// occupy distinct 128-byte cache lines.
+const PROC_OFF_ID: UInt64 = 0u64                  // UInt32 (line 0: read-mostly)
+const PROC_OFF_INDEX: UInt64 = 4u64               // schedule-relative, unlike global processor id
+const PROC_OFF_SCHEDULE: UInt64 = 8u64
+
+const PROC_OFF_RUNNEXT: UInt64 = 128u64           // UInt64 atomic (line 1: own 128B line)
 const PROC_OFF_CJT_NEXT: UInt64 = PROC_OFF_RUNNEXT // legacy source alias
-const PROC_OFF_SCHEDULE: UInt64 = 24u64
 
-const PROC_OFF_STATE: UInt64 = 128u64             // UInt32 atomic (own 128B line)
-const PROC_OFF_THREAD: UInt64 = 136u64
-const PROC_OFF_PARRAY0: UInt64 = 144u64           // KEY_TIMER = 0
-const PROC_OFF_PARRAY1: UInt64 = 152u64
-const PROC_OFF_PARRAY2: UInt64 = 160u64
-const PROC_OFF_PARRAY3: UInt64 = 168u64
-const PROC_OFF_LAST_SCHED_CNT: UInt64 = 176u64
-const PROC_OFF_LAST_TIME: UInt64 = 184u64
+const PROC_OFF_STATE: UInt64 = 256u64             // UInt32 atomic (line 2: own 128B line)
+const PROC_OFF_THREAD: UInt64 = 264u64
+const PROC_OFF_PARRAY0: UInt64 = 272u64           // KEY_TIMER = 0
+const PROC_OFF_PARRAY1: UInt64 = 280u64
+const PROC_OFF_PARRAY2: UInt64 = 288u64
+const PROC_OFF_PARRAY3: UInt64 = 296u64
+const PROC_OFF_LAST_SCHED_CNT: UInt64 = 304u64
+const PROC_OFF_LAST_TIME: UInt64 = 312u64
 
-const PROC_OFF_FNUM: UInt64 = 256u64              // UInt32 (own 128B line)
-const PROC_OFF_STEAL_CUR: UInt64 = 260u64         // UInt32
-const PROC_OFF_FHEAD_PREV: UInt64 = 264u64
-const PROC_OFF_FHEAD_NEXT: UInt64 = 272u64
-const PROC_OFF_NEXT_TID: UInt64 = 280u64
-const PROC_OFF_END_TID: UInt64 = 288u64
-const PROC_OFF_HANDOFFS: UInt64 = 296u64          // UInt64 atomic
-const PROC_OFF_SCHED_CNT: UInt64 = 304u64
-const PROC_DIRECT = 312u64
+const PROC_OFF_FNUM: UInt64 = 384u64              // UInt32 (line 3: P-local freelist & counters)
+const PROC_OFF_STEAL_CUR: UInt64 = 388u64         // UInt32
+const PROC_OFF_FHEAD_PREV: UInt64 = 392u64
+const PROC_OFF_FHEAD_NEXT: UInt64 = 400u64
+const PROC_OFF_NEXT_TID: UInt64 = 408u64
+const PROC_OFF_END_TID: UInt64 = 416u64
+const PROC_OFF_SCHED_CNT: UInt64 = 424u64
+const PROC_DIRECT = 432u64
 
-const PROC_OFF_SLAB_LOCK = 384u64                 // own 128B line for cross-P slab reclaim
-const PROC_OFF_SLAB_LIST = 392u64
-const PROC_OFF_IDLE_NEXT = 408u64
-const PROC_OFF_INDEX = 416u64 // schedule-relative, unlike the global processor id
-const PROC_OFF_SPARES = 420u64
-const PROC_OFF_CACHE_SLABS = 424u64
+const PROC_OFF_HANDOFFS: UInt64 = 512u64          // UInt64 atomic (line 4: cross-P handoff/idle)
+const PROC_OFF_IDLE_NEXT = 520u64
 
-const PROC_OFF_DEQUE: UInt64 = 512u64             // 384B: WorkStealDeque (3 x 128B aligned blocks)
+const PROC_OFF_SLAB_LOCK = 640u64                 // line 5: own 128B line for cross-P slab reclaim
+const PROC_OFF_SLAB_LIST = 648u64
+const PROC_OFF_SPARES = 664u64
+const PROC_OFF_CACHE_SLABS = 668u64
+
+const PROC_OFF_DEQUE: UInt64 = 768u64             // 384B: WorkStealDeque (3 x 128B aligned blocks)
 const PROC_RUNQ_CAP = 512u64
 
-const PROC_OFF_DEQUE_BUF: UInt64 = 896u64         // holds a full two-direction epoll batch (4096B = 32 x 128B)
+const PROC_OFF_DEQUE_BUF: UInt64 = 1152u64        // holds a full two-direction epoll batch (4096B = 32 x 128B)
 const PROC_TOTAL_SIZE = PROC_OFF_DEQUE_BUF + PROC_RUNQ_CAP * 8u64
 
-// `Schedule` offsets (hot atomics, locks, and bitmasks isolated on 128-byte cache lines):
-const SCH_OFF_STATE: UInt64 = 0u64                // UInt32 atomic
+// `Schedule` offsets (read-mostly config, hot atomics, locks, and idle/timer bitmaps
+// isolated on distinct 128-byte cache lines):
+const SCH_OFF_STATE: UInt64 = 0u64                // UInt32 atomic (line 0: read-mostly config & ptrs)
 const SCH_OFF_TYPE: UInt64 = 4u64                 // Int32
 const SCH_OFF_ALL_PREV: UInt64 = 8u64
 const SCH_OFF_ALL_NEXT: UInt64 = 16u64
 const SCH_OFF_THREAD0: UInt64 = 24u64
-const SCH_OFF_LAST_CJT: UInt64 = 32u64            // UInt64 atomic
-const SCH_OFF_CJT_NUM: UInt64 = 40u64             // UInt64 atomic
-const SCH_OFF_PREEMPT_CNT: UInt64 = 48u64
-const SCH_OFF_PREEMPT_SYS_CNT: UInt64 = 56u64
-
-const SCH_OFF_STK_SIZE: UInt64 = 64u64
-const SCH_OFF_STK_PROTECT: UInt64 = 72u64         // UInt32
-const SCH_OFF_STK_GROW: UInt64 = 76u64            // UInt32
+const SCH_OFF_STK_SIZE: UInt64 = 32u64
+const SCH_OFF_STK_PROTECT: UInt64 = 40u64         // UInt32
+const SCH_OFF_STK_GROW: UInt64 = 44u64            // UInt32
+const SCH_OFF_THR_STK_SIZE: UInt64 = 48u64
+const SCH_OFF_PROC_NUM: UInt64 = 56u64            // UInt32
+const SCH_OFF_PROC_GROUP: UInt64 = 64u64          // Processor* array
+const SCH_OFF_PROC_GROUP_BASE: UInt64 = 72u64     // original aligned allocation base
 const SCH_ALLOC_BASE = 80u64
 
-const SCH_OFF_THR_LOCK: UInt64 = 136u64           // UInt32 spinlock
-const SCH_OFF_THR_FREE_NUM: UInt64 = 140u64       // UInt32 atomic
-const SCH_OFF_THR_STK_SIZE: UInt64 = 144u64
-const SCH_OFF_THR_HEAD_PREV: UInt64 = 152u64
-const SCH_OFF_THR_HEAD_NEXT: UInt64 = 160u64
-const SCH_OFF_ALLTHR_LOCK: UInt64 = 172u64        // UInt32 spinlock
-const SCH_OFF_ALLTHR_PREV: UInt64 = 176u64
-const SCH_OFF_ALLTHR_NEXT: UInt64 = 184u64
+const SCH_OFF_LAST_CJT: UInt64 = 128u64           // UInt64 atomic (line 1: task & preempt counters)
+const SCH_OFF_CJT_NUM: UInt64 = 136u64            // UInt64 atomic
+const SCH_OFF_PREEMPT_CNT: UInt64 = 144u64
+const SCH_OFF_PREEMPT_SYS_CNT: UInt64 = 152u64
 
-const SCH_OFF_PROC_NUM: UInt64 = 192u64           // UInt32
-const SCH_OFF_PROC_GROUP: UInt64 = 200u64         // Processor* array
-const SCH_OFF_NP_LOCK: UInt64 = 208u64            // UInt32 spinlock
-const SCH_OFF_NP_CLOSING_LOCK: UInt64 = 212u64    // UInt32 spinlock
-const SCH_OFF_NP_FD: UInt64 = 216u64              // NetpollMetaData*
-const SCH_OFF_NP_CLOSING_PD: UInt64 = 224u64      // SchdpollDesc*
-const SCH_OFF_NOWAIT_FLAG: UInt64 = 232u64        // UInt32
-const SCH_OFF_NOWAIT_NPINIT: UInt64 = 236u64      // UInt32
-const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 240u64
-const SCH_OFF_NOWAIT_START: UInt64 = 248u64
+const SCH_OFF_THR_LOCK: UInt64 = 256u64           // UInt32 spinlock (line 2: thread pool locks)
+const SCH_OFF_THR_FREE_NUM: UInt64 = 260u64       // UInt32 atomic
+const SCH_OFF_THR_HEAD_PREV: UInt64 = 264u64
+const SCH_OFF_THR_HEAD_NEXT: UInt64 = 272u64
+const SCH_OFF_ALLTHR_LOCK: UInt64 = 280u64        // UInt32 spinlock
+const SCH_OFF_ALLTHR_PREV: UInt64 = 288u64
+const SCH_OFF_ALLTHR_NEXT: UInt64 = 296u64
 
-const SCH_OFF_PROC_GROUP_BASE: UInt64 = 256u64    // original aligned allocation base
-const SCH_OFF_UNBOUND_WORKERS = 264u64
-const SCH_IDLE_LOCK = 268u64
-const SCH_IDLE_HEAD = 272u64
-const SCH_DIRECT = 284u64
-const SCH_STARTING = 288u64
+const SCH_OFF_NP_LOCK: UInt64 = 384u64            // UInt32 spinlock (line 3: netpoll locks)
+const SCH_OFF_NP_CLOSING_LOCK: UInt64 = 388u64    // UInt32 spinlock
+const SCH_OFF_NP_FD: UInt64 = 392u64              // NetpollMetaData*
+const SCH_OFF_NP_CLOSING_PD: UInt64 = 400u64      // SchdpollDesc*
+const SCH_OFF_NOWAIT_FLAG: UInt64 = 408u64        // UInt32
+const SCH_OFF_NOWAIT_NPINIT: UInt64 = 412u64      // UInt32
+const SCH_OFF_NOWAIT_TIMEOUT: UInt64 = 416u64
+const SCH_OFF_NOWAIT_START: UInt64 = 424u64
 
-const SCH_OFF_THR_SEARCH_NUM: UInt64 = 384u64     // UInt32 atomic (own 128B line)
-const SCH_NEED_SPINNING = 388u64
+const SCH_IDLE_LOCK = 512u64                      // UInt32 spinlock (line 4: idle P stack)
+const SCH_OFF_UNBOUND_WORKERS = 516u64
+const SCH_IDLE_HEAD = 520u64
+const SCH_DIRECT = 528u64
+const SCH_STARTING = 532u64
 
-const SCH_OFF_PROC_FREE_NUM: UInt64 = 512u64      // UInt32 atomic (own 128B line)
+const SCH_OFF_THR_SEARCH_NUM: UInt64 = 640u64     // UInt32 atomic (line 5: own 128B line)
+const SCH_NEED_SPINNING = 644u64
 
-const SCH_WAITERS = 640u64                        // UInt32 atomic (own 128B line)
+const SCH_OFF_PROC_FREE_NUM: UInt64 = 768u64      // UInt32 atomic (line 6: own 128B line)
 
-const SCH_OFF_RUNQ_LOCK: UInt64 = 768u64          // UInt32 spinlock (own 128B line)
-const SCH_OFF_RUNQ_PREV: UInt64 = 776u64
-const SCH_OFF_RUNQ_NEXT: UInt64 = 784u64
+const SCH_WAITERS = 896u64                        // UInt32 atomic (line 7: own 128B line)
 
-const SCH_OFF_RUNQ_NUM: UInt64 = 896u64           // UInt64 atomic (own 128B line)
+const SCH_OFF_RUNQ_LOCK: UInt64 = 1024u64         // UInt32 spinlock (line 8: own 128B line)
+const SCH_OFF_RUNQ_PREV: UInt64 = 1032u64
+const SCH_OFF_RUNQ_NEXT: UInt64 = 1040u64
 
-const SCH_OFF_GFREE_LOCK: UInt64 = 1024u64        // UInt32 spinlock (own 128B line)
-const SCH_OFF_GFREE_NUM: UInt64 = 1028u64         // UInt32 atomic
-const SCH_OFF_GFREE_PREV: UInt64 = 1032u64
-const SCH_OFF_GFREE_NEXT: UInt64 = 1040u64
+const SCH_OFF_RUNQ_NUM: UInt64 = 1152u64          // UInt64 atomic (line 9: own 128B line)
 
-const SCH_MON_WAIT = 1152u64                      // UInt32 atomic (own 128B line)
-const SCH_RETRY = 1156u64
+const SCH_OFF_GFREE_LOCK: UInt64 = 1280u64        // UInt32 spinlock (line 10: own 128B line)
+const SCH_OFF_GFREE_NUM: UInt64 = 1284u64         // UInt32 atomic
+const SCH_OFF_GFREE_PREV: UInt64 = 1288u64
+const SCH_OFF_GFREE_NEXT: UInt64 = 1296u64
 
-const SCH_WIDTH_LIMIT: UInt64 = 1280u64           // UInt32 atomic (own 128B line)
-const SCH_WIDTH_RECOMMENDED: UInt64 = 1284u64     // UInt32 atomic
-const SCH_WIDTH_PEFF: UInt64 = 1288u64            // UInt32 atomic
-const SCH_WIDTH_REASON: UInt64 = 1292u64          // UInt32 atomic
-const SCH_WIDTH_PHASE: UInt64 = 1296u64           // UInt32 atomic
-const SCH_WIDTH_STEPS: UInt64 = 1304u64           // UInt64 atomic
+const SCH_MON_WAIT = 1408u64                      // UInt32 atomic (line 11: own 128B line)
+const SCH_RETRY = 1412u64
 
-const SCH_MASKS = 1408u64 // pairs of idle/timer words per 32 processors (128B aligned)
+const SCH_WIDTH_LIMIT: UInt64 = 1536u64           // UInt32 atomic (line 12: own 128B line)
+const SCH_WIDTH_RECOMMENDED: UInt64 = 1540u64     // UInt32 atomic
+const SCH_WIDTH_PEFF: UInt64 = 1544u64            // UInt32 atomic
+const SCH_WIDTH_REASON: UInt64 = 1548u64          // UInt32 atomic
+const SCH_WIDTH_PHASE: UInt64 = 1552u64           // UInt32 atomic
+const SCH_WIDTH_STEPS: UInt64 = 1560u64           // UInt64 atomic
 
+// Each 32-processor group gets two dedicated 128-byte cache lines (`SCH_MASK_STRIDE = 256`):
+// `IDLE_MASK` at +0 and `TIMER_MASK` at +128 so timer arm/clear never false-shares with idle P flips.
+const SCH_MASKS = 1664u64
+const SCH_MASK_STRIDE = 256u64
 const IDLE_MASK = 0u64
-const TIMER_MASK = 4u64
+const TIMER_MASK = 128u64
 
-// Internal `SchedManagerState` (referenced via `g_schedMgrPtr`):
-const MGR_OFF_INIT: UInt64 = 0u64                 // UInt32
+// Internal `SchedManagerState` (128B aligned via `schedCallocAligned`, referenced via `g_schedMgrPtr`):
+const MGR_OFF_INIT: UInt64 = 0u64                 // UInt32 (line 0: cold/read-mostly state & hooks)
 const MGR_OFF_SCH_LOCK: UInt64 = 4u64             // UInt32
 const MGR_OFF_SINGLE_LOCK: UInt64 = 12u64         // UInt32
 const MGR_OFF_DEFAULT_SCH: UInt64 = 16u64
-const MGR_OFF_CJT_ID_GEN: UInt64 = 24u64          // UInt64 atomic
-const MGR_OFF_PROC_ID_GEN: UInt64 = 32u64         // UInt32 atomic
-const MGR_OFF_ALL_SCH_PREV: UInt64 = 40u64
-const MGR_OFF_ALL_SCH_NEXT: UInt64 = 48u64
-const MGR_OFF_SINGLE_PREV: UInt64 = 72u64
-const MGR_OFF_SINGLE_NEXT: UInt64 = 80u64
-const MGR_OFF_SCHDFD_MGR: UInt64 = 88u64
-const MGR_OFF_HOOK_BASE: UInt64 = 96u64           // 4 * 8 = 32B (SCHD_HOOK_*)
-const MGR_OFF_DESTRUCTOR_FN: UInt64 = 128u64
-const MGR_OFF_MUT_STATUS_FN: UInt64 = 136u64
-const MGR_OFF_POST_TASK_FN: UInt64 = 144u64
-const MGR_OFF_HIGHER_PRIO_FN: UInt64 = 152u64
-const MGR_OFF_UPDATE_STK_FN: UInt64 = 160u64
-const MGR_OFF_ARK_VM: UInt64 = 168u64
+const MGR_OFF_ALL_SCH_PREV: UInt64 = 24u64
+const MGR_OFF_ALL_SCH_NEXT: UInt64 = 32u64
+const MGR_OFF_SINGLE_PREV: UInt64 = 40u64
+const MGR_OFF_SINGLE_NEXT: UInt64 = 48u64
+const MGR_OFF_SCHDFD_MGR: UInt64 = 56u64
+const MGR_OFF_HOOK_BASE: UInt64 = 64u64           // 4 * 8 = 32B (SCHD_HOOK_*)
+const MGR_OFF_ALLOC_BASE: UInt64 = 96u64
+
+const MGR_OFF_CJT_ID_GEN: UInt64 = 128u64         // UInt64 atomic (line 1: hot ID generators)
+const MGR_OFF_PROC_ID_GEN: UInt64 = 136u64        // UInt32 atomic
+
+const MGR_OFF_DESTRUCTOR_FN: UInt64 = 256u64      // line 2: runtime callbacks
+const MGR_OFF_MUT_STATUS_FN: UInt64 = 264u64
+const MGR_OFF_POST_TASK_FN: UInt64 = 272u64
+const MGR_OFF_HIGHER_PRIO_FN: UInt64 = 280u64
+const MGR_OFF_UPDATE_STK_FN: UInt64 = 288u64
+const MGR_OFF_ARK_VM: UInt64 = 296u64
 // Private, 128-byte cache-line spaced inventory shards. No change to CJ_GScheduleManager.
 public const CJT_SHARDS = 64u64
 public const SHARD_LIST = 8u64
 const SHARD_COUNT = 24u64
-public const MGR_SHARDS_BASE = 256u64
+public const MGR_SHARDS_BASE = 384u64
 public const MGR_SHARD_STRIDE = 128u64
 const MGR_TOTAL_ALLOC: UInt64 = MGR_SHARDS_BASE + CJT_SHARDS * MGR_SHARD_STRIDE
 
@@ -836,10 +845,12 @@ func ensureMgr(): UInt64 {
     if (mgr != 0u64) {
         return mgr
     }
-    mgr = schedCalloc(MGR_TOTAL_ALLOC)
-    if (mgr == 0u64) {
+    let (aligned, base) = schedCallocAligned(MGR_TOTAL_ALLOC, 128u64)
+    if (aligned == 0u64) {
         return 0u64
     }
+    mgr = aligned
+    rawWriteU64(mgr + MGR_OFF_ALLOC_BASE, base)
     dlInit(mgr + MGR_OFF_ALL_SCH_PREV)
     var i = 0u64
     while (i < CJT_SHARDS) {
@@ -2693,7 +2704,7 @@ func procRelease(proc: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func maskWord(sch: UInt64, index: UInt64, kind: UInt64): CPointer<UInt32> {
-    return u64ToU32Ptr(sch + SCH_MASKS + (index >> 5u64) * 8u64 + kind)
+    return u64ToU32Ptr(sch + SCH_MASKS + (index >> 5u64) * SCH_MASK_STRIDE + kind)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -3952,14 +3963,15 @@ public func schedLiveScheduleAttrInitWithParams(
     return 0i32
 }
 
-// The mask tail has one idle/timer word pair per 32 processors. Both
-// the tail and group sizes fit UInt64 for any admitted UInt32 count.
+// The mask tail gives each 32-processor group two 128-byte cache lines
+// (`IDLE_MASK` @ +0, `TIMER_MASK` @ +128). Both the tail and group sizes
+// fit UInt64 for any admitted UInt32 count.
 // Align to 128 bytes so all 128-byte-padded hot Schedule fields land on
 // distinct cache lines on Apple Silicon and x86 spatial prefetchers.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func allocScheduleStorage(n: UInt32): UInt64 {
     if (n == 0u32 || n == !0u32) { return 0u64 }
-    let bytes = SCH_MASKS + ((UInt64(n) + 31u64) / 32u64) * 8u64
+    let bytes = SCH_MASKS + ((UInt64(n) + 31u64) / 32u64) * SCH_MASK_STRIDE
     let (sch, base) = schedCallocAligned(bytes, 128u64)
     if (sch != 0u64) { rawWriteU64(sch + SCH_ALLOC_BASE, base) }
     return sch
@@ -5319,7 +5331,7 @@ func scheduleTimerExitProc(proc: UInt64): Unit {
         i += 1u64
     }
     timerBufferFree(buf)
-    schedFree(heap)
+    timerHeapFree(heap)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

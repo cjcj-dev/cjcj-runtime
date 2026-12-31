@@ -88,6 +88,7 @@ import rt_sched.{
     schedLiveCJThreadNew,
     schedLiveSetPoisonSlab
 }
+import rt_sync.syncLockdepInitFromEnvStr
 
 // =============================================================================
 // 1. Lifecycle & Boot Telemetry
@@ -1046,6 +1047,11 @@ func rtInitConfigured(entriesPtr: UInt64, count: UInt64, apiKB: UInt64): Int32 {
         let enabled = rtApiParsePosNumFromEnv(poisonVal)
         zRuntimeSetPoisonSlab(enabled)
         schedLiveSetPoisonSlab(enabled)
+    }
+    var lockdepKey: VArray<UInt8, $16> = [67, 74, 67, 74, 95, 82, 84, 95, 76, 79, 67, 75, 68, 69, 80, 0] // CJCJ_RT_LOCKDEP
+    let lockdepVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout lockdepKey).toUIntNative())) }
+    if (lockdepVal != 0u64) {
+        let _ = syncLockdepInitFromEnvStr(lockdepVal)
     }
     return if (rtInitStateWithHeap(kb << 10u64)) { RT_E_OK } else { RT_E_FAILED }
 }

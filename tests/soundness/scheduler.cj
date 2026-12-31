@@ -257,16 +257,26 @@ func testTasks(sch: UInt64, n: UInt64): UInt64 {
 public func checkScheduleStorage(n: UInt32): Bool {
     let sch = makeTestSchedule(n)
     if (sch == 0u64) { return false }
-    let base = rawReadU64(sch + 80u64)
+    let base = rawReadU64(sch + SCH_ALLOC_BASE)
     if (base == 0u64 || sch % 128u64 != 0u64 || sch < base || sch - base >= 128u64) { return false }
+    let mgr = ensureMgr()
+    if (mgr == 0u64 || mgr % 128u64 != 0u64) { return false }
     var i = 0u64
     while (i < UInt64(n)) {
         let p = procAt(sch, i)
         if (p % 128u64 != 0u64 || p != procAt(sch, 0u64) + i * PROC_TOTAL_SIZE ||
+            (p + PROC_OFF_DEQUE) % 128u64 != 0u64 ||
+            (p + PROC_OFF_DEQUE + UInt64(DEQUE_TOP_BYTE_OFFSET)) % 128u64 != 0u64 ||
+            (p + PROC_OFF_DEQUE + UInt64(DEQUE_BOTTOM_BYTE_OFFSET)) % 128u64 != 0u64 ||
             rawReadU64(p + PROC_OFF_DEQUE) != p + PROC_OFF_DEQUE + 8u64 ||
             rawReadU64(p + PROC_OFF_DEQUE + 8u64) != p + PROC_OFF_DEQUE_BUF ||
             rawReadU64(p + PROC_OFF_DEQUE + 16u64) != 511u64 ||
             rawReadU64(p + PROC_OFF_DEQUE + 24u64) != 512u64) { return false }
+        let idleAddr = UInt64(maskWord(sch, i, IDLE_MASK).toUIntNative())
+        let timerAddr = UInt64(maskWord(sch, i, TIMER_MASK).toUIntNative())
+        if (idleAddr % 128u64 != 0u64 || timerAddr % 128u64 != 0u64 || timerAddr - idleAddr != 128u64) {
+            return false
+        }
         if (maskHas(sch, i, IDLE_MASK) != (i != 0u64) || maskHas(sch, i, TIMER_MASK)) { return false }
         maskSet(sch, p, TIMER_MASK, true)
         if (!maskHas(sch, i, TIMER_MASK) || maskHas(sch, i, IDLE_MASK) != (i != 0u64)) { return false }

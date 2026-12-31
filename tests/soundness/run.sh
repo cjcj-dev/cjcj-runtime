@@ -270,7 +270,8 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
     binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes \
-    widthControllerAndDisarm iouringUserDataAndDrain; do
+    widthControllerAndDisarm iouringUserDataAndDrain \
+    syncLockdepCycleCheck iouringBatchedSubmitAndDrain; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
@@ -287,6 +288,19 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
         failed=1
     fi
 done
+# Negative control: CJCJ_RT_LOCKDEP=strict must trap on AB-BA lock-order inversion.
+"$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main=syncLockdepStrictTrap \
+    -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
+set +e
+timeout 10 "$build/checks" >/dev/null 2>&1
+strict_rc=$?
+set -e
+if [[ "$strict_rc" -gt 128 ]]; then
+    echo "PASS syncLockdepStrictTrap (trapped rc=$strict_rc)"
+else
+    echo "FAIL syncLockdepStrictTrap (expected trap >128, got $strict_rc)"
+    failed=1
+fi
 # Live managed test: @C callback (CJ_MCC_N2CStub) growing >32 KiB on a 16 KiB M:N stack.
 "$sdk/bin/cjc" "$root/tests/soundness/n2c_stack_grow.cj" -O2 \
     -L "$build/out/lib/linux_x86_64_cjnative" \

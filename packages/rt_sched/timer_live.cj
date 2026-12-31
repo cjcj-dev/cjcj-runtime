@@ -57,16 +57,19 @@ const TN_EMBEDDED = 2u32
 const TW_SIZE = 16u64
 const TW_WHEN = 8u64
 
-// TimerHeap (64B):
+// TimerHeap (256B = 2 x 128B cache lines):
+//   Line 0 (0..127): lock-protected heap storage metadata
+//   Line 1 (128..255): lock-free cross-P peeked deadline / adjust / stopped counters
 const TH_OFF_LOCK: UInt64 = 0u64         // UInt32 spinlock
 const TH_OFF_BUF: UInt64 = 8u64          // {timer, when}[]
 const TH_OFF_NUM: UInt64 = 16u64         // UInt64
 const TH_OFF_CAP: UInt64 = 24u64         // UInt64
-const TH_OFF_DDL0: UInt64 = 32u64        // UInt64 atomic (earliest deadline or 0)
-const TH_OFF_STOPPED: UInt64 = 40u64     // UInt64 atomic
-const TH_OFF_ADJUST: UInt64 = 48u64      // minWhenModified
-const TH_OFF_PROC = 56u64
-const TH_SIZE: UInt64 = 64u64
+const TH_OFF_PROC = 32u64
+const TH_OFF_ALLOC_BASE: UInt64 = 40u64
+const TH_OFF_DDL0: UInt64 = 128u64       // UInt64 atomic (earliest deadline or 0)
+const TH_OFF_ADJUST: UInt64 = 136u64     // minWhenModified
+const TH_OFF_STOPPED: UInt64 = 144u64    // UInt64 atomic
+const TH_SIZE: UInt64 = 256u64
 
 public var g_timerActiveCount: UInt64 = 0u64
 
@@ -91,14 +94,15 @@ func timerHeapUpdateDdl0(heap: UInt64): Unit {
     }
 }
 
-// Place slot 1 on a cache line so each group of four children fits in
-// one line. Preserve the allocator base immediately before slot 0.
+// Place slot 1 on a 128-byte cache-line boundary so each group of four
+// children stays within one 128B line on Apple Silicon and x86 prefetchers.
+// Preserve the allocator base immediately before slot 0.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timerBuffer(cap: UInt64): UInt64 {
-    let (aligned, base) = schedCallocAligned(cap * TW_SIZE + 48u64, 64u64)
+    let (aligned, base) = schedCallocAligned(cap * TW_SIZE + 112u64, 128u64)
     if (base == 0u64) { return 0u64 }
-    rawWriteU64(aligned + 40u64, base)
-    return aligned + 48u64
+    rawWriteU64(aligned + 104u64, base)
+    return aligned + 112u64
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -197,12 +201,18 @@ func timerPop(heap: UInt64): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timerHeapFree(heap: UInt64): Unit {
+    if (heap != 0u64) { schedFree(rawReadU64(heap + TH_OFF_ALLOC_BASE)) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func timerHeapCreate(): UInt64 {
-    let heap = schedCalloc(TH_SIZE)
+    let (heap, base) = schedCallocAligned(TH_SIZE, 128u64)
     if (heap == 0u64) { return 0u64 }
+    rawWriteU64(heap + TH_OFF_ALLOC_BASE, base)
     let buf = timerBuffer(TIMER_INIT_CAP)
     if (buf == 0u64) {
-        schedFree(heap)
+        timerHeapFree(heap)
         return 0u64
     }
     rawWriteU64(heap + TH_OFF_BUF, buf)
@@ -224,7 +234,7 @@ func getOrCreateProcTimerHeap(proc: UInt64): UInt64 {
     }
     // Lost race: free fresh and use winner
     timerBufferFree(rawReadU64(fresh + TH_OFF_BUF))
-    schedFree(fresh)
+    timerHeapFree(fresh)
     return memLdU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), MEMORY_ORDER_ACQUIRE)
 }
 

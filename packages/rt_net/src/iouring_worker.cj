@@ -284,6 +284,7 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
     atomicStoreReleaseU32(rescan, 0u32)
     rawWriteU64(state + IO_CLOSE_EPOCH, epoch)
     let ring = rawReadU64(state + IO_RING)
+    ioUringBatchBegin(ring)
     var next = retireStreams(state, exiting, now)
     var op = rawReadU64(state + IO_HEAD)
     while (op != 0u64) {
@@ -307,61 +308,74 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
         }
         op = rawReadU64(op + OP_NEXT)
     }
+    let _ = ioUringBatchCommit(ring)
     rawWriteU64(state + IO_NEXT_DEADLINE, next)
     return next - now
 }
 
+const DRAIN_MAX_WAVES = 4u32
+
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func drainWorker(state: UInt64): Unit {
-    let r = unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }
+    let ring = rawReadU64(state + IO_RING)
+    let r = unsafe { ringPtr(ring).read() }
     var head = rawReadU32(r.cqHead)
-    let tail = ringLoad(r.cqTail)
+    var tail = ringLoad(r.cqTail)
     if (head == tail) { return }
     let sch = schedLiveGetCJThreadScheduler()
     var readyCount = 0u32
-    // Consume directly from the shared CQ using O(1) `(tag, gen, slot)` dispatch.
-    while (head != tail) {
-        let addr = r.cqes + UInt64(head & r.cqMask) * 16u64
-        let cqe = unsafe { CPointer<IoUringCqe>(RawAddr.make(addr).toBytePtr()).read() }
-        head++
-        let ud = cqe.userData
-        let tag = ioUringUnpackTag(ud)
-        let gen = ioUringUnpackGen(ud)
-        let slot = ioUringUnpackSlot(ud)
-        if (tag == URING_TAG_FLUSH_SEND) {
-            if (gen == rawReadU64(state + IO_FLUSH_GEN) && slot == 0u64) {
-                rawWriteU32(state + IO_SEND_RESULT, UInt32(cqe.res))
-            }
-        } else if (tag == URING_TAG_ONESHOT || tag == URING_TAG_ONESHOT_CANCEL) {
-            if (slot < IO_ENTRIES) {
-                let entryAddr = state + IO_OP_TABLE + slot * 16u64
-                let op = rawReadU64(entryAddr)
-                let curGen = rawReadU64(entryAddr + 8u64)
-                if (!ioUringCqeIsStale(op != 0u64, curGen, slot, ud)) {
-                    if (tag == URING_TAG_ONESHOT) { rawWriteU32(op + OP_RESULT, UInt32(cqe.res)) }
-                    let refs = rawReadU64(op + OP_REFS) - 1u64
-                    rawWriteU64(op + OP_REFS, refs)
-                    if (refs == 0u64) {
-                        let link = rawReadU64(op + OP_LINK)
-                        let next = rawReadU64(op + OP_NEXT)
-                        rawWriteU64(link, next)
-                        if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
-                        releaseOpSlot(state, slot)
-                        rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
-                        if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
+    var waves = 0u32
+    // Batch any multishot rearm SQEs queued during completion dispatch so they
+    // publish with a single SQ tail release store, and pipeline consecutive CQ
+    // waves without an extra kernel round-trip.
+    ioUringBatchBegin(ring)
+    while (head != tail && waves < DRAIN_MAX_WAVES) {
+        while (head != tail) {
+            let addr = r.cqes + UInt64(head & r.cqMask) * 16u64
+            let cqe = unsafe { CPointer<IoUringCqe>(RawAddr.make(addr).toBytePtr()).read() }
+            head++
+            let ud = cqe.userData
+            let tag = ioUringUnpackTag(ud)
+            let gen = ioUringUnpackGen(ud)
+            let slot = ioUringUnpackSlot(ud)
+            if (tag == URING_TAG_FLUSH_SEND) {
+                if (gen == rawReadU64(state + IO_FLUSH_GEN) && slot == 0u64) {
+                    rawWriteU32(state + IO_SEND_RESULT, UInt32(cqe.res))
+                }
+            } else if (tag == URING_TAG_ONESHOT || tag == URING_TAG_ONESHOT_CANCEL) {
+                if (slot < IO_ENTRIES) {
+                    let entryAddr = state + IO_OP_TABLE + slot * 16u64
+                    let op = rawReadU64(entryAddr)
+                    let curGen = rawReadU64(entryAddr + 8u64)
+                    if (!ioUringCqeIsStale(op != 0u64, curGen, slot, ud)) {
+                        if (tag == URING_TAG_ONESHOT) { rawWriteU32(op + OP_RESULT, UInt32(cqe.res)) }
+                        let refs = rawReadU64(op + OP_REFS) - 1u64
+                        rawWriteU64(op + OP_REFS, refs)
+                        if (refs == 0u64) {
+                            let link = rawReadU64(op + OP_LINK)
+                            let next = rawReadU64(op + OP_NEXT)
+                            rawWriteU64(link, next)
+                            if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
+                            releaseOpSlot(state, slot)
+                            rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
+                            if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
+                        }
                     }
                 }
+            } else if (tag == URING_TAG_ACCEPT || tag == URING_TAG_POLL ||
+                tag == URING_TAG_RECV || tag == URING_TAG_CANCEL) {
+                streamCompletion(state, tag, gen, slot, ud, cqe.res, cqe.flags)
+            } else if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u32) {
+                // Never leak a PBUF_RING buffer ID even on an unexpected CQE.
+                returnBuffer(state, UInt16(cqe.flags >> IORING_CQE_BUFFER_SHIFT))
             }
-        } else if (tag == URING_TAG_ACCEPT || tag == URING_TAG_POLL ||
-            tag == URING_TAG_RECV || tag == URING_TAG_CANCEL) {
-            streamCompletion(state, tag, gen, slot, ud, cqe.res, cqe.flags)
-        } else if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u32) {
-            // Never leak a PBUF_RING buffer ID even on an unexpected CQE.
-            returnBuffer(state, UInt16(cqe.flags >> IORING_CQE_BUFFER_SHIFT))
         }
+        ringStore(r.cqHead, head)
+        waves++
+        tail = ringLoad(r.cqTail)
     }
-    ringStore(r.cqHead, head)
+    let _ = ioUringBatchCommit(ring)
     if (readyCount > 1u32) { let _ = schedLiveProcessorWake(sch, 0u64) }
     if (rawReadU64(state + IO_COUNT) == 0u64) { rawWriteU64(state + IO_NEXT_DEADLINE, !0u64) }
 }
@@ -387,11 +401,16 @@ func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
         if (rawReadU64(state + IO_COUNT) == 0u64) { break }
         let wait = if (remain < 1_000_000u64) { remain } else { 1_000_000u64 }
         let min = if (mode != WORKER_IO_POLL && wait != 0u64) { 1u32 } else { 0u32 }
-        let r = unsafe { ringPtr(ring).read() }
-        let pending = rawReadU32(r.sqTail) != ringLoad(r.sqHead)
-        let idle = min != 0u32 && rawReadU32(r.cqHead) == ringLoad(r.cqTail)
-        if (pending && !idle) { let _ = ioUringSubmit(ring) }
-        if (idle && ioUringSubmitAndWait(ring, min, wait) == -95i32) {
+        let pending = ioUringFlushSq(ring) != 0u32
+        let cqEmpty = ioUringReadyCqes(ring) == 0u32
+        let idle = min != 0u32 && cqEmpty
+        if (!idle) {
+            // Submit all queued SQEs and harvest any pending task_work in ONE enter
+            // (and skip enter entirely when SQ is empty and no task_work is pending).
+            if (pending || cqEmpty) {
+                let _ = ioUringSubmitBatch(ring, 0u32, 0u64, true)
+            }
+        } else if (ioUringSubmitAndWait(ring, min, wait) == -95i32) {
             // Pre-EXT_ARG kernels support polling the ring fd.
             let _ = ioUringSubmit(ring)
             let token = syncEnterSaferegion()
@@ -1062,20 +1081,21 @@ func flushWithSend(fd: Int32, buf: UInt64, len: UInt32): Int32 {
     let state = rawReadU64(slot)
     if (state <= 1u64) { return IO_FALLBACK }
     let ring = rawReadU64(state + IO_RING)
+    let pending = ioUringFlushSq(ring)
     let r = unsafe { ringPtr(ring).read() }
-    let tail = rawReadU32(r.sqTail)
-    if (tail == ringLoad(r.sqHead) || (r.features & IORING_FEAT_NODROP) == 0u32) { return IO_FALLBACK }
+    let tail = r.sqLocalTail
+    if (pending == 0u32 || (r.features & IORING_FEAT_NODROP) == 0u32) { return IO_FALLBACK }
     let fgen = ioUringNextGen(rawReadU64(state + IO_FLUSH_GEN))
     rawWriteU64(state + IO_FLUSH_GEN, fgen)
     let ud = ioUringPackUserData(URING_TAG_FLUSH_SEND, fgen, 0u64)
     if (!ringEnqueue(ring, IORING_OP_SEND, fd, buf, len, UInt32(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL),
         ud, 0u64, 0u16, false)) { return IO_FALLBACK }
     rawWriteU32(state + IO_SEND_RESULT, UInt32(IO_FALLBACK))
-    let _ = ioUringSubmit(ring)
+    let _ = ioUringSubmitBatch(ring, 0u32, 0u64, true)
     // No SQPOLL. A short submission leaves our final SQE unconsumed.
     // Retract just that entry, preserving any preceding pending work.
     if (ringLoad(r.sqHead) != tail + 1u32) {
-        ringStore(r.sqTail, tail)
+        ringRetractTail(ring, tail)
         return IO_FALLBACK
     }
     while (true) {

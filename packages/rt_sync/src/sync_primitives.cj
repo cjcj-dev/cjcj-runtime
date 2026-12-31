@@ -315,6 +315,7 @@ public func syncMutexTryLock(mutexAddr: UInt64): Bool {
     if (atomicCasBoolU64(statePtr, curState, curState | MUTEX_STATE_LOCKED)) {
         rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT) + 1u64)
         atomicStoreReleaseU64(ownerPtr, tid)
+        if (syncLockdepEnabled()) { syncLockdepAfterAcquire(tid, mutexAddr) }
         return true
     }
     return false
@@ -339,6 +340,7 @@ public func syncMutexLockCount(mutexAddr: UInt64, count: UInt64): Unit {
     if (atomicCasBoolU64(statePtr, 0u64, MUTEX_STATE_LOCKED)) {
         rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
         atomicStoreReleaseU64(ownerPtr, tid)
+        if (syncLockdepEnabled()) { syncLockdepCheckAndAcquire(tid, mutexAddr) }
         return
     }
     syncMutexLockSlowCount(mutexAddr, count, tid)
@@ -356,6 +358,7 @@ public func syncMutexLockSlowCount(mutexAddr: UInt64, count: UInt64, tid: UInt64
 // Only the designated spinner (or the waiter chosen by unlock) clears SPINNING.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func mutexLockContended(initial: UInt64, count: UInt64, tid: UInt64, handleSlot: UInt64, ownerFieldOffset: UInt64): Unit {
+    if (syncLockdepEnabled()) { syncLockdepBeforeLock(tid, initial) }
     var mutex = initial
     var tries = 0u32
     var spinner = false
@@ -445,6 +448,7 @@ func mutexLockContended(initial: UInt64, count: UInt64, tid: UInt64, handleSlot:
     }
     rawWriteU64(mutex + CJ_MUTEX_OFF_OWN_COUNT, count)
     atomicStoreReleaseU64(syncAddrToU64Ptr(mutex + CJ_MUTEX_OFF_OWNER), tid)
+    if (syncLockdepEnabled()) { syncLockdepAfterAcquire(tid, mutex) }
 }
 
 @OverflowWrapping
@@ -486,6 +490,7 @@ public func syncMutexUnlockCount(mutexAddr: UInt64, count: UInt64): Unit {
         rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, oldCount - count)
         return
     }
+    if (syncLockdepEnabled()) { syncLockdepOnRelease(currentTidU64(), mutexAddr) }
     rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, 0u64)
     atomicStoreReleaseU64(syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_OWNER), SYNC_INVALID_THREAD_ID)
     let statePtr = syncAddrToU64Ptr(mutexAddr + CJ_MUTEX_OFF_STATE)
@@ -867,6 +872,7 @@ func mutexLockCountResolved(handleSlot: UInt64, ownerFieldOffset: UInt64, count:
     if (atomicCasBoolU64(statePtr, 0u64, MUTEX_STATE_LOCKED)) {
         rawWriteU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT, count)
         atomicStoreReleaseU64(ownerPtr, tid)
+        if (syncLockdepEnabled()) { syncLockdepCheckAndAcquire(tid, mutexAddr) }
         return
     }
     mutexLockContended(mutexAddr, count, tid, handleSlot, ownerFieldOffset)

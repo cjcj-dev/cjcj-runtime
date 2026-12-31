@@ -336,6 +336,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         rawWriteU64(mutex + LM_COUNT, rawReadU64(mutex + LM_COUNT) + count)
         return true
     }
+    if (syncLockdepEnabled()) { syncLockdepBeforeLock(self, mutex) }
     var spinFlag = false
     var starved = false
     var firstWait = 0u64
@@ -389,6 +390,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         }
         if (!locked && !starving) {
             liveMutexTake(mutex, self, count)
+            if (syncLockdepEnabled()) { syncLockdepAfterAcquire(self, mutex) }
             return true
         }
         let toHead = if (firstWait != 0u64) { 1u64 } else { 0u64 }
@@ -419,6 +421,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
         }
         let _ = atomicFetchAddU64(syncAddrToU64Ptr(mutex + LM_STATE), delta)
         liveMutexTake(mutex, self, count)
+        if (syncLockdepEnabled()) { syncLockdepAfterAcquire(self, mutex) }
         return true
     }
     return false
@@ -435,6 +438,7 @@ func liveMutexLock(mutex: UInt64, count: UInt64, knownOwner: UInt64): Bool {
             owner = liveThreadId()
         }
         liveMutexTake(mutex, owner, rawReadU64(mutex + LM_COUNT) + count)
+        if (syncLockdepEnabled()) { syncLockdepCheckAndAcquire(owner, mutex) }
         return true
     }
     return liveMutexLockSlow(mutex, count)
@@ -491,6 +495,7 @@ public func syncLiveMutexTryLock(mutex: UInt64): Bool {
         return false
     }
     liveMutexTake(mutex, self, rawReadU64(mutex + LM_COUNT) + 1u64)
+    if (syncLockdepEnabled()) { syncLockdepAfterAcquire(self, mutex) }
     return true
 }
 
@@ -515,6 +520,7 @@ func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
     if (held > count) {
         return
     }
+    if (syncLockdepEnabled()) { syncLockdepOnRelease(liveThreadId(), mutex) }
     liveStore64(mutex + LM_OWNER, LIVE_NO_OWNER)
     var cur = atomicFetchSubU64(syncAddrToU64Ptr(mutex + LM_STATE), LIVE_LOCKED) - LIVE_LOCKED
     if (cur == 0u64) {

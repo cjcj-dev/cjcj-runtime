@@ -297,3 +297,120 @@ func iouringUserDataAndDrain(): Int32 {
     }
     return 0i32
 }
+
+// Soundness checks for batched io_uring SQE submission & pipelined CQE drain:
+// 1. `ioUringBatchBegin` stages N SQEs without publishing kernel `sqTail` until `ioUringBatchCommit`.
+// 2. `ioUringSubmitBatch` skips enter when empty and submits all staged SQEs in one call.
+// 3. `ioUringSubmitAndDrain` pipelines submit+drain and harvests ready CQEs without redundant enters.
+// 4. Batched `ASYNC_CANCEL` preserves `cancel != complete` close safety and zero PBUF_RING pinning.
+@C
+func iouringBatchedSubmitAndDrain(): Int32 {
+    if (!ioUringIsSupported()) { return 0i32 }
+    let ring = ioUringCreate(128u32, true)
+    if (ring == 0u64) { return 1i32 }
+
+    // 1. Deferred SQ tail publication across a batch of 32 NOPs.
+    ioUringBatchBegin(ring)
+    var i = 0u64
+    while (i < 32u64) {
+        if (!ioUringPrepNop(ring, 0x1000u64 + i)) { ioUringDestroy(ring); return 2i32 }
+        i += 1u64
+    }
+    let r = unsafe { ringPtr(ring).read() }
+    // Kernel sqTail must NOT have advanced yet while inside batch!
+    if (rawReadU32(r.sqTail) != 0u32 || ioUringPendingSqes(ring) != 32u32) {
+        ioUringDestroy(ring)
+        return 3i32
+    }
+    // Commit publishes all 32 SQEs with one release store.
+    if (ioUringBatchCommit(ring) != 32u32 || rawReadU32(r.sqTail) != 32u32) {
+        ioUringDestroy(ring)
+        return 4i32
+    }
+
+    // 2. Pipelined submit + partial drain (16 of 32), then zero-enter drain of remaining 16.
+    var outUd = VArray<UInt64, $32>(repeat: 0u64)
+    var outRes = VArray<Int32, $32>(repeat: 0i32)
+    var outFlags = VArray<UInt32, $32>(repeat: 0u32)
+    let udPtr = UInt64(unsafe { CPointer<UInt64>(inout outUd).toUIntNative() })
+    let resPtr = UInt64(unsafe { CPointer<Int32>(inout outRes).toUIntNative() })
+    let flgPtr = UInt64(unsafe { CPointer<UInt32>(inout outFlags).toUIntNative() })
+    let firstWave = ioUringSubmitAndDrain(ring, 32u32, 1_000_000_000u64, udPtr, resPtr, flgPtr, 16u32)
+    if (firstWave != 16i32 || ioUringPendingSqes(ring) != 0u32 || ioUringReadyCqes(ring) != 16u32) {
+        ioUringDestroy(ring)
+        return 5i32
+    }
+    let secondWave = ioUringSubmitAndDrain(ring, 16u32, 1_000_000_000u64, udPtr, resPtr, flgPtr, 16u32)
+    if (secondWave != 16i32 || ioUringReadyCqes(ring) != 0u32) {
+        ioUringDestroy(ring)
+        return 6i32
+    }
+    // Empty submitBatch must return 0 cleanly without blocking.
+    if (ioUringSubmitBatch(ring, 0u32, 0u64, true) != 0i32) {
+        ioUringDestroy(ring)
+        return 7i32
+    }
+
+    // 3. Batched multishot POLL_ADD + batched ASYNC_CANCEL with strict `cancel != complete` drain.
+    var rxFds = VArray<Int32, $16>(repeat: -1i32)
+    var txFds = VArray<Int32, $16>(repeat: -1i32)
+    var uds = VArray<UInt64, $16>(repeat: 0u64)
+    ioUringBatchBegin(ring)
+    var j = 0
+    while (j < 16) {
+        var pair = VArray<Int32, $2>(repeat: -1i32)
+        if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout pair)) } != 0i32) {
+            ioUringDestroy(ring)
+            return 8i32
+        }
+        rxFds[j] = pair[0]
+        txFds[j] = pair[1]
+        let ud = ioUringPackUserData(URING_TAG_POLL, UInt64(j + 1), UInt64(pair[0]))
+        uds[j] = ud
+        if (!ioUringPrepPollAddMultishot(ring, pair[0], 0x2001u32, ud)) {
+            ioUringDestroy(ring)
+            return 9i32
+        }
+        j += 1
+    }
+    if (ioUringBatchCommit(ring) != 16u32 || ioUringSubmitBatch(ring, 0u32, 0u64, false) != 16i32) {
+        ioUringDestroy(ring)
+        return 10i32
+    }
+    // Batch-cancel all 16 armed multishot polls in ONE batch + ONE submit, then drain all 32 CQEs.
+    ioUringBatchBegin(ring)
+    j = 0
+    while (j < 16) {
+        let cancelUd = ioUringPackUserData(URING_TAG_CANCEL, UInt64(j + 1), UInt64(rxFds[j]))
+        if (!ioUringPrepCancel(ring, uds[j], cancelUd)) {
+            ioUringDestroy(ring)
+            return 11i32
+        }
+        j += 1
+    }
+    if (ioUringBatchCommit(ring) != 16u32) {
+        ioUringDestroy(ring)
+        return 12i32
+    }
+    var drained = 0i32
+    while (drained < 32i32) {
+        let n = ioUringSubmitAndDrain(ring, 1u32, 1_000_000_000u64, udPtr, resPtr, flgPtr, 32u32)
+        if (n <= 0i32) { ioUringDestroy(ring); return 13i32 }
+        var k = 0
+        while (k < Int64(n)) {
+            let tag = ioUringUnpackTag(outUd[k])
+            if (tag == URING_TAG_CANCEL || (tag == URING_TAG_POLL && (outFlags[k] & 2u32) == 0u32)) {
+                drained += 1i32
+            }
+            k += 1
+        }
+    }
+    ioUringDestroy(ring)
+    j = 0
+    while (j < 16) {
+        let _ = netPalClose(rxFds[j])
+        let _ = netPalClose(txFds[j])
+        j += 1
+    }
+    return 0i32
+}
