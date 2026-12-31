@@ -4,13 +4,13 @@ import rt_sched.{testTakePendingSignal, g_sigPending, testSchedule, checkCallbac
     checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
-import rt_eh.{ehEndCatch, ehReArmStackGuard, ehBindFrameTable, ehWalkPrint}
+import rt_eh.{ehEndCatch, ehReArmStackGuard, ehBindFrameTable, ehWalkPrint, ehDemangle}
 import rt_asm.{
     asmReadSp, asmSetSafepointHandler,
     CjContextX64, CjContextA64, CjContextWin64, CjSafepointFrameX64, CjSafepointFrameA64, CjSafepointFrame
 }
 import rt_mem.{
-    rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64,
+    rawReadU8, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64,
     atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicTryDecrementU32, cpuPause,
     MmapSlabAllocator, mmapSlabInit, mmapSlabAlloc, mmapSlabFree, mmapSlabDestroy, mmapSlabMappedPages
 }
@@ -873,5 +873,203 @@ func pendingSignalRace(): Int32 {
         atomicLoadAcquireU32(low) != 0xFFFF_FFFEu32) { return 9i32 }
     atomicStoreReleaseU32(low, 0u32)
     if (testTakePendingSignal() != 2i32 || rtSigPendingTake(table, 2i32) != -1i32) { return 10i32 }
+    return 0i32
+}
+
+@OverflowWrapping
+func w31BufContains(hay: UInt64, hayLen: UInt64, needle: UInt64, needleLen: UInt64): Bool {
+    if (needleLen == 0u64) { return true }
+    if (hayLen < needleLen) { return false }
+    var i = 0u64
+    let limit = hayLen - needleLen
+    while (i <= limit) {
+        var j = 0u64
+        var ok = true
+        while (j < needleLen) {
+            if (rawReadU8(hay + i + j) != rawReadU8(needle + j)) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if (ok) { return true }
+        i += 1u64
+    }
+    return false
+}
+
+// Regression test for Wave 31 F1 (dmByPrefix operator vs primitive),
+// F2 (dmNested 16-slot ring buffer flush on 'L' and 'X'), and
+// F3 (rtApiLiveGetTaskRetWithTimeout saturating deadline + TASK_STATE_RELEASED).
+@C
+@OverflowWrapping
+func wave31DemanglerAndTimeout(): Int32 {
+    let page = vmemCommitAnon(16384u64)
+    if (page == 0u64) { return 1i32 }
+    let scratch = page
+    let out = page + 8192u64
+    let inBuf = page + 8448u64
+    let patBuf = page + 8704u64
+
+    // F1: "_CN3pkg3fooIPixHvE" exercises dmByPrefix on "ix" ('i' is also Int32 primitive)
+    // followed by 'H'. Must demangle "ix" as "[]" inside CPointer<[]>, not Int32 + reject.
+    var f1a: VArray<UInt8, $18> = [
+        95u8, 67u8, 78u8, 51u8, 112u8, 107u8, 103u8, 51u8, 102u8, 111u8, 111u8,
+        73u8, 80u8, 105u8, 120u8, 72u8, 118u8, 69u8
+    ]
+    var k = 0u64
+    while (k < 18u64) {
+        rawWriteU8(inBuf + k, f1a[Int64(k)])
+        k += 1u64
+    }
+    if (ehDemangle(inBuf, 18u64, 0u64, scratch, 8192u64, out) != 1u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 2i32
+    }
+    let outPtr1 = rawReadU64(out)
+    let outLen1 = rawReadU64(out + 8u64)
+    // Expect "CPointer<[]>" in demangled output.
+    var pat1: VArray<UInt8, $12> = [67u8, 80u8, 111u8, 105u8, 110u8, 116u8, 101u8, 114u8, 60u8, 91u8, 93u8, 62u8]
+    k = 0u64
+    while (k < 12u64) {
+        rawWriteU8(patBuf + k, pat1[Int64(k)])
+        k += 1u64
+    }
+    if (!w31BufContains(outPtr1, outLen1, patBuf, 12u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 3i32
+    }
+    // Also check "cl" -> "()" ('c' is Rune primitive) and "ne" -> "!=" ('n' is Nothing primitive).
+    rawWriteU8(inBuf + 13u64, 99u8)
+    rawWriteU8(inBuf + 14u64, 108u8)
+    if (ehDemangle(inBuf, 18u64, 0u64, scratch, 8192u64, out) != 1u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 4i32
+    }
+    rawWriteU8(patBuf + 9u64, 40u8)
+    rawWriteU8(patBuf + 10u64, 41u8)
+    if (!w31BufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 5i32
+    }
+    rawWriteU8(inBuf + 13u64, 110u8)
+    rawWriteU8(inBuf + 14u64, 101u8)
+    if (ehDemangle(inBuf, 18u64, 0u64, scratch, 8192u64, out) != 1u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 6i32
+    }
+    rawWriteU8(patBuf + 9u64, 33u8)
+    rawWriteU8(patBuf + 10u64, 61u8)
+    if (!w31BufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 7i32
+    }
+
+    // F2: 16 nested components ('a'..'p') followed by 17th component 'L0' (lambda) or 'Xl' (extend).
+    // Must flush slots[0..15] instead of silently dropping components 0..15.
+    // Prefix: "_CN3pkg" (7 bytes) + 16 * ("1" + ('a'+i)) (32 bytes) + "L0E" (3 bytes) = 42 bytes.
+    var pfx: VArray<UInt8, $7> = [95u8, 67u8, 78u8, 51u8, 112u8, 107u8, 103u8]
+    k = 0u64
+    while (k < 7u64) {
+        rawWriteU8(inBuf + k, pfx[Int64(k)])
+        k += 1u64
+    }
+    var c = 0u64
+    while (c < 16u64) {
+        rawWriteU8(inBuf + 7u64 + c * 2u64, 49u8)
+        rawWriteU8(inBuf + 8u64 + c * 2u64, UInt8(97u64 + c))
+        c += 1u64
+    }
+    rawWriteU8(inBuf + 39u64, 76u8) // 'L'
+    rawWriteU8(inBuf + 40u64, 95u8) // '_' (dmNumber -> 0 => "lambda.0")
+    rawWriteU8(inBuf + 41u64, 69u8) // 'E'
+    if (ehDemangle(inBuf, 42u64, 0u64, scratch, 8192u64, out) != 1u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 8i32
+    }
+    let outL = rawReadU64(out)
+    let lenL = rawReadU64(out + 8u64)
+    // Expect both "a::b::" and "lambda.0" present.
+    var patAB: VArray<UInt8, $6> = [97u8, 58u8, 58u8, 98u8, 58u8, 58u8]
+    var patLam: VArray<UInt8, $8> = [108u8, 97u8, 109u8, 98u8, 100u8, 97u8, 46u8, 48u8]
+    k = 0u64
+    while (k < 6u64) { rawWriteU8(patBuf + k, patAB[Int64(k)]); k += 1u64 }
+    if (!w31BufContains(outL, lenL, patBuf, 6u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 9i32
+    }
+    k = 0u64
+    while (k < 8u64) { rawWriteU8(patBuf + k, patLam[Int64(k)]); k += 1u64 }
+    if (!w31BufContains(outL, lenL, patBuf, 8u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 10i32
+    }
+
+    // 17th component 'Xl' (extend Int64)
+    rawWriteU8(inBuf + 39u64, 88u8)  // 'X'
+    rawWriteU8(inBuf + 40u64, 108u8) // 'l' (Int64)
+    rawWriteU8(inBuf + 41u64, 69u8)  // 'E'
+    if (ehDemangle(inBuf, 42u64, 0u64, scratch, 8192u64, out) != 1u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 11i32
+    }
+    let outX = rawReadU64(out)
+    let lenX = rawReadU64(out + 8u64)
+    k = 0u64
+    while (k < 6u64) { rawWriteU8(patBuf + k, patAB[Int64(k)]); k += 1u64 }
+    if (!w31BufContains(outX, lenX, patBuf, 6u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 12i32
+    }
+    var patI64: VArray<UInt8, $5> = [73u8, 110u8, 116u8, 54u8, 52u8]
+    k = 0u64
+    while (k < 5u64) { rawWriteU8(patBuf + k, patI64[Int64(k)]); k += 1u64 }
+    if (!w31BufContains(outX, lenX, patBuf, 5u64)) {
+        let _ = vmemRelease(page, 16384u64)
+        return 13i32
+    }
+
+    // F3: rtApiSaturatingDeadline must saturate to !0u64 instead of wrapping under @OverflowWrapping.
+    if (rtApiSaturatingDeadline(0x8000_0000_0000_0001u64, 0x7FFF_FFFF_FFFF_FFFFi64) != !0u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 14i32
+    }
+    if (rtApiSaturatingDeadline(0xFFFF_FFFF_FFFF_FF00u64, 0x200i64) != !0u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 15i32
+    }
+    if (rtApiSaturatingDeadline(1000u64, 500i64) != 1500u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 16i32
+    }
+
+    // Live rtApiLiveGetTaskRetWithTimeout: TASK_STATE_RELEASED returns RT_E_ARGS,
+    // TASK_STATE_DONE returns RT_E_OK with payload, TASK_STATE_WAITING times out cleanly.
+    g_ctrlSlabAddr = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
+    unsafe { rtApiCounterPtr(CNT_INITIALIZED).write(1u64) }
+    let handle = rtApiTaskSlotAlloc(1u64, 0u64)
+    if (handle == 0u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 17i32
+    }
+    var retVal = 0u64
+    let retPtr = UInt64(unsafe { CPointer<UInt64>(inout retVal).toUIntNative() })
+    atomicStoreReleaseU32(liveU32Ptr(handle + TSOFF_STATE), TASK_STATE_WAITING)
+    if (rtApiLiveGetTaskRetWithTimeout(handle, retPtr, 1_000_000i64) != RT_E_TIMEOUT) {
+        let _ = vmemRelease(page, 16384u64)
+        return 18i32
+    }
+    atomicStoreReleaseU32(liveU32Ptr(handle + TSOFF_STATE), TASK_STATE_RELEASED)
+    if (rtApiLiveGetTaskRetWithTimeout(handle, retPtr, 10_000_000i64) != RT_E_ARGS) {
+        let _ = vmemRelease(page, 16384u64)
+        return 19i32
+    }
+    rawWriteU64(handle + TSOFF_RES, 0x1234_5678u64)
+    atomicStoreReleaseU32(liveU32Ptr(handle + TSOFF_STATE), TASK_STATE_DONE)
+    if (rtApiLiveGetTaskRetWithTimeout(handle, retPtr, 10_000_000i64) != RT_E_OK || retVal != 0x1234_5678u64) {
+        let _ = vmemRelease(page, 16384u64)
+        return 20i32
+    }
+    let _ = vmemRelease(page, 16384u64)
     return 0i32
 }

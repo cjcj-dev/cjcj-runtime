@@ -1,8 +1,8 @@
 package rt_net
 
-import rt_mem.{atomicLoadAcquireU64, rawReadU32, rawReadU64, rawWriteU32, rawWriteU64}
+import rt_mem.{atomicLoadAcquireU64, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64}
 import rt_sys.{
-    sysSchedYield, vmemCommitAnon, vmemRelease,
+    sysSchedYield, vmemCommitAnon, vmemGuardPages, vmemRelease,
     SYS_EAGAIN, SYS_EINTR,
     IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_DEFER_TASKRUN
 }
@@ -848,5 +848,84 @@ func iouringPerPShardsAndFixedBufs(): Int32 {
     }
     if (totalAccepted != 32u64 || totalReqs != 512u64) { return 34i32 }
     if (!ioUringShardGroupDestroy(group)) { return 35i32 }
+    return 0i32
+}
+
+// Regression test for Wave 31 F5: netSockStrToNetType must not read past the NUL
+// terminator on short strings (verified via an adjacent PROT_NONE guard page) and
+// must reject valid prefixes followed by non-NUL trailing bytes.
+@C
+func wave31NetSockStrToNetType(): Int32 {
+    let region = vmemCommitAnon(8192u64)
+    if (region == 0u64) { return 1i32 }
+    if (!vmemGuardPages(region + 4096u64, 4096u64)) {
+        let _ = vmemRelease(region, 8192u64)
+        return 2i32
+    }
+    let guardEdge = region + 4096u64
+
+    // 1. 1-byte "" right before guard page: reading +1/+2 would SIGSEGV.
+    rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 1u64) != NET_TYPE_BUTT) { return 3i32 }
+
+    // 2. 2-byte "t\0" right before guard page.
+    rawWriteU8(guardEdge - 2u64, 116u8)
+    rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 2u64) != NET_TYPE_BUTT) { return 4i32 }
+
+    // 3. 3-byte "tc\0" right before guard page.
+    rawWriteU8(guardEdge - 3u64, 116u8)
+    rawWriteU8(guardEdge - 2u64, 99u8)
+    rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 3u64) != NET_TYPE_BUTT) { return 5i32 }
+
+    // 4. 6-byte "domai\0" right before guard page.
+    rawWriteU8(guardEdge - 6u64, 100u8)
+    rawWriteU8(guardEdge - 5u64, 111u8)
+    rawWriteU8(guardEdge - 4u64, 109u8)
+    rawWriteU8(guardEdge - 3u64, 97u8)
+    rawWriteU8(guardEdge - 2u64, 105u8)
+    rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 6u64) != NET_TYPE_BUTT) { return 6i32 }
+
+    // 5. Exact valid strings right before guard page.
+    rawWriteU8(guardEdge - 4u64, 116u8); rawWriteU8(guardEdge - 3u64, 99u8)
+    rawWriteU8(guardEdge - 2u64, 112u8); rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 4u64) != NET_TYPE_TCP) { return 7i32 }
+
+    rawWriteU8(guardEdge - 4u64, 117u8); rawWriteU8(guardEdge - 3u64, 100u8)
+    rawWriteU8(guardEdge - 2u64, 112u8); rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 4u64) != NET_TYPE_UDP) { return 8i32 }
+
+    rawWriteU8(guardEdge - 4u64, 114u8); rawWriteU8(guardEdge - 3u64, 97u8)
+    rawWriteU8(guardEdge - 2u64, 119u8); rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 4u64) != NET_TYPE_RAW) { return 9i32 }
+
+    rawWriteU8(guardEdge - 7u64, 100u8); rawWriteU8(guardEdge - 6u64, 111u8)
+    rawWriteU8(guardEdge - 5u64, 109u8); rawWriteU8(guardEdge - 4u64, 97u8)
+    rawWriteU8(guardEdge - 3u64, 105u8); rawWriteU8(guardEdge - 2u64, 110u8)
+    rawWriteU8(guardEdge - 1u64, 0u8)
+    if (netSockStrToNetType(guardEdge - 7u64) != NET_TYPE_DOMAIN) { return 10i32 }
+
+    // 6. Invalid trailing suffixes must be rejected with NET_TYPE_BUTT.
+    let s = region
+    rawWriteU8(s, 116u8); rawWriteU8(s + 1u64, 99u8); rawWriteU8(s + 2u64, 112u8)
+    rawWriteU8(s + 3u64, 33u8); rawWriteU8(s + 4u64, 0u8) // "tcp!"
+    if (netSockStrToNetType(s) != NET_TYPE_BUTT) { return 11i32 }
+
+    rawWriteU8(s, 117u8); rawWriteU8(s + 1u64, 100u8); rawWriteU8(s + 2u64, 112u8)
+    rawWriteU8(s + 3u64, 95u8); rawWriteU8(s + 4u64, 0u8) // "udp_"
+    if (netSockStrToNetType(s) != NET_TYPE_BUTT) { return 12i32 }
+
+    rawWriteU8(s, 114u8); rawWriteU8(s + 1u64, 97u8); rawWriteU8(s + 2u64, 119u8)
+    rawWriteU8(s + 3u64, 120u8); rawWriteU8(s + 4u64, 0u8) // "rawx"
+    if (netSockStrToNetType(s) != NET_TYPE_BUTT) { return 13i32 }
+
+    rawWriteU8(s, 100u8); rawWriteU8(s + 1u64, 111u8); rawWriteU8(s + 2u64, 109u8)
+    rawWriteU8(s + 3u64, 97u8); rawWriteU8(s + 4u64, 105u8); rawWriteU8(s + 5u64, 110u8)
+    rawWriteU8(s + 6u64, 57u8); rawWriteU8(s + 7u64, 0u8) // "domain9"
+    if (netSockStrToNetType(s) != NET_TYPE_BUTT) { return 14i32 }
+
+    let _ = vmemRelease(region, 8192u64)
     return 0i32
 }

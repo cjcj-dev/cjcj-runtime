@@ -273,7 +273,9 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes \
     widthControllerAndDisarm iouringUserDataAndDrain \
     syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs \
-    enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap; do
+    enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap \
+    wave31DemanglerAndTimeout wave31CmdArgsRetire wave31NetSockStrToNetType \
+    wave31LoaderIsTupleTypeOf wave31ZgcDynamicTenuring; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

@@ -542,25 +542,25 @@ func zUpdateDynamicTenuring(h: UInt64, liveByAge: VArray<UInt64, $16>,
     var currSum = 0u64
     var samples = 0u64
     var a: Int64 = 1
-    while (a < 15) {
+    while (a <= 15) {
         let prev = liveByAge[a - 1]
         let curr = liveByAge[a]
         if (prev != 0u64 && curr != 0u64) {
-            prevSum += prev
-            currSum += curr
+            prevSum = if (prev >= !0u64 - prevSum) { !0u64 } else { prevSum + prev }
+            currSum = if (curr >= !0u64 - currSum) { !0u64 } else { currSum + curr }
             samples += 1u64
         }
         a += 1
     }
     var raw = logRes
     if (samples != 0u64) {
-        if (prevSum >= (currSum << 2u64)) {
+        if ((prevSum >> 2u64) >= currSum) {
             raw = logRes + 3u64
-        } else if (prevSum >= (currSum << 1u64)) {
+        } else if ((prevSum >> 1u64) >= currSum) {
             raw = logRes + 2u64
         } else if (prevSum > currSum) {
             raw = logRes + 1u64
-        } else if (currSum >= (prevSum << 1u64)) {
+        } else if ((currSum >> 1u64) >= prevSum) {
             raw = if (logRes > 2u64) { logRes - 2u64 } else { 1u64 }
         } else {
             raw = if (logRes > 1u64) { logRes - 1u64 } else { 1u64 }
@@ -799,7 +799,7 @@ func zSelectRelocationSet(h: UInt64, young: Bool): Bool {
         let tenuring = zLd(h + ZH_TENURING) & 0xFFu64
         var promotedLive = 0u64
         var a: Int64 = 0
-        while (a < 15) {
+        while (a <= 15) {
             let objs = objectsByAge[a]
             if (objs != 0u64) {
                 if (UInt64(a) >= tenuring) {

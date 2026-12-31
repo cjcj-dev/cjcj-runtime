@@ -663,8 +663,8 @@ func dmJoin(cx: UInt64, slots: UInt64, n: UInt64): UInt64 {
     return out
 }
 
-// `DemangleNestedDecls`. As in C++, components are flushed in groups of 16 and no `::` is written
-// between two groups; a lambda or extend component never triggers the flush.
+// `DemangleNestedDecls`. Components are flushed in groups of 16 before overwriting `slots[0]`
+// across all branches (including lambda `'L'`, extend `'X'`, and early-end).
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -681,6 +681,10 @@ func dmNested(cx: UInt64, isClass: Bool, isParamInit: Bool): UInt64 {
     var kind = TK_COMMON_DECL
     var lastParams = 0u64
     while (dmNotEnd(cx)) {
+        if (i != 0u64 && i % DM_MAX_ARGS == 0u64) {
+            result = dmCat(cx, result, dmJoin(cx, slots, DM_MAX_ARGS))
+            rawMemZero(slots, DM_MAX_ARGS * 8u64)
+        }
         kind = TK_COMMON_DECL
         let slot = slots + (i % DM_MAX_ARGS) * 8u64
         let ch = dmPeek(cx, 0u64)
@@ -738,10 +742,6 @@ func dmNested(cx: UInt64, isClass: Bool, isParamInit: Bool): UInt64 {
             ds(cur, DI_PARAMS, dmParamTypes(cx))
             dmSkipOptional(cx, b'E')
             dmMode(cx, cur)
-        }
-        if (i != 0u64 && i % DM_MAX_ARGS == 0u64) {
-            result = dmCat(cx, result, dmJoin(cx, slots, DM_MAX_ARGS))
-            rawMemZero(slots, DM_MAX_ARGS * 8u64)
         }
         i = i + 1u64
         var text = diFullName(cx, cur, 0u64)
@@ -963,13 +963,13 @@ func dmByPrefix(cx: UInt64): UInt64 {
     if (dmIsDigit(ch)) {
         return diNew(cx, dmStringName(cx), TK_NAME)
     }
-    if (dmIsPrimitive(ch)) {
-        return dmPrimitiveType(cx, ch)
-    }
     if (dmIsOperatorName(cx)) {
         let di = diNew(cx, dmOperator(cx, hg(cx, DM_MN), hg(cx, DM_CI)), TK_NAME)
         dmStep(cx, 2u64)
         return di
+    }
+    if (dmIsPrimitive(ch)) {
+        return dmPrimitiveType(cx, ch)
     }
     return dmReject(cx)
 }

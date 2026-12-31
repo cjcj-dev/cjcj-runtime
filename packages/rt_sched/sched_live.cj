@@ -5960,11 +5960,17 @@ public var g_rtProcNum: UInt32 = 1u32
 public var g_rtStartExecCount: UInt64 = 0u64
 
 // CLI args deep-copy storage
+// Each command-line slab begins with a 16-byte header (`nextRetired@0`, `allocBytes@8`)
+// followed by the `argv` pointer table returned to lock-free readers. Retired slabs remain
+// mapped on `g_rtCmdRetiredHead` until runtime teardown (`schedLiveFreeCommandLineArgs`) so
+// concurrent `schedLiveGetCommandLineArgs` readers never dereference an unmapped region.
+const SCHED_CMD_SLAB_HDR_BYTES: UInt64 = 16u64
 public var g_rtCmdLock: UInt32 = 0u32
 public var g_rtCmdArgc: UInt32 = 0u32
 public var g_rtCmdArgvPtr: UInt64 = 0u64
 public var g_rtCmdSlabAddr: UInt64 = 0u64
 public var g_rtCmdSlabBytes: UInt64 = 0u64
+public var g_rtCmdRetiredHead: UInt64 = 0u64
 
 // Per-OS-thread fallback table for `threadObject` & `coErrno` when running outside a CJThread
 // (2048 slots * 24 bytes = 49152 bytes anon slab: tid@0, threadObj@8, coErrno@16)
@@ -6139,15 +6145,15 @@ public func schedLiveSetCJCommandLineArgs(argc: Int32, argv: UInt64): Int32 {
         let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_rtCmdLock).toUIntNative() })
         spinLockAddr(lockAddr)
         let oldAddr = g_rtCmdSlabAddr
-        let oldBytes = g_rtCmdSlabBytes
         g_rtCmdArgc = 0u32
         g_rtCmdSlabAddr = 0u64
         g_rtCmdSlabBytes = 0u64
         memStU64(unsafe { CPointer<UInt64>(inout g_rtCmdArgvPtr) }, 0u64, MEMORY_ORDER_RELEASE)
-        spinUnlockAddr(lockAddr)
-        if (oldAddr != 0u64 && oldBytes != 0u64) {
-            let _ = vmemRelease(oldAddr, oldBytes)
+        if (oldAddr != 0u64) {
+            rawWriteU64(oldAddr, g_rtCmdRetiredHead)
+            g_rtCmdRetiredHead = oldAddr
         }
+        spinUnlockAddr(lockAddr)
         return SCHED_RT_E_OK
     }
     let n = UInt64(argc)
@@ -6166,18 +6172,27 @@ public func schedLiveSetCJCommandLineArgs(argc: Int32, argv: UInt64): Int32 {
         strTotal = strTotal + sBytes
         i = i + 1u64
     }
-    if (ptrTableBytes > SCHED_CMD_TOTAL_MAX_BYTES - strTotal) { return SCHED_RT_E_ARGS }
-    let rawTotal = ptrTableBytes + strTotal
+    if (SCHED_CMD_SLAB_HDR_BYTES > SCHED_CMD_TOTAL_MAX_BYTES - strTotal) { return SCHED_RT_E_ARGS }
+    if (ptrTableBytes > SCHED_CMD_TOTAL_MAX_BYTES - SCHED_CMD_SLAB_HDR_BYTES - strTotal) { return SCHED_RT_E_ARGS }
+    let rawTotal = SCHED_CMD_SLAB_HDR_BYTES + ptrTableBytes + strTotal
     let allocBytes = (rawTotal + 4095u64) & (!4095u64)
     if (allocBytes == 0u64 || allocBytes > SCHED_CMD_TOTAL_MAX_BYTES) { return SCHED_RT_E_ARGS }
-    let buf = vmemCommitAnon(allocBytes)
-    if (buf == 0u64) { return SCHED_RT_E_FAILED }
+    let slab = vmemCommitAnon(allocBytes)
+    if (slab == 0u64) { return SCHED_RT_E_FAILED }
+    rawWriteU64(slab, 0u64)
+    rawWriteU64(slab + 8u64, allocBytes)
+    let buf = slab + SCHED_CMD_SLAB_HDR_BYTES
     rawMemZero(buf, ptrTableBytes)
     var cursor = buf + ptrTableBytes
+    let slabEnd = slab + allocBytes
     i = 0u64
     while (i < n) {
         let sPtr = rawReadU64(argv + i * 8u64)
         let sLen = schedCStrLenBounded(sPtr, SCHED_CMD_ARG_MAX_BYTES)
+        if (sLen > SCHED_CMD_ARG_MAX_BYTES || sLen >= SCHED_U64_MAX || sLen + 1u64 > slabEnd - cursor) {
+            let _ = vmemRelease(slab, allocBytes)
+            return SCHED_RT_E_ARGS
+        }
         rawWriteU64(buf + i * 8u64, cursor)
         if (sLen > 0u64) {
             rawMemCopy(cursor, sPtr, sLen)
@@ -6191,16 +6206,15 @@ public func schedLiveSetCJCommandLineArgs(argc: Int32, argv: UInt64): Int32 {
     let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_rtCmdLock).toUIntNative() })
     spinLockAddr(lockAddr)
     let oldAddr = g_rtCmdSlabAddr
-    let oldBytes = g_rtCmdSlabBytes
     g_rtCmdArgc = UInt32(argc)
-    g_rtCmdSlabAddr = buf
+    g_rtCmdSlabAddr = slab
     g_rtCmdSlabBytes = allocBytes
     memStU64(unsafe { CPointer<UInt64>(inout g_rtCmdArgvPtr) }, buf, MEMORY_ORDER_RELEASE)
-    spinUnlockAddr(lockAddr)
-
-    if (oldAddr != 0u64 && oldBytes != 0u64) {
-        let _ = vmemRelease(oldAddr, oldBytes)
+    if (oldAddr != 0u64) {
+        rawWriteU64(oldAddr, g_rtCmdRetiredHead)
+        g_rtCmdRetiredHead = oldAddr
     }
+    spinUnlockAddr(lockAddr)
     return SCHED_RT_E_OK
 }
 
@@ -6228,7 +6242,30 @@ public func schedLiveGetCommandLineArgCount(): Int32 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveFreeCommandLineArgs(): UInt64 {
-    let _ = schedLiveSetCJCommandLineArgs(0i32, 0u64)
+    let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_rtCmdLock).toUIntNative() })
+    spinLockAddr(lockAddr)
+    let activeAddr = g_rtCmdSlabAddr
+    var retired = g_rtCmdRetiredHead
+    g_rtCmdArgc = 0u32
+    g_rtCmdSlabAddr = 0u64
+    g_rtCmdSlabBytes = 0u64
+    g_rtCmdRetiredHead = 0u64
+    memStU64(unsafe { CPointer<UInt64>(inout g_rtCmdArgvPtr) }, 0u64, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(lockAddr)
+    if (activeAddr != 0u64) {
+        let activeBytes = rawReadU64(activeAddr + 8u64)
+        if (activeBytes != 0u64) {
+            let _ = vmemRelease(activeAddr, activeBytes)
+        }
+    }
+    while (retired != 0u64) {
+        let next = rawReadU64(retired)
+        let bytes = rawReadU64(retired + 8u64)
+        if (bytes != 0u64) {
+            let _ = vmemRelease(retired, bytes)
+        }
+        retired = next
+    }
     return 0u64
 }
 

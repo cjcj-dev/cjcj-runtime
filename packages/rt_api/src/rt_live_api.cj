@@ -951,7 +951,7 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
         }
     } else {
         let startNs = rtApiTimeMonoNanos()
-        let deadline = startNs + UInt64(timeoutNs)
+        let deadline = rtApiSaturatingDeadline(startNs, timeoutNs)
         let tsBuf = apiScratchAcquire(slab)
         while (true) {
             let cur = atomicLoadAcquireU32(statePtr)
@@ -977,9 +977,12 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
                 let w = osAddrWaitTimed32(statePtr, TASK_STATE_WAITING, liveTsPtr(tsBuf))
                 syncLeaveSaferegion(tok)
                 if (w == -SYS_ETIMEDOUT) {
-                    if (atomicLoadAcquireU32(statePtr) == TASK_STATE_DONE) {
+                    let after = atomicLoadAcquireU32(statePtr)
+                    if (after == TASK_STATE_DONE) {
                         rawWriteU64(retOutPtr, rawReadU64(handle + TSOFF_RES))
                         rc = RT_E_OK
+                    } else if (after == TASK_STATE_RELEASED) {
+                        rc = RT_E_ARGS
                     } else {
                         rc = RT_E_TIMEOUT
                     }
@@ -995,6 +998,16 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
     }
     let _ = apiHook(API_HOOK_TASK_WAIT_EXIT, waitTok, 0u64, 0u64, 0u64)
     return rc
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func rtApiSaturatingDeadline(startNs: UInt64, timeoutNs: Int64): UInt64 {
+    let delta = UInt64(timeoutNs)
+    return if (delta >= !0u64 - startNs) { !0u64 } else { startNs + delta }
 }
 
 @OverflowWrapping

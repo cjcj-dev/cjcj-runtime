@@ -1,7 +1,7 @@
 package rt_sched
 
-import rt_mem.{rawReadU32, rawReadU64, rawWriteU32, rawWriteU64, atomicLoadAcquireU32, atomicStoreReleaseU32}
-import rt_sys.{sysEventfd2, sysClose, EPOLLIN, KernelTimespec, sysNanosleep}
+import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, atomicLoadAcquireU32, atomicStoreReleaseU32}
+import rt_sys.{sysEventfd2, sysClose, EPOLLIN, KernelTimespec, sysNanosleep, vmemCommitAnon, vmemRelease}
 
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
@@ -1060,3 +1060,48 @@ func widthControllerAndDisarm(): Int32 {
 
 // Expose the live dispatcher scan to the shared-table contention test.
 public func testTakePendingSignal(): Int32 { return takePendingSignal() }
+
+// Regression test for Wave 31 F4: schedLiveSetCJCommandLineArgs must retain retired
+// slabs until runtime teardown so lock-free schedLiveGetCommandLineArgs readers never
+// dereference an unmapped region after a concurrent replacement or clear.
+@C
+func wave31CmdArgsRetire(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let s1 = page + 64u64
+    let s2 = page + 128u64
+    let argv1 = page + 256u64
+    let argv2 = page + 320u64
+    // "alpha\0"
+    rawWriteU8(s1, 97u8); rawWriteU8(s1 + 1u64, 108u8); rawWriteU8(s1 + 2u64, 112u8)
+    rawWriteU8(s1 + 3u64, 104u8); rawWriteU8(s1 + 4u64, 97u8); rawWriteU8(s1 + 5u64, 0u8)
+    // "gamma\0"
+    rawWriteU8(s2, 103u8); rawWriteU8(s2 + 1u64, 97u8); rawWriteU8(s2 + 2u64, 109u8)
+    rawWriteU8(s2 + 3u64, 109u8); rawWriteU8(s2 + 4u64, 97u8); rawWriteU8(s2 + 5u64, 0u8)
+    rawWriteU64(argv1, s1)
+    rawWriteU64(argv2, s2)
+
+    if (schedLiveSetCJCommandLineArgs(1i32, argv1) != SCHED_RT_E_OK) { return 2i32 }
+    let p1 = schedLiveGetCommandLineArgs()
+    if (p1 == 0u64) { return 3i32 }
+    let p1s0 = rawReadU64(p1)
+    if (rawReadU8(p1s0) != 97u8) { return 4i32 }
+
+    // Replace active args; prior slab p1 must remain mapped and intact on retired list.
+    if (schedLiveSetCJCommandLineArgs(1i32, argv2) != SCHED_RT_E_OK) { return 5i32 }
+    let p2 = schedLiveGetCommandLineArgs()
+    if (p2 == 0u64 || p2 == p1) { return 6i32 }
+    if (g_rtCmdRetiredHead == 0u64) { return 7i32 }
+    if (rawReadU8(rawReadU64(p1)) != 97u8 || rawReadU8(rawReadU64(p2)) != 103u8) { return 8i32 }
+
+    // Clearing via argc=0 retires p2 without unmapping p1 or p2.
+    if (schedLiveSetCJCommandLineArgs(0i32, 0u64) != SCHED_RT_E_OK) { return 9i32 }
+    if (schedLiveGetCommandLineArgs() != 0u64) { return 10i32 }
+    if (rawReadU8(rawReadU64(p1)) != 97u8 || rawReadU8(rawReadU64(p2)) != 103u8) { return 11i32 }
+
+    // Teardown reclaims active + all retired slabs cleanly.
+    let _ = schedLiveFreeCommandLineArgs()
+    if (g_rtCmdRetiredHead != 0u64 || g_rtCmdSlabAddr != 0u64) { return 12i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}

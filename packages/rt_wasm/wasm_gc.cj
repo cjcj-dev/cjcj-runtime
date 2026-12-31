@@ -599,6 +599,11 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
             i += 1u32
         }
         if (g_nfinalizers == g_capFinalizers) {
+            if (g_capFinalizers >= 0x2000_0000u32) {
+                if (WASM_THREADS) { cjw_heap_unlock() }
+                cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+                return
+            }
             let cap = if (g_capFinalizers != 0u32) { g_capFinalizers * 2u32 } else { 64u32 }
             let buf = realloc(CPointer<Unit>(p_finalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
@@ -610,10 +615,21 @@ public func cjw_finalizer_register(obj: UInt32): Unit {
             g_capFinalizers = cap
         }
         // Reserve pending queue capacity up front: collection must not allocate (CjWasmHeap.c:1261-1268)
+        if (g_nfinalizers >= 0x2000_0000u32 || g_npending >= 0x2000_0000u32 - g_nfinalizers) {
+            if (WASM_THREADS) { cjw_heap_unlock() }
+            cjwFail(CJW_ERR_OOM, CJW_RC_UNSUPPORTED)
+            return
+        }
         let need = g_npending + g_nfinalizers + 1u32
         if (need > g_capPending) {
-            var cap = if (g_capPending != 0u32) { g_capPending * 2u32 } else { 64u32 }
-            while (cap < need) { cap *= 2u32 }
+            var cap = if (g_capPending != 0u32) { g_capPending } else { 64u32 }
+            while (cap < need) {
+                if (cap > 0x1000_0000u32) {
+                    cap = 0x2000_0000u32
+                    break
+                }
+                cap *= 2u32
+            }
             let buf = realloc(CPointer<Unit>(p_pendingFinalizers()), UIntNative(cap) * sizeOf<UInt32>())
             if (buf.isNull()) {
                 if (WASM_THREADS) { cjw_heap_unlock() }

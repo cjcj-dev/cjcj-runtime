@@ -2052,14 +2052,14 @@ func timSubtypeMiss(ti: UInt64, target: UInt64): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: UInt64): Bool {
-    if (obj == 0u64 || targetTypeInfo == 0u64 || !tiIsTuple(targetTypeInfo)) {
+func loaderIsTupleTypeOfImpl(baseObj: UInt64, dataPtr: UInt64, typeInfo: UInt64, targetTypeInfo: UInt64): Bool {
+    if (dataPtr == 0u64 || targetTypeInfo == 0u64 || !tiIsTuple(targetTypeInfo)) {
         return false
     }
     var ti = typeInfo
     var base = 0u64
     if (ti == 0u64) {
-        ti = rawReadU64(obj) & FI_HEADER_ADDRESS_MASK
+        ti = rawReadU64(dataPtr) & FI_HEADER_ADDRESS_MASK
         base = 8u64
     }
     if (ti == 0u64 || !tiIsTuple(ti)) {
@@ -2067,7 +2067,7 @@ public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: U
     }
     let u1 = timTiUuid(ti)
     let u2 = timTiUuid(targetTypeInfo)
-    if (u1 != 0u32 && u1 == u2) {
+    if (ti == targetTypeInfo || (u1 != 0u32 && u1 == u2)) {
         return true
     }
     let fieldNum = UInt64(readU16LE(ti + TI_OFF_FIELD_NUM))
@@ -2077,19 +2077,25 @@ public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: U
     let offsets = rawReadU64(ti + TI_OFF_FIELD_OFFSETS)
     let fields = rawReadU64(ti + TI_OFF_FIELDS)
     let targetFields = rawReadU64(targetTypeInfo + TI_OFF_FIELDS)
+    if (fieldNum > 0u64 && (offsets == 0u64 || fields == 0u64 || targetFields == 0u64)) {
+        return false
+    }
     var idx = 0u64
     while (idx < fieldNum) {
         let fieldTi = rawReadU64(fields + idx * 8u64)
         let targetFieldTi = rawReadU64(targetFields + idx * 8u64)
+        if (fieldTi == 0u64 || targetFieldTi == 0u64) {
+            return false
+        }
         let off = UInt64(rawReadU32(offsets + idx * 4u64)) + base
         if (tlIsRef(targetFieldTi)) {
-            if (!tiIsClass(fieldTi) && !tiIsInterface(fieldTi) && !(tiIsFunc(fieldTi) && tiIsFunc(targetFieldTi))) {
+            if (!tiIsClass(fieldTi) && !tiIsInterface(fieldTi) && !tiIsFunc(fieldTi)) {
                 return false
             }
-            let slotAddr = obj + off
+            let slotAddr = dataPtr + off
             let oopHook = loaderGetRuntimeHook(LOADER_HOOK_OOP_LOAD)
             let curObj = if (oopHook != 0u64) {
-                asmCallFn3(oopHook, obj, slotAddr, 0u64)
+                asmCallFn3(oopHook, baseObj, slotAddr, 0u64)
             } else {
                 rawReadU64(slotAddr)
             }
@@ -2097,11 +2103,11 @@ public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: U
                 return false
             }
             let curTi = rawReadU64(curObj) & FI_HEADER_ADDRESS_MASK
-            if (!loaderIsSubType(curTi, targetFieldTi)) {
+            if (curTi == 0u64 || !loaderIsSubType(curTi, targetFieldTi)) {
                 return false
             }
         } else if (tiIsTuple(targetFieldTi)) {
-            if (!loaderIsTupleTypeOf(obj + off, fieldTi, targetFieldTi)) {
+            if (!tiIsTuple(fieldTi) || !loaderIsTupleTypeOfImpl(baseObj, dataPtr + off, fieldTi, targetFieldTi)) {
                 return false
             }
         } else if (!loaderIsSubType(fieldTi, targetFieldTi)) {
@@ -2110,6 +2116,14 @@ public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: U
         idx = idx + 1u64
     }
     return true
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func loaderIsTupleTypeOf(obj: UInt64, typeInfo: UInt64, targetTypeInfo: UInt64): Bool {
+    return loaderIsTupleTypeOfImpl(obj, obj, typeInfo, targetTypeInfo)
 }
 
 // ---------------------------------------------------------------------------

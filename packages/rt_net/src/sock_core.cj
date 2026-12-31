@@ -141,20 +141,37 @@ public func netSockStrToNetType(netStr: UInt64): UInt32 {
         return NET_TYPE_BUTT
     }
     let b0 = rawReadU8(netStr)
-    let b1 = rawReadU8(netStr + 1u64)
-    let b2 = rawReadU8(netStr + 2u64)
-    // "tcp"
-    if (b0 == 116u8 && b1 == 99u8 && b2 == 112u8) { return NET_TYPE_TCP }
-    // "udp"
-    if (b0 == 117u8 && b1 == 100u8 && b2 == 112u8) { return NET_TYPE_UDP }
-    // "raw"
-    if (b0 == 114u8 && b1 == 97u8 && b2 == 119u8) { return NET_TYPE_RAW }
-    // "domain"
-    if (b0 == 100u8 && b1 == 111u8 && b2 == 109u8 &&
-        rawReadU8(netStr + 3u64) == 97u8 &&
-        rawReadU8(netStr + 4u64) == 105u8 &&
-        rawReadU8(netStr + 5u64) == 110u8) {
-        return NET_TYPE_DOMAIN
+    if (b0 == 116u8) {
+        // "tcp"
+        if (rawReadU8(netStr + 1u64) == 99u8 &&
+            rawReadU8(netStr + 2u64) == 112u8 &&
+            rawReadU8(netStr + 3u64) == 0u8) {
+            return NET_TYPE_TCP
+        }
+    } else if (b0 == 117u8) {
+        // "udp"
+        if (rawReadU8(netStr + 1u64) == 100u8 &&
+            rawReadU8(netStr + 2u64) == 112u8 &&
+            rawReadU8(netStr + 3u64) == 0u8) {
+            return NET_TYPE_UDP
+        }
+    } else if (b0 == 114u8) {
+        // "raw"
+        if (rawReadU8(netStr + 1u64) == 97u8 &&
+            rawReadU8(netStr + 2u64) == 119u8 &&
+            rawReadU8(netStr + 3u64) == 0u8) {
+            return NET_TYPE_RAW
+        }
+    } else if (b0 == 100u8) {
+        // "domain"
+        if (rawReadU8(netStr + 1u64) == 111u8 &&
+            rawReadU8(netStr + 2u64) == 109u8 &&
+            rawReadU8(netStr + 3u64) == 97u8 &&
+            rawReadU8(netStr + 4u64) == 105u8 &&
+            rawReadU8(netStr + 5u64) == 110u8 &&
+            rawReadU8(netStr + 6u64) == 0u8) {
+            return NET_TYPE_DOMAIN
+        }
     }
     let _ = netSockErrnoSet(ERRNO_SOCK_NOT_SUPPORTED)
     return NET_TYPE_BUTT

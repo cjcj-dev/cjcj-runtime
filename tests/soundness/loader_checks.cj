@@ -1742,3 +1742,127 @@ func enumKind2TagUnsigned(): Int32 {
     let _ = vmemRelease(page, 16384u64)
     return 0i32
 }
+
+var g_w31HookBase: UInt64 = 0u64
+var g_w31HookSlot: UInt64 = 0u64
+var g_w31HookCalls: UInt64 = 0u64
+
+@C
+func w31OopLoadHook(baseObj: UInt64, slotAddr: UInt64, _: UInt64): UInt64 {
+    g_w31HookBase = baseObj
+    g_w31HookSlot = slotAddr
+    g_w31HookCalls += 1u64
+    return rawReadU64(slotAddr)
+}
+
+// Regression test for Wave 31 F9: loaderIsTupleTypeOf must guard null metadata tables,
+// thread the real enclosing `baseObj` to LOADER_HOOK_OOP_LOAD across nested tuples,
+// and permit Func-typed tuple fields against interface targets such as std.core:Any.
+@C
+func wave31LoaderIsTupleTypeOf(): Int32 {
+    let page = vmemCommitAnon(8192u64)
+    if (page == 0u64) { return 1i32 }
+
+    // 1. Null metadata table guards must return false cleanly.
+    let badTi = page + 0x100u64
+    let tgtTi = page + 0x180u64
+    let obj = page + 0x200u64
+    rawWriteU8(badTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(badTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU8(tgtTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(tgtTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(obj, badTi)
+    if (loaderIsTupleTypeOf(obj, 0u64, tgtTi)) {
+        let _ = vmemRelease(page, 8192u64)
+        return 2i32
+    }
+
+    // 2. Nested tuple: boxed outer tuple ((Func,),) checked against ((Any,),).
+    // Verify LOADER_HOOK_OOP_LOAD receives baseObj == outerObj (not outerObj + off)
+    // and Func matches std.core:Any interface target.
+    let anyName = page + 0x300u64
+    var anyChars: VArray<UInt8, $13> = [
+        115u8, 116u8, 100u8, 46u8, 99u8, 111u8, 114u8, 101u8, 58u8, 65u8, 110u8, 121u8, 0u8
+    ]
+    var i = 0u64
+    while (i < 13u64) {
+        rawWriteU8(anyName + i, anyChars[Int64(i)])
+        i += 1u64
+    }
+    let anyTi = page + 0x380u64
+    rawWriteU8(anyTi + TI_OFF_TYPE, 0x81u8) // TI_KIND_INTERFACE (-127i8)
+    rawWriteU64(anyTi + TI_OFF_NAME, anyName)
+
+    let funcTi = page + 0x400u64
+    rawWriteU8(funcTi + TI_OFF_TYPE, 0x83u8) // TI_KIND_FUNC (-125i8)
+
+    let innerSrcTi = page + 0x480u64
+    let innerSrcFields = page + 0x500u64
+    let innerSrcOffs = page + 0x520u64
+    rawWriteU8(innerSrcTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(innerSrcTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(innerSrcTi + TI_OFF_FIELDS, innerSrcFields)
+    rawWriteU64(innerSrcTi + TI_OFF_FIELD_OFFSETS, innerSrcOffs)
+    rawWriteU64(innerSrcFields, funcTi)
+    rawWriteU32(innerSrcOffs, 8u32)
+
+    let innerTgtTi = page + 0x580u64
+    let innerTgtFields = page + 0x600u64
+    rawWriteU8(innerTgtTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(innerTgtTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(innerTgtTi + TI_OFF_FIELDS, innerTgtFields)
+    rawWriteU64(innerTgtFields, anyTi)
+
+    let outerSrcTi = page + 0x680u64
+    let outerSrcFields = page + 0x700u64
+    let outerSrcOffs = page + 0x720u64
+    rawWriteU8(outerSrcTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(outerSrcTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(outerSrcTi + TI_OFF_FIELDS, outerSrcFields)
+    rawWriteU64(outerSrcTi + TI_OFF_FIELD_OFFSETS, outerSrcOffs)
+    rawWriteU64(outerSrcFields, innerSrcTi)
+    rawWriteU32(outerSrcOffs, 16u32)
+
+    let outerTgtTi = page + 0x780u64
+    let outerTgtFields = page + 0x800u64
+    rawWriteU8(outerTgtTi + TI_OFF_TYPE, UInt8(TI_KIND_TUPLE))
+    timWriteU16LE(outerTgtTi + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(outerTgtTi + TI_OFF_FIELDS, outerTgtFields)
+    rawWriteU64(outerTgtFields, innerTgtTi)
+
+    let funcObj = page + 0x900u64
+    rawWriteU64(funcObj, funcTi)
+
+    // Boxed outer tuple: header(8) + outerOff(16) + innerOff(8) = +32 bytes from outerObj.
+    let outerObj = page + 0xA00u64
+    rawWriteU64(outerObj, outerSrcTi)
+    let expectedSlot = outerObj + 8u64 + 16u64 + 8u64
+    rawWriteU64(expectedSlot, funcObj)
+
+    g_w31HookBase = 0u64
+    g_w31HookSlot = 0u64
+    g_w31HookCalls = 0u64
+    let hookFn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = w31OopLoadHook
+    let prevHook = loaderSetRuntimeHook(LOADER_HOOK_OOP_LOAD, UInt64(CPointer<Unit>(hookFn).toUIntNative()))
+    let ok = loaderIsTupleTypeOf(outerObj, 0u64, outerTgtTi)
+    let _ = loaderSetRuntimeHook(LOADER_HOOK_OOP_LOAD, prevHook)
+
+    if (!ok) {
+        let _ = vmemRelease(page, 8192u64)
+        return 3i32
+    }
+    if (g_w31HookCalls != 1u64 || g_w31HookBase != outerObj || g_w31HookSlot != expectedSlot) {
+        let _ = vmemRelease(page, 8192u64)
+        return 4i32
+    }
+
+    // Null field entry inside non-null fields array must also return false cleanly.
+    rawWriteU64(innerSrcFields, 0u64)
+    if (loaderIsTupleTypeOf(outerObj, 0u64, outerTgtTi)) {
+        let _ = vmemRelease(page, 8192u64)
+        return 5i32
+    }
+
+    let _ = vmemRelease(page, 8192u64)
+    return 0i32
+}

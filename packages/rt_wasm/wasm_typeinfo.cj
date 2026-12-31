@@ -193,7 +193,7 @@ func typeSize(ti: UInt32): UInt32 {
             cjwFail(CJW_ERR_UNSUPPORTED, CJW_RC_TYPEQUERY)
             return 0u32
         }
-        let a = UInt32(wasmReadU8(comp + CJW_TI_ALIGN_OFFSET))
+        let a = if (cjwTiKind(comp) < 0i8) { 4u32 } else { UInt32(wasmReadU8(comp + CJW_TI_ALIGN_OFFSET)) }
         let csize = typeSize(comp)
         var total: UInt32 = 0u32
         var i: UInt32 = 0u32

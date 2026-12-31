@@ -1606,6 +1606,9 @@ func darwinEpollCtlCompat(kq: Int32, op: Int32, fd: Int32, evAddr: UInt64): SysR
         let r2 = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_WRITE)
         return if (r1.isOk() || r2.isOk()) { SysResult.make(0i64) } else { r1 }
     }
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD) {
+        return SysResult.make(-Int64(SYS_EINVAL))
+    }
     if (evAddr == 0u64) { return SysResult.make(-Int64(SYS_EINVAL)) }
     let events = darwinReadU32(evAddr)
     let udata = darwinEpollReadUdata(evAddr)
@@ -1637,6 +1640,9 @@ func darwinEpollCtlCompat(kq: Int32, op: Int32, fd: Int32, evAddr: UInt64): SysR
     }
     if (write) {
         res = sysDarwinKqueueAdd(kq, fd, DARWIN_EVFILT_WRITE, kflags, udata)
+        if (res.isErr() && read && op == EPOLL_CTL_ADD) {
+            let _ = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_READ)
+        }
     }
     return res
 }

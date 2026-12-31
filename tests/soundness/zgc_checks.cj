@@ -1545,3 +1545,43 @@ func zgcCopySmallFastOverlap(): Int32 {
     let _ = vmemRelease(buf, 4096u64)
     return 0i32
 }
+
+// Regression test for Wave 31 F10: zUpdateDynamicTenuring must not overflow on
+// shift comparisons when currSum >= 2^62 and must sample age-15 bucket (a <= 15).
+@C
+@OverflowWrapping
+func wave31ZgcDynamicTenuring(): Int32 {
+    let h = zRuntimeHeapInit(256u64 << 20u64, 512u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+    zSetDynamicTenuring(h, true)
+    let savedStress = g_zGcStress
+    g_zGcStress = 0u64
+
+    // 1. Shift-overflow witness: prevSum = 1, currSum = 0x4000_0000_0000_0000.
+    // maxCap = 256 MiB, totalYoungLive = 16 MiB => logRes = 4.
+    // With currSum >> prevSum, tenuring must drop to logRes - 2 = 2 (NOT jump to 7).
+    var liveByAge = VArray<UInt64, $16>(repeat: 0u64)
+    liveByAge[0] = 1u64
+    liveByAge[1] = 0x4000_0000_0000_0000u64
+    zSt(h + ZH_TENURING, 5u64)
+    zUpdateDynamicTenuring(h, liveByAge, 16u64 << 20u64, 10u64)
+    let chosen1 = zLd(h + ZH_TENURING)
+    if (chosen1 != 2u64) {
+        g_zGcStress = savedStress
+        return 2i32
+    }
+
+    // 2. Age-15 bucket sampling: only ages 14 and 15 populated with 8:1 decay.
+    // With a <= 15, prevSum = 8192 >= 4 * 1024 => raw = logRes + 3 = 7 (not 4).
+    var liveAge15 = VArray<UInt64, $16>(repeat: 0u64)
+    liveAge15[14] = 8192u64
+    liveAge15[15] = 1024u64
+    zSt(h + ZH_TENURING, 5u64)
+    zUpdateDynamicTenuring(h, liveAge15, 16u64 << 20u64, 15u64)
+    let chosen2 = zLd(h + ZH_TENURING)
+    g_zGcStress = savedStress
+    if (chosen2 != 7u64) {
+        return 3i32
+    }
+    return 0i32
+}

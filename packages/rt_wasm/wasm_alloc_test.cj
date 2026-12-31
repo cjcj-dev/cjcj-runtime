@@ -1073,6 +1073,13 @@ func testTypeInfoSameTypeAndBounds(): Unit {
         let tooMany = CJ_MCC_GetOrCreateTypeInfo(tupleTt, 256u32, manyArgs)
         check(tooMany == 0u32 && g_lastErrorCode == CJW_ERR_UNSUPPORTED && g_instCount == instBefore, 93u32)
         g_lastErrorCode = CJW_ERR_NONE
+
+        // Wave 31 F7: VArray of reference component with instance alignment 8 must use pointer alignment 4.
+        let refComp = makeTypeInfo(CJW_KIND_CLASS, 16u32, 0u32)
+        wasmWriteU8(refComp + CJW_TI_ALIGN_OFFSET, 8u8)
+        let refVa = makeTypeInfo(CJW_KIND_VARRAY, 0u32, refComp)
+        wasmWriteU16(refVa + CJW_TI_FIELDNUM_OFFSET, 3u16)
+        check(typeSize(refVa) == 12u32, 994u32)
     }
 }
 
