@@ -569,6 +569,29 @@ def main():
     guard2(root, report)
     guard3(root, report)
 
+    darwin_macro_findings = []
+    for asm_path in sorted((root / "packages" / "rt_asm" / "src" / "asm").glob("*darwin*.cj")):
+        rel = asm_path.relative_to(root)
+        in_paramless_macro = None
+        for lineno, line in enumerate(asm_path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.split("//", 1)[0].split("#", 1)[0].strip()
+            m_start = re.match(r"^\.macro\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$", stripped)
+            if m_start:
+                name, rest = m_start.group(1), m_start.group(2).strip()
+                in_paramless_macro = name if not rest else None
+                continue
+            if re.match(r"^\.endm\b", stripped):
+                in_paramless_macro = None
+                continue
+            if in_paramless_macro is not None:
+                m_bad = re.search(r"(?<!\$)\$[0-9]", stripped)
+                if m_bad:
+                    darwin_macro_findings.append(
+                        f"{rel}:{lineno}: parameterless Darwin .macro {in_paramless_macro} contains "
+                        f"'{m_bad.group(0)}' (Mach-O MC expands $[0-9] as empty positional arg; use .equ or $$): {stripped}"
+                    )
+    report.guard("guard5 darwin_paramless_macro_imm", darwin_macro_findings)
+
     findings = []
     runtime_contract(root, findings)
     report.guard("guard4 abi:runtime", findings)

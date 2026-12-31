@@ -1401,6 +1401,9 @@ l___cj_personality_v0$:
     .cfi_endproc
 
 // 9d. _CJ_MCC_HandleSafepoint & _CJ_MCC_HandleReturnSafepoint (120B GPRs + 264B XMMs)
+// Note: LLVM MC expands $[0-9] as positional args inside parameterless Darwin .macro blocks
+// (AsmParser.cpp:expandMacro), so use a symbolic .equ constant instead of a numeric $264.
+.equ L_SAVE_ALL_XMM_BYTES, 264
 .macro SaveAllRegsX64
     pushq %rbp
     .cfi_def_cfa_offset 16
@@ -1437,7 +1440,7 @@ l___cj_personality_v0$:
     .cfi_rel_offset %r14, -112
     pushq %r15
     .cfi_rel_offset %r15, -120
-    subq  $264, %rsp
+    subq  $L_SAVE_ALL_XMM_BYTES, %rsp
     movapd %xmm0,   0(%rsp)
     movapd %xmm1,  16(%rsp)
     movapd %xmm2,  32(%rsp)
@@ -1473,7 +1476,7 @@ l___cj_personality_v0$:
     movapd 208(%rsp), %xmm13
     movapd 224(%rsp), %xmm14
     movapd 240(%rsp), %xmm15
-    addq  $264, %rsp
+    addq  $L_SAVE_ALL_XMM_BYTES, %rsp
     popq  %rax
     popq  %r14
     popq  %r13
