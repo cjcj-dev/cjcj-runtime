@@ -280,7 +280,9 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     wave32ConfigKeysAndDecimal wave32PrettyOrderPrefix wave32DarwinBroadcastOpt \
     wave32DemangleFileNumberAfterCount \
     wave33SymbolNameAllocFailure wave33PendingInitUnload wave33PrettyU64NoScratch wave33PosNumberRejectsZero \
-    wave33StartCasBeforeMonitor wave33WriteGenericFullSize wave33DarwinUnixPathTruncation; do
+    wave33StartCasBeforeMonitor wave33WriteGenericFullSize wave33DarwinUnixPathTruncation \
+    wave35LockdepAddressReuse wave35LockdepMovedMutex wave35LockdepRetire \
+    wave35AcceptRearm wave35DrainSingleRecycle; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
@@ -375,6 +377,20 @@ if LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_
 else
     rc=$?
     echo "FAIL enumReflect ($rc)"
+    failed=1
+fi
+# Live managed test: strict lockdep must not trap when the collector reuses or moves mutexes.
+"$sdk/bin/cjc" "$root/tests/soundness/lockdep_gc_reuse.cj" -O2 \
+    -L "$build/out/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -o "$build/lockdep_gc_reuse"
+if CJCJ_RT_LOCKDEP=strict \
+    LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    timeout 30 "$build/lockdep_gc_reuse"; then
+    echo "PASS lockdepGcReuse"
+else
+    rc=$?
+    echo "FAIL lockdepGcReuse ($rc)"
     failed=1
 fi
 exit "$failed"

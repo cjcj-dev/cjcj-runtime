@@ -203,6 +203,7 @@ func waitSetDestroy(node: UInt64): Unit {
 @NoStackGrow
 @NoWriteBarrierRec
 func mutexWaitDestroy(node: UInt64): Unit {
+    syncLockdepRetire(node)
     let _ = schedLiveSemaDelete(node)
     let _ = liveHook(HOOK_WEAK_FREE, rawReadU64(node + NODE_SLOT), 0u64, 0u64)
     nodeFree(node)

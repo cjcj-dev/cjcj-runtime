@@ -52,6 +52,11 @@ const SHD_OFF_ACCEPT_UD: UInt64 = 48u64     // UInt64
 const SHD_OFF_ACCEPTED: UInt64 = 56u64      // UInt64
 const SHD_OFF_REQS: UInt64 = 64u64          // UInt64
 const SHD_OFF_REUSEPORT: UInt64 = 72u64     // UInt32
+const SHD_OFF_ACCEPT_REARM: UInt64 = 76u64  // UInt32, accept must be armed again
+const SHD_OFF_ACCEPT_RETRY: UInt64 = 80u64  // UInt64, earliest monotonic time to arm, 0 = now
+
+// An accept that is out of descriptors or memory fails again at once, so it waits.
+const ACCEPT_BACKOFF_NS: UInt64 = 10_000_000u64
 
 // Line 1 (128..255): cross-thread control & telemetry (isolated from Line 0)
 const SHD_OFF_STOP: UInt64 = 128u64         // UInt32 atomic
@@ -279,8 +284,43 @@ public func ioUringShardArmAccept(shard: UInt64): Bool {
     rawWriteU64(shard + SHD_OFF_ACCEPT_UD, ud)
     rawWriteU32(shard + SHD_OFF_ACCEPT_ARMED, 1u32)
     rawWriteU32(shard + SHD_OFF_ACCEPT_CANCEL, 0u32)
+    rawWriteU32(shard + SHD_OFF_ACCEPT_REARM, 0u32)
     rawWriteU32(shard + SHD_OFF_INFLIGHT, rawReadU32(shard + SHD_OFF_INFLIGHT) + 1u32)
     return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func shardMonotonicNanos(): UInt64 {
+    var ts = KernelTimespec()
+    return sysClockMonotonicNanos(unsafe { CPointer<KernelTimespec>(inout ts) })
+}
+
+// These errors describe the listener or the kernel, so arming again cannot succeed.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func acceptErrorIsPermanent(err: Int32): Bool {
+    // EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP, ECANCELED
+    return err == 9i32 || err == 22i32 || err == 88i32 || err == 95i32 || err == 125i32
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func acceptErrorNeedsBackoff(err: Int32): Bool {
+    // ENOMEM, ENFILE, EMFILE, ENOBUFS
+    return err == 12i32 || err == 23i32 || err == 24i32 || err == 105i32
+}
+
+// Arms accept again after an error or a full submission queue ended it. The shard loop
+// must call this on every iteration, before it submits, with a bounded wait.
+// Returns true when a new accept was queued. Owner-thread-only.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringShardServiceAccept(shard: UInt64): Bool {
+    if (shard == 0u64 || rawReadU32(shard + SHD_OFF_ACCEPT_REARM) == 0u32 || ioUringShardShouldStop(shard)) {
+        return false
+    }
+    let retryAt = rawReadU64(shard + SHD_OFF_ACCEPT_RETRY)
+    if (retryAt != 0u64 && shardMonotonicNanos() < retryAt) { return false }
+    return ioUringShardArmAccept(shard)
 }
 
 // Must be called on the OS thread that owns this shard (satisfies SINGLE_ISSUER).
@@ -339,6 +379,8 @@ public func ioUringShardInitOnThread(group: UInt64, shardIdx: UInt32,
     rawWriteU64(shd + SHD_OFF_ACCEPT_UD, 0u64)
     rawWriteU64(shd + SHD_OFF_ACCEPTED, 0u64)
     rawWriteU64(shd + SHD_OFF_REQS, 0u64)
+    rawWriteU32(shd + SHD_OFF_ACCEPT_REARM, 0u32)
+    rawWriteU64(shd + SHD_OFF_ACCEPT_RETRY, 0u64)
     rawWriteU32(shd + SHD_OFF_REUSEPORT, if (lfd >= 0i32) { 1u32 } else { 0u32 })
 
     if (lfd >= 0i32) {
@@ -392,9 +434,16 @@ public func ioUringShardOnAcceptCqe(shard: UInt64, ud: UInt64, res: Int32, flags
         rawWriteU64(shard + SHD_OFF_ACCEPT_UD, 0u64)
         let inf = rawReadU32(shard + SHD_OFF_INFLIGHT)
         if (inf > 0u32) { rawWriteU32(shard + SHD_OFF_INFLIGHT, inf - 1u32) }
-        // Rearm multishot accept only if still running and not stopping.
-        if (!ioUringShardShouldStop(shard) && res >= 0i32) {
-            let _ = ioUringShardArmAccept(shard)
+        // A failed arm keeps the request pending for ioUringShardServiceAccept.
+        if (!ioUringShardShouldStop(shard) && (res >= 0i32 || !acceptErrorIsPermanent(-res))) {
+            let retryAt = if (res < 0i32 && acceptErrorNeedsBackoff(-res)) {
+                shardMonotonicNanos() + ACCEPT_BACKOFF_NS
+            } else {
+                0u64
+            }
+            rawWriteU64(shard + SHD_OFF_ACCEPT_RETRY, retryAt)
+            rawWriteU32(shard + SHD_OFF_ACCEPT_REARM, 1u32)
+            let _ = ioUringShardServiceAccept(shard)
         }
     }
     if (res >= 0i32) {

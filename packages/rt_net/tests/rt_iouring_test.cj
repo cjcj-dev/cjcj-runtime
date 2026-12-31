@@ -474,6 +474,7 @@ func shardHttpEchoThread(argAddr: UInt64): UInt64 {
 
     var totalInflight = 0u32
     while (!ioUringShardShouldStop(shd) || totalInflight != 0u32) {
+        let _ = ioUringShardServiceAccept(shd)
         let minWait = if (ioUringPendingSqes(ring) > 0u32 || ioUringReadyCqes(ring) > 0u32) { 0u32 } else { 1u32 }
         let n = ioUringSubmitAndDrain(ring, minWait, 2_000_000u64, udPtr, resPtr, flgPtr, 64u32)
         if (n <= 0i32) { continue }

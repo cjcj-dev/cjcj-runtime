@@ -13,6 +13,10 @@
 //   deadlocking: records the violation witness, writes a diagnostic line to stderr,
 //   and traps via `cjTrap()` in `strict` mode (keeping the recorded graph acyclic).
 //
+// Nodes are keyed by the mutex's off-heap wait node, not by the mutex address: the
+// collector may move a held mutex, and a new mutex may reuse a dead one's address.
+// `syncLockdepRetire` forgets a lock when its wait node is freed.
+//
 // 100% `--freestanding`, `@NoHeapAlloc`, `@NoStackGrow`, `@NoWriteBarrierRec`, zero libc.
 
 package rt_sync
@@ -62,7 +66,8 @@ const LD_OFF_THREADS: UInt64 = 139520u64     // 8448 + 1024 * 128
 const LD_OFF_VISITED: UInt64 = 180480u64     // 139520 + 256 * 160
 const LD_OFF_HELD_MASK: UInt64 = 180608u64   // 180480 + 128
 const LD_OFF_QUEUE: UInt64 = 180736u64       // 180608 + 128
-const LD_STATE_BYTES: UInt64 = 188416u64     // 46 * 4096
+const LD_OFF_ADDRS: UInt64 = 188416u64       // last seen mutex address per node, for reports
+const LD_STATE_BYTES: UInt64 = 196608u64     // 48 * 4096
 
 // Literal-initialized freestanding globals (zero bytes committed when OFF).
 var g_lockdepMode: UInt32 = 0u32
@@ -205,24 +210,93 @@ public func syncLockdepHeldDepth(tid: UInt64): UInt32 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func lockdepGetOrAllocNode(st: UInt64, lockAddr: UInt64): UInt32 {
-    if (lockAddr == 0u64) { return LD_NODE_NONE }
+func lockdepGetOrAllocNode(st: UInt64, lockId: UInt64, lockAddr: UInt64): UInt32 {
+    if (lockId == 0u64) { return LD_NODE_NONE }
     let count = UInt64(rawReadU32(st + LD_OFF_NODE_COUNT))
+    var free = count
     var i = 0u64
     while (i < count) {
-        if (rawReadU64(st + LD_OFF_NODES + i * 8u64) == lockAddr) {
+        let key = rawReadU64(st + LD_OFF_NODES + i * 8u64)
+        if (key == lockId) {
+            rawWriteU64(st + LD_OFF_ADDRS + i * 8u64, lockAddr)
             return UInt32(i)
         }
+        if (key == 0u64 && free == count) { free = i }
         i += 1u64
     }
     // BOUNDED_CACHE_OK: diagnostic lockdep table caps distinct tracked locks and counts overflow.
-    if (count >= LD_MAX_LOCKS) {
+    if (free >= LD_MAX_LOCKS) {
         rawWriteU64(st + LD_OFF_OVERFLOWS, rawReadU64(st + LD_OFF_OVERFLOWS) + 1u64)
         return LD_NODE_NONE
     }
-    rawWriteU64(st + LD_OFF_NODES + count * 8u64, lockAddr)
-    rawWriteU32(st + LD_OFF_NODE_COUNT, UInt32(count + 1u64))
-    return UInt32(count)
+    rawWriteU64(st + LD_OFF_NODES + free * 8u64, lockId)
+    rawWriteU64(st + LD_OFF_ADDRS + free * 8u64, lockAddr)
+    if (free == count) { rawWriteU32(st + LD_OFF_NODE_COUNT, UInt32(count + 1u64)) }
+    return UInt32(free)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func lockdepFindNode(st: UInt64, lockId: UInt64): UInt32 {
+    let count = UInt64(rawReadU32(st + LD_OFF_NODE_COUNT))
+    var i = 0u64
+    while (i < count) {
+        if (rawReadU64(st + LD_OFF_NODES + i * 8u64) == lockId) { return UInt32(i) }
+        i += 1u64
+    }
+    return LD_NODE_NONE
+}
+
+// Drops the innermost entry of `nodeId` from a held stack. An empty stack frees its slot.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func lockdepStackRemove(slot: UInt64, nodeId: UInt32): Unit {
+    let depth = rawReadU32(slot + 8u64)
+    var idx = Int64(depth) - 1
+    while (idx >= 0) {
+        if (rawReadU32(slot + 16u64 + UInt64(idx) * 4u64) == nodeId) {
+            var shift = UInt64(idx)
+            let last = UInt64(depth) - 1u64
+            while (shift < last) {
+                rawWriteU32(slot + 16u64 + shift * 4u64, rawReadU32(slot + 16u64 + (shift + 1u64) * 4u64))
+                shift += 1u64
+            }
+            rawWriteU32(slot + 8u64, depth - 1u32)
+            if (depth == 1u32) { rawWriteU64(slot, 0u64) }
+            return
+        }
+        idx -= 1
+    }
+}
+
+// Forgets a dead lock: its node, every edge to or from it, and any stale held entry.
+// Must run before the memory behind `lockId` can be handed to another mutex.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func syncLockdepRetire(lockId: UInt64): Unit {
+    let sp = unsafe { CPointer<UInt64>(inout g_lockdepState) }
+    if (lockId == 0u64 || atomicLoadAcquireU64(sp) == 0u64) { return }
+    lockdepSpinLock()
+    let st = atomicLoadAcquireU64(sp)
+    let nodeId = lockdepFindNode(st, lockId)
+    if (nodeId != LD_NODE_NONE) {
+        let id = UInt64(nodeId)
+        rawWriteU64(st + LD_OFF_NODES + id * 8u64, 0u64)
+        rawWriteU64(st + LD_OFF_ADDRS + id * 8u64, 0u64)
+        rawMemZero(st + LD_OFF_ADJ + id * LD_ROW_BYTES, LD_ROW_BYTES)
+        let keep = !(1u64 << (id & 63u64))
+        let count = UInt64(rawReadU32(st + LD_OFF_NODE_COUNT))
+        var i = 0u64
+        while (i < count) {
+            let word = st + LD_OFF_ADJ + i * LD_ROW_BYTES + (id >> 6u64) * 8u64
+            rawWriteU64(word, rawReadU64(word) & keep)
+            i += 1u64
+        }
+        i = 0u64
+        while (i < LD_MAX_THREADS) {
+            let slot = st + LD_OFF_THREADS + i * LD_THR_STRIDE
+            if (rawReadU64(slot) != 0u64) { lockdepStackRemove(slot, nodeId) }
+            i += 1u64
+        }
+    }
+    lockdepSpinUnlock()
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -378,7 +452,7 @@ func lockdepCheckLocked(st: UInt64, slot: UInt64, tid: UInt64, targetId: UInt32,
     }
     let cycleHit = lockdepFindReachableHeld(st, targetId)
     if (cycleHit != LD_NODE_NONE) {
-        let fromAddr = rawReadU64(st + LD_OFF_NODES + UInt64(cycleHit) * 8u64)
+        let fromAddr = rawReadU64(st + LD_OFF_ADDRS + UInt64(cycleHit) * 8u64)
         rawWriteU64(st + LD_OFF_VIOLATIONS, rawReadU64(st + LD_OFF_VIOLATIONS) + 1u64)
         rawWriteU64(st + LD_OFF_LAST_FROM, fromAddr)
         rawWriteU64(st + LD_OFF_LAST_TO, targetAddr)
@@ -397,14 +471,14 @@ func lockdepCheckLocked(st: UInt64, slot: UInt64, tid: UInt64, targetId: UInt32,
 
 // Fast combined check + push for uncontended blocking lock acquisition.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func syncLockdepCheckAndAcquire(tid: UInt64, lockAddr: UInt64): Unit {
+func syncLockdepCheckAndAcquire(tid: UInt64, lockId: UInt64, lockAddr: UInt64): Unit {
     let mode = syncLockdepGetMode()
-    if (mode == LOCKDEP_MODE_OFF || tid == 0u64 || lockAddr == 0u64) { return }
+    if (mode == LOCKDEP_MODE_OFF || tid == 0u64 || lockId == 0u64) { return }
     lockdepSpinLock()
     let st = lockdepEnsureState()
     var violated = false
     if (st != 0u64) {
-        let nodeId = lockdepGetOrAllocNode(st, lockAddr)
+        let nodeId = lockdepGetOrAllocNode(st, lockId, lockAddr)
         let slot = lockdepFindThreadSlot(st, tid, true)
         if (nodeId != LD_NODE_NONE && slot != 0u64) {
             violated = lockdepCheckLocked(st, slot, tid, nodeId, lockAddr)
@@ -421,14 +495,14 @@ func syncLockdepCheckAndAcquire(tid: UInt64, lockAddr: UInt64): Unit {
 // Contended blocking path: check order BEFORE blocking so live AB-BA deadlocks
 // are caught immediately instead of hanging.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func syncLockdepBeforeLock(tid: UInt64, lockAddr: UInt64): Unit {
+func syncLockdepBeforeLock(tid: UInt64, lockId: UInt64, lockAddr: UInt64): Unit {
     let mode = syncLockdepGetMode()
-    if (mode == LOCKDEP_MODE_OFF || tid == 0u64 || lockAddr == 0u64) { return }
+    if (mode == LOCKDEP_MODE_OFF || tid == 0u64 || lockId == 0u64) { return }
     lockdepSpinLock()
     let st = lockdepEnsureState()
     var violated = false
     if (st != 0u64) {
-        let nodeId = lockdepGetOrAllocNode(st, lockAddr)
+        let nodeId = lockdepGetOrAllocNode(st, lockId, lockAddr)
         let slot = lockdepFindThreadSlot(st, tid, false)
         if (nodeId != LD_NODE_NONE && slot != 0u64) {
             violated = lockdepCheckLocked(st, slot, tid, nodeId, lockAddr)
@@ -443,12 +517,12 @@ func syncLockdepBeforeLock(tid: UInt64, lockAddr: UInt64): Unit {
 
 // Push onto the thread's held stack after a contended acquire or tryLock succeeds.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func syncLockdepAfterAcquire(tid: UInt64, lockAddr: UInt64): Unit {
-    if (!syncLockdepEnabled() || tid == 0u64 || lockAddr == 0u64) { return }
+func syncLockdepAfterAcquire(tid: UInt64, lockId: UInt64, lockAddr: UInt64): Unit {
+    if (!syncLockdepEnabled() || tid == 0u64 || lockId == 0u64) { return }
     lockdepSpinLock()
     let st = lockdepEnsureState()
     if (st != 0u64) {
-        let nodeId = lockdepGetOrAllocNode(st, lockAddr)
+        let nodeId = lockdepGetOrAllocNode(st, lockId, lockAddr)
         let slot = lockdepFindThreadSlot(st, tid, true)
         if (nodeId != LD_NODE_NONE && slot != 0u64) {
             lockdepStackPush(st, slot, nodeId)
@@ -457,44 +531,17 @@ func syncLockdepAfterAcquire(tid: UInt64, lockAddr: UInt64): Unit {
     lockdepSpinUnlock()
 }
 
-// Removes `lockAddr` from `tid`'s held stack on final release (supports hand-over-hand unlock).
+// Removes `lockId` from `tid`'s held stack on final release (supports hand-over-hand unlock).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func syncLockdepOnRelease(tid: UInt64, lockAddr: UInt64): Unit {
-    if (!syncLockdepEnabled() || tid == 0u64 || lockAddr == 0u64) { return }
+func syncLockdepOnRelease(tid: UInt64, lockId: UInt64): Unit {
+    if (!syncLockdepEnabled() || tid == 0u64 || lockId == 0u64) { return }
     lockdepSpinLock()
     let st = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_lockdepState) })
     if (st != 0u64) {
         let slot = lockdepFindThreadSlot(st, tid, false)
         if (slot != 0u64) {
-            let depth = rawReadU32(slot + 8u64)
-            let count = UInt64(rawReadU32(st + LD_OFF_NODE_COUNT))
-            var nodeId = LD_NODE_NONE
-            var k = 0u64
-            while (k < count) {
-                if (rawReadU64(st + LD_OFF_NODES + k * 8u64) == lockAddr) {
-                    nodeId = UInt32(k)
-                    break
-                }
-                k += 1u64
-            }
-            if (nodeId != LD_NODE_NONE && depth > 0u32) {
-                var idx = Int64(depth) - 1
-                while (idx >= 0) {
-                    if (rawReadU32(slot + 16u64 + UInt64(idx) * 4u64) == nodeId) {
-                        var shift = UInt64(idx)
-                        let last = UInt64(depth) - 1u64
-                        while (shift < last) {
-                            rawWriteU32(slot + 16u64 + shift * 4u64, rawReadU32(slot + 16u64 + (shift + 1u64) * 4u64))
-                            shift += 1u64
-                        }
-                        let newDepth = depth - 1u32
-                        rawWriteU32(slot + 8u64, newDepth)
-                        if (newDepth == 0u32) { rawWriteU64(slot, 0u64) }
-                        break
-                    }
-                    idx -= 1
-                }
-            }
+            let nodeId = lockdepFindNode(st, lockId)
+            if (nodeId != LD_NODE_NONE) { lockdepStackRemove(slot, nodeId) }
         }
     }
     lockdepSpinUnlock()

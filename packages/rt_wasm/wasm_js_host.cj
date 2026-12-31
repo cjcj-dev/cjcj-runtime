@@ -278,19 +278,15 @@ public func __wasi_environ_get(pointers: UInt32, buf: UInt32): UInt32 {
     return JS_SUCCESS
 }
 
-// Remaining time of a clock subscription. Bit 0 of the flags marks an absolute deadline.
+// Remaining time of a clock subscription at the given clock samples. Bit 0 of the flags marks an absolute deadline.
 @When[os == "JS"]
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-func jsPollDelay(sub: UInt32): UInt64 {
+func jsPollDelay(sub: UInt32, wall: UInt64, mono: UInt64): UInt64 {
     let timeout = UInt64(wasmReadI64(sub + 24u32))
     if ((wasmReadU16(sub + 40u32) & 1u16) == 0u16) { return timeout }
-    let now = if (wasmReadU32(sub + 16u32) == 0u32) {
-        UInt64(unsafe { cjw_js_clock_wall_ns() })
-    } else {
-        UInt64(unsafe { cjw_js_clock_mono_ns() })
-    }
+    let now = if (wasmReadU32(sub + 16u32) == 0u32) { wall } else { mono }
     return if (timeout > now) { timeout - now } else { 0u64 }
 }
 
@@ -303,11 +299,15 @@ func jsPollDelay(sub: UInt32): UInt64 {
 @OverflowWrapping
 public func __wasi_poll_oneoff(subs: UInt32, events: UInt32, count: UInt32, result: UInt32): UInt32 {
     if (count == 0u32) { return JS_EINVAL }
+    // Both passes must see the same time. If the wall clock stepped back between two
+    // reads, no subscription would match the delay and the call would report no event.
+    let wall = UInt64(unsafe { cjw_js_clock_wall_ns() })
+    let mono = UInt64(unsafe { cjw_js_clock_mono_ns() })
     var delay = 0xFFFFFFFFFFFFFFFFu64
     var i = 0u32
     while (i < count) {
         let sub = subs + i * 48u32
-        let remaining = if (wasmReadU8(sub + 8u32) == 0u8) { jsPollDelay(sub) } else { 0u64 }
+        let remaining = if (wasmReadU8(sub + 8u32) == 0u8) { jsPollDelay(sub, wall, mono) } else { 0u64 }
         if (remaining < delay) { delay = remaining }
         i += 1u32
     }
@@ -317,7 +317,7 @@ public func __wasi_poll_oneoff(subs: UInt32, events: UInt32, count: UInt32, resu
     while (i < count) {
         let sub = subs + i * 48u32
         let tag = wasmReadU8(sub + 8u32)
-        if (tag != 0u8 || jsPollDelay(sub) <= delay) {
+        if (tag != 0u8 || jsPollDelay(sub, wall, mono) <= delay) {
             let event = events + ready * 32u32
             let userdata = wasmReadI64(sub)
             let fd = wasmReadU32(sub + 16u32)

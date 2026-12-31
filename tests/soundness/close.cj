@@ -460,6 +460,7 @@ func perPShardEchoWorker(argAddr: UInt64): UInt64 {
 
     var totalConnInFlight = 0u32
     while (!ioUringShardShouldStop(shd) || totalConnInFlight != 0u32) {
+        let _ = ioUringShardServiceAccept(shd)
         let n = ioUringSubmitAndDrain(ring, 1u32, 5_000_000u64, udPtr, resPtr, flgPtr, 32u32)
         if (n <= 0i32) { continue }
         ioUringBatchBegin(ring)
@@ -965,4 +966,114 @@ func wave33DarwinUnixPathTruncation(): Int32 {
     if (netDarwinSockAddrFromLinux(page, 110u32, dst, 128u32) != 0u32) { return 5i32 }
     let _ = vmemRelease(page, 4096u64)
     return 0i32
+}
+
+@FastNative
+foreign func getrlimit(resource: Int32, limit: CPointer<UInt64>): Int32
+@FastNative
+foreign func setrlimit(resource: Int32, limit: CPointer<UInt64>): Int32
+
+// Real descriptor exhaustion ends the multishot accept with EMFILE. Once descriptors are
+// available again, the shard must accept the connection that is still in the backlog.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave35AcceptRearm(): Int32 {
+    if (!ioUringIsSupported()) { return 1i32 }
+    let group = ioUringShardGroupCreate(1u32, 8u32, 0u32, 0u32)
+    let shd = ioUringShardPtr(group, 0u32)
+    var sa = VArray<UInt64, $4>(repeat: 0u64)
+    let saPtr = UInt64(unsafe { CPointer<UInt64>(inout sa).toUIntNative() })
+    rawWriteU32(saPtr, UInt32(NET_AF_INET))
+    rawWriteU32(saPtr + 4u64, 0x0100007fu32)
+    let sock = netPalCreateSocket(NET_AF_INET, NET_SOCK_STREAM, 0i32)
+    if (sock.isErr()) { return 2i32 }
+    let client = sock.valI32()
+
+    // The kernel samples the limit when accept is armed. Leave room for the ring and
+    // the listener only, which take the two lowest free descriptors.
+    var probe = VArray<Int32, $3>(repeat: -1i32)
+    var p = 0
+    while (p < 3) {
+        let r = netPalCreateSocket(NET_AF_INET, NET_SOCK_STREAM, 0i32)
+        if (r.isErr()) { return 3i32 }
+        probe[p] = r.valI32()
+        p += 1
+    }
+    let _ = netPalClose(probe[0])
+    let _ = netPalClose(probe[1])
+    let _ = netPalClose(probe[2])
+    var saved = VArray<UInt64, $2>(repeat: 0u64)
+    if (unsafe { getrlimit(7i32, CPointer<UInt64>(inout saved)) } != 0i32) { return 4i32 }
+    var low = VArray<UInt64, $2>(repeat: 0u64)
+    low[0] = UInt64(probe[2])
+    low[1] = saved[1]
+    if (unsafe { setrlimit(7i32, CPointer<UInt64>(inout low)) } != 0i32) { return 5i32 }
+    if (ioUringShardInitOnThread(group, 0u32, saPtr, 16u32, 16i32) != 0i32) { return 6i32 }
+    let ring = ioUringShardRing(shd)
+    var saLen = 16u32
+    if (netPalGetSockName(Int32(rawReadU32(shd + SHD_OFF_LISTEN_FD)), saPtr,
+        UInt64(unsafe { CPointer<UInt32>(inout saLen).toUIntNative() })).isErr()) { return 7i32 }
+    let _ = netPalConnect(client, saPtr, 16u32)
+
+    var ud = VArray<UInt64, $8>(repeat: 0u64)
+    var res = VArray<Int32, $8>(repeat: 0i32)
+    var flg = VArray<UInt32, $8>(repeat: 0u32)
+    let udPtr = UInt64(unsafe { CPointer<UInt64>(inout ud).toUIntNative() })
+    let resPtr = UInt64(unsafe { CPointer<Int32>(inout res).toUIntNative() })
+    let flgPtr = UInt64(unsafe { CPointer<UInt32>(inout flg).toUIntNative() })
+    var errors = 0u32
+    var accepted = -1i32
+    var round = 0u32
+    while (round < 200u32 && accepted < 0i32) {
+        let _ = ioUringShardServiceAccept(shd)
+        let n = ioUringSubmitAndDrain(ring, 1u32, 5_000_000u64, udPtr, resPtr, flgPtr, 8u32)
+        var k = 0
+        while (k < Int64(n)) {
+            if (res[k] == -24i32) { errors += 1u32 }
+            let fd = ioUringShardOnAcceptCqe(shd, ud[k], res[k], flg[k])
+            if (fd >= 0i32) { accepted = fd }
+            k += 1
+        }
+        // Stay exhausted for a while: retries must be paced, not spin.
+        if (round == 20u32) {
+            if (unsafe { setrlimit(7i32, CPointer<UInt64>(inout saved)) } != 0i32) { return 18i32 }
+        }
+        round += 1u32
+    }
+    if (errors == 0u32) { return 8i32 }
+    if (accepted < 0i32) { return 9i32 }
+    if (errors > 21u32) { return 10i32 }
+    let _ = netPalClose(accepted)
+    let _ = netPalClose(client)
+    if (ioUringShardTeardownOnThread(group, 0u32) != 0i32 || !ioUringShardGroupDestroy(group)) { return 11i32 }
+
+    // A full submission queue must leave the arm pending, and a permanent error must not.
+    let full = ioUringCreate(8u32, true)
+    let fakeGroup = ioUringShardGroupCreate(1u32, 8u32, 0u32, 0u32)
+    let fake = ioUringShardPtr(fakeGroup, 0u32)
+    if (full == 0u64 || fake == 0u64) { return 12i32 }
+    rawWriteU64(fake + SHD_OFF_RING, full)
+    rawWriteU32(fake + SHD_OFF_LISTEN_FD, 1000u32)
+    if (!ioUringShardArmAccept(fake)) { return 13i32 }
+    while (ioUringPrepNop(full, 0u64)) {}
+    if (ioUringShardOnAcceptCqe(fake, rawReadU64(fake + SHD_OFF_ACCEPT_UD), -103i32, 0u32) != -1i32 ||
+        rawReadU32(fake + SHD_OFF_ACCEPT_ARMED) != 0u32 || ioUringSubmit(full) < 0i32) { return 14i32 }
+    if (!ioUringShardServiceAccept(fake) || rawReadU32(fake + SHD_OFF_ACCEPT_ARMED) != 1u32) { return 15i32 }
+    let _ = ioUringShardOnAcceptCqe(fake, rawReadU64(fake + SHD_OFF_ACCEPT_UD), -9i32, 0u32)
+    if (ioUringShardServiceAccept(fake) || rawReadU32(fake + SHD_OFF_ACCEPT_ARMED) != 0u32) { return 16i32 }
+    ioUringDestroy(full)
+    return if (ioUringShardGroupDestroy(fakeGroup)) { 0i32 } else { 17i32 }
+}
+
+// A recycled slot is not live, so closing it again must not make it recyclable.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave35DrainSingleRecycle(): Int32 {
+    var d = ioUringDrainInit(3u64, 5u64)
+    let p = unsafe { CPointer<IoUringSlotDrain>(inout d) }
+    let _ = ioUringDrainBeginClose(p)
+    if (!ioUringDrainRecycle(p) || unsafe { p.read().gen } != 6u64) { return 1i32 }
+    let (target, cancel) = ioUringDrainBeginClose(p)
+    if (target != 0u64 || cancel != 0u64) { return 2i32 }
+    return if (ioUringDrainRecycle(p) || unsafe { p.read().gen } != 6u64) { 3i32 } else { 0i32 }
 }

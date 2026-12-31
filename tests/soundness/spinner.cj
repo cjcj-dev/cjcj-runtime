@@ -1,7 +1,7 @@
 package rt_sync
 
 import rt_asm.asmSetSyncHookTable
-import rt_mem.{atomicLoadU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32, MEMORY_ORDER_ACQUIRE}
+import rt_mem.{rawReadU32, rawReadU64, atomicLoadU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32, MEMORY_ORDER_ACQUIRE}
 import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, osAddrWakeAll32, SYS_ETIMEDOUT, KernelTimespec, sysNanosleep}
 
 @FastNative
@@ -424,4 +424,84 @@ func syncLockdepStrictTrap(): Int32 {
     syncMutexUnlock(mA)
     syncMutexUnlock(mB)
     return 0i32
+}
+
+// A new mutex at a dead mutex's address must not inherit its lock order.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave35LockdepAddressReuse(): Int32 {
+    var aBuf = VArray<UInt64, $8>(repeat: 0u64)
+    var bBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let a = UInt64(unsafe { CPointer<UInt64>(inout aBuf).toUIntNative() })
+    let b = UInt64(unsafe { CPointer<UInt64>(inout bBuf).toUIntNative() })
+    let _ = syncMutexInit(a)
+    let _ = syncMutexInit(b)
+    syncLockdepSetMode(LOCKDEP_MODE_WARN)
+    syncMutexLock(a)
+    syncMutexLock(b)
+    syncMutexUnlock(b)
+    syncMutexUnlock(a)
+    // The mutex at `a` dies and another one is created in the same memory.
+    let _ = syncMutexInit(a)
+    syncMutexLock(b)
+    syncMutexLock(a)
+    syncMutexUnlock(a)
+    syncMutexUnlock(b)
+    if (syncLockdepViolationCount() != 0u64) { return 1i32 }
+    // The order b -> new a is real, so its inversion must still be reported.
+    syncMutexLock(a)
+    syncMutexLock(b)
+    syncMutexUnlock(b)
+    syncMutexUnlock(a)
+    if (syncLockdepViolationCount() != 1u64 || syncLockdepLastViolationTo() != b) { return 2i32 }
+    return 0i32
+}
+
+// Releasing a mutex that moved while held must pop its held entry.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave35LockdepMovedMutex(): Int32 {
+    var fromBuf = VArray<UInt64, $8>(repeat: 0u64)
+    var toBuf = VArray<UInt64, $8>(repeat: 0u64)
+    let from = UInt64(unsafe { CPointer<UInt64>(inout fromBuf).toUIntNative() })
+    let to = UInt64(unsafe { CPointer<UInt64>(inout toBuf).toUIntNative() })
+    let _ = syncMutexInit(from)
+    syncLockdepSetMode(LOCKDEP_MODE_WARN)
+    let tid = currentTidU64()
+    syncMutexLock(from)
+    if (syncLockdepHeldDepth(tid) != 1u32) { return 1i32 }
+    var i = 0u64
+    while (i < 64u64) {
+        liveStore64(to + i, liveLoad64(from + i))
+        i += 8u64
+    }
+    syncMutexUnlock(to)
+    return if (syncLockdepHeldDepth(tid) == 0u32) { 0i32 } else { 2i32 }
+}
+
+// Retired locks release their table entry, edges and stale held entries.
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave35LockdepRetire(): Int32 {
+    syncLockdepSetMode(LOCKDEP_MODE_STRICT)
+    let keep = 0x10000u64
+    var i = 0u64
+    while (i < 3000u64) {
+        // Alternate the order around one long-lived lock, always with the same recycled id.
+        let first = if ((i & 1u64) == 0u64) { keep } else { 0x20000u64 }
+        let second = if ((i & 1u64) == 0u64) { 0x20000u64 } else { keep }
+        syncLockdepCheckAndAcquire(7u64, first, first)
+        syncLockdepCheckAndAcquire(7u64, second, second)
+        syncLockdepOnRelease(7u64, second)
+        syncLockdepOnRelease(7u64, first)
+        syncLockdepRetire(0x20000u64)
+        // Fill and drain distinct ids beyond the table capacity.
+        syncLockdepAfterAcquire(7u64, 0x100000u64 + i * 64u64, 1u64)
+        syncLockdepRetire(0x100000u64 + i * 64u64)
+        if (syncLockdepHeldDepth(7u64) != 0u32) { return 1i32 }
+        i += 1u64
+    }
+    let st = g_lockdepState
+    if (syncLockdepViolationCount() != 0u64) { return 2i32 }
+    return if (rawReadU64(st + LD_OFF_OVERFLOWS) == 0u64 && rawReadU32(st + LD_OFF_NODE_COUNT) == 2u32) { 0i32 } else { 3i32 }
 }

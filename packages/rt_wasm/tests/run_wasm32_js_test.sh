@@ -58,12 +58,14 @@ const strings = list => {
 const [args_count, args_len, args_read] = strings([file, ...args]);
 const [env_count, env_len, env_read] = strings(['CJ_JS_HOST=yes']);
 const calls = {};
+let wallReads = 0;
 const fail = (name, fields) => { throw Object.assign(new Error(name), fields); };
 const cj = {
   // Accept a few bytes at a time so that the guest must handle partial writes.
   write: (fd, ptr, len) => fd === 1 || fd === 2 ? writeSync(fd, bytes(ptr, Math.min(len, 7))) : -8,
   read: (fd, ptr, cap) => fd === 0 ? readSync(0, bytes(ptr, cap)) : -8,
-  clock_wall_ns: () => BigInt(Date.now()) * 1000000n,
+  // For pollstep, every wall clock read is one second behind the previous one.
+  clock_wall_ns: () => BigInt(Date.now()) * 1000000n - (file === 'pollstep.wasm' ? BigInt(wallReads++) * 1000000000n : 0n),
   clock_mono_ns: () => BigInt(Math.floor(performance.now() * 1e6)),
   random_fill: (ptr, len) => { crypto.getRandomValues(bytes(ptr, len)); return 0; },
   sleep_ms: ms => { if (ms > 0n) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(ms)); return 0; },
@@ -161,6 +163,22 @@ main(): Int64 {
 }
 EOF
 
+cat > pollstep.cj <<'EOF'
+foreign func __wasi_clock_time_get(id: UInt32, precision: UInt64, out: CPointer<UInt64>): UInt32
+foreign func __wasi_poll_oneoff(subs: CPointer<UInt64>, events: CPointer<UInt64>, count: UInt32, ready: CPointer<UInt32>): UInt32
+main(): Int64 {
+    var now = 0u64; var ready = 9u32
+    var sub = VArray<UInt64, $6>(repeat: 0); var event = VArray<UInt64, $4>(repeat: 0)
+    unsafe {
+        if (__wasi_clock_time_get(0, 0, inout now) != 0) { return 1 }
+        // An absolute wall clock deadline that passes while the clock steps back.
+        sub[0] = 77; sub[3] = now + 5000000; sub[5] = 1
+        if (__wasi_poll_oneoff(inout sub, inout event, 1, inout ready) != 0) { return 2 }
+    }
+    println("ready ${ready} userdata ${event[0]}"); return 0
+}
+EOF
+
 # name, expected exit code, expected stdout
 check() {
     local name="$1" want_rc="$2" want="$3" rc=0
@@ -183,6 +201,7 @@ check spawn 0 "spawn 42"
 check env 7 "args 1 first env yes"
 check stdio 0 $'via libc\nstdin line one'
 grep -qx 'to stderr' stdio.err
+check pollstep 0 "ready 1 userdata 77"
 
 if [[ "${#builds[@]}" -gt 1 ]]; then
     # The SDK has no std built with atomics for wasm32-js. Link libc entry points instead.

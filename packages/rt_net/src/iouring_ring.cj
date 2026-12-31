@@ -131,6 +131,8 @@ public func ioUringDrainArm(d: CPointer<IoUringSlotDrain>, tag: UInt64): UInt64 
 public func ioUringDrainBeginClose(d: CPointer<IoUringSlotDrain>): (UInt64, UInt64) {
     unsafe {
         var s = d.read()
+        // Closing a recycled slot again would let it be recycled twice.
+        if (!s.live) { return (0u64, 0u64) }
         s.closing = true
         if (s.opArmed && !s.cancelPending && s.armedUd != 0u64) {
             s.cancelPending = true
