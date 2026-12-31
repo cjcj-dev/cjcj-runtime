@@ -75,6 +75,21 @@ globalAsm(#"
 // =============================================================================
 // Move the saved %rbp and return address over the two pushed stub arguments,
 // then drop the frame. The following pop and return then use the moved pair.
+// Linux keeps the CJ_MCC_C2NStubNoFP flag at -228(%rbp), and that entry skips the vector registers.
+.macro IfNoFP label
+    .ifdef .Llinux
+    cmpl    $0, -228(%rbp)
+    jne     \label
+    .endif
+.endm
+.macro LoadTls
+    callq   MRT_GetThreadLocalData@PLT
+    movq    %rax, %r15
+.endm
+.macro AlignedFunc name
+    .p2align 4
+    Func \name
+.endm
 .macro PopC2NFrame frame=.LC2N_STUB_FRAME_SIZE
     movq    0(%rbp), %r12
     movq    %r12, 16(%rbp)
@@ -112,14 +127,9 @@ globalAsm(#"
 
     // Save arg0..arg5 + %rax (varargs vector count)
     Spill   -48, rdi, rsi, rdx, rcx, r8, r9, rax
-    .ifdef .Llinux
-    cmpl    $0, -228(%rbp)
-    jne     .L_c2n_args_saved
-    .endif
+    IfNoFP .L_c2n_args_saved
     SpillXMM 0, 7, -112
-    .ifdef .Llinux
 .L_c2n_args_saved:
-    .endif
 
     Mark    unwindPCForC2NStubStart
     .ifdef .Llinux
@@ -185,40 +195,23 @@ globalAsm(#"
     movq    %rax, %rsp
     movl    $1, -228(%rbp)
     .endif
-.L_c2n_copy:
-    cmpq    %r13, %r14
-    jle     .L_c2n_copy_end
-    subq    $8, %r14
-    movq    0(%r14), %r15
-    pushq   %r15
-    jmp     .L_c2n_copy
-.L_c2n_copy_end:
+    CopyArgs c2n
 
     // Restore arg0..arg5 + %rax + xmm0..xmm7
     Reload  -48, rdi, rsi, rdx, rcx, r8, r9, rax
-    .ifdef .Llinux
-    cmpl    $0, -228(%rbp)
-    jne     .L_c2n_args_restored
-    .endif
+    IfNoFP .L_c2n_args_restored
     ReloadXMM 0, 7, -112
-    .ifdef .Llinux
 .L_c2n_args_restored:
-    .endif
 
     callq   *%r12
 
     // Save return registers (%rax, %rdx, %xmm0, %xmm1)
     movq    %rdx, -48(%rbp)
     movq    %rax, -56(%rbp)
-    .ifdef .Llinux
-    cmpl    $0, -228(%rbp)
-    jne     .L_c2n_result_saved
-    .endif
+    IfNoFP .L_c2n_result_saved
     movapd  %xmm0, -80(%rbp)
     movapd  %xmm1, -96(%rbp)
-    .ifdef .Llinux
 .L_c2n_result_saved:
-    .endif
 
     // Restore rsp prior to arg copy and leave saferegion / C2N context
     movq    -240(%rbp), %rsp
@@ -235,15 +228,10 @@ globalAsm(#"
     // Restore return registers
     movq    -48(%rbp), %rdx
     movq    -56(%rbp), %rax
-    .ifdef .Llinux
-    cmpl    $0, -228(%rbp)
-    jne     .L_c2n_result_restored
-    .endif
+    IfNoFP .L_c2n_result_restored
     movapd  -80(%rbp), %xmm0
     movapd  -96(%rbp), %xmm1
-    .ifdef .Llinux
 .L_c2n_result_restored:
-    .endif
 
     Mark    unwindPCForC2NStubEnd
     .cfi_remember_state
@@ -280,8 +268,7 @@ globalAsm(#"
 // =============================================================================
     .equ .LN2C_STUB_FRAME_SIZE, (8 * 38)
 
-    .p2align 4
-    Func    CJ_MCC_N2CStub
+    AlignedFunc CJ_MCC_N2CStub
 .L_n2c_range_start:
     Enter   .LN2C_STUB_FRAME_SIZE
 
@@ -327,16 +314,8 @@ globalAsm(#"
     jz      .L_n2c_copy
     movq    %rax, %rsp
     .endif
-.L_n2c_copy:
-    cmpq    %r13, %r14
-    jle     .L_n2c_copy_end
-    subq    $8, %r14
-    movq    0(%r14), %r15
-    pushq   %r15
-    jmp     .L_n2c_copy
-.L_n2c_copy_end:
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    CopyArgs n2c
+    LoadTls
 
     movq    $0, %rdi
     callq   MRT_SetNativeStackPin@PLT
@@ -412,8 +391,7 @@ globalAsm(#"
 .L_n2c_range_end:
     EndFunc CJ_MCC_N2CStub
 
-    .p2align 4
-    Func    ExecuteCangjieStub
+    AlignedFunc ExecuteCangjieStub
     PushCfi r15
     movq    %r8, %r15
     callq   *%rcx
@@ -422,8 +400,7 @@ globalAsm(#"
     EndFunc ExecuteCangjieStub
 
     .ifndef .Ldarwin
-    .p2align 4
-    Func    InitCJLibraryStub
+    AlignedFunc InitCJLibraryStub
     Enter
     movq    %rdi, %r11
     pushq   %r11
@@ -432,8 +409,7 @@ globalAsm(#"
     Leave
     EndFunc InitCJLibraryStub
 
-    .p2align 4
-    Func    ResolveCycleRefStub
+    AlignedFunc ResolveCycleRefStub
     Enter
     movq    %rdi, %r11
     pushq   %r11
@@ -446,8 +422,7 @@ globalAsm(#"
     .endif
 
     .ifdef .Lohos
-    .p2align 4
-    Func    CJ_MRT_ARKTS_CreateEngineStub
+    AlignedFunc CJ_MRT_ARKTS_CreateEngineStub
     Enter
     callq   CJ_MRT_ARKTS_CreateEngine@PLT
     movq    %rbp, %rsp
@@ -455,8 +430,7 @@ globalAsm(#"
     EndFunc CJ_MRT_ARKTS_CreateEngineStub
     .endif
 
-    .p2align 4
-    Func    ApplyCangjieMethodStub
+    AlignedFunc ApplyCangjieMethodStub
     Alias   ApplyCangjieMethodStubFloat32, ApplyCangjieMethodStub
     Alias   ApplyCangjieMethodStubFloat64, ApplyCangjieMethodStub
     Enter   .LN2C_STUB_FRAME_SIZE
@@ -520,8 +494,7 @@ globalAsm(#"
     .equ .LI2N_STUB_FRAME_SIZE, (8 * 30)
     .endif
 
-    .p2align 4
-    Func    CJ_MCC_I2NStub
+    AlignedFunc CJ_MCC_I2NStub
     Enter   .LI2N_STUB_FRAME_SIZE
     .ifdef .Ldarwin
     // The managed caller passes its ThreadLocalData* in %r9 only.
@@ -591,8 +564,7 @@ globalAsm(#"
     .equ .LAPPLYCJ_STUB_FRAME_SIZE, (8 * 12)
 
     .macro CalleeSavedRegistersStub, funcName, funcNameStub, allocation=0, throwRet=0, region=0
-    .p2align 4
-    Func    \funcNameStub
+    AlignedFunc \funcNameStub
     Enter   .LC2R_STUB_FRAME_SIZE
 
     SaveCallee -8
@@ -602,16 +574,14 @@ globalAsm(#"
     .endif
     callq   \funcName@PLT
     .if \region
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    LoadTls
     .else
     .ifdef .Llinux
     movq    cj_carrier_tls_slot@GOTTPOFF(%rip), %r15
     movq    %fs:(%r15), %r15
     .else
     movq    %rax, -8(%rbp)
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    LoadTls
     movq    -8(%rbp), %rax
     .endif
     .endif
@@ -645,13 +615,17 @@ globalAsm(#"
     EndFunc \funcNameStub
     .endm
 
-    .macro ApplyCJRegistersStub, funcName, funcNameStub, hasReceiver
+.macro C2RStubs allocation, names:vararg
+    .irp name, \names
+    CalleeSavedRegistersStub .LMCC_\name, CJ_MCC_\name, \allocation
+    .endr
+.endm
+.macro ApplyCJRegistersStub, funcName, funcNameStub, hasReceiver
     .ifdef .Ldarwin
     // Mach-O enters managed reflection calls without entry stack growth.
     CalleeSavedRegistersStub \funcName, \funcNameStub
     .else
-    .p2align 4
-    Func    \funcNameStub
+    AlignedFunc \funcNameStub
     Enter   .LAPPLYCJ_STUB_FRAME_SIZE
 
     SaveCallee -8
@@ -692,8 +666,7 @@ globalAsm(#"
     callq   MRT_DeleteC2NContext@PLT
     jmp     1b
 2:
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    LoadTls
 
     addq    $.LAPPLYCJ_STUB_FRAME_SIZE, %rsp
 
@@ -708,22 +681,11 @@ globalAsm(#"
     .p2align 6
     Global  unwindPCForC2RStubStart
     Label   unwindPCForC2RStubStart
-    CalleeSavedRegistersStub .LMCC_PackageInitBegin, CJ_MCC_PackageInitBegin
-    CalleeSavedRegistersStub .LMCC_PackageInitComplete, CJ_MCC_PackageInitComplete
-    CalleeSavedRegistersStub .LMCC_PackageInitFail, CJ_MCC_PackageInitFail
-    CalleeSavedRegistersStub .LMCC_PackageInitAbort, CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub .LMCC_NewObject, CJ_MCC_NewObject, 1
-    CalleeSavedRegistersStub .LMCC_NewWeakRefObject, CJ_MCC_NewWeakRefObject, 1
-    CalleeSavedRegistersStub .LMCC_NewObjArray, CJ_MCC_NewObjArray, 1
-    CalleeSavedRegistersStub .LMCC_NewArray, CJ_MCC_NewArray, 1
-    CalleeSavedRegistersStub .LMCC_NewArray8, CJ_MCC_NewArray8, 1
-    CalleeSavedRegistersStub .LMCC_NewArray16, CJ_MCC_NewArray16, 1
-    CalleeSavedRegistersStub .LMCC_NewArray32, CJ_MCC_NewArray32, 1
-    CalleeSavedRegistersStub .LMCC_NewArray64, CJ_MCC_NewArray64, 1
+    C2RStubs 0, PackageInitBegin, PackageInitComplete, PackageInitFail, PackageInitAbort
+    C2RStubs 1, NewObject, NewWeakRefObject, NewObjArray, NewArray, NewArray8, NewArray16, NewArray32
+    C2RStubs 1, NewArray64
     CalleeSavedRegistersStub .LMCC_InvokeGCImpl, CJ_MCC_InvokeGC
-    CalleeSavedRegistersStub .LMCC_ReferenceInvokeFinalize, CJ_MCC_ReferenceInvokeFinalize
-    CalleeSavedRegistersStub .LMCC_ReferenceWaitPending, CJ_MCC_ReferenceWaitPending
-    CalleeSavedRegistersStub .LMCC_OnFinalizerCreated, CJ_MCC_OnFinalizerCreated
+    C2RStubs 0, ReferenceInvokeFinalize, ReferenceWaitPending, OnFinalizerCreated
     CalleeSavedRegistersStub .LMCC_FillInStackTraceImpl, CJ_MCC_FillInStackTrace
     Alias   CJ_MCC_FillInStackTraceImpl, CJ_MCC_FillInStackTrace
     CalleeSavedRegistersStub .LMCC_StringDedupCanonicalImpl, CJ_MCC_StringDedupCanonical
@@ -736,54 +698,35 @@ globalAsm(#"
     .endif
     CalleeSavedRegistersStub .LMCC_AcquireRawData, CJ_MCC_AcquireRawData
     CalleeSavedRegistersStub MRT_FutureWait, CJ_MCC_FutureWait
-    CalleeSavedRegistersStub .LMCC_MutexLock, CJ_MCC_MutexLock
-    CalleeSavedRegistersStub .LMCC_MutexLockSlowPath, CJ_MCC_MutexLockSlowPath
-    CalleeSavedRegistersStub .LMCC_MonitorWait, CJ_MCC_MonitorWait
-    CalleeSavedRegistersStub .LMCC_MultiConditionMonitorWait, CJ_MCC_MultiConditionMonitorWait
+    C2RStubs 0, MutexLock, MutexLockSlowPath, MonitorWait, MultiConditionMonitorWait
     CalleeSavedRegistersStub MRT_Sleep, CJ_MRT_Sleep
     CalleeSavedRegistersStub MRT_ThreadWait, CJ_MRT_ThreadWait
     CalleeSavedRegistersStub MRT_ThreadResumeAndWait, CJ_MRT_ThreadResumeAndWait
     CalleeSavedRegistersStub MRT_ThreadReady, CJ_MRT_ThreadReady
     CalleeSavedRegistersStub .LMCC_NewPinnedObject, CJ_MCC_NewPinnedObject, 1
-    CalleeSavedRegistersStub .LMCC_NewCJThread, CJ_MCC_NewCJThread
-    CalleeSavedRegistersStub .LMCC_NewCJThreadNoReturn, CJ_MCC_NewCJThreadNoReturn
+    C2RStubs 0, NewCJThread, NewCJThreadNoReturn
     ApplyCJRegistersStub .LMCC_ApplyCJInstanceMethod, CJ_MCC_ApplyCJInstanceMethod, 1
     ApplyCJRegistersStub .LMCC_ApplyCJStaticMethod, CJ_MCC_ApplyCJStaticMethod, 0
     ApplyCJRegistersStub .LMCC_ApplyCJGenericInstanceMethod, CJ_MCC_ApplyCJGenericInstanceMethod, 1
     ApplyCJRegistersStub .LMCC_ApplyCJGenericStaticMethod, CJ_MCC_ApplyCJGenericStaticMethod, 0
-    CalleeSavedRegistersStub .LMCC_GetMethodAnnotations, CJ_MCC_GetMethodAnnotations
-    CalleeSavedRegistersStub .LMCC_GetInstanceFieldAnnotations, CJ_MCC_GetInstanceFieldAnnotations
-    CalleeSavedRegistersStub .LMCC_GetStaticFieldAnnotations, CJ_MCC_GetStaticFieldAnnotations
-    CalleeSavedRegistersStub .LMCC_GetParameterAnnotations, CJ_MCC_GetParameterAnnotations
-    CalleeSavedRegistersStub .LMCC_GetTypeInfoAnnotations, CJ_MCC_GetTypeInfoAnnotations
-    CalleeSavedRegistersStub .LMCC_GetInstanceFieldValue, CJ_MCC_GetInstanceFieldValue
-    CalleeSavedRegistersStub .LMCC_GetStaticFieldValue, CJ_MCC_GetStaticFieldValue
+    C2RStubs 0, GetMethodAnnotations, GetInstanceFieldAnnotations, GetStaticFieldAnnotations
+    C2RStubs 0, GetParameterAnnotations, GetTypeInfoAnnotations, GetInstanceFieldValue
+    C2RStubs 0, GetStaticFieldValue
     CalleeSavedRegistersStub .LMCC_NewArrayGeneric, CJ_MCC_NewArrayGeneric, 1
     CalleeSavedRegistersStub .LMCC_DumpCJHeapData, CJ_MCC_DumpCJHeapData
     CalleeSavedRegistersStub .LMCC_NewAndInitEnumTupleObject, CJ_MCC_NewAndInitEnumTupleObject, 1
     CalleeSavedRegistersStub .LMCC_GetAssociatedValues, CJ_MCC_GetAssociatedValues
     CalleeSavedRegistersStub .LMCC_StartLocalRegion, CJ_MCC_StartLocalRegion, 0, 0, 1
     CalleeSavedRegistersStub .LMCC_EndLocalRegion, CJ_MCC_EndLocalRegion, 0, 0, 1
-    CalleeSavedRegistersStub .LMCC_NewLocalObject, CJ_MCC_NewLocalObject
-    CalleeSavedRegistersStub .LMCC_NewLocalFinalizer, CJ_MCC_NewLocalFinalizer
-    CalleeSavedRegistersStub .LMCC_NewLocalArray, CJ_MCC_NewLocalArray
-    CalleeSavedRegistersStub .LMCC_NewLocalObjArray, CJ_MCC_NewLocalObjArray
-    CalleeSavedRegistersStub .LMCC_NewLocalArray8, CJ_MCC_NewLocalArray8
-    CalleeSavedRegistersStub .LMCC_NewLocalArray16, CJ_MCC_NewLocalArray16
-    CalleeSavedRegistersStub .LMCC_NewLocalArray32, CJ_MCC_NewLocalArray32
-    CalleeSavedRegistersStub .LMCC_NewLocalArray64, CJ_MCC_NewLocalArray64
-    CalleeSavedRegistersStub .LMCC_NewLocalGenericObject, CJ_MCC_NewLocalGenericObject
-    CalleeSavedRegistersStub .LMCC_NewLocalGenericArray, CJ_MCC_NewLocalGenericArray
-    CalleeSavedRegistersStub .LMCC_NewLocalWeakRefObject, CJ_MCC_NewLocalWeakRefObject
-    CalleeSavedRegistersStub .LMCC_AddLocalFinalizer, CJ_MCC_AddLocalFinalizer
-    CalleeSavedRegistersStub .LMCC_RemoveLocalFinalizer, CJ_MCC_RemoveLocalFinalizer
+    C2RStubs 0, NewLocalObject, NewLocalFinalizer, NewLocalArray, NewLocalObjArray, NewLocalArray8
+    C2RStubs 0, NewLocalArray16, NewLocalArray32, NewLocalArray64, NewLocalGenericObject
+    C2RStubs 0, NewLocalGenericArray, NewLocalWeakRefObject, AddLocalFinalizer, RemoveLocalFinalizer
     .ifndef .Ldirect_throw
     CalleeSavedRegistersStub .LMCC_ThrowException, CJ_MCC_ThrowException
     .endif
     .ifdef .Ldarwin
     // Capture pc, rsp and the callee-saved registers, let rt_eh pick the landing pad, then resume it.
-    .p2align 4
-    Func    CJ_MCC_ThrowException
+    AlignedFunc CJ_MCC_ThrowException
     subq    $72, %rsp
     .cfi_adjust_cfa_offset 72
     movq    72(%rsp), %rax
@@ -802,11 +745,7 @@ globalAsm(#"
     EndFunc CJ_MCC_ThrowException
     .endif
     CalleeSavedRegistersStub .LMCC_ThrowStackOverflowError, CJ_MCC_ThrowStackOverflowError, 0, 1
-    CalleeSavedRegistersStub .LMCC_LoadPackage, CJ_MCC_LoadPackage
-    CalleeSavedRegistersStub .LMCC_GetSubPackages, CJ_MCC_GetSubPackages
-    CalleeSavedRegistersStub .LMCC_StartCpuProfiling, CJ_MCC_StartCpuProfiling
-    CalleeSavedRegistersStub .LMCC_StopCpuProfiling, CJ_MCC_StopCpuProfiling
-    CalleeSavedRegistersStub .LMCC_SetReferenceMethods, CJ_MCC_SetReferenceMethods
+    C2RStubs 0, LoadPackage, GetSubPackages, StartCpuProfiling, StopCpuProfiling, SetReferenceMethods
     CalleeSavedRegistersStub MRT_PreInitializePackage, CJ_MRT_PreInitializePackage
     Global  unwindPCForC2RStubEnd
     Label   unwindPCForC2RStubEnd
@@ -835,8 +774,7 @@ globalAsm(#"
     Mark    \prefix\()Start
 .endm
 .macro SafepointStub name, handler, prefix
-    .p2align 4
-    Func    \name
+    AlignedFunc \name
     EnterStubFrame \prefix
     movq    %rbp, %rsi              // frame address
     movq    %r15, %rcx              // ThreadLocalData*
@@ -846,8 +784,7 @@ globalAsm(#"
     movq    %r15, %rdi
     callq   \handler@PLT
     Mark    \prefix
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15              // refresh after a possible thread switch
+    LoadTls
     movq    %rax, %rdi
     callq   MRT_DeleteC2NContext@PLT
     Mark    \prefix\()End
@@ -867,8 +804,7 @@ globalAsm(#"
 // =============================================================================
 // 7. StackGrowStub (CJ_MCC_StackGrowStub)
 // =============================================================================
-    .p2align 4
-    Func    CJ_MCC_StackGrowStub
+    AlignedFunc CJ_MCC_StackGrowStub
     EnterStubFrame unwindPCForStackGrowStub
     movq    %rbp, %rsi
     movq    $1,   %rdx
@@ -890,8 +826,7 @@ globalAsm(#"
     movq    %rax, %rdi
     callq   MRT_FreeOldStack@PLT
 
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    LoadTls
     movq    %rax, %rdi
     callq   MRT_DeleteC2NContext@PLT
 
@@ -906,8 +841,7 @@ globalAsm(#"
     retq
 
 .Lstack_grow_overflow:
-    callq   MRT_GetThreadLocalData@PLT
-    movq    %rax, %r15
+    LoadTls
     movq    %rax, %rdi
     callq   MRT_DeleteC2NContext@PLT
     callq   _CN5rt_eh25ehTakeStackOverflowObjectHv@PLT
@@ -922,8 +856,7 @@ globalAsm(#"
 
     .equ .LEXC_STUB_FRAME_SIZE, (8 * 22)
 
-    .p2align 4
-    Func    CJ_MCC_ExclusiveScope
+    AlignedFunc CJ_MCC_ExclusiveScope
     Enter   .LEXC_STUB_FRAME_SIZE
 
     SaveCallee -8
@@ -1080,8 +1013,7 @@ globalAsm(#"
     Leave
     EndFunc CJ_MCC_ExclusiveScope
 
-    .p2align 4
-    Func    ExecuteExclusiveCangjieStub
+    AlignedFunc ExecuteExclusiveCangjieStub
     Enter   128
 
     // Reserve -24(%rbp)..-1(%rbp) for N2CSlotData written by MRT_SaveTopManagedContextToN2CStub.
@@ -1114,8 +1046,7 @@ globalAsm(#"
 // =============================================================================
     .equ .LEH_CONTEXT_SIZE, (8 * 8)
 
-    .p2align 4
-    Func    RestoreContextForEH
+    AlignedFunc RestoreContextForEH
     pushq   %rsp
     pushq   %rbp
     .cfi_def_cfa_register %rsp
@@ -1147,8 +1078,27 @@ globalAsm(#"
 // 10. CJThread Syscall Wrappers (Syscall3, Syscall6)
 // =============================================================================
     .ifndef .Ldarwin
-    .p2align 4
-    Func    Syscall3
+// Issue the syscall, report completion and turn a kernel error into errno and -1.
+.macro SyscallEnd n
+    syscall
+    PushCfi rax
+    callq   CJ_SyscallExit@PLT
+    PopCfi rax
+    cmpq    $-4095, %rax
+    jae     .L_sys\n\()_error
+    retq
+.L_sys\n\()_error:
+    negq    %rax
+    PushCfi rax
+    callq   __errno_location@PLT
+    PopCfi rdi
+    movl    %edi, (%rax)
+    movq    $-1, %rax
+    retq
+    EndFunc Syscall\n
+.endm
+
+    AlignedFunc Syscall3
     PushCfi rdi, rsi, rdx, rcx
     subq    $0x08, %rsp
     .cfi_adjust_cfa_offset 8
@@ -1159,26 +1109,9 @@ globalAsm(#"
     .cfi_adjust_cfa_offset -8
     PopCfi  rdx, rsi, rdi, rax
 
-    syscall
+    SyscallEnd 3
 
-    PushCfi rax
-    callq   CJ_SyscallExit@PLT
-    PopCfi  rax
-    cmpq    $-4095, %rax
-    jae     .L_sys3_error
-    retq
-.L_sys3_error:
-    negq    %rax
-    PushCfi rax
-    callq   __errno_location@PLT
-    PopCfi  rdi
-    movl    %edi, (%rax)
-    movq    $-1, %rax
-    retq
-    EndFunc Syscall3
-
-    .p2align 4
-    Func    Syscall6
+    AlignedFunc Syscall6
     movq    8(%rsp), %rax          // arg6
 
     PushCfi rdi, rsi, rdx, rcx, r8, r9, rax
@@ -1187,23 +1120,7 @@ globalAsm(#"
 
     PopCfi  r9, r8, r10, rdx, rsi, rdi, rax
 
-    syscall
-
-    PushCfi rax
-    callq   CJ_SyscallExit@PLT
-    PopCfi  rax
-    cmpq    $-4095, %rax
-    jae     .L_sys6_error
-    retq
-.L_sys6_error:
-    negq    %rax
-    PushCfi rax
-    callq   __errno_location@PLT
-    PopCfi  rdi
-    movl    %edi, (%rax)
-    movq    $-1, %rax
-    retq
-    EndFunc Syscall6
+    SyscallEnd 6
     .endif
 
     EndAsm

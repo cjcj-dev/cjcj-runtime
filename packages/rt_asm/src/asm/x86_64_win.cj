@@ -26,12 +26,15 @@ package rt_asm
 @When[asm_arch == "x86_64" && asm_os == "windows"]
 globalAsm(#"
     // Function headers. A trailing U omits the 16-byte alignment.
-.macro FnU name
+.macro Export name
     .def \name
     .scl 2
     .type 32
     .endef
     .globl \name
+.endm
+.macro FnU name
+    Export \name
 \name:
 .endm
 .macro Fn name
@@ -71,6 +74,11 @@ globalAsm(#"
     .seh_pushreg %\r
     .endr
 .endm
+.macro Pop regs:vararg
+    .irp r, \regs
+    popq    %\r
+    .endr
+.endm
 .macro Alloc size
     subq    $(\size), %rsp
     .seh_stackalloc \size
@@ -98,9 +106,21 @@ globalAsm(#"
     .endif
     .endr
 .endm
+// Frame addressed by %rbp from its top, with the given registers saved downwards from off.
+.macro CalleeFrame frame, off, regs:vararg
+    Push rbp
+    Alloc \frame
+    SetFrame \frame
+    SpillSeh \frame, \off, -8, rbp, \regs
+    .seh_endprologue
+.endm
 .macro DropFrame
     leaq    0(%rbp), %rsp
     popq    %rbp
+.endm
+.macro LoadTls
+    callq   MRT_GetThreadLocalData
+    movq    %rax, %r15
 .endm
 .macro Return
     DropFrame
@@ -108,8 +128,7 @@ globalAsm(#"
 .endm
     // Reload the TLS pointer, which may change across a managed transition.
 .macro RefreshTls
-    callq   MRT_GetThreadLocalData
-    movq    %rax, %r15
+    LoadTls
     movq    %rax, %rcx
     callq   MRT_DeleteC2NContext
 .endm
@@ -118,11 +137,7 @@ globalAsm(#"
     xorl    %edx, %edx
     callq   MRT_CompleteWindowsExceptionReturn
 .endm
-.macro GateText name, text
-\name:
-    .ascii "\text"
-\name\()_end:
-.endm
+
 // CJThreadContext byte offsets come from 00_context.cj and sched_live.cj.
 
     .equ .LC2NStubFrameSize, (8 * 46)
@@ -218,65 +233,33 @@ g_cj_win_syscall_hook:  .quad 0
 
 .macro WinCjCtxSave c
     leaq    8(%rsp), %r11
-    movq    %r11, LX64_CTX_RSP(\c)
-    movq    %rbp, LX64_CTX_RBP(\c)
-    movq    %rbx, LX64_CTX_RBX(\c)
+    SpillAt LX64_CTX_RSP, 8, \c, r11, rbp, rbx
     movq    (%rsp), %r11
-    movq    %r11, LX64_CTX_RIP(\c)
-    movq    %r12, LX64_CTX_R12(\c)
-    movq    %r13, LX64_CTX_R13(\c)
-    movq    %r14, LX64_CTX_R14(\c)
-    movq    %r15, LX64_CTX_R15(\c)
-    stmxcsr LX64_CTX_MXCSR(\c)
-    fnstcw  LX64_CTX_FPU_CW(\c)
-    movq    %rdi, LX64_CTX_RDI(\c)
-    movq    %rsi, LX64_CTX_RSI(\c)
-    movdqu  %xmm6,  LX64_CTX_XMM6(\c)
-    movdqu  %xmm7,  LX64_CTX_XMM7(\c)
-    movdqu  %xmm8,  LX64_CTX_XMM8(\c)
-    movdqu  %xmm9,  LX64_CTX_XMM9(\c)
-    movdqu  %xmm10, LX64_CTX_XMM10(\c)
-    movdqu  %xmm11, LX64_CTX_XMM11(\c)
-    movdqu  %xmm12, LX64_CTX_XMM12(\c)
-    movdqu  %xmm13, LX64_CTX_XMM13(\c)
-    movdqu  %xmm14, LX64_CTX_XMM14(\c)
-    movdqu  %xmm15, LX64_CTX_XMM15(\c)
+    SpillAt LX64_CTX_RIP, 8, \c, r11, r12, r13, r14, r15
+    stmxcsr LX64_CTX_MXCSR(%\c)
+    fnstcw  LX64_CTX_FPU_CW(%\c)
+    SpillAt LX64_CTX_RDI, 8, \c, rdi, rsi
+    SpillXMM 6, 15, LX64_CTX_XMM6, 16, \c, movdqu
     movq    %gs:0x10, %r11
-    movq    %r11, LX64_CTX_GS_STACK_LOW(\c)
+    movq    %r11, LX64_CTX_GS_STACK_LOW(%\c)
     movq    %gs:0x08, %r11
-    movq    %r11, LX64_CTX_GS_STACK_HIGH(\c)
+    movq    %r11, LX64_CTX_GS_STACK_HIGH(%\c)
     movq    %gs:0x1478, %r11
-    movq    %r11, LX64_CTX_GS_STACK_DEALLOC(\c)
+    movq    %r11, LX64_CTX_GS_STACK_DEALLOC(%\c)
 .endm
 
 .macro WinCjCtxResume c
-    movq    LX64_CTX_RSP(\c), %rsp
-    movq    LX64_CTX_RBP(\c), %rbp
-    movq    LX64_CTX_RBX(\c), %rbx
-    movq    LX64_CTX_RIP(\c), %r11
-    movq    LX64_CTX_R12(\c), %r12
-    movq    LX64_CTX_R13(\c), %r13
-    movq    LX64_CTX_R14(\c), %r14
-    movq    LX64_CTX_R15(\c), %r15
-    ldmxcsr LX64_CTX_MXCSR(\c)
-    fldcw   LX64_CTX_FPU_CW(\c)
-    movq    LX64_CTX_RDI(\c), %rdi
-    movq    LX64_CTX_RSI(\c), %rsi
-    movdqu  LX64_CTX_XMM6(\c),  %xmm6
-    movdqu  LX64_CTX_XMM7(\c),  %xmm7
-    movdqu  LX64_CTX_XMM8(\c),  %xmm8
-    movdqu  LX64_CTX_XMM9(\c),  %xmm9
-    movdqu  LX64_CTX_XMM10(\c), %xmm10
-    movdqu  LX64_CTX_XMM11(\c), %xmm11
-    movdqu  LX64_CTX_XMM12(\c), %xmm12
-    movdqu  LX64_CTX_XMM13(\c), %xmm13
-    movdqu  LX64_CTX_XMM14(\c), %xmm14
-    movdqu  LX64_CTX_XMM15(\c), %xmm15
-    movq    LX64_CTX_GS_STACK_LOW(\c), %r10
+    ReloadAt LX64_CTX_RSP, 8, \c, rsp, rbp, rbx, r11, r12, r13, r14, r15
+    ldmxcsr LX64_CTX_MXCSR(%\c)
+    fldcw   LX64_CTX_FPU_CW(%\c)
+    movq    LX64_CTX_RDI(%\c), %rdi
+    movq    LX64_CTX_RSI(%\c), %rsi
+    ReloadXMM 6, 15, LX64_CTX_XMM6, 16, \c, movdqu
+    movq    LX64_CTX_GS_STACK_LOW(%\c), %r10
     movq    %r10, %gs:0x10
-    movq    LX64_CTX_GS_STACK_HIGH(\c), %r10
+    movq    LX64_CTX_GS_STACK_HIGH(%\c), %r10
     movq    %r10, %gs:0x08
-    movq    LX64_CTX_GS_STACK_DEALLOC(\c), %r10
+    movq    LX64_CTX_GS_STACK_DEALLOC(%\c), %r10
     movq    %r10, %gs:0x1478
     jmpq    *%r11
 .endm
@@ -288,38 +271,35 @@ g_cj_win_syscall_hook:  .quad 0
     movq    \dst, (\gslot)
 .endm
 
-    FnU     CJThreadMcall
-    movq    %rcx, %r9
-    movq    (%rdx), %rcx
-    leaq    LCJT_OFF_CONTEXT(%rcx), %r8
-    WinCjCtxSave %r8
-    movq    LCJT_OFF_THREAD(%rcx), %r8
+.macro WinCjToThread0 cur
+    movq    LCJT_OFF_THREAD(%\cur), %r8
     movq    LTHR_OFF_CJTHREAD0(%r8), %r10
-    WinCjRebind %rcx, %r10, %r8, %rdx
+    WinCjRebind %\cur, %r10, %r8, %rdx
     leaq    LCJT_OFF_CONTEXT(%r10), %r8
     movq    LX64_CTX_RSP(%r8), %rsp
     ldmxcsr LX64_CTX_MXCSR(%r8)
     fldcw   LX64_CTX_FPU_CW(%r8)
     jmpq    *%r9
+.endm
+
+    FnU CJThreadMcall
+    movq    %rcx, %r9
+    movq    (%rdx), %rcx
+    leaq    LCJT_OFF_CONTEXT(%rcx), %r8
+    WinCjCtxSave r8
+    WinCjToThread0 rcx
 
     FnU     CJThreadMcallNosave
     movq    %rcx, %r9
     movq    (%rdx), %rcx
-    movq    LCJT_OFF_THREAD(%rcx), %r8
-    movq    LTHR_OFF_CJTHREAD0(%r8), %r10
-    WinCjRebind %rcx, %r10, %r8, %rdx
-    leaq    LCJT_OFF_CONTEXT(%r10), %r8
-    movq    LX64_CTX_RSP(%r8), %rsp
-    ldmxcsr LX64_CTX_MXCSR(%r8)
-    fldcw   LX64_CTX_FPU_CW(%r8)
-    jmpq    *%r9
+    WinCjToThread0 rcx
 
     FnU     CJThreadExecute
     movq    (%rdx), %r8
     movq    LCJT_OFF_THREAD(%r8), %r9
     WinCjRebind %r8, %rcx, %r9, %rdx
     leaq    LCJT_OFF_CONTEXT(%rcx), %r9
-    WinCjCtxResume %r9
+    WinCjCtxResume r9
 
     FnU     CJThreadContextInit
     movq    %rdx, LX64_CTX_RIP(%rcx)
@@ -331,20 +311,16 @@ g_cj_win_syscall_hook:  .quad 0
     fnstcw  LX64_CTX_FPU_CW(%rcx)
     retq
 
-    FnOpU   CJThreadContextGet, WinCjCtxSave %rcx
+    FnOpU   CJThreadContextGet, WinCjCtxSave rcx
 
     FnU     CJThreadContextSet
-    WinCjCtxResume %rcx
+    WinCjCtxResume rcx
 
 // =============================================================================
 // 3. Stack-Pivot Trampoline (`cj_stack_pivot_call`, `cj_call_on_system_stack`)
 // =============================================================================
 
-    .def cj_stack_pivot_call
-    .scl 2
-    .type 32
-    .endef
-    .globl cj_stack_pivot_call
+    Export cj_stack_pivot_call
     .globl cj_call_on_system_stack
 cj_stack_pivot_call:
     .seh_proc cj_stack_pivot_call
@@ -373,11 +349,7 @@ cj_call_on_system_stack:
 
     FnOpU   cj_set_safepoint_handler, movq %rcx, g_cj_safepoint_handler(%rip)
 
-    .def cj_safepoint_poll_trampoline
-    .scl 2
-    .type 32
-    .endef
-    .globl cj_safepoint_poll_trampoline
+    Export cj_safepoint_poll_trampoline
     .globl cj_safepoint_stub_entry
 cj_safepoint_poll_trampoline:
 cj_safepoint_stub_entry:
@@ -439,11 +411,7 @@ cj_safepoint_stub_entry:
     retq
 
 // The TLS variant switches the pinned register and exposes an exact return PC.
-    .def cj_call_fn3_with_tls
-    .scl 2
-    .type 32
-    .endef
-    .globl cj_call_fn3_with_tls
+    Export cj_call_fn3_with_tls
     .seh_proc cj_call_fn3_with_tls
 cj_call_fn3_with_tls:
     Push    rbp
@@ -474,7 +442,50 @@ cj_call_fn3_with_tls:
 // 8. Irreducible Win64 Runtime Stubs (`C2N`, `N2C`, `I2N`, `ApplyCangjieMethod`)
 // =============================================================================
 
-    Proc    CJ_MCC_C2NStub
+// Copy the caller's stack arguments, then reserve the 32-byte home area.
+.macro CopyStackArgs tag
+    movq    16(%rbp), %rbx
+    movq    24(%rbp), %r12
+    movq    %rbp, %r14
+    addq    $32, %r14
+    addq    %rbx, %r14
+    movq    %rbp, %r13
+    addq    $64, %r13
+    CopyArgs \tag
+    .irp r, r15, r15, r15, r15
+    pushq   %\r
+    .endr
+.endm
+.macro LeaveC2N size=.LC2NStubFrameSize
+    ReloadXMM 6, 15, -176
+    leaq    (\size - 56)(%rsi), %rsp
+    Pop rbx, rsi, rdi, r12, r13, r14, r15
+.endm
+// The three extra %rbp slots stand in for the pushed stub arguments and home area.
+.macro EnterN2C xmmop
+    Push rbp, rbp, rbp, rbp, rsi
+    leaq    32(%rsp), %rbp
+    Alloc .LN2CStubFrameSize-32
+    movq    %rsp, %rsi
+    .seh_setframe %rsi, 0
+    movq    -32(%rbp), %r11
+    movq    %r11, -112(%rbp)
+    SpillSeh .LN2CStubFrameSize, -72, -8, rbp, r15, r14, r13, r12, rdi
+    SpillSeh .LN2CStubFrameSize, -120, -8, rbp, rbx
+    Spill -128, rcx, rdx, r8, r9, rax
+    SpillXMM 0, 3, -176, -16, rbp, \xmmop
+    SpillXmmSeh 6, 15, .LN2CStubFrameSize, -240, -16, rbp, movapd
+    .seh_endprologue
+.endm
+.macro LeaveN2C size=.LN2CStubFrameSize
+    Reload -72, r15, r14, r13, r12, rdi
+    movq    -120(%rbp), %rbx
+    ReloadXMM 6, 15, -240
+    leaq    (\size - 32)(%rsi), %rsp
+    Pop rsi, rcx, rcx, rcx, rbp
+.endm
+
+    Proc CJ_MCC_C2NStub
     Push    rbp
     movq    %rsp, %rbp
     Push    r15, r14, r13, r12, rdi, rsi, rbx
@@ -505,25 +516,7 @@ cj_call_fn3_with_tls:
     callq   MRT_C2N_Enter
     movq    %rax, -328(%rbp)
 
-    movq    16(%rbp), %rbx
-    movq    24(%rbp), %r12
-    movq    %rbp, %r14
-    addq    $32, %r14
-    addq    %rbx, %r14
-    movq    %rbp, %r13
-    addq    $64, %r13
-.L_c2n_copy:
-    cmpq    %r13, %r14
-    jle     .L_c2n_copy_end
-    subq    $8, %r14
-    movq    0(%r14), %r15
-    pushq   %r15
-    jmp     .L_c2n_copy
-.L_c2n_copy_end:
-    pushq   %r15
-    pushq   %r15
-    pushq   %r15
-    pushq   %r15
+    CopyStackArgs c2n
 
     Reload  -64, rcx, rdx, r8, r9, rax
     ReloadXMM 0, 3, -112
@@ -544,15 +537,7 @@ cj_call_fn3_with_tls:
     movapd  -80(%rbp), %xmm0
 
 .L_c2n_stack_check:
-    ReloadXMM 6, 15, -176
-    leaq    (.LC2NStubFrameSize - 56)(%rsi), %rsp
-    popq    %rbx
-    popq    %rsi
-    popq    %rdi
-    popq    %r12
-    popq    %r13
-    popq    %r14
-    popq    %r15
+    LeaveC2N
     popq    %rbp
     retq    $16
 
@@ -585,37 +570,14 @@ cj_call_fn3_with_tls:
     movq    %rax, 16(%rbp)
     movq    8(%rbp), %rax
     movq    %rax, 24(%rbp)
-    ReloadXMM 6, 15, -176
-    leaq    (.LC2NStubFrameSize - 56)(%rsi), %rsp
-    popq    %rbx
-    popq    %rsi
-    popq    %rdi
-    popq    %r12
-    popq    %r13
-    popq    %r14
-    popq    %r15
+    LeaveC2N
     addq    $16, %rsp
     popq    %rbp
     jmp     CJ_MCC_ThrowException
     EndProc
 
     Proc    CJ_MCC_N2CStub
-    Push    rbp, rbp, rbp, rbp, rsi
-    leaq    32(%rsp), %rbp
-    Alloc   .LN2CStubFrameSize-32
-    movq    %rsp, %rsi
-    .seh_setframe %rsi, 0
-
-    movq    -32(%rbp), %r11
-    movq    %r11, -112(%rbp)
-    SpillSeh .LN2CStubFrameSize, -72, -8, rbp, r15, r14, r13, r12, rdi
-    SpillSeh .LN2CStubFrameSize, -120, -8, rbp, rbx
-
-    Spill   -128, rcx, rdx, r8, r9, rax
-    SpillXMM 0, 3, -176
-
-    SpillXmmSeh 6, 15, .LN2CStubFrameSize, -240, -16, rbp, movapd
-    .seh_endprologue
+    EnterN2C movapd
 
     callq   MRT_NewForeignCJThread
     movb    %al, -60(%rbp)
@@ -624,28 +586,9 @@ cj_call_fn3_with_tls:
     movq    %rbp, %rcx
     callq   MRT_SaveTopManagedContextToN2CStub
 
-    movq    16(%rbp), %rbx
-    movq    24(%rbp), %r12
-    movq    %rbp, %r14
-    addq    $32, %r14
-    addq    %rbx, %r14
-    movq    %rbp, %r13
-    addq    $64, %r13
-.L_n2c_copy:
-    cmpq    %r13, %r14
-    jle     .L_n2c_copy_end
-    subq    $8, %r14
-    movq    0(%r14), %r15
-    pushq   %r15
-    jmp     .L_n2c_copy
-.L_n2c_copy_end:
-    pushq   %r15
-    pushq   %r15
-    pushq   %r15
-    pushq   %r15
+    CopyStackArgs n2c
 
-    callq   MRT_GetThreadLocalData
-    movq    %rax, %r15
+    LoadTls
     movq    $0, %rcx
     callq   MRT_SetNativeStackPin
 
@@ -685,15 +628,7 @@ cj_call_fn3_with_tls:
 
     movq    -128(%rbp), %rax
     movapd  -144(%rbp), %xmm0
-    Reload  -72, r15, r14, r13, r12, rdi
-    movq    -120(%rbp), %rbx
-    ReloadXMM 6, 15, -240
-    leaq    (.LN2CStubFrameSize - 32)(%rsi), %rsp
-    popq    %rsi
-    popq    %rcx
-    popq    %rcx
-    popq    %rcx
-    popq    %rbp
+    LeaveN2C
     retq    $16
 .L_n2c_range_end:
     EndProc
@@ -753,8 +688,7 @@ cj_call_fn3_with_tls:
     .seh_endprologue
 
     SpillAt 32, 8, rsp, rcx, rdx, r8, r9
-    callq   MRT_GetThreadLocalData
-    movq    %rax, %r15
+    LoadTls
     ReloadAt 32, 8, rsp, rcx, rdx, r8, r9
     callq   *%r9
 
@@ -764,11 +698,7 @@ cj_call_fn3_with_tls:
     retq
     EndProc
 
-    .def ApplyCangjieMethodStub
-    .scl 2
-    .type 32
-    .endef
-    .globl ApplyCangjieMethodStub
+    Export ApplyCangjieMethodStub
     .globl ApplyCangjieMethodStubFloat32
     .globl ApplyCangjieMethodStubFloat64
     .p2align 4, 0x90
@@ -776,22 +706,7 @@ ApplyCangjieMethodStub:
 ApplyCangjieMethodStubFloat32:
 ApplyCangjieMethodStubFloat64:
     .seh_proc ApplyCangjieMethodStub
-    Push    rbp, rbp, rbp, rbp, rsi
-    leaq    32(%rsp), %rbp
-    Alloc   .LN2CStubFrameSize-32
-    movq    %rsp, %rsi
-    .seh_setframe %rsi, 0
-
-    movq    -32(%rbp), %r11
-    movq    %r11, -112(%rbp)
-    SpillSeh .LN2CStubFrameSize, -72, -8, rbp, r15, r14, r13, r12, rdi
-    SpillSeh .LN2CStubFrameSize, -120, -8, rbp, rbx
-
-    Spill   -128, rcx, rdx, r8, r9, rax
-    SpillXMM 0, 3, -176, -16, rbp, movq
-
-    SpillXmmSeh 6, 15, .LN2CStubFrameSize, -240, -16, rbp, movapd
-    .seh_endprologue
+    EnterN2C movq
 
     Reload  -128, rcx, rdx, r14, r15
 
@@ -817,24 +732,13 @@ ApplyCangjieMethodStubFloat64:
     pushq   %r12
     pushq   %r12
     callq   *%r14
-    popq    %r12
-    popq    %r12
-    popq    %r12
-    popq    %r12
+    Pop r12, r12, r12, r12
 
     movq    %rax,  -128(%rbp)
     movapd  %xmm0, -176(%rbp)
     movq    -128(%rbp), %rax
     movapd  -176(%rbp), %xmm0
-    Reload  -72, r15, r14, r13, r12, rdi
-    movq    -120(%rbp), %rbx
-    ReloadXMM 6, 15, -240
-    leaq    (.LN2CStubFrameSize - 32)(%rsi), %rsp
-    popq    %rsi
-    popq    %rcx
-    popq    %rcx
-    popq    %rcx
-    popq    %rbp
+    LeaveN2C
     retq
     EndProc
 
@@ -844,19 +748,14 @@ ApplyCangjieMethodStubFloat64:
 
     .macro CalleeSavedStub, funcName, funcNameStub, allocation, frame, more
     Proc    \funcNameStub
-    Push    rbp
-    Alloc   \frame
-    SetFrame \frame
-    SpillSeh \frame, -8, -8, rbp, r15, r14, r13, r12, rdi, rsi, rbx
-    .seh_endprologue
+    CalleeFrame \frame, -8, r15, r14, r13, r12, rdi, rsi, rbx
     .if \more
     movq    0x30(%rbp), %rax
     movq    %rax, -80(%rbp)
     .endif
     callq   \funcName
     movq    %rax, -64(%rbp)
-    callq   MRT_GetThreadLocalData
-    movq    %rax, %r15
+    LoadTls
     CompleteReturn
     movq    -64(%rbp), %rax
     .if \allocation
@@ -882,19 +781,19 @@ ApplyCangjieMethodStubFloat64:
     CalleeSavedStub \funcName, \funcNameStub, \allocation, .LCalleeSavedRegistersStubFrameSize1, 1
     .endm
 
-    .macro LocalRegionStub, funcName, funcNameStub
+.macro C2RStubs allocation, names:vararg
+    .irp name, \names
+    CalleeSavedRegistersStub MCC_\name, CJ_MCC_\name, \allocation
+    .endr
+.endm
+.macro LocalRegionStub, funcName, funcNameStub
     Proc    \funcNameStub
-    Push    rbp
-    Alloc   .LCalleeSavedRegistersStubFrameSize
-    SetFrame .LCalleeSavedRegistersStubFrameSize
-    SpillSeh .LCalleeSavedRegistersStubFrameSize, -8, -8, rbp, r15, r14, r13, r12, rdi, rsi, rbx
-    .seh_endprologue
+    CalleeFrame .LCalleeSavedRegistersStubFrameSize, -8, r15, r14, r13, r12, rdi, rsi, rbx
     movq    %rbp, %rcx
     callq   MRT_GetStubCallerFrameAddress
     movq    %rax, %rcx
     callq   \funcName
-    callq   MRT_GetThreadLocalData
-    movq    %rax, %r15
+    LoadTls
     Reload  -16, r14, r13, r12, rdi, rsi, rbx
     Return
     EndProc
@@ -920,21 +819,10 @@ ApplyCangjieMethodStubFloat64:
 .Lwin_throw_abort:
     ud2
     EndProc
-    CalleeSavedRegistersStub MCC_OnFinalizerCreated CJ_MCC_OnFinalizerCreated
-    CalleeSavedRegistersStub MCC_ReferenceInvokeFinalize CJ_MCC_ReferenceInvokeFinalize
-    CalleeSavedRegistersStub MCC_ReferenceWaitPending CJ_MCC_ReferenceWaitPending
-    CalleeSavedRegistersStub MCC_PackageInitBegin CJ_MCC_PackageInitBegin
-    CalleeSavedRegistersStub MCC_PackageInitComplete CJ_MCC_PackageInitComplete
-    CalleeSavedRegistersStub MCC_PackageInitFail CJ_MCC_PackageInitFail
-    CalleeSavedRegistersStub MCC_PackageInitAbort CJ_MCC_PackageInitAbort
-    CalleeSavedRegistersStub MCC_NewObject CJ_MCC_NewObject 1
-    CalleeSavedRegistersStub MCC_NewWeakRefObject CJ_MCC_NewWeakRefObject 1
-    CalleeSavedRegistersStub MCC_NewObjArray CJ_MCC_NewObjArray 1
-    CalleeSavedRegistersStub MCC_NewArray CJ_MCC_NewArray 1
-    CalleeSavedRegistersStub MCC_NewArray8 CJ_MCC_NewArray8 1
-    CalleeSavedRegistersStub MCC_NewArray16 CJ_MCC_NewArray16 1
-    CalleeSavedRegistersStub MCC_NewArray32 CJ_MCC_NewArray32 1
-    CalleeSavedRegistersStub MCC_NewArray64 CJ_MCC_NewArray64 1
+    C2RStubs 0, OnFinalizerCreated, ReferenceInvokeFinalize, ReferenceWaitPending, PackageInitBegin
+    C2RStubs 0, PackageInitComplete, PackageInitFail, PackageInitAbort
+    C2RStubs 1, NewObject, NewWeakRefObject, NewObjArray, NewArray, NewArray8, NewArray16, NewArray32
+    C2RStubs 1, NewArray64
     CalleeSavedRegistersStub MCC_InvokeGCImpl CJ_MCC_InvokeGC
     CalleeSavedRegistersStub MCC_FillInStackTraceImpl CJ_MCC_FillInStackTrace
     .globl CJ_MCC_FillInStackTraceImpl
@@ -947,52 +835,25 @@ ApplyCangjieMethodStubFloat64:
     CalleeSavedRegistersStub MCC_GetCurrentThreadSnapshotImpl CJ_MCC_GetCurrentThreadSnapshot
     CalleeSavedRegistersStub MCC_AcquireRawData CJ_MCC_AcquireRawData
     CalleeSavedRegistersStub MRT_FutureWait CJ_MCC_FutureWait
-    CalleeSavedRegistersStub MCC_MutexLock CJ_MCC_MutexLock
-    CalleeSavedRegistersStub MCC_MutexLockSlowPath CJ_MCC_MutexLockSlowPath
-    CalleeSavedRegistersStub MCC_MonitorWait CJ_MCC_MonitorWait
-    CalleeSavedRegistersStub MCC_MultiConditionMonitorWait CJ_MCC_MultiConditionMonitorWait
+    C2RStubs 0, MutexLock, MutexLockSlowPath, MonitorWait, MultiConditionMonitorWait
     CalleeSavedRegistersStub MRT_Sleep CJ_MRT_Sleep
     CalleeSavedRegistersStub MRT_ThreadWait CJ_MRT_ThreadWait
     CalleeSavedRegistersStub MRT_ThreadResumeAndWait CJ_MRT_ThreadResumeAndWait
     CalleeSavedRegistersStub MRT_ThreadReady CJ_MRT_ThreadReady
     CalleeSavedRegistersStub MCC_NewPinnedObject CJ_MCC_NewPinnedObject 1
-    CalleeSavedRegistersStub MCC_NewCJThread CJ_MCC_NewCJThread
-    CalleeSavedRegistersStub MCC_NewCJThreadNoReturn CJ_MCC_NewCJThreadNoReturn
-    CalleeSavedRegistersStub MCC_ApplyCJInstanceMethod CJ_MCC_ApplyCJInstanceMethod
-    CalleeSavedRegistersStub MCC_ApplyCJStaticMethod CJ_MCC_ApplyCJStaticMethod
-    CalleeSavedRegistersStub MCC_ApplyCJGenericInstanceMethod CJ_MCC_ApplyCJGenericInstanceMethod
-    CalleeSavedRegistersStub MCC_ApplyCJGenericStaticMethod CJ_MCC_ApplyCJGenericStaticMethod
-    CalleeSavedRegistersStub MCC_GetMethodAnnotations CJ_MCC_GetMethodAnnotations
-    CalleeSavedRegistersStub MCC_GetInstanceFieldAnnotations CJ_MCC_GetInstanceFieldAnnotations
-    CalleeSavedRegistersStub MCC_GetStaticFieldAnnotations CJ_MCC_GetStaticFieldAnnotations
-    CalleeSavedRegistersStub MCC_GetParameterAnnotations CJ_MCC_GetParameterAnnotations
-    CalleeSavedRegistersStub MCC_GetTypeInfoAnnotations CJ_MCC_GetTypeInfoAnnotations
-    CalleeSavedRegistersStub MCC_GetInstanceFieldValue CJ_MCC_GetInstanceFieldValue
-    CalleeSavedRegistersStub MCC_GetStaticFieldValue CJ_MCC_GetStaticFieldValue
+    C2RStubs 0, NewCJThread, NewCJThreadNoReturn, ApplyCJInstanceMethod, ApplyCJStaticMethod
+    C2RStubs 0, ApplyCJGenericInstanceMethod, ApplyCJGenericStaticMethod, GetMethodAnnotations
+    C2RStubs 0, GetInstanceFieldAnnotations, GetStaticFieldAnnotations, GetParameterAnnotations
+    C2RStubs 0, GetTypeInfoAnnotations, GetInstanceFieldValue, GetStaticFieldValue
     CalleeSavedRegistersStub MCC_NewArrayGeneric CJ_MCC_NewArrayGeneric 1
     CalleeSavedRegistersStub MCC_NewAndInitEnumTupleObject CJ_MCC_NewAndInitEnumTupleObject 1
-    CalleeSavedRegistersStub MCC_GetAssociatedValues CJ_MCC_GetAssociatedValues
-    CalleeSavedRegistersStub MCC_DumpCJHeapData CJ_MCC_DumpCJHeapData
+    C2RStubs 0, GetAssociatedValues, DumpCJHeapData
     LocalRegionStub MCC_StartLocalRegion CJ_MCC_StartLocalRegion
     LocalRegionStub MCC_EndLocalRegion CJ_MCC_EndLocalRegion
-    CalleeSavedRegistersStub MCC_NewLocalObject CJ_MCC_NewLocalObject
-    CalleeSavedRegistersStub MCC_NewLocalFinalizer CJ_MCC_NewLocalFinalizer
-    CalleeSavedRegistersStub MCC_NewLocalArray CJ_MCC_NewLocalArray
-    CalleeSavedRegistersStub MCC_NewLocalObjArray CJ_MCC_NewLocalObjArray
-    CalleeSavedRegistersStub MCC_NewLocalArray8 CJ_MCC_NewLocalArray8
-    CalleeSavedRegistersStub MCC_NewLocalArray16 CJ_MCC_NewLocalArray16
-    CalleeSavedRegistersStub MCC_NewLocalArray32 CJ_MCC_NewLocalArray32
-    CalleeSavedRegistersStub MCC_NewLocalArray64 CJ_MCC_NewLocalArray64
-    CalleeSavedRegistersStub MCC_NewLocalGenericObject CJ_MCC_NewLocalGenericObject
-    CalleeSavedRegistersStub MCC_NewLocalGenericArray CJ_MCC_NewLocalGenericArray
-    CalleeSavedRegistersStub MCC_NewLocalWeakRefObject CJ_MCC_NewLocalWeakRefObject
-    CalleeSavedRegistersStub MCC_AddLocalFinalizer CJ_MCC_AddLocalFinalizer
-    CalleeSavedRegistersStub MCC_RemoveLocalFinalizer CJ_MCC_RemoveLocalFinalizer
-    CalleeSavedRegistersStub MCC_LoadPackage CJ_MCC_LoadPackage
-    CalleeSavedRegistersStub MCC_GetSubPackages CJ_MCC_GetSubPackages
-    CalleeSavedRegistersStub MCC_StartCpuProfiling CJ_MCC_StartCpuProfiling
-    CalleeSavedRegistersStub MCC_StopCpuProfiling CJ_MCC_StopCpuProfiling
-    CalleeSavedRegistersStub MCC_SetReferenceMethods CJ_MCC_SetReferenceMethods
+    C2RStubs 0, NewLocalObject, NewLocalFinalizer, NewLocalArray, NewLocalObjArray, NewLocalArray8
+    C2RStubs 0, NewLocalArray16, NewLocalArray32, NewLocalArray64, NewLocalGenericObject
+    C2RStubs 0, NewLocalGenericArray, NewLocalWeakRefObject, AddLocalFinalizer, RemoveLocalFinalizer
+    C2RStubs 0, LoadPackage, GetSubPackages, StartCpuProfiling, StopCpuProfiling, SetReferenceMethods
     CalleeSavedRegistersStub MRT_PreInitializePackage CJ_MRT_PreInitializePackage
     Mark    unwindPCForC2RStubEnd
 
@@ -1000,21 +861,31 @@ ApplyCangjieMethodStubFloat64:
 // 10. HandleSafepoint, HandleReturnSafepoint, StackGrowStub, ThrowStackOverflowError
 // =============================================================================
 
-.macro SafepointStub name, handler, pc, body, frame
-    Proc    \name
-    Push    rbp
+// Save every register below %rbp. The unwinder reads the nonvolatile ones from SEH.
+.macro EnterAllRegs frame
+    Push rbp
     movq    %rsp, %rbp
-    Alloc   \frame
-    movq    %rax,   -8(%rbp)
+    Alloc \frame
+    movq    %rax, -8(%rbp)
     SpillSeh \frame, -16, -8, rbp, rbx
-    movq    %rcx,  -24(%rbp)
-    movq    %rdx,  -32(%rbp)
+    movq    %rcx, -24(%rbp)
+    movq    %rdx, -32(%rbp)
     SpillSeh \frame, -40, -8, rbp, rdi, rsi
-    Spill   -56, r8, r9, r10, r11
+    Spill -56, r8, r9, r10, r11
     SpillSeh \frame, -88, -8, rbp, r12, r13, r14, r15
     SpillXMM 0, 5, -128
     SpillXmmSeh 6, 15, \frame, -224, -16, rbp, movapd
     .seh_endprologue
+.endm
+.macro LeaveAllRegs frame
+    Reload -8, rax, rbx, rcx, rdx, rdi, rsi, r8, r9, r10, r11, r12, r13, r14
+    ReloadXMM 0, 15, -128
+    addq    $\frame, %rsp
+    popq    %rbp
+.endm
+.macro SafepointStub name, handler, pc, body, frame
+    Proc    \name
+    EnterAllRegs \frame
     Mark    \body\()Start
     movq    $3, %r8
     movq    %rbp, %rdx
@@ -1027,10 +898,7 @@ ApplyCangjieMethodStubFloat64:
     RefreshTls
     CompleteReturn
     Mark    \body\()End
-    Reload  -8, rax, rbx, rcx, rdx, rdi, rsi, r8, r9, r10, r11, r12, r13, r14
-    ReloadXMM 0, 15, -128
-    addq    $\frame, %rsp
-    popq    %rbp
+    LeaveAllRegs \frame
     retq
     EndProc
 .endm
@@ -1039,19 +907,7 @@ ApplyCangjieMethodStubFloat64:
     SafepointStub CJ_MCC_HandleReturnSafepoint, HandleReturnSafepoint, unwindPCForReturnSafepointHandlerStub, windowsReturnSafepointBody, .LReturnSafepointStubFrameSize
 
     Proc    CJ_MCC_StackGrowStub
-    Push    rbp
-    movq    %rsp, %rbp
-    Alloc   .LStackGrowStubFrame
-    movq    %rax,   -8(%rbp)
-    SpillSeh .LStackGrowStubFrame, -16, -8, rbp, rbx
-    movq    %rcx,  -24(%rbp)
-    movq    %rdx,  -32(%rbp)
-    SpillSeh .LStackGrowStubFrame, -40, -8, rbp, rdi, rsi
-    Spill   -56, r8, r9, r10, r11
-    SpillSeh .LStackGrowStubFrame, -88, -8, rbp, r12, r13, r14, r15
-    SpillXMM 0, 5, -128
-    SpillXmmSeh 6, 15, .LStackGrowStubFrame, -224, -16, rbp, movapd
-    .seh_endprologue
+    EnterAllRegs .LStackGrowStubFrame
     Mark    windowsStackGrowBodyStart
     movq    $1, %r8
     movq    %rbp, %rdx
@@ -1074,10 +930,7 @@ ApplyCangjieMethodStubFloat64:
     RefreshTls
     CompleteReturn
     Mark    windowsStackGrowBodyEnd
-    Reload  -8, rax, rbx, rcx, rdx, rdi, rsi, r8, r9, r10, r11, r12, r13, r14
-    ReloadXMM 0, 15, -128
-    addq    $.LStackGrowStubFrame, %rsp
-    popq    %rbp
+    LeaveAllRegs .LStackGrowStubFrame
     retq
 .Lwin_stack_grow_overflow:
     callq   rtCarrierTls
@@ -1086,19 +939,12 @@ ApplyCangjieMethodStubFloat64:
     callq   rtDeleteC2N
     callq   _CN5rt_eh25ehTakeStackOverflowObjectHv
     movq    %rax, -24(%rbp)
-    Reload  -8, rax, rbx, rcx, rdx, rdi, rsi, r8, r9, r10, r11, r12, r13, r14
-    ReloadXMM 0, 15, -128
-    addq    $.LStackGrowStubFrame, %rsp
-    popq    %rbp
+    LeaveAllRegs .LStackGrowStubFrame
     jmp     CJ_MCC_ThrowException
     EndProc
 
     Proc    CJ_MCC_ThrowStackOverflowError
-    Push    rbp
-    Alloc   96
-    SetFrame 96
-    SpillSeh 96, -8, -8, rbp, r15, r14, r13, r12, rdi, rsi, rbx
-    .seh_endprologue
+    CalleeFrame 96, -8, r15, r14, r13, r12, rdi, rsi, rbx
     Mark    windowsStackOverflowBodyStart
     callq   MCC_ThrowStackOverflowError
     testq   %rax, %rax
@@ -1119,11 +965,7 @@ ApplyCangjieMethodStubFloat64:
 // =============================================================================
 
     Proc    ExclusiveScopeDebugInfo
-    Push    rbp
-    Alloc   64
-    SetFrame 64
-    SpillSeh 64, -8, -8, rbp, rbx, r12, r13, r14
-    .seh_endprologue
+    CalleeFrame 64, -8, rbx, r12, r13, r14
     callq   CJ_CJThreadGetHandle
     testq   %rax, %rax
     jz      .L_debug_done
@@ -1143,11 +985,7 @@ ApplyCangjieMethodStubFloat64:
     EndProc
 
     Proc    CJ_MCC_ExclusiveScope
-    Push    rbp
-    Alloc   .LExclusiveScopeFrameSize
-    SetFrame .LExclusiveScopeFrameSize
-    SpillSeh .LExclusiveScopeFrameSize, -8, -8, rbp, r15, r14, r13, r12, rdi, rsi, rbx
-    .seh_endprologue
+    CalleeFrame .LExclusiveScopeFrameSize, -8, r15, r14, r13, r12, rdi, rsi, rbx
     Mark    windowsExclusiveBodyStart
     movq    %rcx,  -72(%rbp)
     movq    %rdx, -152(%rbp)
@@ -1186,13 +1024,10 @@ ApplyCangjieMethodStubFloat64:
     movq    -80(%rbp), %rax
     leaq    LCJT_OFF_CONTEXT(%rax), %r14
     leaq    8(%rsp), %r11
-    movq    %r11, LX64_CTX_RSP(%r14)
-    movq    %rbp, LX64_CTX_RBP(%r14)
-    movq    %rbx, LX64_CTX_RBX(%r14)
+    SpillAt LX64_CTX_RSP, 8, r14, r11, rbp, rbx
     movq    (%rsp), %r11
     movq    %r11, LX64_CTX_RIP(%r14)
-    movq    %r12, LX64_CTX_R12(%r14)
-    movq    %r13, LX64_CTX_R13(%r14)
+    SpillAt LX64_CTX_R12, 8, r14, r12, r13
     movq    -16(%rbp), %r11
     movq    %r11, LX64_CTX_R14(%r14)
     movq    -8(%rbp), %r11
@@ -1299,11 +1134,7 @@ ApplyCangjieMethodStubFloat64:
     EndProc
 
     Proc    ExecuteExclusiveCangjieStub
-    Push    rbp
-    Alloc   176
-    SetFrame 176
-    SpillSeh 176, -32, -8, rbp, r15, r14, r13, r12, rbx
-    .seh_endprologue
+    CalleeFrame 176, -32, r15, r14, r13, r12, rbx
     Spill   -72, rcx, r8, r9
     movq    48(%rbp), %rax
     movq    %rax, -96(%rbp)
@@ -1384,31 +1215,7 @@ ApplyCangjieMethodStubFloat64:
 // Caller passes required feature bitmask in `%rcx`. Uses only baseline
 // CPUID/XGETBV instructions and Win32 `GetStdHandle`/`WriteFile`/`ExitProcess`.
 
-    .section .rdata,"dr"
-    GateText .Lwin_gate_head, "cjcj: CPU feature check failed; missing:"
-    GateText .Lwin_gate_sep, " "
-    GateText .Lwin_gate_nl, "\n"
-    GateText .Lwin_gate_sse3, "SSE3"
-    GateText .Lwin_gate_ssse3, "SSSE3"
-    GateText .Lwin_gate_sse41, "SSE4.1"
-    GateText .Lwin_gate_sse42, "SSE4.2"
-    GateText .Lwin_gate_popcnt, "POPCNT"
-    GateText .Lwin_gate_cx16, "CX16"
-    GateText .Lwin_gate_avx, "AVX"
-    GateText .Lwin_gate_f16c, "F16C"
-    GateText .Lwin_gate_fma, "FMA"
-    GateText .Lwin_gate_osxsave, "OSXSAVE"
-    GateText .Lwin_gate_bmi, "BMI"
-    GateText .Lwin_gate_avx2, "AVX2"
-    GateText .Lwin_gate_bmi2, "BMI2"
-    GateText .Lwin_gate_avx512f, "AVX512F"
-    GateText .Lwin_gate_avx512bw, "AVX512BW"
-    GateText .Lwin_gate_avx512cd, "AVX512CD"
-    GateText .Lwin_gate_avx512dq, "AVX512DQ"
-    GateText .Lwin_gate_avx512vl, "AVX512VL"
-    GateText .Lwin_gate_movbe, "MOVBE"
-
-    .text
+    GateStrings "cjcj: CPU feature check failed; missing:"
     .p2align 4, 0x90
 
 // Helper: write (rcx=buf, edx=len) to stderr handle in %rsi.
@@ -1427,28 +1234,16 @@ ApplyCangjieMethodStubFloat64:
     retq
     EndProc
 
-.macro WIN_GATE_CHECK reqbit, reg, mask, name, name_end
-    testq   $(1 << \reqbit), %r15
-    jz      .Lwin_gate_skip\@
-    testl   $\mask, \reg
-    jnz     .Lwin_gate_skip\@
-    testl   %r14d, %r14d
-    jnz     .Lwin_gate_have_head\@
-    movl    $-12, %ecx                // STD_ERROR_HANDLE = (DWORD)-12
+// Write the string from label to label_end to standard error.
+.macro GateWrite label
+    leaq    \label(%rip), %rcx
+    movl    $(\label\()_end - \label), %edx
+    callq   .Lwin_gate_write
+.endm
+.macro GateOpen handle
+    movl    $\handle, %ecx
     callq   GetStdHandle
     movq    %rax, %rsi
-    leaq    .Lwin_gate_head(%rip), %rcx
-    movl    $(.Lwin_gate_head_end - .Lwin_gate_head), %edx
-    callq   .Lwin_gate_write
-.Lwin_gate_have_head\@:
-    leaq    .Lwin_gate_sep(%rip), %rcx
-    movl    $(.Lwin_gate_sep_end - .Lwin_gate_sep), %edx
-    callq   .Lwin_gate_write
-    leaq    \name(%rip), %rcx
-    movl    $(\name_end - \name), %edx
-    callq   .Lwin_gate_write
-    movl    $1, %r14d
-.Lwin_gate_skip\@:
 .endm
 
     Proc    _CGP_cjcj_cpu_gate
@@ -1462,91 +1257,15 @@ ApplyCangjieMethodStubFloat64:
     xorl    %r14d, %r14d
     xorq    %rsi, %rsi
 
-    xorl    %eax, %eax
-    xorl    %ecx, %ecx
-    cpuid
-    movl    %eax, %r11d
-    xorl    %r12d, %r12d
-    cmpl    $1, %r11d
-    jb      .Lwin_gate_no_leaf1
-    movl    $1, %eax
-    xorl    %ecx, %ecx
-    cpuid
-    movl    %ecx, %r12d
-.Lwin_gate_no_leaf1:
-    xorl    %r13d, %r13d
-    cmpl    $7, %r11d
-    jb      .Lwin_gate_no_leaf7
-    movl    $7, %eax
-    xorl    %ecx, %ecx
-    cpuid
-    movl    %ebx, %r13d
-.Lwin_gate_no_leaf7:
-    movl    $0x80000000, %eax
-    xorl    %ecx, %ecx
-    cpuid
-    cmpl    $0x80000001, %eax
-    jb      .Lwin_gate_no_ext
-    movl    $0x80000001, %eax
-    xorl    %ecx, %ecx
-    cpuid
-.Lwin_gate_no_ext:
-    btq     $63, %r15
-    jnc     .Lwin_gate_no_forced
-    andl    $~(1 << 16), %r13d
-.Lwin_gate_no_forced:
-    xorl    %r11d, %r11d
-    testl   $((1 << 6) | (1 << 7) | (1 << 8) | (1 << 11) | (0x1f << 13)), %r15d
-    jz      .Lwin_gate_no_xgetbv
-    testl   $(1 << 27), %r12d
-    jz      .Lwin_gate_no_xgetbv
-    xorl    %ecx, %ecx
-    xgetbv
-    movl    %eax, %r11d
-.Lwin_gate_no_xgetbv:
-    testl   $6, %r11d
-    jnz     .Lwin_gate_avx_ok
-    andl    $~((1 << 28) | (1 << 29) | (1 << 12)), %r12d
-    andl    $~(1 << 5), %r13d
-.Lwin_gate_avx_ok:
-    testl   $0xe6, %r11d
-    jnz     .Lwin_gate_avx512_ok
-    andl    $~((1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31)), %r13d
-.Lwin_gate_avx512_ok:
-    WIN_GATE_CHECK  0, %r12d, (1 << 0),  .Lwin_gate_sse3,     .Lwin_gate_sse3_end
-    WIN_GATE_CHECK  1, %r12d, (1 << 9),  .Lwin_gate_ssse3,    .Lwin_gate_ssse3_end
-    WIN_GATE_CHECK  2, %r12d, (1 << 19), .Lwin_gate_sse41,    .Lwin_gate_sse41_end
-    WIN_GATE_CHECK  3, %r12d, (1 << 20), .Lwin_gate_sse42,    .Lwin_gate_sse42_end
-    WIN_GATE_CHECK  4, %r12d, (1 << 23), .Lwin_gate_popcnt,   .Lwin_gate_popcnt_end
-    WIN_GATE_CHECK  5, %r12d, (1 << 13), .Lwin_gate_cx16,     .Lwin_gate_cx16_end
-    WIN_GATE_CHECK  6, %r12d, (1 << 28), .Lwin_gate_avx,      .Lwin_gate_avx_end
-    WIN_GATE_CHECK  7, %r12d, (1 << 29), .Lwin_gate_f16c,     .Lwin_gate_f16c_end
-    WIN_GATE_CHECK  8, %r12d, (1 << 12), .Lwin_gate_fma,      .Lwin_gate_fma_end
-    WIN_GATE_CHECK  9, %r12d, (1 << 27), .Lwin_gate_osxsave,  .Lwin_gate_osxsave_end
-    WIN_GATE_CHECK 10, %r13d, (1 << 3),  .Lwin_gate_bmi,      .Lwin_gate_bmi_end
-    WIN_GATE_CHECK 11, %r13d, (1 << 5),  .Lwin_gate_avx2,     .Lwin_gate_avx2_end
-    WIN_GATE_CHECK 12, %r13d, (1 << 8),  .Lwin_gate_bmi2,     .Lwin_gate_bmi2_end
-    WIN_GATE_CHECK 13, %r13d, (1 << 16), .Lwin_gate_avx512f,  .Lwin_gate_avx512f_end
-    WIN_GATE_CHECK 14, %r13d, (1 << 30), .Lwin_gate_avx512bw, .Lwin_gate_avx512bw_end
-    WIN_GATE_CHECK 15, %r13d, (1 << 28), .Lwin_gate_avx512cd, .Lwin_gate_avx512cd_end
-    WIN_GATE_CHECK 16, %r13d, (1 << 17), .Lwin_gate_avx512dq, .Lwin_gate_avx512dq_end
-    WIN_GATE_CHECK 17, %r13d, (1 << 31), .Lwin_gate_avx512vl, .Lwin_gate_avx512vl_end
-    WIN_GATE_CHECK 18, %r12d, (1 << 22), .Lwin_gate_movbe,    .Lwin_gate_movbe_end
+    GateProbe r15
     testl   %r14d, %r14d
     jz      .Lwin_gate_ok
-    leaq    .Lwin_gate_nl(%rip), %rcx
-    movl    $(.Lwin_gate_nl_end - .Lwin_gate_nl), %edx
-    callq   .Lwin_gate_write
+    GateWrite .Lgate_nl
     movl    $1, %ecx
     callq   ExitProcess
 .Lwin_gate_ok:
     addq    $40, %rsp
-    popq    %r15
-    popq    %r14
-    popq    %r13
-    popq    %r12
-    popq    %rsi
-    popq    %rbx
+    Pop r15, r14, r13, r12, rsi, rbx
     retq
     EndProc
 

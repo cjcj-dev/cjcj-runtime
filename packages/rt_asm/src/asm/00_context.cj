@@ -94,10 +94,13 @@ globalAsm(#"
     .cfi_endproc
     A64Size \name
     .endm
-    .macro A64ElfAlias alias, name
-    .globl  \alias
-    .set    \alias, \name
-    .endm
+.macro A64Alias alias, name
+    .globl \alias
+    .set \alias, \name
+.endm
+.macro A64ElfAlias alias, name
+    A64Alias \alias, \name
+.endm
     .macro A64Label name
     A64Raw  \name
     .endm
@@ -165,6 +168,10 @@ _\name:
     .macro A64LeafEnd name
     .cfi_endproc
     .endm
+.macro A64Alias alias, name
+    .globl _\alias
+    .set _\alias, _\name
+.endm
     .macro A64ElfAlias alias, name
     .endm
     // A public label inside a function must not start a new ld64 atom.
@@ -248,61 +255,43 @@ globalAsm(#"
     mov     x9, x17
     .endif
     .endm
-    .macro A64StashArgs
-    mov     x20, x0
-    mov     x21, x1
-    mov     x22, x2
-    mov     x23, x3
-    mov     x24, x4
-    mov     x25, x5
-    mov     x26, x6
-    mov     x27, x7
-    .endm
-    .macro A64UnstashArgs
-    mov     x0, x20
-    mov     x1, x21
-    mov     x2, x22
-    mov     x3, x23
-    mov     x4, x24
-    mov     x5, x25
-    mov     x6, x26
-    mov     x7, x27
-    .endm
+// Copy register pairs: dst, src, dst, src, ...
+.macro A64Mov d, s, rest:vararg
+    mov     \d, \s
+    .ifnb \rest
+    A64Mov \rest
+    .endif
+.endm
+// Apply a load or store pair instruction to registers in consecutive slots.
+.macro A64Regs op, base, off, step, a, b, rest:vararg
+    \op \a, \b, [\base, #\off]
+    .ifnb \rest
+    A64Regs \op, \base, \off+\step, \step, \rest
+    .endif
+.endm
+// The same for the A64Stp/A64Ldp macro family, which is relative to sp.
+.macro A64Each op, off, step, a, b, rest:vararg
+    \op \a, \b, \off
+    .ifnb \rest
+    A64Each \op, \off+\step, \step, \rest
+    .endif
+.endm
+.macro A64StashArgs
+    A64Mov x20, x0, x21, x1, x22, x2, x23, x3, x24, x4, x25, x5, x26, x6, x27, x7
+.endm
+.macro A64UnstashArgs
+    A64Mov x0, x20, x1, x21, x2, x22, x3, x23, x4, x24, x5, x25, x6, x26, x7, x27
+.endm
     // CjSafepointFrameA64: x0-x17 at 0x10, x20-x27 at 0xb0, q0-q31 at 0x110.
-    .macro A64XRegs op
-    \op     x0,  x1,  0x10
-    \op     x2,  x3,  0x20
-    \op     x4,  x5,  0x30
-    \op     x6,  x7,  0x40
-    \op     x8,  x9,  0x50
-    \op     x10, x11, 0x60
-    \op     x12, x13, 0x70
-    \op     x14, x15, 0x80
-    \op     x16, x17, 0x90
-    .endm
-    .macro A64HighRegs op
-    \op     x20, x21, 0xb0
-    \op     x22, x23, 0xc0
-    \op     x24, x25, 0xd0
-    \op     x26, x27, 0xe0
-    .endm
-    .macro A64QRegs op
-    \op     q0,  q1,  [sp, #0x110]
-    \op     q2,  q3,  [sp, #0x130]
-    \op     q4,  q5,  [sp, #0x150]
-    \op     q6,  q7,  [sp, #0x170]
-    \op     q8,  q9,  [sp, #0x190]
-    \op     q10, q11, [sp, #0x1b0]
-    \op     q12, q13, [sp, #0x1d0]
-    \op     q14, q15, [sp, #0x1f0]
-    \op     q16, q17, [sp, #0x210]
-    \op     q18, q19, [sp, #0x230]
-    \op     q20, q21, [sp, #0x250]
-    \op     q22, q23, [sp, #0x270]
-    \op     q24, q25, [sp, #0x290]
-    \op     q26, q27, [sp, #0x2b0]
-    \op     q28, q29, [sp, #0x2d0]
-    \op     q30, q31, [sp, #0x2f0]
-    .endm
+.macro A64XRegs op
+    A64Each \op, 0x10, 16, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17
+.endm
+.macro A64HighRegs op
+    A64Each \op, 0xb0, 16, x20, x21, x22, x23, x24, x25, x26, x27
+.endm
+.macro A64QRegs op
+    A64Regs \op, sp, 0x110, 32, q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15
+    A64Regs \op, sp, 0x210, 32, q16, q17, q18, q19, q20, q21, q22, q23, q24, q25, q26, q27, q28, q29, q30, q31
+.endm
     .endif
 "#, options(att_syntax))

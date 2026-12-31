@@ -82,7 +82,10 @@ if (_target_kind STREQUAL "elf")
             if (_target_arch STREQUAL "aarch64")
                 set(_reference "(C2RStub [a-zA-Z0-9_]+, |A64CallRt )")
             endif()
-            if (NOT _callee STREQUAL "MCC_ThrowException" AND _stub_code MATCHES "${_reference}${_callee}[^a-zA-Z0-9_]")
+            # C2RStubs lists its callees without the MCC_ prefix.
+            string(REGEX REPLACE "^MCC_" "" _short "${_callee}")
+            if (NOT _callee STREQUAL "MCC_ThrowException" AND (_stub_code MATCHES "${_reference}${_callee}[^a-zA-Z0-9_]"
+                    OR _stub_code MATCHES "C2RStubs [01], ([a-zA-Z0-9]+, )*${_short}[,\n]"))
                 string(APPEND _stub_bindings "module asm \".set .L${_callee}, ${_impl}\"\n")
             endif()
         else()

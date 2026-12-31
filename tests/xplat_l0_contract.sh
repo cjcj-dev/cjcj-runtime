@@ -30,9 +30,6 @@ grep -Fq '_\name:' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 underscore pr
 grep -Fq 'A64Func cj_ctx_swap' "$ASM_DIR/asm/aarch64.cj" && grep -Fxq '_\name:' "$ASM_DIR/asm/00_context.cj" || fail 'Darwin arm64 underscore prefix missing'
 grep -Fq '%gs:0x30, %rax' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 TEB TLS base inline-asm invariant missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 shadow-space invariant missing'
-for xmm in 6 7 8 9 10 11 12 13 14 15; do
-    grep -Fq "xmm${xmm}" "$ASM_DIR/asm/x86_64_win.cj" || fail "Win64 XMM${xmm} save/restore invariant missing"
-done
 grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant R2G missing'
 grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
 
@@ -87,6 +84,8 @@ leaf_symbols=(
 # Check the combined platform object before ABI renaming or localization.
 NM="$SDK_DIR/third_party/llvm/bin/llvm-nm"
 need "$NM"
+OBJDUMP="$SDK_DIR/third_party/llvm/bin/llvm-objdump"
+need "$OBJDUMP"
 
 declare -a MATRIX=(
     'linux-x86_64|x86_64-unknown-linux-gnu|x86_64.cj'
@@ -112,6 +111,15 @@ for row in "${MATRIX[@]}"; do
     for leaf in "${required[@]}"; do
         [[ $(grep -Fxc "$prefix$leaf" "$out/symbols") == 1 ]] || fail "$name expected exactly one $prefix$leaf"
     done
+    if [[ "$name" == windows-x64 ]]; then
+        # The registers come from numbered macros, so check the emitted code.
+        "$OBJDUMP" -d --no-show-raw-insn --disassemble-symbols=cj_ctx_swap "$out/rt_asm.o" > "$out/swap"
+        for xmm in 6 7 8 9 10 11 12 13 14 15; do
+            grep -Eq "mov[a-z]+[[:space:]]+%xmm${xmm}, .*\\(" "$out/swap" &&
+                grep -Eq "mov[a-z]+[[:space:]]+[^%]*\\(.*\\), %xmm${xmm}\$" "$out/swap" ||
+                fail "Win64 XMM${xmm} save/restore invariant missing"
+        done
+    fi
     "$NM" -uj "$out/rt_asm.o" > "$out/undefined"
     if grep -E '^_?__(atomic_|aarch64_)' "$out/undefined"; then
         fail "$name requires external atomic support"

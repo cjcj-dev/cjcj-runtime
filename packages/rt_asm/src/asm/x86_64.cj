@@ -37,37 +37,35 @@ globalAsm(#"
 // 2. Cooperative context init & symmetric swap (80B CjContextX64 / 72B CJThreadContext)
 // Offsets: rsp@0, rbp@8, rbx@16, rip@24, r12@32, r13@40, r14@48, r15@56, mxcsr@64, fpucw@68
 .macro CjCtxSave c
-    leaq 8(%rsp), %r11
-    movq %r11, LX64_CTX_RSP(\c)
-    movq %rbp, LX64_CTX_RBP(\c)
-    movq %rbx, LX64_CTX_RBX(\c)
-    movq (%rsp), %r11
-    movq %r11, LX64_CTX_RIP(\c)
-    movq %r12, LX64_CTX_R12(\c)
-    movq %r13, LX64_CTX_R13(\c)
-    movq %r14, LX64_CTX_R14(\c)
-    movq %r15, LX64_CTX_R15(\c)
-    stmxcsr LX64_CTX_MXCSR(\c)
-    fnstcw LX64_CTX_FPU_CW(\c)
+    leaq    8(%rsp), %r11
+    SpillAt LX64_CTX_RSP, 8, \c, r11, rbp, rbx
+    movq    (%rsp), %r11
+    SpillAt LX64_CTX_RIP, 8, \c, r11, r12, r13, r14, r15
+    stmxcsr LX64_CTX_MXCSR(%\c)
+    fnstcw  LX64_CTX_FPU_CW(%\c)
 .endm
 .macro CjCtxResume c
-    movq LX64_CTX_RSP(\c), %rsp
-    movq LX64_CTX_RBP(\c), %rbp
-    movq LX64_CTX_RBX(\c), %rbx
-    movq LX64_CTX_RIP(\c), %r11
-    movq LX64_CTX_R12(\c), %r12
-    movq LX64_CTX_R13(\c), %r13
-    movq LX64_CTX_R14(\c), %r14
-    movq LX64_CTX_R15(\c), %r15
-    ldmxcsr LX64_CTX_MXCSR(\c)
-    fldcw LX64_CTX_FPU_CW(\c)
-    jmpq *%r11
+    ReloadAt LX64_CTX_RSP, 8, \c, rsp, rbp, rbx, r11, r12, r13, r14, r15
+    ldmxcsr LX64_CTX_MXCSR(%\c)
+    fldcw   LX64_CTX_FPU_CW(%\c)
+    jmpq    *%r11
 .endm
 .macro CjRebind cur, dst, thr, gslot
     movq $0, LCJT_OFF_THREAD(\cur)
     movq \thr, LCJT_OFF_THREAD(\dst)
     movq \dst, LTHR_OFF_CJTHREAD(\thr)
     movq \dst, (\gslot)
+.endm
+
+// Resume the scheduler thread's stack and tail-call %r9 on it.
+.macro CjToThread0 cur
+    movq    LCJT_OFF_THREAD(%\cur), %rdx
+    movq    LTHR_OFF_CJTHREAD0(%rdx), %rcx
+    CjRebind %\cur, %rcx, %rdx, %rsi
+    movq    LCJT_OFF_CONTEXT(%rcx), %rsp
+    ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
+    fldcw   LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
+    jmpq    *%r9
 .endm
 
 .Lcj_ctx_trampoline:
@@ -96,8 +94,8 @@ globalAsm(#"
     EndFunc cj_ctx_init
 
     Func    cj_ctx_swap
-    CjCtxSave %rdi
-    CjCtxResume %rsi
+    CjCtxSave rdi
+    CjCtxResume rsi
     EndFunc cj_ctx_swap
 
 // 2b. M:N CJThread scheduler context-switch stubs (thread@0x10, context@0x18, Thread.cjthread@0x10, cjthread0@0x18)
@@ -106,27 +104,15 @@ globalAsm(#"
     movq %rdi, %r9
     movq (%rsi), %rdi
     leaq LCJT_OFF_CONTEXT(%rdi), %rdx
-    CjCtxSave %rdx
-    movq LCJT_OFF_THREAD(%rdi), %rdx
-    movq LTHR_OFF_CJTHREAD0(%rdx), %rcx
-    CjRebind %rdi, %rcx, %rdx, %rsi
-    movq LCJT_OFF_CONTEXT(%rcx), %rsp
-    ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
-    fldcw LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
-    jmpq *%r9
+    CjCtxSave rdx
+    CjToThread0 rdi
     EndFunc CJThreadMcall
 
     Func    CJThreadMcallNosave
     Alias   CJ_CJThreadMcallNosave, CJThreadMcallNosave
     movq %rdi, %r9
     movq (%rsi), %rdi
-    movq LCJT_OFF_THREAD(%rdi), %rdx
-    movq LTHR_OFF_CJTHREAD0(%rdx), %rcx
-    CjRebind %rdi, %rcx, %rdx, %rsi
-    movq LCJT_OFF_CONTEXT(%rcx), %rsp
-    ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
-    fldcw LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
-    jmpq *%r9
+    CjToThread0 rdi
     EndFunc CJThreadMcallNosave
 
     Func    CJThreadExecute
@@ -135,7 +121,7 @@ globalAsm(#"
     movq LCJT_OFF_THREAD(%rcx), %rdx
     CjRebind %rcx, %rdi, %rdx, %rsi
     leaq LCJT_OFF_CONTEXT(%rdi), %rdx
-    CjCtxResume %rdx
+    CjCtxResume rdx
     EndFunc CJThreadExecute
 
     Func    CJThreadContextInit
@@ -152,13 +138,13 @@ globalAsm(#"
 
     Func    CJThreadContextGet
     Alias   CJ_CJThreadContextGet, CJThreadContextGet
-    CjCtxSave %rdi
+    CjCtxSave rdi
     retq
     EndFunc CJThreadContextGet
 
     Func    CJThreadContextSet
     Alias   CJ_CJThreadContextSet, CJThreadContextSet
-    CjCtxResume %rdi
+    CjCtxResume rdi
     EndFunc CJThreadContextSet
 
 // 3. Stack-pivot trampoline (cjthread0 mcall, StackGrow & @SystemStack)

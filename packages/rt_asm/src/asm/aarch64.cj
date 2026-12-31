@@ -49,13 +49,7 @@ g_cj_safepoint_handler:
     .else
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
     A64Func cj_sys_syscall6
-    mov x8, x0
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    mov x3, x4
-    mov x4, x5
-    mov x5, x6
+    A64Mov x8, x0, x0, x1, x1, x2, x2, x3, x3, x4, x4, x5, x5, x6
     svc #0
     ret
     A64End cj_sys_syscall6
@@ -67,18 +61,11 @@ g_cj_safepoint_handler:
     .else
     stp x18, x19, [\c, #LA64_CTX_X18]
     .endif
-    stp x20, x21, [\c, #LA64_CTX_X20]
-    stp x22, x23, [\c, #LA64_CTX_X22]
-    stp x24, x25, [\c, #LA64_CTX_X24]
-    stp x26, x27, [\c, #LA64_CTX_X26]
-    stp x28, x29, [\c, #LA64_CTX_X28]
+    A64Regs stp, \c, LA64_CTX_X20, 16, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29
     stp x30, x30, [\c, #LA64_CTX_X30_LR]
     mov x17, sp
     str x17, [\c, #LA64_CTX_SP]
-    stp d8,  d9,  [\c, #LA64_CTX_D8]
-    stp d10, d11, [\c, #LA64_CTX_D10]
-    stp d12, d13, [\c, #LA64_CTX_D12]
-    stp d14, d15, [\c, #LA64_CTX_D14]
+    A64Regs stp, \c, LA64_CTX_D8, 16, d8, d9, d10, d11, d12, d13, d14, d15
     mrs x17, fpcr
     str x17, [\c, #LA64_CTX_FPCR]
 .endm
@@ -90,20 +77,13 @@ g_cj_safepoint_handler:
     .else
     ldr x19, [\c, #LA64_CTX_X19]
     .endif
-    ldp x20, x21, [\c, #LA64_CTX_X20]
-    ldp x22, x23, [\c, #LA64_CTX_X22]
-    ldp x24, x25, [\c, #LA64_CTX_X24]
-    ldp x26, x27, [\c, #LA64_CTX_X26]
-    ldp x28, x29, [\c, #LA64_CTX_X28]
+    A64Regs ldp, \c, LA64_CTX_X20, 16, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29
     ldp x30, x3,  [\c, #LA64_CTX_X30_LR]
     ldr x17, [\c, #LA64_CTX_SP]
     mov sp, x17
     ldr x17, [\c, #LA64_CTX_FPCR]
     msr fpcr, x17
-    ldp d8,  d9,  [\c, #LA64_CTX_D8]
-    ldp d10, d11, [\c, #LA64_CTX_D10]
-    ldp d12, d13, [\c, #LA64_CTX_D12]
-    ldp d14, d15, [\c, #LA64_CTX_D14]
+    A64Regs ldp, \c, LA64_CTX_D8, 16, d8, d9, d10, d11, d12, d13, d14, d15
     br x3
 .endm
 
@@ -113,6 +93,20 @@ g_cj_safepoint_handler:
     str \dst, [\thr, #LTHR_OFF_CJTHREAD]
     str \dst, [\gslot]
 .endm
+// Resume the scheduler thread's stack and tail-call x3 on it.
+.macro CjToThread0 cur
+    ldr     x4, [\cur, #LCJT_OFF_THREAD]
+    ldr     x5, [x4, #LTHR_OFF_CJTHREAD0]
+    CjRebind \cur, x5, x4, x1
+    add     x2, x5, #LCJT_OFF_CONTEXT
+    ldr     x17, [x2, #LA64_CTX_SP]
+    mov     sp, x17
+    mov     x30, xzr
+    ldr     x17, [x2, #LA64_CTX_FPCR]
+    msr     fpcr, x17
+    br      x3
+.endm
+
 .Lcj_ctx_trampoline:
     mov x29, xzr
     mov x30, xzr
@@ -121,12 +115,7 @@ g_cj_safepoint_handler:
     brk #1
     A64Func cj_ctx_init, 0
     and x1, x1, #-16
-    stp xzr, x2,  [x0, #LA64_CTX_X18]
-    stp x3,  xzr, [x0, #LA64_CTX_X20]
-    stp xzr, xzr, [x0, #LA64_CTX_X22]
-    stp xzr, xzr, [x0, #LA64_CTX_X24]
-    stp xzr, xzr, [x0, #LA64_CTX_X26]
-    stp x28, xzr, [x0, #LA64_CTX_X28]
+    A64Regs stp, x0, LA64_CTX_X18, 16, xzr, x2, x3, xzr, xzr, xzr, xzr, xzr, xzr, xzr, x28, xzr
     .ifdef .Ldarwin
     adrp x4, .Lcj_ctx_trampoline@PAGE
     add  x4, x4, .Lcj_ctx_trampoline@PAGEOFF
@@ -152,32 +141,14 @@ g_cj_safepoint_handler:
     ldr x0, [x1]
     add x2, x0, #LCJT_OFF_CONTEXT
     CjCtxSave x2
-    ldr x4, [x0, #LCJT_OFF_THREAD]
-    ldr x5, [x4, #LTHR_OFF_CJTHREAD0]
-    CjRebind x0, x5, x4, x1
-    add x2, x5, #LCJT_OFF_CONTEXT
-    ldr x17, [x2, #LA64_CTX_SP]
-    mov sp, x17
-    mov x30, xzr
-    ldr x17, [x2, #LA64_CTX_FPCR]
-    msr fpcr, x17
-    br x3
+    CjToThread0 x0
     A64End CJThreadMcall
 
     A64Func CJThreadMcallNosave, 0
     A64ElfAlias CJ_CJThreadMcallNosave, CJThreadMcallNosave
     mov x3, x0
     ldr x0, [x1]
-    ldr x4, [x0, #LCJT_OFF_THREAD]
-    ldr x5, [x4, #LTHR_OFF_CJTHREAD0]
-    CjRebind x0, x5, x4, x1
-    add x2, x5, #LCJT_OFF_CONTEXT
-    ldr x17, [x2, #LA64_CTX_SP]
-    mov sp, x17
-    mov x30, xzr
-    ldr x17, [x2, #LA64_CTX_FPCR]
-    msr fpcr, x17
-    br x3
+    CjToThread0 x0
     A64End CJThreadMcallNosave
 
     A64Func CJThreadExecute, 0
@@ -236,9 +207,7 @@ cj_stack_pivot_call:
     mov x19, sp
     and x0, x0, #-16
     mov sp, x0
-    mov x4, x1
-    mov x0, x2
-    mov x1, x3
+    A64Mov x4, x1, x0, x2, x1, x3
     blr x4
     mov sp, x19
     ldr x19, [sp, #16]
@@ -276,21 +245,8 @@ cj_safepoint_stub_entry:
     .cfi_def_cfa_offset 0x310
     stp x29, x30, [sp, #0x00]
     mov x29, sp
-    stp x0,  x1,  [sp, #0x10]
-    stp x2,  x3,  [sp, #0x20]
-    stp x4,  x5,  [sp, #0x30]
-    stp x6,  x7,  [sp, #0x40]
-    stp x8,  x9,  [sp, #0x50]
-    stp x10, x11, [sp, #0x60]
-    stp x12, x13, [sp, #0x70]
-    stp x14, x15, [sp, #0x80]
-    stp x16, x17, [sp, #0x90]
-    stp x18, x19, [sp, #0xa0]
-    stp x20, x21, [sp, #0xb0]
-    stp x22, x23, [sp, #0xc0]
-    stp x24, x25, [sp, #0xd0]
-    stp x26, x27, [sp, #0xe0]
-    stp x28, x29, [sp, #0xf0]
+    A64Regs stp, sp, 0x10, 16, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+    A64Regs stp, sp, 0x90, 16, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29
     mrs x30, nzcv
     str x30, [sp, #0x100]
     A64QRegs stp
@@ -303,20 +259,9 @@ cj_safepoint_stub_entry:
     A64QRegs ldp
     ldr x30, [sp, #0x100]
     msr nzcv, x30
-    ldp x0,  x1,  [sp, #0x10]
-    ldp x2,  x3,  [sp, #0x20]
-    ldp x4,  x5,  [sp, #0x30]
-    ldp x6,  x7,  [sp, #0x40]
-    ldp x8,  x9,  [sp, #0x50]
-    ldp x10, x11, [sp, #0x60]
-    ldp x12, x13, [sp, #0x70]
-    ldp x14, x15, [sp, #0x80]
-    ldp x16, x17, [sp, #0x90]
+    A64Regs ldp, sp, 0x10, 16, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17
     ldr x19,      [sp, #0xa8]
-    ldp x20, x21, [sp, #0xb0]
-    ldp x22, x23, [sp, #0xc0]
-    ldp x24, x25, [sp, #0xd0]
-    ldp x26, x27, [sp, #0xe0]
+    A64Regs ldp, sp, 0xb0, 16, x20, x21, x22, x23, x24, x25, x26, x27
     ldr x28,      [sp, #0xf0]
     ldp x29, x30, [sp, #0x00]
     add sp, sp, #0x310

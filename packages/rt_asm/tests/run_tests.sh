@@ -45,7 +45,8 @@ for arch in x86_64 aarch64; do
     cp "$build/target/$arch.o" "$TMP_DIR/"
     # The harness supplies the public throw stub's callee, while production
     # binds CJ_MCC_ThrowException directly to cjcj_throw during ld -r.
-    grep -oE '([.]L|C2RStub [[:alnum:]_]+, |A64CallRt )MCC_[[:alnum:]_]+' "$ASM_DIR/rt_stubs_$arch.cj" |
+    { grep -oE '([.]L|C2RStub [[:alnum:]_]+, |A64CallRt )MCC_[[:alnum:]_]+' "$ASM_DIR/rt_stubs_$arch.cj"
+      sed -nE 's/^ *C2RStubs [01], //p' "$ASM_DIR/rt_stubs_$arch.cj" | tr -d ' ' | tr ',' '\n' | sed 's/^/MCC_/'; } |
         sed -E 's/^(.*[ L])?(MCC_[[:alnum:]_]+)$/module asm ".set .L\2, \2"/' | sort -u > "$build/mock.ll"
     bash "$ROOT_DIR/scripts/build_asm.sh" "$arch" "rt_stubs_$arch" \
         "$TMP_DIR/rt_stubs_$arch.o" -DLAYOUT=ON -DBINDINGS="$build/mock.ll"
