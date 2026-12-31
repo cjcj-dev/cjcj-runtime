@@ -27,7 +27,7 @@ import rt_obj.{
 }
 import rt_zgc.{
     ZPointer, ZAddress, zU64ToU64Ptr,
-    zBarrierSelfHealLoadGood, Z_POINTER_FIXED_ADDRESS_SHIFT,
+    zBarrierSelfHealLoadGood, zBarrierSelfHealMarkGood, Z_POINTER_FIXED_ADDRESS_SHIFT,
     zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, ZHeapRangeTable100
 }
 
@@ -105,15 +105,21 @@ func zNormalizeOrder(order: Int32): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMccLoadBarrierOnOopFieldPreloaded(o: UInt64, p: UInt64): UInt64 {
-    let obs = ZPointer.make(o)
-    if (obs.isNullAny()) {
+    if (o == 0u64) {
         return 0u64
     }
+    let obs = ZPointer.make(o)
     let h = zRuntimeBoundHeap()
     if (h == 0u64 || (o & zLd(h + ZH_LOAD_BAD)) == 0u64) {
-        return o >> 16u64
+        return if (obs.isNullAny()) { 0u64 } else { o >> 16u64 }
     }
     let cfg = zColor(h)
+    if (obs.isNullAny()) {
+        if (p != 0u64 && (o & cfg.loadBadMask) != 0u64) {
+            let _ = zBarrierSelfHealLoadGood(zU64ToU64Ptr(p), obs, cfg.colorNull(), true, cfg)
+        }
+        return 0u64
+    }
     let addr = zMakeLoadGood(h, o, cfg)
     if (p != 0u64 && (o & cfg.loadBadMask) != 0u64) {
         let heal = if (addr == 0u64) { cfg.colorNull() } else { cfg.loadGood(ZAddress.make(addr), obs) }
@@ -124,25 +130,31 @@ public func zMccLoadBarrierOnOopFieldPreloaded(o: UInt64, p: UInt64): UInt64 {
 
 // Weak-reference preloaded load barrier (zBarrier.inline.hpp:518-568):
 // Resolves referent; if active marking is running and referent is still live, keeps it
-// alive (strong mark) and heals `*p`.
+// alive (strong mark) and heals `*p` to mark-good via `zBarrierSelfHealMarkGood`.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMccLoadBarrierOnWeakOopFieldPreloaded(o: UInt64, p: UInt64): UInt64 {
-    let obs = ZPointer.make(o)
-    if (obs.isNullAny()) {
+    if (o == 0u64) {
         return 0u64
     }
+    let obs = ZPointer.make(o)
     let h = zRuntimeBoundHeap()
     if (h == 0u64) {
-        return o >> 16u64
+        return if (obs.isNullAny()) { 0u64 } else { o >> 16u64 }
     }
     let cfg = zColor(h)
+    if (obs.isNullAny()) {
+        if (p != 0u64 && (o & cfg.markBadMask) != 0u64) {
+            let _ = zBarrierSelfHealMarkGood(zU64ToU64Ptr(p), obs, cfg.colorNull(), true, cfg)
+        }
+        return 0u64
+    }
     let addr = zMakeLoadGood(h, o, cfg)
     if (addr == 0u64) {
         if (p != 0u64) {
-            let _ = zBarrierSelfHealLoadGood(zU64ToU64Ptr(p), obs, cfg.colorNull(), true, cfg)
+            let _ = zBarrierSelfHealMarkGood(zU64ToU64Ptr(p), obs, cfg.colorNull(), true, cfg)
         }
         return 0u64
     }
@@ -155,9 +167,9 @@ public func zMccLoadBarrierOnWeakOopFieldPreloaded(o: UInt64, p: UInt64): UInt64
             zMarkObjectGlobal(h, addr)
         }
     }
-    if (p != 0u64 && (o & cfg.loadBadMask) != 0u64) {
+    if (p != 0u64 && (o & cfg.markBadMask) != 0u64) {
         let heal = cfg.markGood(ZAddress.make(addr), obs)
-        let _ = zBarrierSelfHealLoadGood(zU64ToU64Ptr(p), obs, heal, false, cfg)
+        let _ = zBarrierSelfHealMarkGood(zU64ToU64Ptr(p), obs, heal, false, cfg)
     }
     return addr
 }

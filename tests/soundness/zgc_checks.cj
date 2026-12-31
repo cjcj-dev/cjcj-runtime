@@ -18,8 +18,9 @@ import rt_sched.{
 import rt_zgc.{
     zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
     zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS,
-    zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZPointer,
-    Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE, Z_GRANULE_SIZE
+    zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZAddressUnsafe, ZPointer, ZOffset,
+    ZColorState, ZForwarding, zU64ToU64Ptr, zU64ToForwardingPtr,
+    Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE, Z_PAGE_AGE_OLD, Z_GRANULE_SIZE
 }
 
 var g_dedupTestTi: UInt64 = 0u64
@@ -954,4 +955,236 @@ func zgcWave16FormalFixes(): Int32 {
         return 13i32
     }
     return 0i32
+}
+
+// Regression test for Wave 21 ZGC barrier formal finding #1:
+// zMccLoadBarrierOnOopFieldPreloaded & zMccLoadBarrierOnWeakOopFieldPreloaded
+// must self-heal stale colored nulls to cfg.colorNull() before returning 0u64,
+// while leaving raw 0u64 and concurrent store-good writes untouched.
+@C
+@OverflowWrapping
+func zgcPreloadedStaleNullSelfHeal(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let ti = vmemCommitAnon(256u64)
+    let slots = vmemCommitAnon(4096u64)
+    if (ti == 0u64 || slots == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    let obj = zMccNewObject(ti, 32u32)
+    if (obj == 0u64) { return 3i32 }
+
+    let cfg0 = zColor(h)
+    let staleNull = cfg0.colorNull().raw
+    if (staleNull == 0u64 || !ZPointer.make(staleNull).isNullAny()) { return 4i32 }
+
+    // Advance remap + mark epochs so staleNull is both load-bad and mark-bad.
+    var cfg1 = cfg0
+    cfg1.flipYoungRelocateStart()
+    cfg1.flipYoungMarkStart()
+    zSetColor(h, cfg1)
+    if ((staleNull & cfg1.loadBadMask) == 0u64 || (staleNull & cfg1.markBadMask) == 0u64) { return 5i32 }
+
+    // 1. Strong preloaded load barrier heals stale colored null to cfg1.colorNull().
+    zStRel(slots, staleNull)
+    if (zMccLoadBarrierOnOopFieldPreloaded(staleNull, slots) != 0u64) { return 6i32 }
+    let healedStrong = zLdAcq(slots)
+    if (healedStrong != cfg1.colorNull().raw || (healedStrong & cfg1.loadBadMask) != 0u64) { return 7i32 }
+
+    // 2. Weak preloaded load barrier heals load-bad/mark-bad stale colored null to cfg1.colorNull().
+    zStRel(slots + 8u64, staleNull)
+    if (zMccLoadBarrierOnWeakOopFieldPreloaded(staleNull, slots + 8u64) != 0u64) { return 8i32 }
+    let healedWeak = zLdAcq(slots + 8u64)
+    if (healedWeak != cfg1.colorNull().raw || (healedWeak & cfg1.markBadMask) != 0u64) { return 9i32 }
+
+    // 3. Weak preloaded load barrier heals load-good/mark-bad stale colored null to cfg2.colorNull().
+    let markStaleNull = cfg1.colorNull().raw
+    var cfg2 = cfg1
+    cfg2.flipYoungMarkStart()
+    zSetColor(h, cfg2)
+    if ((markStaleNull & cfg2.loadBadMask) != 0u64 || (markStaleNull & cfg2.markBadMask) == 0u64) { return 10i32 }
+    zStRel(slots + 16u64, markStaleNull)
+    if (zMccLoadBarrierOnWeakOopFieldPreloaded(markStaleNull, slots + 16u64) != 0u64) { return 11i32 }
+    let healedWeakMark = zLdAcq(slots + 16u64)
+    if (healedWeakMark != cfg2.colorNull().raw || (healedWeakMark & cfg2.markBadMask) != 0u64) { return 12i32 }
+
+    // 4. Raw 0u64 must remain 0u64 on both barriers.
+    zStRel(slots + 24u64, 0u64)
+    if (zMccLoadBarrierOnOopFieldPreloaded(0u64, slots + 24u64) != 0u64) { return 13i32 }
+    if (zLdAcq(slots + 24u64) != 0u64) { return 14i32 }
+    if (zMccLoadBarrierOnWeakOopFieldPreloaded(0u64, slots + 24u64) != 0u64) { return 15i32 }
+    if (zLdAcq(slots + 24u64) != 0u64) { return 16i32 }
+
+    // 5. Concurrent store-good write must NOT be clobbered by stale null heal CAS.
+    let liveGood = cfg2.storeGood(ZAddress.make(obj)).raw
+    zStRel(slots + 32u64, liveGood)
+    if (zMccLoadBarrierOnOopFieldPreloaded(staleNull, slots + 32u64) != 0u64) { return 17i32 }
+    if (zLdAcq(slots + 32u64) != liveGood) { return 18i32 }
+    if (zMccLoadBarrierOnWeakOopFieldPreloaded(staleNull, slots + 32u64) != 0u64) { return 19i32 }
+    if (zLdAcq(slots + 32u64) != liveGood) { return 20i32 }
+
+    zSetColor(h, cfg0)
+    let _ = vmemRelease(slots, 4096u64)
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+// Regression test for Wave 21 ZGC barrier formal finding #2:
+// zMccLoadBarrierOnWeakOopFieldPreloaded must check markBadMask (not only loadBadMask)
+// and heal via zBarrierSelfHealMarkGood so load-good/mark-bad weak slots and racing
+// load-good-only upgrades both reach mark-good without clobbering concurrent stores.
+@C
+@OverflowWrapping
+func zgcWeakLoadBarrierMarkGoodHeal(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let ti = vmemCommitAnon(256u64)
+    let slots = vmemCommitAnon(4096u64)
+    if (ti == 0u64 || slots == 0u64) { return 2i32 }
+    zSt8(ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    let obj = zMccNewObject(ti, 32u32)
+    let obj2 = zMccNewObject(ti, 32u32)
+    if (obj == 0u64 || obj2 == 0u64 || obj == obj2) { return 3i32 }
+
+    let cfg0 = zColor(h)
+    let weakRaw = cfg0.storeGood(ZAddress.make(obj)).raw
+
+    // Enter MARK phase (young mark flip only -> weakRaw is load-good AND mark-bad).
+    let prevSeq = zLd(h + ZH_YOUNG_SEQ)
+    zStRel(h + ZH_YOUNG_SEQ, prevSeq + 1u64)
+    var cfgMark = cfg0
+    cfgMark.flipYoungMarkStart()
+    zSetColor(h, cfgMark)
+    zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_MARK)
+
+    if ((weakRaw & cfgMark.loadBadMask) != 0u64 || (weakRaw & cfgMark.markBadMask) == 0u64) { return 4i32 }
+
+    // 1. Load-good/mark-bad weak slot must self-heal to mark-good during MARK.
+    zStRel(slots, weakRaw)
+    let r1 = zMccLoadBarrierOnWeakOopFieldPreloaded(weakRaw, slots)
+    if (r1 != obj) { return 5i32 }
+    let healed1 = zLdAcq(slots)
+    if ((healed1 & cfgMark.markBadMask) != 0u64) { return 6i32 }
+    if ((healed1 & cfgMark.loadBadMask) != 0u64) { return 7i32 }
+    if ((healed1 & Z_POINTER_REMEMBERED_MASK) != Z_POINTER_REMEMBERED_MASK) { return 8i32 }
+    if (cfgMark.uncolor(ZPointer.make(healed1)).raw != obj) { return 9i32 }
+
+    // 2. CAS upgrade race: another barrier healed slot to load-good (still mark-bad);
+    //    weak barrier must retry CAS and upgrade load-good -> mark-good.
+    var cfgRelocMark = cfgMark
+    cfgRelocMark.flipYoungRelocateStart()
+    zSetColor(h, cfgRelocMark)
+    let loadGoodOnly = cfgRelocMark.loadGood(ZAddress.make(obj), ZPointer.make(weakRaw)).raw
+    if ((loadGoodOnly & cfgRelocMark.loadBadMask) != 0u64 || (loadGoodOnly & cfgRelocMark.markBadMask) == 0u64) {
+        return 10i32
+    }
+    zStRel(slots + 8u64, loadGoodOnly)
+    let r2 = zMccLoadBarrierOnWeakOopFieldPreloaded(weakRaw, slots + 8u64)
+    if (r2 != obj) { return 11i32 }
+    let healed2 = zLdAcq(slots + 8u64)
+    if ((healed2 & cfgRelocMark.markBadMask) != 0u64 || cfgRelocMark.uncolor(ZPointer.make(healed2)).raw != obj) {
+        return 12i32
+    }
+
+    // 3. Concurrent store-good write to obj2 must NOT be clobbered by weak self-heal.
+    let concurrentStore = cfgRelocMark.storeGood(ZAddress.make(obj2)).raw
+    zStRel(slots + 16u64, concurrentStore)
+    if (zMccLoadBarrierOnWeakOopFieldPreloaded(weakRaw, slots + 16u64) != obj) { return 13i32 }
+    if (zLdAcq(slots + 16u64) != concurrentStore) { return 14i32 }
+
+    zStRel(h + ZH_YOUNG_PHASE, Z_PHASE_IDLE)
+    zStRel(h + ZH_YOUNG_SEQ, prevSeq)
+    zSetColor(h, cfg0)
+    let _ = vmemRelease(slots, 4096u64)
+    let _ = vmemRelease(ti, 256u64)
+    return 0i32
+}
+
+// Regression test for Wave 21 ZGC barrier formal finding #3:
+// zMakeLoadGood must use cfg.isOldLoadGood(ptr) (applying cfg.remapBits) so
+// AArch64 complement mode (aarch64Complement == true) routes old-bad and
+// double-bad lookups to ZH_OLD_FWD and young-bad/old-good lookups to ZH_YOUNG_FWD.
+@C
+@OverflowWrapping
+func zgcMakeLoadGoodAarch64Routing(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let fwdMem = vmemCommitAnon(4096u64)
+    if (fwdMem == 0u64) { return 2i32 }
+
+    let bits = zLd(h + ZH_COLOR)
+    let cfgA0 = ZColorState.create(bits, true)
+    let srcAddr = zAddressOf(h, 0x100u64)
+    let oldDst = zAddressOf(h, 0x2000u64)
+    let youngDst = zAddressOf(h, 0x4000u64)
+
+    let oldFwd = fwdMem
+    let fOld = ZForwarding.fromBuffer(ZOffset.make(0u64), zGranuleSize(h), 3u64,
+        zU64ToU64Ptr(oldFwd + Z_FWD_HEADER_BYTES), 8u64, Z_PAGE_AGE_OLD, Z_PAGE_AGE_OLD)
+    let oldCursor = fOld.findAddress(ZAddressUnsafe.make(srcAddr), cfgA0)[1]
+    if (fOld.insertAddress(ZAddress.make(srcAddr), ZAddress.make(oldDst), oldCursor, cfgA0).raw != oldDst) {
+        let _ = vmemRelease(fwdMem, 4096u64)
+        return 3i32
+    }
+    unsafe { zU64ToForwardingPtr(oldFwd).write(fOld) }
+
+    let youngFwd = fwdMem + 512u64
+    let fYoung = ZForwarding.fromBuffer(ZOffset.make(0u64), zGranuleSize(h), 3u64,
+        zU64ToU64Ptr(youngFwd + Z_FWD_HEADER_BYTES), 8u64, 0u8, 1u8)
+    let youngCursor = fYoung.findAddress(ZAddressUnsafe.make(srcAddr), cfgA0)[1]
+    if (fYoung.insertAddress(ZAddress.make(srcAddr), ZAddress.make(youngDst), youngCursor, cfgA0).raw != youngDst) {
+        let _ = vmemRelease(fwdMem, 4096u64)
+        return 4i32
+    }
+    unsafe { zU64ToForwardingPtr(youngFwd).write(fYoung) }
+
+    let oldTblSlot = zLd(h + ZH_OLD_FWD)
+    let youngTblSlot = zLd(h + ZH_YOUNG_FWD)
+    let savedOld = zLdAcq(oldTblSlot)
+    let savedYoung = zLdAcq(youngTblSlot)
+    zStRel(oldTblSlot, oldFwd)
+    zStRel(youngTblSlot, youngFwd)
+
+    var rc = 0i32
+    // AArch64 complement mode: epoch 00 pointer has 3 remap bits set (0xE000).
+    let rawA0 = cfgA0.storeGood(ZAddress.make(srcAddr)).raw
+
+    // 1. Old relocate flip (epoch 10): old-bad -> MUST route to ZH_OLD_FWD (oldDst).
+    var cfgAOld = cfgA0
+    cfgAOld.flipOldRelocateStart()
+    if (cfgAOld.isOldLoadGood(ZPointer.make(rawA0))) { rc = 5i32 }
+    if (rc == 0i32 && zMakeLoadGood(h, rawA0, cfgAOld) != oldDst) { rc = 6i32 }
+
+    // 2. Young relocate flip (epoch 01): old-good/young-bad -> MUST route to ZH_YOUNG_FWD (youngDst).
+    var cfgAYoung = cfgA0
+    cfgAYoung.flipYoungRelocateStart()
+    if (rc == 0i32 && !cfgAYoung.isOldLoadGood(ZPointer.make(rawA0))) { rc = 7i32 }
+    if (rc == 0i32 && zMakeLoadGood(h, rawA0, cfgAYoung) != youngDst) { rc = 8i32 }
+
+    // 3. Both flipped (epoch 11): double-bad -> MUST route to ZH_OLD_FWD (oldDst).
+    var cfgABoth = cfgAOld
+    cfgABoth.flipYoungRelocateStart()
+    if (rc == 0i32 && cfgABoth.isOldLoadGood(ZPointer.make(rawA0))) { rc = 9i32 }
+    if (rc == 0i32 && zMakeLoadGood(h, rawA0, cfgABoth) != oldDst) { rc = 10i32 }
+
+    // 4. x86_64 uncomplemented mode parity.
+    let cfgX0 = ZColorState.create(bits, false)
+    let rawX0 = cfgX0.storeGood(ZAddress.make(srcAddr)).raw
+    var cfgXOld = cfgX0
+    cfgXOld.flipOldRelocateStart()
+    if (rc == 0i32 && zMakeLoadGood(h, rawX0, cfgXOld) != oldDst) { rc = 11i32 }
+    var cfgXYoung = cfgX0
+    cfgXYoung.flipYoungRelocateStart()
+    if (rc == 0i32 && zMakeLoadGood(h, rawX0, cfgXYoung) != youngDst) { rc = 12i32 }
+
+    zStRel(oldTblSlot, savedOld)
+    zStRel(youngTblSlot, savedYoung)
+    let _ = vmemRelease(fwdMem, 4096u64)
+    return rc
 }

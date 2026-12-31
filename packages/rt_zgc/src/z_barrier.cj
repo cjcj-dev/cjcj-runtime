@@ -520,6 +520,41 @@ public func zBarrierSelfHealLoadGood(
     return false
 }
 
+// Mark-good CAS self-heal (HotSpot zBarrier.inline.hpp:72-105, is_mark_good_fast_path):
+// retries when another barrier only upgraded the slot to load-good (still mark-bad),
+// and stops if a concurrent writer stored a mark-good value or raw/colored null.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zBarrierSelfHealMarkGood(
+    slot: CPointer<UInt64>,
+    observed: ZPointer,
+    healPtr: ZPointer,
+    allowNull: Bool,
+    cfg: ZColorState
+): Bool {
+    if (slot.isNull()) {
+        return false
+    }
+    if (!allowNull && healPtr.isNullAny() && !observed.isNullAny()) {
+        return false
+    }
+    var cur = observed
+    while (true) {
+        let prevRaw = zxCasU64(slot, cur.raw, healPtr.raw)
+        if (prevRaw == cur.raw) {
+            return true
+        }
+        let prev = ZPointer.make(prevRaw)
+        if (cfg.isMarkGoodOrNull(prev)) {
+            return false
+        }
+        cur = prev
+    }
+    return false
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

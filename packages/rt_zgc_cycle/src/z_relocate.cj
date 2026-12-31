@@ -166,7 +166,7 @@ public func zMakeLoadGood(h: UInt64, raw: UInt64, cfg: ZColorState): UInt64 {
     if (addr == 0u64 || (raw & cfg.loadBadMask) == 0u64) {
         return addr
     }
-    let which = if ((raw & cfg.remappedOldMask) == 0u64) { ZH_OLD_FWD } else { ZH_YOUNG_FWD }
+    let which = if (cfg.isOldLoadGood(ptr)) { ZH_YOUNG_FWD } else { ZH_OLD_FWD }
     return zForwardObject(h, which, addr, cfg, false)
 }
 
