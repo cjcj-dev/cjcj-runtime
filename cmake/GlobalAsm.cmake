@@ -25,6 +25,13 @@ if (LAYOUT)
     # instructions that use them, in particular AArch64 address operands.
     set(context "${packages}/rt_asm/src/asm/00_context.cj")
 endif()
+set(x86_64_vocabulary OFF)
+file(STRINGS "${SOURCE}" rt_asm_package REGEX "^package rt_asm$")
+if (ARCH STREQUAL "x86_64" AND rt_asm_package)
+    # Shared macros; the file emits no code of its own.
+    set(x86_64_vocabulary ON)
+    list(APPEND context "${packages}/rt_asm/src/asm/00_x86_64.cj")
+endif()
 if (SDK_ENV)
     set(_run_sdk "${CMAKE_COMMAND}" -E env ${SDK_ENV})
 else()
@@ -54,13 +61,27 @@ string(SUBSTRING "${ir}" 0 ${end} body)
 # Reject output format changes and empty target selections. An offset-only
 # block would otherwise produce a valid object with no runtime entry points.
 string(REGEX REPLACE "\n +\"[^\n]*\"" "" header "${body}")
-if (NOT header STREQUAL "\nmodule asm" OR NOT body MATCHES "[.](globl|global|section) ")
+set(unit "${body}")
+if (x86_64_vocabulary)
+    # The shared macros mention .globl; look only at what follows them.
+    string(FIND "${body}" ".equ .Lx86_64_vocabulary" vocabulary_end)
+    string(SUBSTRING "${body}" ${vocabulary_end} -1 unit)
+endif()
+if (NOT header STREQUAL "\nmodule asm" OR NOT unit MATCHES "[.](globl|global|section) |\"[ ]*(Func|Leaf|LeafOp|FnOp|Fn|Proc) ")
     message(FATAL_ERROR "Unexpected module asm for ${SOURCE} (${ARCH}, ${OS})")
 endif()
 # Convert LLVM 20+ multi-line `module asm\n  "..."` blocks to classic per-line
 # `module asm "..."` syntax accepted by older cross-target clangs (e.g. clang-19, NDK).
 string(REGEX REPLACE "^\nmodule asm\n" "" body "${body}")
 string(REGEX REPLACE "(^|\n) +\"" "\\1module asm \"" body "${body}")
+if (x86_64_vocabulary AND OS STREQUAL "darwin")
+    # The x86_64 sources use ELF spelling. Mach-O private labels start with L,
+    # external C symbols with an underscore, and calls need no PLT suffix. The
+    # .LMCC_* names are ELF link-time bindings; Mach-O calls the public symbol.
+    string(REGEX REPLACE "[.]LMCC_" "MCC_" body "${body}")
+    string(REGEX REPLACE "[.]L([A-Za-z0-9_\\\\])" "L\\1" body "${body}")
+    string(REGEX REPLACE "([A-Za-z0-9_\\\\]+)@PLT" "_\\1" body "${body}")
+endif()
 set(preamble "")
 if (LAYOUT)
     # This frontend accepts literal const operands but rejects named UInt64

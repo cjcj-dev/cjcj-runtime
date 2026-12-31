@@ -3,28 +3,47 @@
 
 package rt_asm
 
-@When[asm_os == "linux"]
-globalAsm(".equ .Llinux, 1", options(att_syntax))
-
-@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+@When[asm_arch == "x86_64" && asm_os != "windows"]
 globalAsm(#"
-    .bss
+    BssSection
     .p2align 3
-g_cj_safepoint_handler: .quad 0
-g_cj_sync_hooks:        .quad 0
-g_cj_sched_hooks:       .quad 0
-g_cj_api_hooks:         .quad 0
+    DataLabel g_cj_safepoint_handler
+    .zero   8
+g_cj_sync_hooks:
+    .zero   8
+g_cj_sched_hooks:
+    .zero   8
+g_cj_api_hooks:
+    .zero   8
+    .ifdef .Ldarwin
+g_cj_darwin_syscall_handler:
+    .zero   8
+    .endif
     .p2align 6
-cj_rt_root_slots_bss:   .zero 64
+    DataLabel cj_rt_root_slots_bss
+    .zero   64
 
-    .text
+    TextSection
     .p2align 4
 
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
-    .globl  cj_sys_syscall6
-    .type   cj_sys_syscall6, @function
-cj_sys_syscall6:
-    .cfi_startproc
+    .ifdef .Ldarwin
+    // Darwin has no stable raw syscall ABI: use the installed handler or libSystem.
+    LeafOp  cj_darwin_set_syscall_handler, movq %rdi, g_cj_darwin_syscall_handler(%rip)
+    Func    cj_sys_syscall6
+    movq    g_cj_darwin_syscall_handler(%rip), %rax
+    testq   %rax, %rax
+    jz      1f
+    jmpq    *%rax
+1:  jmp     cjDarwinSyscall6@PLT
+    EndFunc cj_sys_syscall6
+    // fcntl is variadic, so %al must hold the number of vector arguments.
+    Func    cj_darwin_fcntl
+    xorl    %eax, %eax
+    jmp     fcntl@PLT
+    EndFunc cj_darwin_fcntl
+    .else
+    Func    cj_sys_syscall6
     movq %rdi, %rax
     movq %rsi, %rdi
     movq %rdx, %rsi
@@ -34,8 +53,8 @@ cj_sys_syscall6:
     movq 8(%rsp), %r9
     syscall
     retq
-    .cfi_endproc
-    .size   cj_sys_syscall6, .-cj_sys_syscall6
+    EndFunc cj_sys_syscall6
+    .endif
 
 // 2. Cooperative context init & symmetric swap (80B CjContextX64 / 72B CJThreadContext)
 // Offsets: rsp@0, rbp@8, rbx@16, rip@24, r12@32, r13@40, r14@48, r15@56, mxcsr@64, fpucw@68
@@ -79,10 +98,7 @@ cj_sys_syscall6:
     callq *%r12
     ud2
 
-    .globl  cj_ctx_init
-    .type   cj_ctx_init, @function
-cj_ctx_init:
-    .cfi_startproc
+    Func    cj_ctx_init
     andq $-16, %rsi
     subq $16, %rsi
     movq $0, (%rsi)
@@ -99,24 +115,16 @@ cj_ctx_init:
     fnstcw LX64_CTX_FPU_CW(%rdi)
     movq $0, LX64_CTX_SIZE(%rdi)
     retq
-    .cfi_endproc
-    .size   cj_ctx_init, .-cj_ctx_init
+    EndFunc cj_ctx_init
 
-    .globl  cj_ctx_swap
-    .type   cj_ctx_swap, @function
-cj_ctx_swap:
-    .cfi_startproc
+    Func    cj_ctx_swap
     CjCtxSave %rdi
     CjCtxResume %rsi
-    .cfi_endproc
-    .size   cj_ctx_swap, .-cj_ctx_swap
+    EndFunc cj_ctx_swap
 
 // 2b. M:N CJThread scheduler context-switch stubs (thread@0x10, context@0x18, Thread.cjthread@0x10, cjthread0@0x18)
-    .globl  CJThreadMcall, CJ_CJThreadMcall
-    .set CJ_CJThreadMcall, CJThreadMcall
-    .type   CJThreadMcall, @function
-CJThreadMcall:
-    .cfi_startproc
+    Func    CJThreadMcall
+    Alias   CJ_CJThreadMcall, CJThreadMcall
     movq %rdi, %r9
     movq (%rsi), %rdi
     leaq LCJT_OFF_CONTEXT(%rdi), %rdx
@@ -128,14 +136,10 @@ CJThreadMcall:
     ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
     fldcw LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
     jmpq *%r9
-    .cfi_endproc
-    .size   CJThreadMcall, .-CJThreadMcall
+    EndFunc CJThreadMcall
 
-    .globl  CJThreadMcallNosave, CJ_CJThreadMcallNosave
-    .set CJ_CJThreadMcallNosave, CJThreadMcallNosave
-    .type   CJThreadMcallNosave, @function
-CJThreadMcallNosave:
-    .cfi_startproc
+    Func    CJThreadMcallNosave
+    Alias   CJ_CJThreadMcallNosave, CJThreadMcallNosave
     movq %rdi, %r9
     movq (%rsi), %rdi
     movq LCJT_OFF_THREAD(%rdi), %rdx
@@ -145,27 +149,19 @@ CJThreadMcallNosave:
     ldmxcsr LCJT_OFF_CONTEXT+LX64_CTX_MXCSR(%rcx)
     fldcw LCJT_OFF_CONTEXT+LX64_CTX_FPU_CW(%rcx)
     jmpq *%r9
-    .cfi_endproc
-    .size   CJThreadMcallNosave, .-CJThreadMcallNosave
+    EndFunc CJThreadMcallNosave
 
-    .globl  CJThreadExecute, CJ_CJThreadExecute
-    .set CJ_CJThreadExecute, CJThreadExecute
-    .type   CJThreadExecute, @function
-CJThreadExecute:
-    .cfi_startproc
+    Func    CJThreadExecute
+    Alias   CJ_CJThreadExecute, CJThreadExecute
     movq (%rsi), %rcx
     movq LCJT_OFF_THREAD(%rcx), %rdx
     CjRebind %rcx, %rdi, %rdx, %rsi
     leaq LCJT_OFF_CONTEXT(%rdi), %rdx
     CjCtxResume %rdx
-    .cfi_endproc
-    .size   CJThreadExecute, .-CJThreadExecute
+    EndFunc CJThreadExecute
 
-    .globl  CJThreadContextInit, CJ_CJThreadContextInit
-    .set CJ_CJThreadContextInit, CJThreadContextInit
-    .type   CJThreadContextInit, @function
-CJThreadContextInit:
-    .cfi_startproc
+    Func    CJThreadContextInit
+    Alias   CJ_CJThreadContextInit, CJThreadContextInit
     movq %rsi, LX64_CTX_RIP(%rdi)
     movq $0, LX64_CTX_RBP(%rdi)
     subq $8, %rdx
@@ -174,40 +170,23 @@ CJThreadContextInit:
     stmxcsr LX64_CTX_MXCSR(%rdi)
     fnstcw LX64_CTX_FPU_CW(%rdi)
     retq
-    .cfi_endproc
-    .size   CJThreadContextInit, .-CJThreadContextInit
+    EndFunc CJThreadContextInit
 
-    .globl  CJThreadContextGet, CJ_CJThreadContextGet
-    .set CJ_CJThreadContextGet, CJThreadContextGet
-    .type   CJThreadContextGet, @function
-CJThreadContextGet:
-    .cfi_startproc
+    Func    CJThreadContextGet
+    Alias   CJ_CJThreadContextGet, CJThreadContextGet
     CjCtxSave %rdi
     retq
-    .cfi_endproc
-    .size   CJThreadContextGet, .-CJThreadContextGet
+    EndFunc CJThreadContextGet
 
-    .globl  CJThreadContextSet, CJ_CJThreadContextSet
-    .set CJ_CJThreadContextSet, CJThreadContextSet
-    .type   CJThreadContextSet, @function
-CJThreadContextSet:
-    .cfi_startproc
+    Func    CJThreadContextSet
+    Alias   CJ_CJThreadContextSet, CJThreadContextSet
     CjCtxResume %rdi
-    .cfi_endproc
-    .size   CJThreadContextSet, .-CJThreadContextSet
+    EndFunc CJThreadContextSet
 
 // 3. Stack-pivot trampoline (cjthread0 mcall, StackGrow & @SystemStack)
-    .globl  cj_stack_pivot_call
-    .globl  cj_call_on_system_stack
-    .set    cj_call_on_system_stack, cj_stack_pivot_call
-    .type   cj_stack_pivot_call, @function
-cj_stack_pivot_call:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
+    Func    cj_stack_pivot_call
+    Alias   cj_call_on_system_stack, cj_stack_pivot_call
+    Enter
     andq $-16, %rdi
     movq %rdi, %rsp
     movq %rsi, %rax
@@ -215,66 +194,21 @@ cj_stack_pivot_call:
     movq %rcx, %rsi
     callq *%rax
     movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
-    .size   cj_stack_pivot_call, .-cj_stack_pivot_call
+    Leave
+    EndFunc cj_stack_pivot_call
 
 // 4. Safepoint & ZGC barrier slow-path full-register preservation stub (384B CjSafepointFrameX64)
-    .globl  cj_set_safepoint_handler
-    .type   cj_set_safepoint_handler, @function
-cj_set_safepoint_handler:
-    movq %rdi, g_cj_safepoint_handler(%rip)
-    retq
-    .size   cj_set_safepoint_handler, .-cj_set_safepoint_handler
+    LeafOp  cj_set_safepoint_handler, movq %rdi, g_cj_safepoint_handler(%rip)
 
-    .globl  cj_safepoint_poll_trampoline
-    .globl  cj_safepoint_stub_entry
-    .type   cj_safepoint_poll_trampoline, @function
-cj_safepoint_poll_trampoline:
-cj_safepoint_stub_entry:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
+    Func    cj_safepoint_poll_trampoline
+    Alias   cj_safepoint_stub_entry, cj_safepoint_poll_trampoline
+    Enter
     leaq -384(%rsp), %rsp
-    movq %rax,   0(%rsp)
-    movq %rbx,   8(%rsp)
-    movq %rcx,  16(%rsp)
-    movq %rdx,  24(%rsp)
-    movq %rdi,  32(%rsp)
-    movq %rsi,  40(%rsp)
-    movq %rbp,  48(%rsp)
-    movq %r8,   56(%rsp)
-    movq %r9,   64(%rsp)
-    movq %r10,  72(%rsp)
-    movq %r11,  80(%rsp)
-    movq %r12,  88(%rsp)
-    movq %r13,  96(%rsp)
-    movq %r14, 104(%rsp)
-    movq %r15, 112(%rsp)
+    SpillAt 0, 8, rsp, rax, rbx, rcx, rdx, rdi, rsi, rbp, r8, r9, r10, r11, r12, r13, r14, r15
     pushfq
     popq %rax
     movq %rax, 120(%rsp)
-    movdqu %xmm0, 128(%rsp)
-    movdqu %xmm1, 144(%rsp)
-    movdqu %xmm2,  160(%rsp)
-    movdqu %xmm3,  176(%rsp)
-    movdqu %xmm4, 192(%rsp)
-    movdqu %xmm5, 208(%rsp)
-    movdqu %xmm6,  224(%rsp)
-    movdqu %xmm7,  240(%rsp)
-    movdqu %xmm8, 256(%rsp)
-    movdqu %xmm9, 272(%rsp)
-    movdqu %xmm10, 288(%rsp)
-    movdqu %xmm11, 304(%rsp)
-    movdqu %xmm12,320(%rsp)
-    movdqu %xmm13,336(%rsp)
-    movdqu %xmm14, 352(%rsp)
-    movdqu %xmm15, 368(%rsp)
+    SpillXMM 0, 15, 128, 16, rsp, movdqu
     movq g_cj_safepoint_handler(%rip), %rax
     testq %rax, %rax
     jz .Lsp_restore
@@ -282,53 +216,19 @@ cj_safepoint_stub_entry:
     movq %r15, %rsi
     callq *%rax
 .Lsp_restore:
-    movdqu 128(%rsp), %xmm0
-    movdqu 144(%rsp), %xmm1
-    movdqu 160(%rsp), %xmm2
-    movdqu 176(%rsp), %xmm3
-    movdqu 192(%rsp), %xmm4
-    movdqu 208(%rsp), %xmm5
-    movdqu 224(%rsp), %xmm6
-    movdqu 240(%rsp), %xmm7
-    movdqu 256(%rsp), %xmm8
-    movdqu 272(%rsp), %xmm9
-    movdqu 288(%rsp), %xmm10
-    movdqu 304(%rsp), %xmm11
-    movdqu 320(%rsp), %xmm12
-    movdqu 336(%rsp), %xmm13
-    movdqu 352(%rsp), %xmm14
-    movdqu 368(%rsp), %xmm15
+    ReloadXMM 0, 15, 128, 16, rsp, movdqu
     movq 120(%rsp), %rax
     pushq %rax
     popfq
-    movq   0(%rsp), %rax
-    movq   8(%rsp), %rbx
-    movq  16(%rsp), %rcx
-    movq  24(%rsp), %rdx
-    movq  32(%rsp), %rdi
-    movq  40(%rsp), %rsi
-    movq  56(%rsp), %r8
-    movq  64(%rsp), %r9
-    movq  72(%rsp), %r10
-    movq  80(%rsp), %r11
-    movq  88(%rsp), %r12
-    movq  96(%rsp), %r13
-    movq 104(%rsp), %r14
-    movq 112(%rsp), %r15
+    ReloadAt 0, 8, rsp, rax, rbx, rcx, rdx, rdi, rsi
+    ReloadAt 56, 8, rsp, r8, r9, r10, r11, r12, r13, r14, r15
     movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
-    .size   cj_safepoint_poll_trampoline, .-cj_safepoint_poll_trampoline
+    Leave
+    EndFunc cj_safepoint_poll_trampoline
 
 // 5. Hardware TLS, SP/FP probes, pause, cycle counter & BSS root slots
-    .globl  cj_read_sp
-cj_read_sp:         leaq 8(%rsp), %rax
-    retq
-    .globl  cj_read_fp
-cj_read_fp:         movq %rbp, %rax
-    retq
+    LeafOp  cj_read_sp, leaq 8(%rsp), %rax
+    LeafOp  cj_read_fp, movq %rbp, %rax
     .ifdef .Llinux
 // One initial-exec TLS word per native thread, private to this runtime image.
     .section .tbss,"awT",%nobits
@@ -358,170 +258,113 @@ cj_tls_set_carrier:
     .size   cj_tls_set_carrier, .-cj_tls_set_carrier
     .endif
 
-    .globl  cj_tls_base
-cj_tls_base:        movq %fs:0, %rax
+    Leaf    cj_tls_base
+    ReadThreadBase rax
     retq
-    .globl  cj_get_managed_tls
-cj_get_managed_tls: movq %r15, %rax
-    retq
-    .globl  cj_cpu_pause
-cj_cpu_pause:       pause
-    retq
-    .globl  cj_cpu_ticks
-cj_cpu_ticks:       rdtsc
+    EndLeaf
+    LeafOp  cj_get_managed_tls, movq %r15, %rax
+    LeafOp  cj_cpu_pause, pause
+    Leaf    cj_cpu_ticks
+    rdtsc
     shlq $32, %rdx
     orq %rdx, %rax
     retq
-    .globl  cj_rt_root_slot
-cj_rt_root_slot:    andq $7, %rdi
+    EndLeaf
+    Leaf    cj_rt_root_slot
+    andq $7, %rdi
     leaq cj_rt_root_slots_bss(%rip), %rax
     leaq (%rax,%rdi,8), %rax
     retq
+    EndLeaf
 
 // 6. Hardware Lock-Free Atomics
-    .globl  cj_atomic_load_u32
-cj_atomic_load_u32:      movl (%rdi), %eax
+// Atomics for one operand width. Order 5 is seq_cst.
+.macro Atomics bits, s, a, c, d, src
+    LeafOp  cj_atomic_load_u\bits, mov\s (%rdi), %\a
+    Leaf    cj_atomic_store_u\bits
+    AtomicStore \s, \src
+    EndLeaf
+    Leaf    cj_atomic_cas_u\bits
+    mov\s   %\src, %\a
+    lock cmpxchg\s %\d, (%rdi)
     retq
-    .globl  cj_atomic_store_u32
-cj_atomic_store_u32:     cmpl $5, %edx
-    je 1f
-    movl %esi, (%rdi)
+    EndLeaf
+    Leaf    cj_atomic_xchg_u\bits
+    mov\s   %\src, %\a
+    xchg\s  %\a, (%rdi)
     retq
-1:                       xchgl %esi, (%rdi)
+    EndLeaf
+    Leaf    cj_atomic_fetch_add_u\bits
+    mov\s   %\src, %\a
+    lock xadd\s %\a, (%rdi)
     retq
-    .globl  cj_atomic_cas_u32
-cj_atomic_cas_u32:       movl %esi, %eax
-    lock cmpxchgl %edx, (%rdi)
+    EndLeaf
+    AtomicFetch or, \bits, \s, \a, \c, \src
+    AtomicFetch and, \bits, \s, \a, \c, \src
+.endm
+.macro AtomicFetch op, bits, s, a, c, src
+    Leaf    cj_atomic_fetch_\op\()_u\bits
+    mov\s   (%rdi), %\a
+1:  mov\s   %\a, %\c
+    \op\s   %\src, %\c
+    lock cmpxchg\s %\c, (%rdi)
+    jnz     1b
     retq
-    .globl  cj_atomic_xchg_u32
-cj_atomic_xchg_u32:      movl %esi, %eax
-    xchgl %eax, (%rdi)
+    EndLeaf
+.endm
+.macro AtomicStore s, src
+    cmpl    $5, %edx
+    je      1f
+    mov\s   %\src, (%rdi)
     retq
-    .globl  cj_atomic_fetch_add_u32
-cj_atomic_fetch_add_u32: movl %esi, %eax
-    lock xaddl %eax, (%rdi)
+1:  xchg\s  %\src, (%rdi)
     retq
-    .globl  cj_atomic_fetch_or_u32
-cj_atomic_fetch_or_u32:  movl (%rdi), %eax
-1:                       movl %eax, %ecx
-    orl %esi, %ecx
-    lock cmpxchgl %ecx, (%rdi)
-    jnz 1b
+.endm
+    Atomics 32, l, eax, ecx, edx, esi
+    Atomics 64, q, rax, rcx, rdx, rsi
+    Leaf    cj_atomic_fence_acq
+    Alias   cj_atomic_fence_rel, cj_atomic_fence_acq
     retq
-    .globl  cj_atomic_fetch_and_u32
-cj_atomic_fetch_and_u32: movl (%rdi), %eax
-1:                       movl %eax, %ecx
-    andl %esi, %ecx
-    lock cmpxchgl %ecx, (%rdi)
-    jnz 1b
-    retq
-    .globl  cj_atomic_load_u64
-cj_atomic_load_u64:      movq (%rdi), %rax
-    retq
-    .globl  cj_atomic_store_u64
-cj_atomic_store_u64:     cmpl $5, %edx
-    je 1f
-    movq %rsi, (%rdi)
-    retq
-1:                       xchgq %rsi, (%rdi)
-    retq
-    .globl  cj_atomic_cas_u64
-cj_atomic_cas_u64:       movq %rsi, %rax
-    lock cmpxchgq %rdx, (%rdi)
-    retq
-    .globl  cj_atomic_xchg_u64
-cj_atomic_xchg_u64:      movq %rsi, %rax
-    xchgq %rax, (%rdi)
-    retq
-    .globl  cj_atomic_fetch_add_u64
-cj_atomic_fetch_add_u64: movq %rsi, %rax
-    lock xaddq %rax, (%rdi)
-    retq
-    .globl  cj_atomic_fetch_or_u64
-cj_atomic_fetch_or_u64:  movq (%rdi), %rax
-1:                       movq %rax, %rcx
-    orq %rsi, %rcx
-    lock cmpxchgq %rcx, (%rdi)
-    jnz 1b
-    retq
-    .globl  cj_atomic_fetch_and_u64
-cj_atomic_fetch_and_u64: movq (%rdi), %rax
-1:                       movq %rax, %rcx
-    andq %rsi, %rcx
-    lock cmpxchgq %rcx, (%rdi)
-    jnz 1b
-    retq
-    .globl  cj_atomic_fence_acq
-    .globl  cj_atomic_fence_rel
-cj_atomic_fence_acq:
-cj_atomic_fence_rel:     retq
-    .globl  cj_atomic_fence_seqcst
-cj_atomic_fence_seqcst:  mfence
-    retq
+    EndLeaf
+    LeafOp  cj_atomic_fence_seqcst, mfence
 
 // 7. Frame-preserving hook tables (sync & sched) and zero-C2N indirect C callback trampoline
-    .globl  cj_sync_set_hooks
-cj_sync_set_hooks:       movq %rdi, g_cj_sync_hooks(%rip)
-    retq
-    .globl  cj_sched_set_hooks
-cj_sched_set_hooks:      movq %rdi, g_cj_sched_hooks(%rip)
-    retq
+    LeafOp  cj_sync_set_hooks, movq %rdi, g_cj_sync_hooks(%rip)
+    LeafOp  cj_sched_set_hooks, movq %rdi, g_cj_sched_hooks(%rip)
 
-    .globl  cj_sync_hook_call
-cj_sync_hook_call:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
-    andq $-16, %rsp
-    movq g_cj_sync_hooks(%rip), %rax
-    testq %rax, %rax
-    je 1f
-    movq (%rax,%rdi,8), %rax
-    movq %rsi, %rdi
-    movq %rdx, %rsi
-    movq %rcx, %rdx
-    callq *%rax
-1:  movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
+// Call hooks[%rdi] with the remaining arguments shifted down. Return 0 if unset.
+.macro HookCall name, table, nullable, fourth
+    Func    \name
+    Enter
+    andq    $-16, %rsp
+    movq    \table(%rip), %rax
+    testq   %rax, %rax
+    je      1f
+    movq    (%rax,%rdi,8), %rax
+    .if \nullable
+    testq   %rax, %rax
+    je      1f
+    .endif
+    movq    %rsi, %rdi
+    movq    %rdx, %rsi
+    movq    %rcx, %rdx
+    .if \fourth
+    movq    %r8, %rcx
+    .endif
+    callq   *%rax
+1:  movq    %rbp, %rsp
+    Leave
+    EndFunc \name
+.endm
+    .equ .Lnullable_hooks, 0
+    .ifdef .Ldarwin
+    .equ .Lnullable_hooks, 1
+    .endif
+    HookCall cj_sync_hook_call, g_cj_sync_hooks, .Lnullable_hooks, 0
+    HookCall cj_sched_hook_call, g_cj_sched_hooks, .Lnullable_hooks, 1
 
-    .globl  cj_sched_hook_call
-cj_sched_hook_call:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
-    andq $-16, %rsp
-    movq g_cj_sched_hooks(%rip), %rax
-    testq %rax, %rax
-    je 1f
-    movq (%rax,%rdi,8), %rax
-    movq %rsi, %rdi
-    movq %rdx, %rsi
-    movq %rcx, %rdx
-    movq %r8, %rcx
-    callq *%rax
-1:  movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
-
-    .globl  cj_call_fn3
-cj_call_fn3:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
+    Func    cj_call_fn3
+    Enter
     andq $-16, %rsp
     movq %rdi, %rax
     testq %rax, %rax
@@ -530,20 +373,13 @@ cj_call_fn3:
     movq %rdx, %rsi
     movq %rcx, %rdx
     callq *%rax
-1:  movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
+1:
+    movq %rbp, %rsp
+    Leave
+    EndFunc cj_call_fn3
 
-    .globl  cj_call_fn3_with_tls
-cj_call_fn3_with_tls:
-    .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
+    Func    cj_call_fn3_with_tls
+    Enter
     andq $-16, %rsp
     pushq %r15
     .cfi_offset %r15, -24
@@ -557,49 +393,75 @@ cj_call_fn3_with_tls:
     movq %rcx, %rdx
     callq *%rax
 .Ltls_call_return:
-1:  addq $8, %rsp
+1:
+    addq $8, %rsp
     popq %r15
     .cfi_restore %r15
     movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
-    .cfi_endproc
+    Leave
+    EndFunc cj_call_fn3_with_tls
 
     // Exact managed-to-native boundary for an escaping initializer exception.
-    .globl cj_tls_call_return_pc
-cj_tls_call_return_pc:
+    Leaf    cj_tls_call_return_pc
     leaq .Ltls_call_return(%rip), %rax
     ret
+    EndLeaf
 
-    .globl  cj_api_set_hooks
-cj_api_set_hooks:       movq %rdi, g_cj_api_hooks(%rip)
+    LeafOp  cj_api_set_hooks, movq %rdi, g_cj_api_hooks(%rip)
+    HookCall cj_api_hook_call, g_cj_api_hooks, 1, 1
+
+    .ifdef .Ldarwin
+    // compiler-rt entry points that the Mach-O runtime must supply itself.
+    LeafOp  __atomic_load_2, movzwl (%rdi), %eax
+    LeafOp  __atomic_load_4, movl (%rdi), %eax
+    LeafOp  __atomic_load_8, movq (%rdi), %rax
+    LeafOp  __atomic_store_2, xchgw %si, (%rdi)
+    Leaf    __atomic_store_4
+    AtomicStore l, esi
+    EndLeaf
+    Leaf    __atomic_store_8
+    AtomicStore q, rsi
+    EndLeaf
+    .irp op, or, and
+    Leaf    __atomic_fetch_\op\()_2
+    movzwl  (%rdi), %eax
+1:  movl    %eax, %ecx
+    \op\()l  %esi, %ecx
+    lock cmpxchgw %cx, (%rdi)
+    jne     1b
+    movzwl  %ax, %eax
     retq
-    .globl  cj_api_hook_call
-cj_api_hook_call:
+    EndLeaf
+    .endr
+
+    // Freestanding packages reference initializers that have nothing to do.
+.macro PkgInitStubs prefix
+    .irp sig, iiHv, ilHv, ifHv
+    .p2align 4
+    Leaf    _CGP\prefix\sig
+    retq
+    EndLeaf
+    .endr
+.endm
+    .irp pkg, 6rt_obj, 6rt_asm, 6rt_sys, 6rt_mem, 9rt_loader, 6rt_zgc, 8rt_sched
+    PkgInitStubs \pkg
+    .endr
+    .irp pkg, 12rt_zgc_cycle, 7rt_sync, 5rt_eh, 6rt_api, 7rt_diag, 6rt_net
+    PkgInitStubs \pkg
+    .endr
+
+    // cjc emits both spellings of the personality routine.
+    .p2align 4, 0x90
+    .globl  ___cj_personality_v0$
+    .globl  l___cj_personality_v0$
+___cj_personality_v0$:
+l___cj_personality_v0$:
     .cfi_startproc
-    pushq %rbp
-    .cfi_def_cfa_offset 16
-    .cfi_offset %rbp, -16
-    movq %rsp, %rbp
-    .cfi_def_cfa_register %rbp
-    andq $-16, %rsp
-    movq g_cj_api_hooks(%rip), %rax
-    testq %rax, %rax
-    je 1f
-    movq (%rax,%rdi,8), %rax
-    testq %rax, %rax
-    je 1f
-    movq %rsi, %rdi
-    movq %rdx, %rsi
-    movq %rcx, %rdx
-    movq %r8, %rcx
-    callq *%rax
-1:  movq %rbp, %rsp
-    popq %rbp
-    .cfi_def_cfa %rsp, 8
-    retq
+    Enter
+    xorl    %eax, %eax
+    Leave
     .cfi_endproc
+    .endif
 
-    .section .note.GNU-stack,"",@progbits
+    EndAsm
 "#, options(att_syntax))

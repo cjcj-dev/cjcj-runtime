@@ -24,9 +24,9 @@ grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/futex.cj" || fail 'Li
 grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/poller.cj" || fail 'Linux poller gate missing'
 grep -Fq '@When[os == "macOS"]' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin target gate missing'
 grep -Fq '@When[os == "Windows"]' "$SYS_DIR/platform_windows.cj" || fail 'Windows target gate missing'
-grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/x86_64_darwin.cj" || fail 'Darwin x86 Mach-O text section missing'
+grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 Mach-O text section missing'
 grep -Fq '.section __TEXT,__text' "$ASM_DIR/asm/aarch64_darwin.cj" || fail 'Darwin arm64 Mach-O text section missing'
-grep -Fq '_cj_ctx_swap' "$ASM_DIR/asm/x86_64_darwin.cj" || fail 'Darwin x86 underscore prefix missing'
+grep -Fq '_\name:' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 underscore prefix missing'
 grep -Fq '_cj_ctx_swap' "$ASM_DIR/asm/aarch64_darwin.cj" || fail 'Darwin arm64 underscore prefix missing'
 grep -Fq '%gs:0x30, %rax' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 TEB TLS base inline-asm invariant missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 shadow-space invariant missing'
@@ -61,12 +61,12 @@ a64="$ASM_DIR/asm/aarch64.cj"
 grep -Fxq '    syscall' "$x64" || fail 'x86 syscall missing'
 grep -Fq 'movq %r8,  %r10' "$x64" || fail 'x86 syscall r10 missing'
 grep -Fq 'svc #0' "$a64" || fail 'AArch64 svc missing'
-grep -Fq 'cj_cpu_pause:       pause' "$x64" || fail 'x86 pause missing'
-grep -Fq 'cj_cpu_ticks:       rdtsc' "$x64" || fail 'x86 rdtsc missing'
-grep -Fq 'movq %fs:0, %rax' "$x64" || fail 'Linux FS TLS missing'
-grep -Fq 'lock cmpxchgq %rdx, (%rdi)' "$x64" || fail 'x86 CAS missing'
-grep -Fq 'cj_read_sp:         leaq 8(%rsp), %rax' "$x64" || fail 'x86 readSp caller-SP contract missing'
-x64_hook="$(sed -n '/^cj_sync_hook_call:/,/cfi_endproc/p' "$x64")"
+grep -Fq 'LeafOp  cj_cpu_pause, pause' "$x64" || fail 'x86 pause missing'
+[[ "$(grep -A1 -E '^ +Leaf +cj_cpu_ticks$' "$x64")" == *rdtsc ]] || fail 'x86 rdtsc missing'
+grep -Eq 'movq +%fs:0, ' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Linux FS TLS missing'
+grep -Fq 'lock cmpxchg\s %\d, (%rdi)' "$x64" || fail 'x86 CAS missing'
+grep -Fq 'LeafOp  cj_read_sp, leaq 8(%rsp), %rax' "$x64" || fail 'x86 readSp caller-SP contract missing'
+x64_hook="$(sed -n '/^\.macro HookCall /,/^\.endm/p' "$x64" | grep -vE '[.](if|endif)|%r8' | tr -s ' ' | sed 's/^ /    /')"
 a64_hook="$(sed -n '/^cj_sync_hook_call:/,/cfi_endproc/p' "$a64")"
 [[ "$x64_hook" == *$'movq %rsi, %rdi\n    movq %rdx, %rsi\n    movq %rcx, %rdx\n    callq *%rax'* ]] ||
     fail 'x86 sync hook arguments missing'
@@ -100,7 +100,7 @@ need "$NM"
 declare -a MATRIX=(
     'linux-x86_64|x86_64-unknown-linux-gnu|x86_64.cj'
     'linux-aarch64|aarch64-unknown-linux-gnu|aarch64.cj'
-    'darwin-x64|x86_64-apple-darwin|x86_64_darwin.cj'
+    'darwin-x64|x86_64-apple-darwin|x86_64.cj'
     'darwin-arm64|aarch64-apple-darwin|aarch64_darwin.cj'
     'windows-x64|x86_64-w64-mingw32|x86_64_win.cj'
 )

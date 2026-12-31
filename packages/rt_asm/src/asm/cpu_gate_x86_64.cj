@@ -1,90 +1,57 @@
 // Baseline-ISA startup CPU gate for x86_64.
 // Target ABI: System V AMD64 LP64. The caller passes the required feature mask
-// in %rdi. Only baseline CPUID/XGETBV instructions and raw Linux syscalls are
-// used before the gate accepts the process.
+// in %rdi. Only baseline CPUID/XGETBV instructions and stderr writes (raw
+// Linux syscalls, or libSystem on Darwin) are used before the gate accepts the process.
 
 package rt_asm
 
-@When[asm_arch == "x86_64" && (asm_os == "linux" || asm_os == "ohos" || asm_os == "android")]
+@When[asm_arch == "x86_64" && asm_os != "windows"]
 globalAsm(#"
-    .section .rodata
+// Write the string from label to label_end to standard error.
+.macro GateWrite label
+    .ifndef .Ldarwin
+    movl    $1, %eax
+    .endif
+    movl    $2, %edi
+    leaq    \label(%rip), %rsi
+    movl    $(\label\()_end - \label), %edx
+    .ifdef .Ldarwin
+    callq   write@PLT               // five pushes keep the stack aligned
+    .else
+    syscall
+    .endif
+.endm
+
+    ConstSection
 .Lgate_head: .ascii "cjcj: CPU feature check failed; missing:"
 .Lgate_head_end:
 .Lgate_sep: .ascii " "
 .Lgate_sep_end:
 .Lgate_nl: .ascii "\n"
 .Lgate_nl_end:
-.Lgate_sse3: .ascii "SSE3"
-.Lgate_sse3_end:
-.Lgate_ssse3: .ascii "SSSE3"
-.Lgate_ssse3_end:
-.Lgate_sse41: .ascii "SSE4.1"
-.Lgate_sse41_end:
-.Lgate_sse42: .ascii "SSE4.2"
-.Lgate_sse42_end:
-.Lgate_popcnt: .ascii "POPCNT"
-.Lgate_popcnt_end:
-.Lgate_cx16: .ascii "CX16"
-.Lgate_cx16_end:
-.Lgate_avx: .ascii "AVX"
-.Lgate_avx_end:
-.Lgate_f16c: .ascii "F16C"
-.Lgate_f16c_end:
-.Lgate_fma: .ascii "FMA"
-.Lgate_fma_end:
-.Lgate_osxsave: .ascii "OSXSAVE"
-.Lgate_osxsave_end:
-.Lgate_bmi: .ascii "BMI"
-.Lgate_bmi_end:
-.Lgate_avx2: .ascii "AVX2"
-.Lgate_avx2_end:
-.Lgate_bmi2: .ascii "BMI2"
-.Lgate_bmi2_end:
-.Lgate_avx512f: .ascii "AVX512F"
-.Lgate_avx512f_end:
-.Lgate_avx512bw: .ascii "AVX512BW"
-.Lgate_avx512bw_end:
-.Lgate_avx512cd: .ascii "AVX512CD"
-.Lgate_avx512cd_end:
-.Lgate_avx512dq: .ascii "AVX512DQ"
-.Lgate_avx512dq_end:
-.Lgate_avx512vl: .ascii "AVX512VL"
-.Lgate_avx512vl_end:
-.Lgate_movbe: .ascii "MOVBE"
-.Lgate_movbe_end:
-    .text
+    TextSection
     .p2align 4
 
-.macro CJCJ_GATE_CHECK reqbit, reg, mask, name, name_end
+.macro CJCJ_GATE_CHECK reqbit, reg, bit, name, text
+    ConstSection
+.Lgate_\name: .ascii "\text"
+.Lgate_\name\()_end:
+    TextSection
     testq $(1 << \reqbit), %r15
     jz .Lgate_skip\@
-    testl $\mask, \reg
+    testl $(1 << \bit), \reg
     jnz .Lgate_skip\@
     testl %r14d, %r14d
     jnz .Lgate_have_head\@
-    movl $1, %eax
-    movl $2, %edi
-    leaq .Lgate_head(%rip), %rsi
-    movl $(.Lgate_head_end-.Lgate_head), %edx
-    syscall
+    GateWrite .Lgate_head
 .Lgate_have_head\@:
-    movl $1, %eax
-    movl $2, %edi
-    leaq .Lgate_sep(%rip), %rsi
-    movl $(.Lgate_sep_end-.Lgate_sep), %edx
-    syscall
-    movl $1, %eax
-    movl $2, %edi
-    leaq \name(%rip), %rsi
-    movl $(\name_end-\name), %edx
-    syscall
+    GateWrite .Lgate_sep
+    GateWrite .Lgate_\name
     movl $1, %r14d
 .Lgate_skip\@:
 .endm
 
-    .globl  _CGP_cjcj_cpu_gate
-    .type   _CGP_cjcj_cpu_gate, @function
-_CGP_cjcj_cpu_gate:
+    Leaf    _CGP_cjcj_cpu_gate
     testq %rdi, %rdi
     jz .Lgate_return
     pushq %rbx
@@ -154,35 +121,36 @@ _CGP_cjcj_cpu_gate:
     jnz .Lgate_avx512_os_ok
     andl $~((1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31)), %r13d
 .Lgate_avx512_os_ok:
-    CJCJ_GATE_CHECK 0, %r12d, (1 << 0), .Lgate_sse3, .Lgate_sse3_end
-    CJCJ_GATE_CHECK 1, %r12d, (1 << 9), .Lgate_ssse3, .Lgate_ssse3_end
-    CJCJ_GATE_CHECK 2, %r12d, (1 << 19), .Lgate_sse41, .Lgate_sse41_end
-    CJCJ_GATE_CHECK 3, %r12d, (1 << 20), .Lgate_sse42, .Lgate_sse42_end
-    CJCJ_GATE_CHECK 4, %r12d, (1 << 23), .Lgate_popcnt, .Lgate_popcnt_end
-    CJCJ_GATE_CHECK 5, %r12d, (1 << 13), .Lgate_cx16, .Lgate_cx16_end
-    CJCJ_GATE_CHECK 6, %r12d, (1 << 28), .Lgate_avx, .Lgate_avx_end
-    CJCJ_GATE_CHECK 7, %r12d, (1 << 29), .Lgate_f16c, .Lgate_f16c_end
-    CJCJ_GATE_CHECK 8, %r12d, (1 << 12), .Lgate_fma, .Lgate_fma_end
-    CJCJ_GATE_CHECK 9, %r12d, (1 << 27), .Lgate_osxsave, .Lgate_osxsave_end
-    CJCJ_GATE_CHECK 10, %r13d, (1 << 3), .Lgate_bmi, .Lgate_bmi_end
-    CJCJ_GATE_CHECK 11, %r13d, (1 << 5), .Lgate_avx2, .Lgate_avx2_end
-    CJCJ_GATE_CHECK 12, %r13d, (1 << 8), .Lgate_bmi2, .Lgate_bmi2_end
-    CJCJ_GATE_CHECK 13, %r13d, (1 << 16), .Lgate_avx512f, .Lgate_avx512f_end
-    CJCJ_GATE_CHECK 14, %r13d, (1 << 30), .Lgate_avx512bw, .Lgate_avx512bw_end
-    CJCJ_GATE_CHECK 15, %r13d, (1 << 28), .Lgate_avx512cd, .Lgate_avx512cd_end
-    CJCJ_GATE_CHECK 16, %r13d, (1 << 17), .Lgate_avx512dq, .Lgate_avx512dq_end
-    CJCJ_GATE_CHECK 17, %r13d, (1 << 31), .Lgate_avx512vl, .Lgate_avx512vl_end
-    CJCJ_GATE_CHECK 18, %r12d, (1 << 22), .Lgate_movbe, .Lgate_movbe_end
+    CJCJ_GATE_CHECK 0, %r12d, 0, sse3, "SSE3"
+    CJCJ_GATE_CHECK 1, %r12d, 9, ssse3, "SSSE3"
+    CJCJ_GATE_CHECK 2, %r12d, 19, sse41, "SSE4.1"
+    CJCJ_GATE_CHECK 3, %r12d, 20, sse42, "SSE4.2"
+    CJCJ_GATE_CHECK 4, %r12d, 23, popcnt, "POPCNT"
+    CJCJ_GATE_CHECK 5, %r12d, 13, cx16, "CX16"
+    CJCJ_GATE_CHECK 6, %r12d, 28, avx, "AVX"
+    CJCJ_GATE_CHECK 7, %r12d, 29, f16c, "F16C"
+    CJCJ_GATE_CHECK 8, %r12d, 12, fma, "FMA"
+    CJCJ_GATE_CHECK 9, %r12d, 27, osxsave, "OSXSAVE"
+    CJCJ_GATE_CHECK 10, %r13d, 3, bmi, "BMI"
+    CJCJ_GATE_CHECK 11, %r13d, 5, avx2, "AVX2"
+    CJCJ_GATE_CHECK 12, %r13d, 8, bmi2, "BMI2"
+    CJCJ_GATE_CHECK 13, %r13d, 16, avx512f, "AVX512F"
+    CJCJ_GATE_CHECK 14, %r13d, 30, avx512bw, "AVX512BW"
+    CJCJ_GATE_CHECK 15, %r13d, 28, avx512cd, "AVX512CD"
+    CJCJ_GATE_CHECK 16, %r13d, 17, avx512dq, "AVX512DQ"
+    CJCJ_GATE_CHECK 17, %r13d, 31, avx512vl, "AVX512VL"
+    CJCJ_GATE_CHECK 18, %r12d, 22, movbe, "MOVBE"
     testl %r14d, %r14d
     jz .Lgate_ok
-    movl $1, %eax
-    movl $2, %edi
-    leaq .Lgate_nl(%rip), %rsi
-    movl $(.Lgate_nl_end-.Lgate_nl), %edx
+    GateWrite .Lgate_nl
+    .ifdef .Ldarwin
+    movl    $1, %edi
+    callq   _exit@PLT
+    .else
+    movl    $231, %eax              // exit_group
+    movl    $1, %edi
     syscall
-    movl $231, %eax
-    movl $1, %edi
-    syscall
+    .endif
 .Lgate_ok:
     popq %r15
     popq %r14
@@ -191,7 +159,10 @@ _CGP_cjcj_cpu_gate:
     popq %rbx
 .Lgate_return:
     retq
+    EndLeaf
+    .ifndef .Ldarwin
     .size   _CGP_cjcj_cpu_gate, .-_CGP_cjcj_cpu_gate
+    .endif
 
-    .section .note.GNU-stack,"",@progbits
+    EndAsm
 "#, options(att_syntax))

@@ -34,8 +34,8 @@ for p in sorted(asm_dir.glob("*.cj")):
         pins = len(re.findall(r"\b_?MRT_SetNativeStackPin\b", text))
         if pins < 2:
             sys.exit(f"FAIL n2cStackPinGuard: {p.name} has {pins} MRT_SetNativeStackPin calls (need >= 2)")
-if n2c_files < 5:
-    sys.exit(f"FAIL n2cStackPinGuard: expected >= 5 N2CStub asm files, found {n2c_files}")
+if n2c_files < 4:
+    sys.exit(f"FAIL n2cStackPinGuard: expected >= 4 N2CStub asm files, found {n2c_files}")
 print(f"PASS n2cStackPinGuard ({n2c_files} asm targets)")
 PY
 # Under `cjc --freestanding`, package init functions are pruned; non-literal top-level
