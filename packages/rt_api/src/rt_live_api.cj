@@ -37,6 +37,7 @@ import rt_mem.{
     futexMutexUnlock,
     atomicLoadAcquireU32,
     atomicStoreReleaseU32,
+    atomicCasValU32,
     atomicExchangeU32,
     atomicLoadAcquireU64,
     atomicStoreReleaseU64,
@@ -542,7 +543,7 @@ public func rtApiTaskSlotComplete(slot: UInt64, resPtr: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func isLiveInited(slab: UInt64): Bool {
-    return atomicLoadAcquireU32(liveU32Ptr(slab + LOFF_INITED)) != 0u32
+    return atomicLoadAcquireU32(liveU32Ptr(slab + LOFF_INITED)) == 1u32
 }
 
 @OverflowWrapping
@@ -566,11 +567,11 @@ public func rtApiLiveSetRuntimeInitFlag(): Int32 {
         let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ALREADY_FINISHED_INIT, 0u64, 0u64, 0u64)
         return RT_E_FAILED
     }
-    if (isLiveInited(slab)) {
+    if (atomicCasValU32(liveU32Ptr(slab + LOFF_INITED), 0u32, 1u32) != 0u32) {
         let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ALREADY_INITED, 0u64, 0u64, 0u64)
         return RT_E_FAILED
     }
-    atomicStoreReleaseU32(liveU32Ptr(slab + LOFF_INITED), 1u32)
+    let _ = osAddrWakeAll32(liveU32Ptr(slab + LOFF_INITED))
     return RT_E_OK
 }
 
@@ -587,11 +588,10 @@ public func rtApiLiveSetRuntimeFiniFlag(): Int32 {
         let _ = apiHook(API_HOOK_LOG_ERROR, ERR_NOT_INITED_FINI, 0u64, 0u64, 0u64)
         return RT_E_FAILED
     }
-    if (isLiveFinished(slab)) {
+    if (atomicCasValU32(liveU32Ptr(slab + LOFF_FINISHED), 0u32, 1u32) != 0u32) {
         let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ALREADY_FINISHED_FINI, 0u64, 0u64, 0u64)
         return RT_E_FAILED
     }
-    atomicStoreReleaseU32(liveU32Ptr(slab + LOFF_FINISHED), 1u32)
     return RT_E_OK
 }
 
@@ -619,7 +619,9 @@ public func rtApiLiveNotifySchedulerReady(scheduler: UInt64): UInt64 {
     if (apiHook(API_HOOK_IS_CURR_SCHED, scheduler, 0u64, 0u64, 0u64) == 0u64) {
         return 0u64
     }
-    atomicStoreReleaseU32(liveU32Ptr(slab + LOFF_INITED), 1u32)
+    let initedPtr = liveU32Ptr(slab + LOFF_INITED)
+    atomicStoreReleaseU32(initedPtr, 1u32)
+    let _ = osAddrWakeAll32(initedPtr)
     let readyPtr = liveU32Ptr(slab + LOFF_SCHED_READY)
     atomicStoreReleaseU32(readyPtr, 1u32)
     let _ = osAddrWakeAll32(readyPtr)
@@ -699,7 +701,12 @@ public func rtApiLiveInitCJRuntime(paramPtr: UInt64): Int32 {
 
     // GCParam backupGCInterval: seconds -> nanoseconds (`CangjieRuntimeApi.cpp:218`)
     let inBackupSec = rawReadU64(paramPtr + RP_OFF_BACKUP_GC_INTERVAL)
-    rawWriteU64(cfgBuf + RP_OFF_BACKUP_GC_INTERVAL, inBackupSec * ONE_SECOND_NS)
+    let backupNs = if (inBackupSec > RT_API_U64_MAX / ONE_SECOND_NS) {
+        RT_API_U64_MAX
+    } else {
+        inBackupSec * ONE_SECOND_NS
+    }
+    rawWriteU64(cfgBuf + RP_OFF_BACKUP_GC_INTERVAL, backupNs)
 
     // ConcurrencyParam defaults (Linux: thStack=1024KB, coStack=128KB, procs=defaultProcs)
     let inThStack = rawReadU64(paramPtr + RP_OFF_TH_STACK_SIZE)
@@ -709,11 +716,33 @@ public func rtApiLiveInitCJRuntime(paramPtr: UInt64): Int32 {
     rawWriteU64(cfgBuf + RP_OFF_CO_STACK_SIZE, if (inCoStack == 0u64) { 128u64 } else { inCoStack })
     rawWriteU32(cfgBuf + RP_OFF_PROCESSOR_NUM, if (inProcs == 0u32) { defaultProcs } else { inProcs })
 
-    // 5. Parse ZGC args & launch runtime thread via hook; then wait on pure-Cangjie futex!
+    // 5. Claim initialization atomically (0 -> 2) so concurrent callers cannot
+    //    double-invoke API_HOOK_INIT_START.
+    let initedPtr = liveU32Ptr(slab + LOFF_INITED)
+    let prev = atomicCasValU32(initedPtr, 0u32, 2u32)
+    if (prev != 0u32) {
+        let _ = vmemRelease(cfgBuf, 4096u64)
+        if (prev == 1u32) {
+            let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ALREADY_INITED, 0u64, 0u64, 0u64)
+            return RT_E_OK
+        }
+        while (atomicLoadAcquireU32(initedPtr) == 2u32) {
+            let tok = syncEnterSaferegion()
+            let _ = osAddrWait32(initedPtr, 2u32, 0u64)
+            syncLeaveSaferegion(tok)
+        }
+        if (atomicLoadAcquireU32(initedPtr) == 1u32) {
+            let _ = apiHook(API_HOOK_LOG_ERROR, ERR_ALREADY_INITED, 0u64, 0u64, 0u64)
+            return RT_E_OK
+        }
+        return RT_E_FAILED
+    }
     let readyPtr = liveU32Ptr(slab + LOFF_SCHED_READY)
     atomicStoreReleaseU32(readyPtr, 0u32)
     let startRc = Int32(apiHook(API_HOOK_INIT_START, cfgBuf, 0u64, 0u64, 0u64))
     if (startRc != RT_E_OK) {
+        atomicStoreReleaseU32(initedPtr, 0u32)
+        let _ = osAddrWakeAll32(initedPtr)
         let _ = vmemRelease(cfgBuf, 4096u64)
         return startRc
     }
@@ -722,6 +751,8 @@ public func rtApiLiveInitCJRuntime(paramPtr: UInt64): Int32 {
         let _ = osAddrWait32(readyPtr, 0u32, 0u64)
         syncLeaveSaferegion(tok)
     }
+    atomicStoreReleaseU32(initedPtr, 1u32)
+    let _ = osAddrWakeAll32(initedPtr)
     let _ = apiHook(API_HOOK_INIT_FINISH, 0u64, 0u64, 0u64, 0u64)
     let _ = vmemRelease(cfgBuf, 4096u64)
     return RT_E_OK

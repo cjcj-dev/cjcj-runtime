@@ -184,7 +184,12 @@ public func vmemReserve(addrHint: UInt64, sizeBytes: UInt64): UInt64 {
     if (res.isErr()) {
         return 0u64
     }
-    return res.valU64()
+    let got = res.valU64()
+    if (addrHint != 0u64 && got != addrHint) {
+        let _ = sysMunmap(got, sizeBytes)
+        return 0u64
+    }
+    return got
 }
 
 // Allocates and commits anonymous read-write pages directly from the OS kernel.

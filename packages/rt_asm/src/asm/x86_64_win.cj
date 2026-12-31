@@ -389,7 +389,7 @@ cj_safepoint_stub_entry:
     pushq   %rbp
     .seh_pushreg %rbp
     movq    %rsp, %rbp
-    subq    $416, %rsp
+    leaq    -416(%rsp), %rsp
     .seh_stackalloc 416
     // Layout: [0..31](%rsp) = 32B Win64 shadow space, [32..415](%rsp) = 384B CjSafepointFrameX64.
     movq    %rbx,   40(%rsp)
@@ -484,7 +484,7 @@ cj_safepoint_stub_entry:
     movq 128(%rsp), %r13
     movq    136(%rsp), %r14
     movq 144(%rsp), %r15
-    addq    $416, %rsp
+    leaq    416(%rsp), %rsp
     popq    %rbp
     retq
     .seh_endproc

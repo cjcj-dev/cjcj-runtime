@@ -988,7 +988,12 @@ public func rtApiParseTimeFromEnv(cstr: UInt64): UInt64 {
     if (len > 1u64) {
         let last = rawReadU8(buf + len - 1u64)
         if (last == 115u8 && rtApiIsPosNumber(buf, len - 1u64)) { // exact 's'
-            res = parseUnsignedDec(buf, len - 1u64) * 1000000000u64
+            let val = parseUnsignedDec(buf, len - 1u64)
+            res = if (val > 0xffff_ffff_ffff_ffffu64 / 1000000000u64) {
+                0xffff_ffff_ffff_ffffu64
+            } else {
+                val * 1000000000u64
+            }
         } else if (len > 2u64) {
             let numLen = len - 2u64
             if (rtApiIsPosNumber(buf, numLen)) {
@@ -998,9 +1003,17 @@ public func rtApiParseTimeFromEnv(cstr: UInt64): UInt64 {
                 if (u0 == 110u8 && u1 == 115u8) { // "ns"
                     res = val
                 } else if (u0 == 117u8 && u1 == 115u8) { // "us"
-                    res = val * 1000u64
+                    res = if (val > 0xffff_ffff_ffff_ffffu64 / 1000u64) {
+                        0xffff_ffff_ffff_ffffu64
+                    } else {
+                        val * 1000u64
+                    }
                 } else if (u0 == 109u8 && u1 == 115u8) { // "ms"
-                    res = val * 1000000u64
+                    res = if (val > 0xffff_ffff_ffff_ffffu64 / 1000000u64) {
+                        0xffff_ffff_ffff_ffffu64
+                    } else {
+                        val * 1000000u64
+                    }
                 }
             }
         }

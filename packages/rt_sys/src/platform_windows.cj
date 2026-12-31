@@ -251,6 +251,8 @@ public const WIN_INVALID_HANDLE_VALUE: UInt64 = 0xffffffffffffffffu64
 public const WIN_MAX_SIGNED_HANDLE: UInt64 = 0x7fffffffffffffffu64
 @When[os == "Windows"]
 public const WIN_PROCESS_TERMINATE: UInt32 = 0x0001u32
+@When[os == "Windows"]
+public const WIN_PROCESS_QUERY_LIMITED_INFORMATION: UInt32 = 0x1000u32
 
 // Win64 VEH exception codes & return dispositions (`winnt.h`)
 @When[os == "Windows"]
@@ -405,7 +407,7 @@ public func sysWindowsError(): SysResult {
 public func winProtect(prot: Int32): UInt32 {
     if (prot == VMEM_PROT_NONE) { return WIN_PAGE_NOACCESS }
     if (prot == VMEM_PROT_READ) { return WIN_PAGE_READONLY }
-    if (prot == VMEM_PROT_RW) { return WIN_PAGE_READWRITE }
+    if (prot == VMEM_PROT_WRITE || prot == VMEM_PROT_RW) { return WIN_PAGE_READWRITE }
     if (prot == (VMEM_PROT_READ | VMEM_PROT_EXEC)) { return WIN_PAGE_EXECUTE_READ }
     return WIN_PAGE_EXECUTE_READWRITE
 }
@@ -514,7 +516,8 @@ public func sysClose(fd: Int32): SysResult {
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysRead(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult {
-    let r = unsafe { _read(fd, buf, UInt32(count)) }
+    let n = if (count > 0x7FFF_FFFFu64) { 0x7FFF_FFFFu32 } else { UInt32(count) }
+    let r = unsafe { _read(fd, buf, n) }
     return if (r >= 0i32) { SysResult.make(Int64(r)) } else { sysWindowsError() }
 }
 
@@ -524,7 +527,8 @@ public func sysRead(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult {
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysWrite(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult {
-    let r = unsafe { _write(fd, buf, UInt32(count)) }
+    let n = if (count > 0x7FFF_FFFFu64) { 0x7FFF_FFFFu32 } else { UInt32(count) }
+    let r = unsafe { _write(fd, buf, n) }
     return if (r >= 0i32) { SysResult.make(Int64(r)) } else { sysWindowsError() }
 }
 
@@ -665,8 +669,16 @@ public func sysClockGettime(clockId: Int32, tsPtr: CPointer<KernelTimespec>): Sy
         return sysWindowsError()
     }
     var ts = KernelTimespec()
-    ts.tvSec = counter / frequency
-    ts.tvNsec = ((counter % frequency) * 1000000000i64) / frequency
+    let uCounter = if (counter < 0i64) { 0u64 } else { UInt64(counter) }
+    let uFreq = UInt64(frequency)
+    ts.tvSec = Int64(uCounter / uFreq)
+    var rem = uCounter % uFreq
+    var f = uFreq
+    while (rem > 0xffff_ffff_ffff_ffffu64 / 1000000000u64) {
+        rem = rem >> 1u64
+        f = f >> 1u64
+    }
+    ts.tvNsec = Int64(if (f == 0u64) { 0u64 } else { (rem * 1000000000u64) / f })
     unsafe { tsPtr.write(ts) }
     return SysResult.make(0i64)
 }
@@ -680,7 +692,12 @@ public func sysClockMonotonicNanos(scratchTs: CPointer<KernelTimespec>): UInt64 
     let r = sysClockGettime(SYS_CLOCK_MONOTONIC, scratchTs)
     if (r.isErr()) { return 0u64 }
     let ts = unsafe { scratchTs.read() }
-    return UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec)
+    if (ts.tvSec < 0 || ts.tvNsec < 0) { return 0u64 }
+    let sec = UInt64(ts.tvSec)
+    let nsec = UInt64(ts.tvNsec)
+    if (sec > 0xffff_ffff_ffff_ffffu64 / 1000000000u64) { return 0xffff_ffff_ffff_ffffu64 }
+    let secNs = sec * 1000000000u64
+    return if (nsec >= 0xffff_ffff_ffff_ffffu64 - secNs) { 0xffff_ffff_ffff_ffffu64 } else { secNs + nsec }
 }
 
 @When[os == "Windows"]
@@ -1194,13 +1211,14 @@ public func sysWinGetModuleFileName(moduleHandle: UInt64, outBuf: CPointer<UInt8
 @NoWriteBarrierRec
 public func sysWinEnumModules(outHandles: CPointer<UInt64>, maxHandles: UInt32): UInt32 {
     if (outHandles.isNull() || maxHandles == 0u32) { return 0u32 }
+    let cap = if (maxHandles > 0x1FFF_FFFFu32) { 0x1FFF_FFFFu32 } else { maxHandles }
     var cbNeeded = 0u32
     let hProc = unsafe { GetCurrentProcess() }
-    let ok = unsafe { EnumProcessModules(hProc, outHandles, maxHandles * 8u32,
+    let ok = unsafe { EnumProcessModules(hProc, outHandles, cap * 8u32,
         CPointer<UInt32>(inout cbNeeded)) }
     if (!ok) { return 0u32 }
     let count = cbNeeded / 8u32
-    return if (count > maxHandles) { maxHandles } else { count }
+    return if (count > cap) { cap } else { count }
 }
 
 // =============================================================================
@@ -1277,12 +1295,16 @@ public func sysSyscall6(
             return SysResult.make(Int64(osAddrWaitTimed32(uaddr, UInt32(a2), tsPtr)))
         }
         if (op == FUTEX_WAKE) {
-            if (Int32(a2) <= 1i32) {
+            let maxWake = Int32(a2)
+            if (maxWake <= 0i32) {
+                return SysResult.make(0i64)
+            }
+            if (maxWake == 1i32) {
                 let _ = osAddrWakeOne32(uaddr)
                 return SysResult.make(1i64)
             }
             let _ = osAddrWakeAll32(uaddr)
-            return SysResult.make(Int64(a2))
+            return SysResult.make(Int64(maxWake))
         }
         return SysResult.make(-Int64(SYS_ENOSYS))
     }
@@ -1358,6 +1380,12 @@ public func sysSyscall6(
         let pid = UInt32(a0)
         let sig = if (nr == SYS_NR_KILL) { Int32(a1) } else { Int32(a2) }
         if (sig == 0i32) {
+            if (pid == unsafe { GetCurrentProcessId() }) {
+                return SysResult.make(0i64)
+            }
+            let h = unsafe { OpenProcess(WIN_PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            if (h == 0u64) { return sysWindowsError() }
+            let _ = unsafe { CloseHandle(h) }
             return SysResult.make(0i64)
         }
         if (sig == 9i32 || sig == 15i32) {

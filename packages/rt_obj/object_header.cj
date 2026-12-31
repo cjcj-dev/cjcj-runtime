@@ -420,6 +420,9 @@ public func calculateArrayByteSize(nElems: Int64, elemBytes: UInt32, maxArrayByt
         return maxArrayBytes
     }
     let headerBytes = UInt64(ARRAY_HEADER_SIZE)
+    if (maxArrayBytes <= headerBytes) {
+        return maxArrayBytes
+    }
     if (elemBytes == 0u32) {
         return headerBytes
     }

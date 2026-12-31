@@ -83,6 +83,49 @@ public struct CjSafepointFrameX64 {
     public var xmmWords: VArray<UInt64, $32> = VArray<UInt64, $32>(repeat: 0u64) // +128..+383
 }
 
+// Cooperative context layout for Win64 x86_64 (`asm/x86_64_win.cj:104-160`, 256 bytes, 16B aligned).
+@C
+public struct CjContextWin64 {
+    public var rsp: UInt64 = 0u64       // +0x00
+    public var rbp: UInt64 = 0u64       // +0x08
+    public var rbx: UInt64 = 0u64       // +0x10
+    public var rsi: UInt64 = 0u64       // +0x18
+    public var rdi: UInt64 = 0u64       // +0x20
+    public var r12: UInt64 = 0u64       // +0x28 (entryFn in cj_ctx_init)
+    public var r13: UInt64 = 0u64       // +0x30 (arg in cj_ctx_init)
+    public var r14: UInt64 = 0u64       // +0x38
+    public var r15: UInt64 = 0u64       // +0x40 (ThreadLocalData*)
+    public var rip: UInt64 = 0u64       // +0x48
+    public var mxcsr: UInt32 = 0u32     // +0x50
+    public var fpucw: UInt16 = 0u16     // +0x54
+    public var _pad: UInt16 = 0u16      // +0x56
+    public var xmmWords: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64) // +0x58..+0xf7 (xmm6..xmm15)
+    public var reserved: UInt64 = 0u64  // +0xf8 (total = 256 bytes, 16B aligned)
+}
+
+// Saved register frame created by cj_safepoint_poll_trampoline on AArch64 (784 bytes).
+@C
+public struct CjSafepointFrameA64 {
+    public var x29Fp: UInt64 = 0u64     // +0x00
+    public var x30Lr: UInt64 = 0u64     // +0x08
+    public var xRegs: VArray<UInt64, $30> = VArray<UInt64, $30>(repeat: 0u64) // +0x10..+0xff (x0..x29)
+    public var nzcv: UInt64 = 0u64      // +0x100
+    public var _pad: UInt64 = 0u64      // +0x108
+    public var qWords: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64) // +0x110..+0x30f (q0..q31)
+}
+
+@When[arch == "x86_64" && os != "Windows"]
+public type CjContext = CjContextX64
+@When[arch == "x86_64" && os == "Windows"]
+public type CjContext = CjContextWin64
+@When[arch == "aarch64"]
+public type CjContext = CjContextA64
+
+@When[arch == "x86_64"]
+public type CjSafepointFrame = CjSafepointFrameX64
+@When[arch == "aarch64"]
+public type CjSafepointFrame = CjSafepointFrameA64
+
 // =============================================================================
 // 2. Foreign Assembly Declarations (globalAsm entry points)
 // =============================================================================
@@ -100,7 +143,7 @@ foreign func cj_sys_syscall6(
 
 @FastNative
 foreign func cj_ctx_init(
-    ctx: CPointer<CjContextX64>,
+    ctx: CPointer<CjContext>,
     stackTop: UInt64,
     entryFn: CFunc<(UInt64) -> Unit>,
     arg: UInt64
@@ -108,8 +151,8 @@ foreign func cj_ctx_init(
 
 // Non-@FastNative in Stage A/B so C2N/N2C saferegion state balances across @C fiber entries.
 foreign func cj_ctx_swap(
-    fromCtx: CPointer<CjContextX64>,
-    toCtx: CPointer<CjContextX64>
+    fromCtx: CPointer<CjContext>,
+    toCtx: CPointer<CjContext>
 ): Unit
 
 foreign func cj_stack_pivot_call(
@@ -132,7 +175,7 @@ foreign func cj_sync_hook_call(
 
 @FastNative
 foreign func cj_set_safepoint_handler(
-    handler: CFunc<(CPointer<CjSafepointFrameX64>, UInt64) -> Unit>
+    handler: CFunc<(CPointer<CjSafepointFrame>, UInt64) -> Unit>
 ): Unit
 
 foreign func cj_safepoint_poll_trampoline(): Unit
@@ -232,7 +275,7 @@ public func asmSyscall6(
 @NoStackGrow
 @NoWriteBarrierRec
 public func asmCtxInit(
-    ctx: CPointer<CjContextX64>,
+    ctx: CPointer<CjContext>,
     stackTop: UInt64,
     entryFn: CFunc<(UInt64) -> Unit>,
     arg: UInt64
@@ -245,8 +288,8 @@ public func asmCtxInit(
 @NoStackGrow
 @NoWriteBarrierRec
 public func asmCtxSwap(
-    fromCtx: CPointer<CjContextX64>,
-    toCtx: CPointer<CjContextX64>
+    fromCtx: CPointer<CjContext>,
+    toCtx: CPointer<CjContext>
 ): Unit {
     unsafe { cj_ctx_swap(fromCtx, toCtx) }
 }
@@ -269,7 +312,7 @@ public func asmStackPivotCall(
 @NoStackGrow
 @NoWriteBarrierRec
 public func asmSetSafepointHandler(
-    handler: CFunc<(CPointer<CjSafepointFrameX64>, UInt64) -> Unit>
+    handler: CFunc<(CPointer<CjSafepointFrame>, UInt64) -> Unit>
 ): Unit {
     unsafe { cj_set_safepoint_handler(handler) }
 }

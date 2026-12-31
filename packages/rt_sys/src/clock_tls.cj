@@ -56,7 +56,16 @@ public func sysClockMonotonicNanos(scratchTs: CPointer<KernelTimespec>): UInt64 
         return 0u64
     }
     let ts = unsafe { scratchTs.read() }
-    return UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec)
+    if (ts.tvSec < 0 || ts.tvNsec < 0) {
+        return 0u64
+    }
+    let sec = UInt64(ts.tvSec)
+    let nsec = UInt64(ts.tvNsec)
+    if (sec > 0xffff_ffff_ffff_ffffu64 / 1000000000u64) {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let secNs = sec * 1000000000u64
+    return if (nsec >= 0xffff_ffff_ffff_ffffu64 - secNs) { 0xffff_ffff_ffff_ffffu64 } else { secNs + nsec }
 }
 
 @When[os == "Linux" || env == "ohos"]

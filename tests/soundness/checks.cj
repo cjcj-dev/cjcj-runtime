@@ -5,14 +5,18 @@ import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, sch
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
 import rt_eh.{ehEndCatch, ehReArmStackGuard, ehBindFrameTable, ehWalkPrint}
-import rt_asm.asmReadSp
+import rt_asm.{
+    asmReadSp, asmSetSafepointHandler,
+    CjContextX64, CjContextA64, CjContextWin64, CjSafepointFrameX64, CjSafepointFrameA64, CjSafepointFrame
+}
 import rt_mem.{
     rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, cpuPause,
     MmapSlabAllocator, mmapSlabInit, mmapSlabAlloc, mmapSlabFree, mmapSlabDestroy, mmapSlabMappedPages
 }
 import rt_obj.{
     scanEhTable, TypeInfoRaw, TTYPE_ENC_ABS_PTR, TTYPE_ENC_OMIT, CALLSITE_ENC_ULEB128,
-    TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET,
+    TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET, calculateArrayByteSize,
     BitsCursor, StackMapTableView, StackSlotStream, STACKMAP_FORMAT_PURE
 }
 import rt_sched.{MN_DISPATCH, MN_RETURN}
@@ -672,5 +676,146 @@ func stackMapBoundsAndOverflow(): Int32 {
     }
 
     let _ = vmemRelease(mem, 8192u64)
+    return 0i32
+}
+
+globalAsm(#"
+    .text
+    .globl w18_call_safepoint_with_zf_cf
+    .type w18_call_safepoint_with_zf_cf, @function
+w18_call_safepoint_with_zf_cf:
+    xor eax, eax
+    stc
+    call cj_safepoint_poll_trampoline
+    pushfq
+    pop rax
+    ret
+    .size w18_call_safepoint_with_zf_cf, .-w18_call_safepoint_with_zf_cf
+"#)
+
+@FastNative
+foreign func w18_call_safepoint_with_zf_cf(): UInt64
+
+var g_w18CapturedRflags: UInt64 = 0u64
+var g_w18RaceReady: UInt32 = 0u32
+var g_w18RaceGo: UInt32 = 0u32
+var g_w18InitWins: UInt32 = 0u32
+var g_w18FiniWins: UInt32 = 0u32
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func w18SafepointRflagsHandler(framePtr: CPointer<CjSafepointFrame>, _: UInt64): Unit {
+    let f = unsafe { framePtr.read() }
+    g_w18CapturedRflags = f.rflags
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func w18InitRaceWorker(mode: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 1u32)
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }) == 0u32) {
+        cpuPause()
+    }
+    if (mode == 0u64) {
+        if (rtApiLiveSetRuntimeInitFlag() == RT_E_OK) {
+            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }, 1u32)
+        }
+    } else {
+        if (rtApiLiveSetRuntimeFiniFlag() == RT_E_OK) {
+            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }, 1u32)
+        }
+    }
+    return 0u64
+}
+
+// Regression test for Wave 17-18 formal fixes:
+//  - x86-64 safepoint RFLAGS preservation (entry ZF=1/CF=1 captured and restored)
+//  - CjContext/CjSafepointFrame cross-target struct sizes
+//  - rtApiParseTimeFromEnv nanosecond saturation, rtC2nTryGrowStack wrap guard
+//  - rtSelectMnCoStackKB API forwarding & !imgStackGrow 8 MiB floor
+//  - calculateArrayByteSize cap < headerBytes guard
+//  - Concurrent CAS exclusion on rtApiLiveSetRuntimeInitFlag / FiniFlag
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func wave1718FormalFixes(): Int32 {
+    // 1. ABI struct sizes
+    if (UInt64(sizeOf<CjContextX64>()) != 80u64) { return 1i32 }
+    if (UInt64(sizeOf<CjContextA64>()) != 192u64) { return 2i32 }
+    if (UInt64(sizeOf<CjContextWin64>()) != 256u64) { return 3i32 }
+    if (UInt64(sizeOf<CjSafepointFrameX64>()) != 384u64) { return 4i32 }
+    if (UInt64(sizeOf<CjSafepointFrameA64>()) != 784u64) { return 5i32 }
+
+    // 2. Live x86-64 safepoint RFLAGS preservation (ZF=bit6=0x40, CF=bit0=0x01)
+    g_w18CapturedRflags = 0u64
+    asmSetSafepointHandler(w18SafepointRflagsHandler)
+    let afterRflags = unsafe { w18_call_safepoint_with_zf_cf() }
+    if ((g_w18CapturedRflags & 0x41u64) != 0x41u64) { return 6i32 }
+    if ((afterRflags & 0x41u64) != 0x41u64) { return 7i32 }
+
+    // 3. Nanosecond overflow saturation in rtApiParseTimeFromEnv
+    var sBuf: VArray<UInt8, $16> = [49,56,52,52,54,55,52,52,48,55,52,115,0,0,0,0] // "18446744074s"
+    if (rtApiParseTimeFromEnv(UInt64(unsafe { CPointer<UInt8>(inout sBuf).toUIntNative() })) != 0xFFFF_FFFF_FFFF_FFFFu64) {
+        return 8i32
+    }
+    var msBuf: VArray<UInt8, $20> = [49,56,52,52,54,55,52,52,48,55,51,55,49,48,109,115,0,0,0,0] // "18446744073710ms"
+    if (rtApiParseTimeFromEnv(UInt64(unsafe { CPointer<UInt8>(inout msBuf).toUIntNative() })) != 0xFFFF_FFFF_FFFF_FFFFu64) {
+        return 9i32
+    }
+    var usBuf: VArray<UInt8, $24> = [49,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,50,117,115,0,0,0,0,0] // "18446744073709552us"
+    if (rtApiParseTimeFromEnv(UInt64(unsafe { CPointer<UInt8>(inout usBuf).toUIntNative() })) != 0xFFFF_FFFF_FFFF_FFFFu64) {
+        return 10i32
+    }
+
+    // 4. rtC2nTryGrowStack addition wrap guard
+    if (unsafe { rtC2nTryGrowStack(65536u64, 0xFFFF_FFFF_FFFF_FFF0u64) } != 0u64) { return 11i32 }
+
+    // 5. rtSelectMnCoStackKB: API coStackSize forwarded & !imgStackGrow 8 MiB floor
+    if (rtSelectMnCoStackKB(0u64, 0u64, 256u64, true, false) != 256u64) { return 12i32 }
+    if (rtSelectMnCoStackKB(1u64, 0u64, 0u64, false, false) != 8192u64) { return 13i32 }
+    if (rtSelectMnCoStackKB(0u64, 0u64, 256u64, false, false) != 8192u64) { return 14i32 }
+
+    // 6. calculateArrayByteSize cap < headerBytes underflow guard
+    if (calculateArrayByteSize(1, 8u32, 8u64) != 8u64) { return 15i32 }
+    if (calculateArrayByteSize(0, 0u32, 8u64) != 8u64) { return 16i32 }
+
+    // 7. Concurrent CAS race on rtApiLiveSetRuntimeInitFlag & rtApiLiveSetRuntimeFiniFlag
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }, 0u32)
+    var tids = VArray<UInt64, $4>(repeat: 0u64)
+    var i = 0i64
+    while (i < 4) {
+        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, w18InitRaceWorker, 0u64) } != 0i32) {
+            return 17i32
+        }
+        i += 1
+    }
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }) < 4u32) { cpuPause() }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 1u32)
+    i = 0i64
+    while (i < 4) {
+        let _ = unsafe { pthread_join(tids[i], 0u64) }
+        i += 1
+    }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }) != 1u32) { return 18i32 }
+
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }, 0u32)
+    i = 0i64
+    while (i < 4) {
+        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, w18InitRaceWorker, 1u64) } != 0i32) {
+            return 19i32
+        }
+        i += 1
+    }
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }) < 4u32) { cpuPause() }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 1u32)
+    i = 0i64
+    while (i < 4) {
+        let _ = unsafe { pthread_join(tids[i], 0u64) }
+        i += 1
+    }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }) != 1u32) { return 20i32 }
     return 0i32
 }

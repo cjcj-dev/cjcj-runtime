@@ -1511,6 +1511,48 @@ func binaryParserBoundsAndOverflow(): Int32 {
         return 12i32
     }
 
+    // --- Wave 17 strPoolDecode ULEB & appendDictSegment cap bounds ---
+    let dict = mem + 512u64
+    rawMemZero(dict, 256u64)
+    rawWriteU32(dict, 1u32)            // total = 1 entry
+    rawWriteU32(dict + 4u64, 16u32)    // sub[1] offset = 16
+    rawWriteU8(dict + 16u64, 120u8)    // "x\0"
+    rawWriteU8(dict + 17u64, 0u8)
+    let outBuf = mem + 768u64
+    let outPtr = unsafe { CPointer<UInt8>() + Int64(outBuf) }
+
+    // Truncated trailing continuation byte [0x81, 0x00] must return FD_DECODE_MALFORMED_ULEB.
+    let sTrunc = mem + 1024u64
+    rawWriteU8(sTrunc, 0x81u8)
+    rawWriteU8(sTrunc + 1u64, 0x00u8)
+    if (strPoolDecode(sTrunc, dict, outPtr, 16).status != FD_DECODE_MALFORMED_ULEB) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 13i32
+    }
+    // 10th-byte overflow [0x81, 0x80*8, 0x02, 0x00] (2^64 + 1) must NOT alias index 1.
+    let sOvf = mem + 1088u64
+    rawWriteU8(sOvf, 0x81u8)
+    var k = 1u64
+    while (k <= 8u64) {
+        rawWriteU8(sOvf + k, 0x80u8)
+        k += 1u64
+    }
+    rawWriteU8(sOvf + 9u64, 0x02u8)
+    rawWriteU8(sOvf + 10u64, 0x00u8)
+    if (strPoolDecode(sOvf, dict, outPtr, 16).status != FD_DECODE_MALFORMED_ULEB) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 14i32
+    }
+    // appendDictSegment with cap = Int64.Min and null out must not wrap cap-1 or fault.
+    let sOk = mem + 1152u64
+    rawWriteU8(sOk, 0x01u8)
+    rawWriteU8(sOk + 1u64, 0x00u8)
+    let rMinCap = strPoolDecode(sOk, dict, CPointer<UInt8>(), -9223372036854775807i64 - 1i64)
+    if (rMinCap.status != FD_DECODE_OK || rMinCap.len != 1) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 15i32
+    }
+
     let _ = vmemRelease(mem, 8192u64)
     return 0i32
 }

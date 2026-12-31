@@ -118,7 +118,12 @@ public func vmemReserveMobileSafe(addrHint: UInt64, sizeBytes: UInt64): UInt64 {
             0u64
         )
         if (fixedRes.isOk()) {
-            return fixedRes.valU64()
+            let got = fixedRes.valU64()
+            if (got != addrHint) {
+                let _ = sysMunmap(got, sizeBytes)
+                return 0u64
+            }
+            return got
         }
         // Fallback to advisory hint without MAP_FIXED_NOREPLACE; accept only exact placement.
         let hintRes = sysMmap(addrHint, sizeBytes, VMEM_PROT_NONE, baseFlags, -1i32, 0u64)

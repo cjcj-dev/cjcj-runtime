@@ -105,7 +105,7 @@ func rtGrowTo(low: UInt64): UInt64 {
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtC2nTryGrowStack(sp: UInt64, cpStackSize: UInt64): UInt64 {
-    if (sp <= cpStackSize + 16u64) { return 0u64 }
+    if (cpStackSize > 0xffff_ffff_ffff_ffffu64 - 16u64 || sp <= cpStackSize + 16u64) { return 0u64 }
     let low = sp - cpStackSize - 16u64
     return if (rtExtendStack(low)) { 1u64 } else { 0u64 }
 }

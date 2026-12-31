@@ -247,7 +247,7 @@ func appendDictSegment(listAddr: UInt64, target: UInt64, out: CPointer<UInt8>, c
     var w = pos
     var q = start
     while (q < segEnd) {
-        if (w < cap - 1) {
+        if (cap > 0 && w >= 0 && w < cap - 1) {
             unsafe { out.write(w, rawReadU8(q)) }
         }
         w = w + 1
@@ -280,9 +280,12 @@ public func strPoolDecode(strAddr: UInt64, dictAddr: UInt64, out: CPointer<UInt8
     while (true) {
         let b = rawReadU8(p)
         if (b == 0u8) {
+            if (shift != 0u32) {
+                res.status = FD_DECODE_MALFORMED_ULEB
+            }
             break
         }
-        if (shift > 63u32) {
+        if (shift > 63u32 || (shift == 63u32 && b > 1u8)) {
             res.status = FD_DECODE_MALFORMED_ULEB
             break
         }

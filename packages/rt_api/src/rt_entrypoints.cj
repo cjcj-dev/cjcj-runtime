@@ -899,6 +899,8 @@ func rtApiInitWithConfig(paramPtr: UInt64): Int32 {
     }
     let kb = rawReadU64(paramPtr + RP_OFF_HEAP_SIZE)
     if (kb == 0u64 && rawReadU8(paramPtr + RP_OFF_HEAP_SIZE_SET) != 0u8) { return RT_E_ARGS }
+    let coStackKB = rawReadU64(paramPtr + RP_OFF_CO_STACK_SIZE)
+    rtSetApiCoStackKB(coStackKB)
     return rtInitConfigured(0u64, 0u64, kb)
 }
 
@@ -992,6 +994,7 @@ public func FiniCJRuntime(): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func CJ_MRT_CjRuntimeInit(): Int32 {
+    rtSetApiCoStackKB(0u64)
     return rtInitConfigured(0u64, 0u64, 0u64)
 }
 
@@ -1007,6 +1010,7 @@ public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64):
     if ((count > 0u64 && entriesPtr == 0u64) || count > RT_API_CMD_ARGS_MAX) {
         return RT_E_ARGS
     }
+    rtSetApiCoStackKB(0u64)
     return rtInitConfigured(entriesPtr, count, 0u64)
 }
 

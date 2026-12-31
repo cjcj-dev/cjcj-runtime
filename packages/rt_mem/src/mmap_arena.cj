@@ -60,7 +60,9 @@ public func mmapBumpArenaDestroy(arenaPtr: CPointer<MmapBumpArena>): Unit {
     let base = rawReadU64(arenaAddr + 0u64)
     let cap = rawReadU64(arenaAddr + 8u64)
     if (base != 0u64 && cap != 0u64) {
-        let _ = vmemRelease(base, cap)
+        if (!vmemRelease(base, cap)) {
+            return
+        }
     }
     rawWriteU64(arenaAddr + 0u64, 0u64)
     rawWriteU64(arenaAddr + 8u64, 0u64)
@@ -255,6 +257,11 @@ public func mmapSlabAlloc(slabPtr: CPointer<MmapSlabAllocator>): UInt64 {
     let listPtr = CPointer<IntrusiveList>(slabPtr)
     var pageAddr = intrusiveListFirst(listPtr)
     if (pageAddr == 0u64) {
+        let curPages = rawReadU32(slabAddr + SLAB_OFF_MAPPED_PAGES)
+        if (curPages == 0xFFFF_FFFFu32) {
+            futexMutexUnlock(mtx)
+            return 0u64
+        }
         pageAddr = vmemCommitAnon(SYS_DEFAULT_PAGE_SIZE)
         if (pageAddr == 0u64) {
             futexMutexUnlock(mtx)
@@ -283,7 +290,6 @@ public func mmapSlabAlloc(slabPtr: CPointer<MmapSlabAllocator>): UInt64 {
 
         let _ = intrusiveListInsertFirst(listPtr, pageAddr)
         // Update ONLY `mappedPages` (+40) — NEVER touch `lock` (+32)!
-        let curPages = rawReadU32(slabAddr + SLAB_OFF_MAPPED_PAGES)
         atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), curPages + 1u32)
     }
 
@@ -338,10 +344,15 @@ public func mmapSlabFree(slabPtr: CPointer<MmapSlabAllocator>, slotAddr: UInt64)
     }
     if (newFreeCount == totalSlots) {
         let _ = intrusiveListRemove(listPtr, pageAddr)
-        let _ = vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)
-        // Update ONLY `mappedPages` (+40) — NEVER touch `lock` (+32)!
-        let curPages = rawReadU32(slabAddr + SLAB_OFF_MAPPED_PAGES)
-        atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), curPages - 1u32)
+        if (vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)) {
+            // Update ONLY `mappedPages` (+40) — NEVER touch `lock` (+32)!
+            let curPages = rawReadU32(slabAddr + SLAB_OFF_MAPPED_PAGES)
+            if (curPages > 0u32) {
+                atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), curPages - 1u32)
+            }
+        } else {
+            let _ = intrusiveListInsertFirst(listPtr, pageAddr)
+        }
     }
     futexMutexUnlock(mtx)
 }
@@ -354,16 +365,29 @@ public func mmapSlabDestroy(slabPtr: CPointer<MmapSlabAllocator>): Unit {
     let slabAddr = UInt64(slabPtr.toUIntNative())
     let mtx = slabLockPtr(slabPtr)
     futexMutexLock(mtx)
+    var kept: UInt32 = 0u32
     let listPtr = CPointer<IntrusiveList>(slabPtr)
-    while (!intrusiveListIsEmpty(listPtr)) {
-        let pageAddr = intrusiveListPopFirst(listPtr)
-        let _ = vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)
+    var cur = intrusiveListFirst(listPtr)
+    while (cur != 0u64) {
+        let nxt = intrusiveListNext(listPtr, cur)
+        let _ = intrusiveListRemove(listPtr, cur)
+        if (!vmemRelease(cur, SYS_DEFAULT_PAGE_SIZE)) {
+            let _ = intrusiveListInsertFirst(listPtr, cur)
+            if (kept < 0xFFFF_FFFFu32) { kept = kept + 1u32 }
+        }
+        cur = nxt
     }
     let fullPtr = slabFullListPtr(slabPtr)
-    while (!intrusiveListIsEmpty(fullPtr)) {
-        let pageAddr = intrusiveListPopFirst(fullPtr)
-        let _ = vmemRelease(pageAddr, SYS_DEFAULT_PAGE_SIZE)
+    cur = intrusiveListFirst(fullPtr)
+    while (cur != 0u64) {
+        let nxt = intrusiveListNext(fullPtr, cur)
+        let _ = intrusiveListRemove(fullPtr, cur)
+        if (!vmemRelease(cur, SYS_DEFAULT_PAGE_SIZE)) {
+            let _ = intrusiveListInsertFirst(fullPtr, cur)
+            if (kept < 0xFFFF_FFFFu32) { kept = kept + 1u32 }
+        }
+        cur = nxt
     }
-    atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), 0u32)
+    atomicStoreReleaseU32(RawAddr.make(slabAddr + SLAB_OFF_MAPPED_PAGES).toU32Ptr(), kept)
     futexMutexUnlock(mtx)
 }

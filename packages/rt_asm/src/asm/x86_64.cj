@@ -240,7 +240,7 @@ cj_safepoint_stub_entry:
     .cfi_offset %rbp, -16
     movq %rsp, %rbp
     .cfi_def_cfa_register %rbp
-    subq $384, %rsp
+    leaq -384(%rsp), %rsp
     movq %rax,   0(%rsp)
     movq %rbx,   8(%rsp)
     movq %rcx,  16(%rsp)

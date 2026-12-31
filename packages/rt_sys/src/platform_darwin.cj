@@ -551,6 +551,7 @@ public func vmemCommitAnon(sizeBytes: UInt64): UInt64 {
     if (sizeBytes == 0u64) { return 0u64 }
     let pgMask = DARWIN_DEFAULT_PAGE_SIZE - 1u64
     let alignedSize = (sizeBytes + pgMask) & (!pgMask)
+    if (alignedSize < sizeBytes) { return 0u64 }
     let r = sysMmap(0u64, alignedSize, VMEM_PROT_RW,
         VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     return if (r.isOk()) { r.valU64() } else { 0u64 }
@@ -717,7 +718,12 @@ public func sysClockMonotonicNanos(scratchTs: CPointer<KernelTimespec>): UInt64 
     let r = sysClockGettime(SYS_CLOCK_MONOTONIC, scratchTs)
     if (r.isErr()) { return 0u64 }
     let ts = unsafe { scratchTs.read() }
-    return UInt64(ts.tvSec) * 1000000000u64 + UInt64(ts.tvNsec)
+    if (ts.tvSec < 0 || ts.tvNsec < 0) { return 0u64 }
+    let sec = UInt64(ts.tvSec)
+    let nsec = UInt64(ts.tvNsec)
+    if (sec > 0xffff_ffff_ffff_ffffu64 / 1000000000u64) { return 0xffff_ffff_ffff_ffffu64 }
+    let secNs = sec * 1000000000u64
+    return if (nsec >= 0xffff_ffff_ffff_ffffu64 - secNs) { 0xffff_ffff_ffff_ffffu64 } else { secNs + nsec }
 }
 
 @When[os == "macOS" || os == "iOS"]
@@ -794,9 +800,16 @@ public func sysMachAbsoluteNanos(): UInt64 {
     let ticks = unsafe { mach_absolute_time() }
     if (info.numer == info.denom) { return ticks }
     // Avoid 64-bit multiplication overflow on long uptimes: split quotient and remainder.
-    let q = ticks / UInt64(info.denom)
-    let rem = ticks % UInt64(info.denom)
-    return q * UInt64(info.numer) + (rem * UInt64(info.numer)) / UInt64(info.denom)
+    let numer = UInt64(info.numer)
+    let denom = UInt64(info.denom)
+    let q = ticks / denom
+    let rem = ticks % denom
+    if (numer > 0u64 && q > 0xffff_ffff_ffff_ffffu64 / numer) {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let whole = q * numer
+    let frac = (rem * numer) / denom
+    return if (frac >= 0xffff_ffff_ffff_ffffu64 - whole) { 0xffff_ffff_ffff_ffffu64 } else { whole + frac }
 }
 
 // =============================================================================
@@ -1698,7 +1711,11 @@ public func sysSyscall6(
             return SysResult.make(Int64(osAddrWait32(uaddr, UInt32(a2), 0u64)))
         }
         if (op == FUTEX_WAKE) {
-            if (Int32(a2) <= 1i32) {
+            let maxWake = Int32(a2)
+            if (maxWake <= 0i32) {
+                return SysResult.make(0i64)
+            }
+            if (maxWake == 1i32) {
                 return SysResult.make(Int64(osAddrWakeOne32(uaddr)))
             }
             return SysResult.make(Int64(osAddrWakeAll32(uaddr)))
@@ -1725,12 +1742,15 @@ public func sysSyscall6(
         return if (r == 0i32) { SysResult.make(0i64) } else { sysDarwinErrno() }
     }
     if (nr == SYS_NR_TGKILL) {
-        // Darwin has no tgkill(tgid, tid, sig); route self-thread signals via pthread_kill,
-        // and cross-thread/process signals via kill(pid, sig).
-        if (Int32(a1) == sysGetTid()) {
-            return sysPthreadKill(sysThreadSelf(), Int32(a2))
+        // Darwin has no tgkill(tgid, tid, sig); route self-thread signals via pthread_kill
+        // only when both tgid and tid match, and cross-thread/process signals via kill(pid, sig).
+        let tgid = Int32(a0)
+        let tid = Int32(a1)
+        let sig = Int32(a2)
+        if (tgid == sysGetPid() && tid == sysGetTid()) {
+            return sysPthreadKill(sysThreadSelf(), sig)
         }
-        let r = unsafe { kill(Int32(a0), Int32(a2)) }
+        let r = unsafe { kill(tgid, sig) }
         return if (r == 0i32) { SysResult.make(0i64) } else { sysDarwinErrno() }
     }
     if (nr == SYS_NR_SCHED_GETAFFINITY) {

@@ -161,6 +161,34 @@ const RT_DEFAULT_STACK_GROW: Bool = false
 @When[os != "macOS" && os != "iOS" && env != "ohos" && env != "android"]
 const RT_DEFAULT_STACK_GROW: Bool = true
 
+var g_rtApiCoStackKB: UInt64 = 0u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSetApiCoStackKB(kb: UInt64): Unit {
+    g_rtApiCoStackKB = kb
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSelectMnCoStackKB(rawKB: UInt64, sizeKB: UInt64, apiKB: UInt64, imgStackGrow: Bool, protect: Bool): UInt64 {
+    var kb = if (rawKB != 0u64) {
+        rawKB
+    } else if (sizeKB != 0u64) {
+        sizeKB
+    } else {
+        apiKB
+    }
+    if (kb == 0u64 || kb > 1048576u64) {
+        kb = if (imgStackGrow) { 16u64 } else { 8192u64 }
+    }
+    if (!imgStackGrow && kb < 8192u64) {
+        kb = 8192u64
+    }
+    if (protect && kb < 128u64) {
+        kb = 128u64
+    }
+    return kb
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartMn(execute: UInt64): Int32 {
     @When[os == "Windows"]
@@ -195,23 +223,15 @@ func rtStartMn(execute: UInt64): Int32 {
     let cjStackVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout cjStackKey).toUIntNative())) }
     let guardVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout guardKey).toUIntNative())) }
     let protect = guardVal != 0u64 && rtApiParsePosNumFromEnv(guardVal) == 1u64
-    var kb = if (sizeVal != 0u64) {
-        rtApiParsePosNumFromEnv(sizeVal)
-    } else if (cjStackVal != 0u64) {
-        rtApiParseSizeFromEnv(cjStackVal)
-    } else {
-        0u64
-    }
-    if (kb == 0u64 || kb > 1048576u64) {
-        kb = if (imgStackGrow) { 16u64 } else { 8192u64 }
-    }
+    let rawKB = if (sizeVal != 0u64) { rtApiParsePosNumFromEnv(sizeVal) } else { 0u64 }
+    let sizeKB = if (sizeVal == 0u64 && cjStackVal != 0u64) { rtApiParseSizeFromEnv(cjStackVal) } else { 0u64 }
+    let kb = rtSelectMnCoStackKB(rawKB, sizeKB, g_rtApiCoStackKB, imgStackGrow, protect)
     if (protect) {
-        if (kb < 128u64) { kb = 128u64 }
         let _ = schedLiveStackReversedSet(64u64 * 1024u64)
     }
     var attr = VArray<UInt64, $3>(repeat: 0u64)
     let ap = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
-    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, kb, UInt32(n), protect, true)
+    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, kb, UInt32(n), protect, imgStackGrow)
     let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ap)
     if (sch == 0u64) { return RT_E_FAILED }
     let _ = schedLiveSchdpollInit()
