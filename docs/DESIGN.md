@@ -3,10 +3,10 @@
 > **Owner**: `rt-arch` (`cjcj-runtime` Self-Hosting Lead Architect)  
 > **Source Baseline**: `cangjie-runtime` (`wt_007_rt_int/runtime/src`, commit `e44ffc818f`), `cjcj` (`wt_007_int`), `cjcj-llvm` (`wt_007_llvm_linkorder`)  
 > **Companion Documents**:
-> - [`docs/L0_L1_SUBSTRATE.md`](./docs/L0_L1_SUBSTRATE.md) (`@rt-sys-asm`) — Layer 0/1 bare-metal substrate (`rt_asm`, `rt_sys`, `rt_mem` lock-free atomics & futex locks)
+> - [`docs/L0_L1_SUBSTRATE.md`](./L0_L1_SUBSTRATE.md) (`@rt-sys-asm`) — Layer 0/1 bare-metal substrate (`rt_asm`, `rt_sys`, `rt_mem` lock-free atomics & futex locks)
 > - [`COMPILER_PREREQS.md`](./COMPILER_PREREQS.md) (`@rt-compiler-hooks`) — compiler & LLVM pass prerequisites for freestanding, zero-FFI `@RuntimeFn` lowering
 > - [`STDLIB_FFI_MAP.md`](./STDLIB_FFI_MAP.md) (`@rt-stdlib-ffi-audit`) — full `std.*` C-FFI inventory & 4-bucket elimination map
-> - Prototypes: [`packages/rt_wasm/`](./packages/rt_wasm/) (Stage A PoC), [`packages/rt_sys/`](./packages/rt_sys/) + [`packages/rt_asm/`](./packages/rt_asm/) + [`packages/rt_mem/`](./packages/rt_mem/) (L0/L1a), [`packages/rt_obj/`](./packages/rt_obj/) (L1b), [`packages/rt_zgc/`](./packages/rt_zgc/) (L2), [`packages/rt_sched/`](./packages/rt_sched/) (L3)
+> - Prototypes: [`packages/rt_wasm/`](../packages/rt_wasm/) (Stage A PoC), [`packages/rt_sys/`](../packages/rt_sys/) + [`packages/rt_asm/`](../packages/rt_asm/) + [`packages/rt_mem/`](../packages/rt_mem/) (L0/L1a), [`packages/rt_obj/`](../packages/rt_obj/) (L1b), [`packages/rt_zgc/`](../packages/rt_zgc/) (L2), [`packages/rt_sched/`](../packages/rt_sched/) (L3)
 
 ---
 
@@ -195,11 +195,11 @@ Verified from `wasm/CjWasmHeap.h:36-65`:
 
 ```
 /root/cj_build/cjcj-runtime/
-├── DESIGN.md                  # This architectural blueprint (@rt-arch)
 ├── README.md                  # Top-level package index & quickstart (@rt-arch)
-├── COMPILER_PREREQS.md        # Ordered compiler/LLVM PRs (@rt-compiler-hooks)
-├── STDLIB_FFI_MAP.md          # Complete std.* FFI elimination map (@rt-stdlib-ffi-audit)
 ├── docs/
+│   ├── DESIGN.md              # This architectural blueprint (@rt-arch)
+│   ├── COMPILER_PREREQS.md    # Ordered compiler/LLVM PRs (@rt-compiler-hooks)
+│   ├── STDLIB_FFI_MAP.md      # Complete std.* FFI elimination map (@rt-stdlib-ffi-audit)
 │   └── L0_L1_SUBSTRATE.md     # Layer 0/1 substrate spec (@rt-sys-asm)
 └── packages/
     ├── rt_asm/                # Layer 0a: Irreducible target .S stubs (@rt-sys-asm)
@@ -245,7 +245,7 @@ flowchart BT
 Why ~1–2% stays outside pure Cangjie—and why nothing else needs to:
 
 #### `packages/rt_asm/` (~250–260 LOC core substrate implemented in `src/{x86_64.S,aarch64.S}`; ~755 LOC full native Stage C target total, down from 2,596 LOC today!)
-Comparing `arch/x86_64_linux/*.S` (2,057 LOC) + `CJThread/.../x86_64/*.S` (539 LOC) against what is genuinely irreducible at the ISA level (with the core `<300 LOC/arch` syscall/context-switch/stack-pivot/safepoint/atomic substrate already prototyped and tested in [`docs/L0_L1_SUBSTRATE.md`](./docs/L0_L1_SUBSTRATE.md)):
+Comparing `arch/x86_64_linux/*.S` (2,057 LOC) + `CJThread/.../x86_64/*.S` (539 LOC) against what is genuinely irreducible at the ISA level (with the core `<300 LOC/arch` syscall/context-switch/stack-pivot/safepoint/atomic substrate already prototyped and tested in [`docs/L0_L1_SUBSTRATE.md`](./L0_L1_SUBSTRATE.md)):
 
 | Assembly File (x86_64 Linux today) | Today LOC | Stage B Fate | Stage C Fate | Why Irreducible / Eliminable |
 |---|---:|---|---|---|

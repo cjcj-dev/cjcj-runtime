@@ -4,7 +4,7 @@
 > **Audited Baselines** (strictly read-only):
 > - `cangjie-runtime`: `/root/cj_build/wt_007_rt_int/runtime/src/` (`e44ffc818f`)
 > - OpenJDK Generational ZGC: `/root/cj_build/reference/jdk/src/hotspot/share/gc/z/`
-> - Companion Specs: [`../DESIGN.md`](../DESIGN.md) (`@rt-arch`, `#371`/`#384`), [`../COMPILER_PREREQS.md`](../COMPILER_PREREQS.md) (`@rt-compiler-hooks`, `#383`)
+> - Companion Specs: [`./DESIGN.md`](./DESIGN.md) (`@rt-arch`, `#371`/`#384`), [`./COMPILER_PREREQS.md`](./COMPILER_PREREQS.md) (`@rt-compiler-hooks`, `#383`)
 > - Executable Prototypes & Tests: [`../packages/rt_asm/`](../packages/rt_asm/), [`../packages/rt_sys/`](../packages/rt_sys/), [`../packages/rt_mem/`](../packages/rt_mem/)
 
 ---

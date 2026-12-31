@@ -195,7 +195,7 @@ In **Stage C**, once `@RuntimeFn` + `@LLVMIntrinsic("llvm.frameaddress")` / `@LL
 
 ### 4.3 Summary of Compiler Hooks Flagged to `@rt-compiler-hooks`
 
-Cross-checked against [`COMPILER_PREREQS.md`](../../COMPILER_PREREQS.md) and empirically verified with `v0.0.6` `cjc`:
+Cross-checked against [`COMPILER_PREREQS.md`](../../docs/COMPILER_PREREQS.md) and empirically verified with `v0.0.6` `cjc`:
 1. **`@RuntimeFn` bare export without `CJ_MCC_N2CStub`** (`COMPILER_PREREQS.md` Blocker 1 & 2) — required to export `CJ_MCC_ThrowException`, `CJ_MCC_GetExceptionWrapper`, `CJ_MCC_PostThrowException`, `CJ_MCC_GetExceptionTypeID`, `CJ_MCC_EndCatch`, `MRT_RestoreContext`, `MRT_GetTopManagedPC`, and `__cj_personality_v0$` directly from Cangjie without recursive `N2CStub` wrapping or unwanted safepoint polls inside `rtRestoreContext`.
 2. **Raw `CPointer<T>` Acquire/Release Atomics** (`COMPILER_PREREQS.md` Blocker 3) — currently bridged via `@FastNative foreign func __atomic_load_{2,4,8}` / `__atomic_store_{2,4,8}` / `__atomic_fetch_{or,and}_2` (`-latomic`) because `std.sync.Atomic*` are heap-allocated `class` types rejected by `@NoHeapAlloc`.
 3. **Non-Throwing `VArray` Unchecked Indexing & Shift/Div Lowering under `@NoHeapAlloc`** — empirically verified in `v0.0.6` `cjc`: `VArray<T, $N>` dynamic indexing (`arr[i]`) emits an `IndexOutOfBoundsException` allocation (`llvm.cj.malloc.object`) that **fails `@NoHeapAlloc` static closure verification**! Runtime structs like `MutatorExceptionState.inlineTrace` (`VArray<UInt64, $128>`) need `getUnchecked`/`setUnchecked` (or `inout` pointer decay outside `foreign` calls: currently `(inout localVar)` is a parse error outside `foreign func` argument lists!).

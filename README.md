@@ -86,6 +86,8 @@ bash scripts/verify_all.sh --sdk "$CANGJIE_HOME"
 
 This installs the Linux runtime, checks exported symbols, force-loads all three archives together and compiles the other native targets. It builds both WASI modes and runs the freestanding tests when Wasmtime is available. Run `bash packages/rt_wasm/tests/run_wasm32_test.sh` to require execution of both modes.
 
+`bash tests/soundness/run.sh` runs the Linux regression suite and invokes [the local formal checks](formal/README.md) via `formal/verify_formal.py`. The models and runner in `formal/` keep this check self-contained.
+
 ## Package layout
 
 ```text
@@ -121,7 +123,7 @@ scripts/verify_all.sh      # Cross-compilation, archive checks and WASI tests
 
 | Document | Scope |
 |---|---|
-| [`DESIGN.md`](./DESIGN.md) | Runtime entrypoint inventory, shared ABI truth tables, layered package architecture (L0–L4), and pure-Cangjie lowering |
+| [`docs/DESIGN.md`](./docs/DESIGN.md) | Runtime entrypoint inventory, shared ABI truth tables, layered package architecture (L0–L4), and pure-Cangjie lowering |
 | [`docs/L0_L1_SUBSTRATE.md`](./docs/L0_L1_SUBSTRATE.md) | Layer 0/1 bare-metal substrate (`rt_asm`, `rt_sys`, `rt_mem` raw pointers, atomics, spin/futex locks) |
-| [`COMPILER_PREREQS.md`](./COMPILER_PREREQS.md) | Audit of `cjcj` & `cjcj-llvm` freestanding compiler primitives (`@NoHeapAlloc`, `@NoStackGrow`, `@NoWriteBarrierRec`, `--freestanding`) |
-| [`STDLIB_FFI_MAP.md`](./STDLIB_FFI_MAP.md) | `std.*` runtime/FFI inventory and pure-Cangjie ABI migration map |
+| [`docs/COMPILER_PREREQS.md`](./docs/COMPILER_PREREQS.md) | Audit of `cjcj` & `cjcj-llvm` freestanding compiler primitives (`@NoHeapAlloc`, `@NoStackGrow`, `@NoWriteBarrierRec`, `--freestanding`) |
+| [`docs/STDLIB_FFI_MAP.md`](./docs/STDLIB_FFI_MAP.md) | `std.*` runtime/FFI inventory and pure-Cangjie ABI migration map |
