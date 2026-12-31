@@ -6274,25 +6274,31 @@ public func schedLiveFreeCommandLineArgs(): UInt64 {
 //    `CJ_MRT_CjRuntimeStart`, `InitCJRuntime`, `FiniCJRuntime`, `RunCJTask*`)
 // =============================================================================
 
+// `size` counts the terminating NUL of `lit`. Stops at the first mismatch, so a shorter
+// `cstr` is never read past its own NUL.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schedCStrEqLit(cstr: UInt64, b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8): Bool {
+func schedCStrEqLit(cstr: UInt64, lit: UInt64, size: UInt64): Bool {
     if (cstr == 0u64) { return false }
-    return rawReadU8(cstr) == b0 &&
-        rawReadU8(cstr + 1u64) == b1 &&
-        rawReadU8(cstr + 2u64) == b2 &&
-        rawReadU8(cstr + 3u64) == b3 &&
-        rawReadU8(cstr + 4u64) == b4
+    var i: UInt64 = 0u64
+    while (i < size) {
+        if (rawReadU8(cstr + i) != rawReadU8(lit + i)) { return false }
+        i = i + 1u64
+    }
+    return true
 }
 
+// Returns 0, which every caller rejects, when the value does not fit in 64 bits.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schedParseDecimalU64(cstr: UInt64): UInt64 {
     if (cstr == 0u64) { return 0u64 }
     var v: UInt64 = 0u64
     var i: UInt64 = 0u64
-    while (i < 20u64) {
+    while (true) {
         let ch = rawReadU8(cstr + i)
         if (ch < 48u8 || ch > 57u8) { break }
-        v = v * 10u64 + UInt64(ch - 48u8)
+        let d = UInt64(ch - 48u8)
+        if (v > (!0u64 - d) / 10u64) { return 0u64 }
+        v = v * 10u64 + d
         i = i + 1u64
     }
     return v
@@ -6305,18 +6311,21 @@ func schedApplyConfigV1(entries: UInt64, count: UInt64): Unit {
     if (entries == 0u64 || count == 0u64) { return }
     var i: UInt64 = 0u64
     let limit = if (count > 256u64) { 256u64 } else { count }
+    var procNumKey: VArray<UInt8, $15> = [99u8, 106u8, 80u8, 114u8, 111u8, 99u8, 101u8, 115u8, 115u8, 111u8, 114u8, 78u8, 117u8, 109u8, 0u8] // "cjProcessorNum\0"
+    var stackSizeKey: VArray<UInt8, $12> = [99u8, 106u8, 83u8, 116u8, 97u8, 99u8, 107u8, 83u8, 105u8, 122u8, 101u8, 0u8] // "cjStackSize\0"
+    let procNumPtr = UInt64(unsafe { CPointer<UInt8>(inout procNumKey).toUIntNative() })
+    let stackSizePtr = UInt64(unsafe { CPointer<UInt8>(inout stackSizeKey).toUIntNative() })
     while (i < limit) {
         let entry = entries + i * RT_CFG_V1_ENTRY_BYTES
         let key = rawReadU64(entry + RT_CFG_V1_OFF_KEY)
         let val = rawReadU64(entry + RT_CFG_V1_OFF_VALUE)
         if (key != 0u64 && val != 0u64) {
-            // "cjPro..." -> cjProcessorNum
-            if (schedCStrEqLit(key, 99u8, 106u8, 80u8, 114u8, 111u8)) {
+            if (schedCStrEqLit(key, procNumPtr, 15u64)) {
                 let n = schedParseDecimalU64(val)
                 if (n > 0u64 && n <= 1024u64) { g_rtProcNum = UInt32(n) }
             }
-            // "cjSta..." -> cjStackSize (KB)
-            if (schedCStrEqLit(key, 99u8, 106u8, 83u8, 116u8, 97u8)) {
+            // Value is in KB.
+            if (schedCStrEqLit(key, stackSizePtr, 12u64)) {
                 let kb = schedParseDecimalU64(val)
                 if (kb >= 64u64 && kb <= 1048576u64) { g_rtCoStackKB = kb }
             }

@@ -1105,3 +1105,92 @@ func wave31CmdArgsRetire(): Int32 {
     let _ = vmemRelease(page, 4096u64)
     return 0i32
 }
+
+// NUL-padded little-endian text.
+func w32Put(dst: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64): Unit {
+    rawWriteU64(dst, a); rawWriteU64(dst + 8u64, b); rawWriteU64(dst + 16u64, c); rawWriteU64(dst + 24u64, d)
+}
+
+// Applies one entry over the sentinels (3 processors, 512 KB) and checks the result.
+func w32Config(entry: UInt64, procNum: UInt32, stackKB: UInt64): Bool {
+    g_rtProcNum = 3u32
+    g_rtCoStackKB = 512u64
+    schedApplyConfigV1(entry, 1u64)
+    return g_rtProcNum == procNum && g_rtCoStackKB == stackKB
+}
+
+// Regression test for Wave 32 F1 (config keys matched on a five-byte prefix) and
+// F2 (decimal values wrapping past 2^64 into the accepted range).
+@C
+func wave32ConfigKeysAndDecimal(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let entry = page
+    let key = page + 64u64
+    let val = page + 128u64
+    rawWriteU64(entry + RT_CFG_V1_OFF_KEY, key)
+    rawWriteU64(entry + RT_CFG_V1_OFF_VALUE, val)
+    let savedProc = g_rtProcNum
+    let savedStack = g_rtCoStackKB
+    let savedEntries = g_rtConfigEntries
+    let savedCount = g_rtConfigCount
+    var rc = 0i32
+    // cjProfile=7
+    w32Put(key, 0x6c69666f72506a63u64, 0x0000000000000065u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 2i32 }
+    // cjProcessorNumX=7
+    w32Put(key, 0x7365636f72506a63u64, 0x00586d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 3i32 }
+    // cjPro=7
+    w32Put(key, 0x0000006f72506a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 4i32 }
+    // cjStatus=128
+    w32Put(key, 0x7375746174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 5i32 }
+    // cjSta=128
+    w32Put(key, 0x0000006174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 6i32 }
+    // cjProcessorNum=7
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 7u32, 512u64)) { rc = 7i32 }
+    // cjStackSize=128
+    w32Put(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 128u64)) { rc = 8i32 }
+    // cjProcessorNum=18446744073709551624
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000034323631u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 9i32 }
+    // cjProcessorNum=92233720368547758088
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x3032373333323239u64, 0x3537373435383633u64, 0x0000000038383038u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 10i32 }
+    // cjStackSize=18446744073709551680
+    w32Put(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000030383631u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 11i32 }
+    // cjProcessorNum=00000000000000000008999
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x3030303030303030u64, 0x3030303030303030u64, 0x0039393938303030u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 12i32 }
+    // cjProcessorNum=1024
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000034323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 1024u32, 512u64)) { rc = 13i32 }
+    // cjProcessorNum=1025
+    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    w32Put(val, 0x0000000035323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!w32Config(entry, 3u32, 512u64)) { rc = 14i32 }
+    g_rtProcNum = savedProc
+    g_rtCoStackKB = savedStack
+    g_rtConfigEntries = savedEntries
+    g_rtConfigCount = savedCount
+    let _ = vmemRelease(page, 4096u64)
+    return rc
+}

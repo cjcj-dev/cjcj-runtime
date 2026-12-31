@@ -929,3 +929,16 @@ func wave31NetSockStrToNetType(): Int32 {
     let _ = vmemRelease(region, 8192u64)
     return 0i32
 }
+
+// Regression test for Wave 32 F4: Linux SO_BROADCAST (6) is 0x20 on Darwin.
+@C
+func wave32DarwinBroadcastOpt(): Int32 {
+    let (level, opt) = netDarwinSockOptFromLinux(1i32, 6i32)
+    if (level != 0xFFFFi32 || opt != 0x20i32) { return 1i32 }
+    // Option 6 at IPPROTO_TCP is TCP_KEEPCNT and must keep its own mapping.
+    let (tcp, keepCnt) = netDarwinSockOptFromLinux(6i32, 6i32)
+    if (tcp != 6i32 || keepCnt != DARWIN_TCP_KEEPCNT) { return 2i32 }
+    let (native, passthrough) = netDarwinSockOptFromLinux(0xFFFFi32, 0x20i32)
+    if (native != 0xFFFFi32 || passthrough != 0x20i32) { return 3i32 }
+    return 0i32
+}

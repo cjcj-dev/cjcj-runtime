@@ -37,6 +37,7 @@ public const DARWIN_AF_INET6: Int32 = 30i32
 public const DARWIN_SOL_SOCKET: Int32 = 0xFFFFi32
 public const DARWIN_SO_REUSEADDR: Int32 = 0x0004i32
 public const DARWIN_SO_KEEPALIVE: Int32 = 0x0008i32
+public const DARWIN_SO_BROADCAST: Int32 = 0x0020i32
 public const DARWIN_SO_LINGER: Int32 = 0x0080i32
 public const DARWIN_SO_LINGER_SEC: Int32 = 0x1080i32
 public const DARWIN_SO_REUSEPORT: Int32 = 0x0200i32
@@ -137,6 +138,7 @@ public func netDarwinSockOptFromLinux(level: Int32, optname: Int32): (Int32, Int
         let opt = if (optname == 2i32) { DARWIN_SO_REUSEADDR }
             else if (optname == 3i32) { DARWIN_SO_TYPE }
             else if (optname == 4i32) { DARWIN_SO_ERROR }
+            else if (optname == 6i32) { DARWIN_SO_BROADCAST }
             else if (optname == 7i32) { DARWIN_SO_SNDBUF }
             else if (optname == 8i32) { DARWIN_SO_RCVBUF }
             else if (optname == 9i32) { DARWIN_SO_KEEPALIVE }

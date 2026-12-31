@@ -1073,3 +1073,31 @@ func wave31DemanglerAndTimeout(): Int32 {
     let _ = vmemRelease(page, 16384u64)
     return 0i32
 }
+
+// Regression test for Wave 32 F3: a buffer too small for the "Ki"/"Mi" prefix must not
+// receive the bare unit, which would read as 500B instead of 500KiB.
+@C
+func wave32PrettyOrderPrefix(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let unit = page
+    let out = page + 64u64
+    rawWriteU8(unit, 66u8) // "B"
+    var rc = 0i32
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(512000u64, unit, out, 5u64) != 3u64 || rawReadU64(out) != 0x0000000000303035u64) { rc = 2i32 } // "500"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(512000u64, unit, out, 6u64) != 5u64 || rawReadU64(out) != 0x000000694b303035u64) { rc = 3i32 } // "500Ki"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(512000u64, unit, out, 7u64) != 6u64 || rawReadU64(out) != 0x000042694b303035u64) { rc = 4i32 } // "500KiB"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(500u64, unit, out, 5u64) != 4u64 || rawReadU64(out) != 0x0000000042303035u64) { rc = 5i32 } // "500B"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(512000u64, unit, out, 4u64) != 3u64 || rawReadU64(out) != 0x0000000000303035u64) { rc = 6i32 } // "500"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(524288000u64, unit, out, 5u64) != 3u64 || rawReadU64(out) != 0x0000000000303035u64) { rc = 7i32 } // "500"
+    rawWriteU64(out, 0u64)
+    if (rtApiFormatPrettyOrderInfo(524288000u64, unit, out, 16u64) != 6u64 || rawReadU64(out) != 0x000042694d303035u64) { rc = 8i32 } // "500MiB"
+    let _ = vmemRelease(page, 4096u64)
+    return rc
+}

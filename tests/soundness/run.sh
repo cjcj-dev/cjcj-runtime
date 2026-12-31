@@ -12,6 +12,7 @@ cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/lifecycle.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/close.cj" "$build/src/packages/rt_net/src/"
+cp "$root/tests/soundness/demangle_checks.cj" "$build/src/packages/rt_eh/src/"
 cp "$root/tests/soundness/spinner.cj" "$build/src/packages/rt_sync/src/"
 cp "$root/tests/soundness/zgc_checks.cj" "$build/src/packages/rt_zgc_cycle/src/"
 cp "$root/tests/soundness/loader_checks.cj" "$build/src/packages/rt_loader/src/"
@@ -275,7 +276,9 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs \
     enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap \
     wave31DemanglerAndTimeout wave31CmdArgsRetire wave31NetSockStrToNetType \
-    wave31LoaderIsTupleTypeOf wave31ZgcDynamicTenuring; do
+    wave31LoaderIsTupleTypeOf wave31ZgcDynamicTenuring \
+    wave32ConfigKeysAndDecimal wave32PrettyOrderPrefix wave32DarwinBroadcastOpt \
+    wave32DemangleFileNumberAfterCount; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

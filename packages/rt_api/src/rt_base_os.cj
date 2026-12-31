@@ -1369,7 +1369,8 @@ public func rtApiFormatPrettyOrderInfo(number: UInt64, unitPtr: UInt64, outBuf: 
         order = order + 1u32
     }
     var pos = writeU64Dec(n, outBuf, outCap)
-    if (order > 0u32 && pos + 2u64 < outCap) {
+    let prefixFits = order == 0u32 || pos + 2u64 < outCap
+    if (order > 0u32 && prefixFits) {
         let pfx: UInt8 = if (order == 1u32) { 75u8 }      // 'K'
                          else if (order == 2u32) { 77u8 } // 'M'
                          else if (order == 3u32) { 71u8 } // 'G'
@@ -1381,7 +1382,8 @@ public func rtApiFormatPrettyOrderInfo(number: UInt64, unitPtr: UInt64, outBuf: 
         rawWriteU8(outBuf + pos, 105u8) // 'i'
         pos = pos + 1u64
     }
-    if (unitPtr != 0u64) {
+    // A unit without its scale prefix would misstate the magnitude ("500B" for 500KiB).
+    if (unitPtr != 0u64 && prefixFits) {
         var u: UInt64 = 0u64
         while (pos + 1u64 < outCap) {
             let b = rawReadU8(unitPtr + u)

@@ -743,12 +743,14 @@ func dcNamePath(cx: UInt64, mp: UInt64, cp: UInt64, idx: UInt64, entity: UInt64,
         let change = dcExpandAt(cx, mp, flag)
         let ch = dmAt(cx, rawReadU64(mp), flag)
         if (ch == b'U') {
-            next = dcFileNumber(cx, rawReadU64(mp), nameIdx + 1u64)
+            // Differs from C++, which scans from `nameIdx + 1` even after a `K<num>_` suffix.
+            // `flag + 1` is past the 'U' and is also what `dcFileNumber` returns on failure.
+            next = dcFileNumber(cx, rawReadU64(mp), flag + 1u64)
             dcAssign(cx, mp, copyP, entity, cp, idx, next)
-            if (next != flag + 1u64 && change == 0u64) {
+            if (next > flag + 1u64 && change == 0u64) {
                 dcPushCount(cx, rawReadU64(mp), flag, next - flag, cp)
             }
-            if (next == nameIdx + 1u64) {
+            if (next <= flag + 1u64) {
                 next = nameIdx
             }
         } else if (ch == b'I') {
