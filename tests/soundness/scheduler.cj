@@ -1194,3 +1194,38 @@ func wave32ConfigKeysAndDecimal(): Int32 {
     let _ = vmemRelease(page, 4096u64)
     return rc
 }
+
+var g_w33Creates: UInt32 = 0u32
+var g_w33CreateState: UInt32 = 0xFFFF_FFFFu32
+var g_w33SecondStart: Int32 = -1i32
+
+// Stands in for pthread_create: starts the scheduler again, as a concurrent starter
+// would between the two steps, then fails.
+@C
+func w33FailingCreate(_: UInt64, _: UInt64, sch: UInt64): UInt64 {
+    g_w33Creates += 1u32
+    if (g_w33Creates == 1u32) {
+        g_w33CreateState = rawReadU32(sch + SCH_OFF_STATE)
+        g_w33SecondStart = schedLiveScheduleStart()
+    }
+    return 11u64
+}
+
+// Regression test for Wave 33 F4: INIT -> RUNNING is won before the monitor thread is
+// created, a second starter creates nothing, and a failed creation restores INIT.
+@C
+func wave33StartCasBeforeMonitor(): Int32 {
+    let sch = testSchedule()
+    if (sch == 0u64) { return 1i32 }
+    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = w33FailingCreate
+    g_createWorker = UInt64(CPointer<Unit>(hook).toUIntNative())
+    if (schedLiveScheduleStart() != ERRNO_SCHD_IS_RUNNING || g_w33Creates != 0u32) { return 2i32 }
+    rawWriteU32(sch + SCH_OFF_STATE, SCHD_STATE_INIT)
+    if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED) { return 3i32 }
+    if (g_w33CreateState != SCHD_STATE_RUNNING) { return 4i32 }
+    if (g_w33SecondStart != ERRNO_SCHD_IS_RUNNING || g_w33Creates != 1u32) { return 5i32 }
+    if (rawReadU32(sch + SCH_OFF_STATE) != SCHD_STATE_INIT || rawReadU32(sch + SCH_IDLE_LOCK) != 0u32) { return 6i32 }
+    // The restored state lets a later start try again.
+    if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED || g_w33Creates != 2u32) { return 7i32 }
+    return 0i32
+}

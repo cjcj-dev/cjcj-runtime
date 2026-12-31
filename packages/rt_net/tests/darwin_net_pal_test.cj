@@ -67,6 +67,7 @@ var g_pollLastEvents = 0i16
 var g_pollRevents = 0i16
 var g_pollRet = 1i32
 var g_pollEintrOnce = false
+var g_pollExpireOnce = false
 
 @C
 func testErrno(): CPointer<Int32> { return unsafe { CPointer<Int32>(inout g_mockErrno) } }
@@ -301,6 +302,10 @@ func testPoll(fds: CPointer<DarwinPollFd>, nfds: UInt32, timeoutMs: Int32): Int3
         g_mockErrno = DARWIN_EINTR
         return -1i32
     }
+    if (g_pollExpireOnce) {
+        g_pollExpireOnce = false
+        return 0i32
+    }
     p.revents = g_pollRevents
     unsafe { fds.write(p) }
     return g_pollRet
@@ -468,10 +473,19 @@ public func cjDarwinNetPalTest(): Int32 {
     g_pollEintrOnce = true
     g_pollRevents = DARWIN_POLLIN
     g_pollRet = 1i32
-    if (netPalPoll(40i32, false, 50_000u64) != 1i32 || g_pollCalls != 2i32 ||
-        g_pollLastTimeout != 0i32 || g_pollLastEvents != (DARWIN_POLLIN | DARWIN_POLLERR | DARWIN_POLLHUP)) {
+    if (netPalPoll(40i32, false, 60_000_000_000u64) != 1i32 || g_pollCalls != 2i32 ||
+        g_pollLastTimeout <= 0i32 || g_pollLastTimeout > 60_000i32 || g_pollLastEvents != (DARWIN_POLLIN | DARWIN_POLLERR | DARWIN_POLLHUP)) {
         return 37i32
     }
+    // Wave 33 F2: a 30-day timeout exceeds poll's 2^31-1 ms limit, so the first expiry must poll again.
+    g_pollCalls = 0i32
+    g_pollExpireOnce = true
+    if (netPalPoll(40i32, false, 2_592_000_000_000_000u64) != 1i32 || g_pollCalls != 2i32 ||
+        g_pollLastTimeout != 0x7FFF_FFFFi32) { return 43i32 }
+    // A timeout that fits in one wait still expires after one call.
+    g_pollCalls = 0i32
+    g_pollExpireOnce = true
+    if (netPalPoll(40i32, false, 50_000u64) != 0i32 || g_pollCalls != 1i32 || g_pollLastTimeout != 1i32) { return 44i32 }
     g_pollRevents = DARWIN_POLLNVAL
     g_pollRet = 1i32
     if (netPalPoll(40i32, true, !0u64) != -SYS_EBADF || g_pollLastTimeout != -1i32 ||

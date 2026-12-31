@@ -956,8 +956,7 @@ public func zMccWriteGeneric(obj: UInt64, fieldPtr: UInt64, src: UInt64, size: U
     let srcKind = if (zGlobalsIsHeapAddress(srcPayload)) { ZVK_HEAP } else { ZVK_PLAIN }
     let dstKind = zClassifyFieldKind(obj, fieldPtr)
     if ((dstKind != ZVK_HEAP && zIsLocalAddress(fieldPtr)) || (srcKind != ZVK_HEAP && zIsLocalAddress(src))) {
-        let len = size & 0xFFFF_FFFFu64
-        zCopyMaybeLocalStructImpl(obj, fieldPtr, len, src, srcPayload, len, gctib)
+        zCopyMaybeLocalStructImpl(obj, fieldPtr, size, src, srcPayload, size, gctib)
         return 0u64
     }
     let cleanDst = if (dstKind == ZVK_NATIVE) { zStripGlobalTag(fieldPtr) } else { fieldPtr }

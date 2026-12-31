@@ -177,6 +177,25 @@ public func netDarwinSockAddrReadFamily(saAddr: UInt64): UInt8 {
     return rawReadU8(saAddr + 1u64)
 }
 
+// Dropping sun_path bytes past `keepLen` is harmless when they are padding or follow
+// the terminator of a pathname; otherwise the address would name a different socket.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func netUnixPathTruncated(srcAddr: UInt64, srcLen: UInt32, keepLen: UInt32): Bool {
+    var i = 2u32
+    if (rawReadU8(srcAddr + 2u64) != 0u8) { // a leading NUL is a Linux abstract name, not a terminator
+        while (i < keepLen) {
+            if (rawReadU8(srcAddr + UInt64(i)) == 0u8) { return false }
+            i += 1u32
+        }
+    }
+    i = keepLen
+    while (i < srcLen) {
+        if (rawReadU8(srcAddr + UInt64(i)) != 0u8) { return true }
+        i += 1u32
+    }
+    return false
+}
+
 // Converts a Linux `struct sockaddr` (16-bit LE `sa_family` @ +0, `AF_INET6=10`)
 // into a Darwin `struct sockaddr` (`sa_len` @ +0, `sa_family` @ +1, `AF_INET6=30`).
 // Returns bytes written, or 0 on invalid arguments.
@@ -198,6 +217,7 @@ public func netDarwinSockAddrFromLinux(
     }
     let copyLen = if (darwinFamily == UInt8(DARWIN_AF_UNIX) && srcLen > 106u32) { 106u32 } else { srcLen }
     if (dstCap < copyLen) { return 0u32 }
+    if (copyLen < srcLen && netUnixPathTruncated(srcAddr, srcLen, copyLen)) { return 0u32 }
     let outLenByte: UInt8 = if (copyLen > 255u32) { 255u8 } else { UInt8(copyLen) }
     rawWriteU8(dstAddr, outLenByte)
     rawWriteU8(dstAddr + 1u64, darwinFamily)
@@ -575,6 +595,14 @@ func netPalPoll(fd: Int32, isWrite: Bool, timeoutNs: UInt64): Int32 {
             return -err
         }
         if ((pfd.revents & DARWIN_POLLNVAL) != 0i16) { return -SYS_EBADF }
+        // poll() takes at most 2^31-1 ms, so a longer deadline needs more than one wait.
+        if (rc == 0i32 && finite && ms == 0x7FFF_FFFFi32) {
+            let nowNs = sysClockMonotonicNanos(unsafe { CPointer<KernelTimespec>(inout ts) })
+            let elapsed = nowNs - startNs
+            if (elapsed >= timeoutNs) { return 0i32 }
+            remainingNs = timeoutNs - elapsed
+            continue
+        }
         return rc
     }
     return 0i32

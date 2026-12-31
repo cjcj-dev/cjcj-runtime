@@ -942,3 +942,27 @@ func wave32DarwinBroadcastOpt(): Int32 {
     if (native != 0xFFFFi32 || passthrough != 0x20i32) { return 3i32 }
     return 0i32
 }
+
+// Regression test for Wave 33 F7: only padding, or bytes after the terminator, may be
+// dropped when a 108-byte Linux sun_path is narrowed to Darwin's 104 bytes.
+@C
+func wave33DarwinUnixPathTruncation(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let dst = page + 256u64
+    rawWriteU8(page, 1u8)
+    var i = 2u64
+    while (i < 106u64) { // exactly 104 path bytes, then padding
+        rawWriteU8(page + i, 97u8)
+        i += 1u64
+    }
+    if (netDarwinSockAddrFromLinux(page, 110u32, dst, 128u32) != 106u32) { return 2i32 }
+    rawWriteU8(page + 106u64, 98u8) // 105 path bytes do not fit
+    if (netDarwinSockAddrFromLinux(page, 110u32, dst, 128u32) != 0u32) { return 3i32 }
+    rawWriteU8(page + 10u64, 0u8) // a short path with stale bytes after its NUL is unchanged
+    if (netDarwinSockAddrFromLinux(page, 110u32, dst, 128u32) != 106u32) { return 4i32 }
+    rawWriteU8(page + 2u64, 0u8) // an abstract name uses every byte
+    if (netDarwinSockAddrFromLinux(page, 110u32, dst, 128u32) != 0u32) { return 5i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}

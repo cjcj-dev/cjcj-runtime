@@ -4144,6 +4144,14 @@ public func schedLiveScheduleStart(): Int32 {
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) != SCHD_STATE_INIT) {
         return ERRNO_SCHD_IS_RUNNING
     }
+    // Win INIT -> RUNNING before creating the monitor, so a losing starter creates
+    // nothing. closeAdmission needs this lock to publish EXITING, so a concurrent
+    // stop always sees the monitor's thread id and joins it.
+    spinLockAddr(sch + SCH_IDLE_LOCK)
+    if (memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, SCHD_STATE_RUNNING) != SCHD_STATE_INIT) {
+        spinUnlockAddr(sch + SCH_IDLE_LOCK)
+        return ERRNO_SCHD_IS_RUNNING
+    }
     if (Int32(rawReadU32(sch + SCH_OFF_TYPE)) == SCHD_TYPE_DEFAULT) {
         let smFn: CFunc<(UInt64) -> UInt64> = schedTrampSchmonEntry
         let err = rtHook(
@@ -4153,12 +4161,13 @@ public func schedLiveScheduleStart(): Int32 {
             UInt64(CPointer<Unit>(smFn).toUIntNative()),
             sch
         )
-        if (err != 0u64) { return ERRNO_SCHD_INIT_FAILED }
+        if (err != 0u64) {
+            let _ = memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, SCHD_STATE_INIT)
+            spinUnlockAddr(sch + SCH_IDLE_LOCK)
+            return ERRNO_SCHD_INIT_FAILED
+        }
     }
-    spinLockAddr(sch + SCH_IDLE_LOCK)
-    let old = memCasU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_INIT, SCHD_STATE_RUNNING)
     spinUnlockAddr(sch + SCH_IDLE_LOCK)
-    if (old != SCHD_STATE_INIT) { return ERRNO_SCHD_IS_RUNNING }
     let _ = rtHook(SCHED_HOOK_NOTIFY_READY, sch, 0u64, 0u64, 0u64)
     g_tryExitFlag = 0u64
     probeStartup(sch)

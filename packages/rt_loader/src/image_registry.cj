@@ -147,6 +147,8 @@ public const SLOT_OFF_META_END: UInt64 = 184u64
 
 const SLOT_OFF_ROOTS: UInt64 = 192u64
 const SLOT_OFF_ROOT_COUNT: UInt64 = 200u64
+// Thread running this image's global initializers (0 = none); guarded by the registry lock.
+const SLOT_OFF_INIT_OWNER: UInt64 = 208u64
 
 // Per-slot lifecycle flag bits (`SLOT_OFF_FLAGS`).
 public const SLOT_FLAG_RETAINED: UInt64 = 1u64

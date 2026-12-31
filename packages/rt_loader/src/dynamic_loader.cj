@@ -444,16 +444,64 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     return 1u64
 }
 
+// Claims a pending image for `self`. An image that was unloaded since it was
+// queued has no slot, and a re-registered one is claimed through its new slot.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func loaderRunImageGlobalInits(hdr: UInt64, tls: UInt64): Unit {
+func loaderClaimPendingInit(reg: UInt64, hdr: UInt64, self: UInt64): Bool {
+    let regLock = registryLock(reg)
+    futexMutexLock(regLock)
+    let idx = findSlotLocked(reg, hdr)
+    var claimed = false
+    if (idx >= 0) {
+        let slot = loaderSlotAddr(reg, idx)
+        let flags = rawReadU64(slot + SLOT_OFF_FLAGS)
+        if ((flags & SLOT_FLAG_INIT_PENDING) != 0u64 && rawReadU64(slot + SLOT_OFF_INIT_OWNER) == 0u64) {
+            rawWriteU64(slot + SLOT_OFF_FLAGS, flags & !SLOT_FLAG_INIT_PENDING)
+            rawWriteU64(slot + SLOT_OFF_INIT_OWNER, self)
+            claimed = true
+        }
+    }
+    futexMutexUnlock(regLock)
+    return claimed
+}
+
+// True while `self` still owns the running initializers of `hdr`; `finish` drops the claim.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderOwnsRunningInit(reg: UInt64, hdr: UInt64, self: UInt64, finish: Bool): Bool {
+    let regLock = registryLock(reg)
+    futexMutexLock(regLock)
+    let idx = findSlotLocked(reg, hdr)
+    var owned = false
+    if (idx >= 0) {
+        let slot = loaderSlotAddr(reg, idx)
+        owned = rawReadU64(slot + SLOT_OFF_INIT_OWNER) == self
+        if (owned && finish) { rawWriteU64(slot + SLOT_OFF_INIT_OWNER, 0u64) }
+    }
+    futexMutexUnlock(regLock)
+    return owned
+}
+
+// Runs a claimed image's initializers without holding any loader lock, so they
+// may load or unload images. The claim makes other threads' unloads of this image
+// wait; the per-step check stops the walk if an initializer unloads its own image.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func loaderRunImageGlobalInits(reg: UInt64, hdr: UInt64, tls: UInt64): Unit {
     if (hdr == 0u64) { return }
-    let _ = loaderSlotUpdateFlags(hdr, 0u64, SLOT_FLAG_INIT_PENDING)
+    let self = piCurrentThreadId()
+    if (!loaderClaimPendingInit(reg, hdr, self)) { return }
     let count = cjImageGlobalInitCount(hdr)
     var i = 0u64
     while (i < count) {
+        if (!loaderOwnsRunningInit(reg, hdr, self, false)) { return }
         let fn = cjImageGlobalInitFunc(hdr, i)
         // Global package initializers have a Unit ABI; their return register
         // is unspecified, so only the call itself is meaningful here.
@@ -462,6 +510,7 @@ func loaderRunImageGlobalInits(hdr: UInt64, tls: UInt64): Unit {
         }
         i = i + 1u64
     }
+    let _ = loaderOwnsRunningInit(reg, hdr, self, true)
 }
 
 @OverflowWrapping
@@ -491,7 +540,7 @@ public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
     while (q < n) {
         let hdr = localHdrs[Int64(q)]
         if (hdr != 0u64) {
-            loaderRunImageGlobalInits(hdr, tls)
+            loaderRunImageGlobalInits(reg, hdr, tls)
         }
         q += 1u64
     }
@@ -505,8 +554,8 @@ public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
                 let slot = loaderSlotAddr(reg, i)
                 let hdr = rawReadU64(slot + SLOT_OFF_HEADER)
                 let flags = rawReadU64(slot + SLOT_OFF_FLAGS)
-                if (hdr != 0u64 && (flags & SLOT_FLAG_INIT_PENDING) != 0u64) {
-                    rawWriteU64(slot + SLOT_OFF_FLAGS, flags & !SLOT_FLAG_INIT_PENDING)
+                if (hdr != 0u64 && (flags & SLOT_FLAG_INIT_PENDING) != 0u64 &&
+                    rawReadU64(slot + SLOT_OFF_INIT_OWNER) == 0u64) {
                     nextHdr = hdr
                     break
                 }
@@ -514,7 +563,7 @@ public func loaderRunPendingInitializers(tls: UInt64): UInt64 {
             }
             futexMutexUnlock(regLock)
             if (nextHdr == 0u64) { break }
-            loaderRunImageGlobalInits(nextHdr, tls)
+            loaderRunImageGlobalInits(reg, nextHdr, tls)
         }
     }
     return 1u64
@@ -646,7 +695,24 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     futexMutexLock(lifeLock)
     let regLock = registryLock(reg)
     futexMutexLock(regLock)
-    let sIdx = findSlotLocked(reg, address)
+    var sIdx = findSlotLocked(reg, address)
+    let self = piCurrentThreadId()
+    // Another thread is still running this image's initializers: drop both locks,
+    // which those initializers may need, and wait for them. An initializer that
+    // unloads its own image proceeds; the init walk then stops.
+    while (sIdx >= 0) {
+        let owner = rawReadU64(loaderSlotAddr(reg, sIdx) + SLOT_OFF_INIT_OWNER)
+        if (owner == 0u64 || owner == self) { break }
+        futexMutexUnlock(regLock)
+        futexMutexUnlock(lifeLock)
+        let (safeIn, safeTok) = loaderEnterSafe()
+        sysSchedYield()
+        loaderLeaveSafe(safeIn, safeTok)
+        if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_processExiting) }) != 0u32) { return 0u64 }
+        futexMutexLock(lifeLock)
+        futexMutexLock(regLock)
+        sIdx = findSlotLocked(reg, address)
+    }
     if (sIdx < 0) {
         futexMutexUnlock(regLock)
         futexMutexUnlock(lifeLock)
@@ -872,6 +938,16 @@ public func loaderRegisterLibrarySymbol(handle: UInt64, symName: UInt64, symAddr
         }
         i = i + 1u64
     }
+    if (freeIdx == DYN_MAX_SYMS && cnt >= DYN_MAX_SYMS) { // BOUNDED_CACHE_OK: fail-closed; returns 0u64 status (1u64 on success), slots reused on unload
+        futexMutexUnlock(lock)
+        return 0u64
+    }
+    // Own the name before touching the table so a failed copy publishes nothing.
+    let nameCopy = dynDupCStr(symName)
+    if (nameCopy == 0u64) {
+        futexMutexUnlock(lock)
+        return 0u64
+    }
     var idx = freeIdx
     if (idx == DYN_MAX_SYMS) {
         if (cnt >= DYN_MAX_SYMS) { // BOUNDED_CACHE_OK: fail-closed; returns 0u64 status (1u64 on success), slots reused on unload
@@ -883,7 +959,7 @@ public func loaderRegisterLibrarySymbol(handle: UInt64, symName: UInt64, symAddr
     }
     let e = syms + idx * DYN_SYM_BYTES
     rawWriteU64(e + DYN_S_HANDLE, handle)
-    rawWriteU64(e + DYN_S_NAME, dynDupCStr(symName))
+    rawWriteU64(e + DYN_S_NAME, nameCopy)
     rawWriteU64(e + DYN_S_ADDR, symAddr)
     futexMutexUnlock(lock)
     return 1u64

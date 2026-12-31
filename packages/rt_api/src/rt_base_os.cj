@@ -762,12 +762,6 @@ public func rtApiIsPosNumber(cstr: UInt64, len: UInt64): Bool {
     if (cstr == 0u64 || len == 0u64) {
         return false
     }
-    if (len == 1u64) {
-        let c0 = rawReadU8(cstr)
-        if (c0 == 43u8 || c0 == 48u8) { // '+' or '0'
-            return false
-        }
-    }
     var i: UInt64 = 0u64
     if (rawReadU8(cstr) == 43u8) { // '+'
         i = 1u64
@@ -775,14 +769,16 @@ public func rtApiIsPosNumber(cstr: UInt64, len: UInt64): Bool {
     if (i >= len) {
         return false
     }
+    var nonZero = false
     while (i < len) {
         let ch = rawReadU8(cstr + i)
         if (ch < 48u8 || ch > 57u8) {
             return false
         }
+        if (ch != 48u8) { nonZero = true }
         i = i + 1u64
     }
-    return true
+    return nonZero
 }
 
 @OverflowWrapping
@@ -1282,14 +1278,9 @@ public func rtApiFormatPrettyU64(number: UInt64, outBuf: UInt64, outCap: UInt64)
     if (outBuf == 0u64 || outCap < 2u64) {
         return 0u64
     }
-    // Extract digits in reverse into scratch (max 20 digits + 6 commas = 26 bytes).
-    let slab = apiLiveSlab()
-    let tmp = apiScratchAcquire(slab)
-    if (tmp == 0u64) {
-        rawWriteU8(outBuf, 48u8)
-        rawWriteU8(outBuf + 1u64, 0u8)
-        return 1u64
-    }
+    // Extract digits in reverse (at most 20) on the stack; shared scratch slots can run out.
+    var digits = VArray<UInt64, $3>(repeat: 0u64)
+    let tmp = UInt64(unsafe { CPointer<UInt64>(inout digits).toUIntNative() })
     var n = number
     var dCount: UInt64 = 0u64
     if (n == 0u64) {
@@ -1315,7 +1306,6 @@ public func rtApiFormatPrettyU64(number: UInt64, outBuf: UInt64, outCap: UInt64)
         }
     }
     rawWriteU8(outBuf + outIdx, 0u8)
-    apiScratchRelease(slab, tmp)
     return outIdx
 }
 

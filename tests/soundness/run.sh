@@ -278,7 +278,9 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     wave31DemanglerAndTimeout wave31CmdArgsRetire wave31NetSockStrToNetType \
     wave31LoaderIsTupleTypeOf wave31ZgcDynamicTenuring \
     wave32ConfigKeysAndDecimal wave32PrettyOrderPrefix wave32DarwinBroadcastOpt \
-    wave32DemangleFileNumberAfterCount; do
+    wave32DemangleFileNumberAfterCount \
+    wave33SymbolNameAllocFailure wave33PendingInitUnload wave33PrettyU64NoScratch wave33PosNumberRejectsZero \
+    wave33StartCasBeforeMonitor wave33WriteGenericFullSize wave33DarwinUnixPathTruncation; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

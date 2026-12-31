@@ -4,13 +4,14 @@ import rt_asm.{asmRtRootSlot, RT_ROOT_SLOT_EH_TABLE}
 import rt_mem.{atomicLoadAcquireU32, atomicLoadAcquireU64, atomicStoreReleaseU32, atomicStoreReleaseU64, cpuPause, futexMutexLock, futexMutexUnlock}
 import rt_sys.{
     vmemCommitAnon, vmemRelease, KernelTimespec, sysNanosleep,
-    osAddrWaitTimed32, SYS_ETIMEDOUT, sysSyscall2, sysRead, sysClose
+    osAddrWaitTimed32, SYS_ETIMEDOUT, sysSyscall2, sysRead, sysClose,
+    sysMmap, sysMemfdCreate, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS
 }
 import rt_obj.{
     TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_SOURCE_GENERIC_OFFSET,
     TI64_FLAG_OFFSET, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET,
     TYPE_KIND_RAWARRAY, TYPE_KIND_CLASS, TYPE_KIND_STRUCT, TYPE_KIND_UINT64,
-    TYPE_FLAG_HAS_REF_FIELD, GCTIB_INLINE_SIGN_BIT, ARRAY_HEADER_SIZE
+    TYPE_FLAG_HAS_REF_FIELD, GCTIB_INLINE_SIGN_BIT, ARRAY_HEADER_SIZE, OBJECT_HEADER_SIZE
 }
 import rt_sched.{
     schedLiveMccSetCurrentCJThreadObject, schedLiveMccGetCurrentCJThreadObject,
@@ -1583,5 +1584,58 @@ func wave31ZgcDynamicTenuring(): Int32 {
     if (chosen2 != 7u64) {
         return 3i32
     }
+    return 0i32
+}
+
+// Regression test for Wave 33 F8: a local generic write of 4 GiB + 16 bytes must copy
+// all of it, not size mod 2^32. The destination maps one 64 MiB memfd repeatedly and
+// the source stays unwritten, so the copy needs little physical memory.
+@C
+@OverflowWrapping
+func wave33WriteGenericFullSize(): Int32 {
+    if (zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64) == 0u64) { return 1i32 }
+    let meta = vmemCommitAnon(4096u64)
+    let s = zLocalState()
+    if (meta == 0u64 || s == 0u64) { return 2i32 }
+    let big = 0x1_0000_0000u64
+    let window = 64u64 << 20u64
+    let flags = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS
+    let srcMap = sysMmap(0u64, big + 8192u64, VMEM_PROT_RW, flags, -1i32, 0u64)
+    let dstMap = sysMmap(0u64, big + 8192u64, VMEM_PROT_RW, flags, -1i32, 0u64)
+    if (srcMap.isErr() || dstMap.isErr()) { return 3i32 }
+    let src = srcMap.valU64()
+    let dst = dstMap.valU64()
+    zSt(meta + 1024u64, 0x333377u64) // "w33"
+    let fd = sysMemfdCreate(zU64ToBytePtr(meta + 1024u64), 0u32)
+    // ftruncate = 77
+    if (fd.isErr() || sysSyscall2(77i64, Int64(fd.valI32()), Int64(window)).isErr()) { return 4i32 }
+    var off = 0u64
+    while (off < big) {
+        if (sysMmap(dst + off, window, VMEM_PROT_RW, 0x11i32, fd.valI32(), 0u64).isErr()) { return 5i32 } // MAP_SHARED | MAP_FIXED
+        off += window
+    }
+
+    // A struct type whose first word is a reference keeps the copy off the plain-data path.
+    zSt8(meta + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_STRUCT)) & 0xFFu64)
+    zSt8(meta + UInt64(TI64_FLAG_OFFSET), UInt64(TYPE_FLAG_HAS_REF_FIELD))
+    zSt32(meta + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+    zSt(meta + UInt64(TI64_GCTIB_OFFSET), GCTIB_INLINE_SIGN_BIT | 1u64)
+    zSt(src, meta)
+    let payload = src + UInt64(OBJECT_HEADER_SIZE)
+    zSt(payload + big + 8u64, 0x5A5A_1234_5678_A5A5u64)
+
+    // Register the source as a local region of this thread.
+    let chunk = meta + 2048u64
+    zSt(chunk + ZLC_BASE, src)
+    zSt(chunk + ZLC_END, src + big + 8192u64)
+    let td = s + ZLS_THREAD_TABLE
+    zSt(td + ZLT_HEAD_CHUNK, chunk)
+    zSt(td + ZLT_TID, 1u64)
+    zSt(s + ZLS_BUDGET_USED, 4096u64)
+    if (!zIsLocalAddress(src)) { return 6i32 }
+
+    let _ = zMccWriteGeneric(0u64, dst, src, big + 16u64)
+    if (zLd(dst + big + 8u64) != 0x5A5A_1234_5678_A5A5u64) { return 7i32 }
+    if (zLd(dst + big + 16u64) != 0u64) { return 8i32 }
     return 0i32
 }

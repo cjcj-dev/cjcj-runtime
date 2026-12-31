@@ -1101,3 +1101,50 @@ func wave32PrettyOrderPrefix(): Int32 {
     let _ = vmemRelease(page, 4096u64)
     return rc
 }
+
+// Regression test for Wave 33 F3: exhausted scratch slots must not turn a number into "0".
+@C
+func wave33PrettyU64NoScratch(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    let slab = apiLiveSlab()
+    if (page == 0u64 || slab == 0u64) { return 1i32 }
+    let m0 = rawReadU64(slab + LOFF_SCRATCH_MASK0)
+    let m1 = rawReadU64(slab + LOFF_SCRATCH_MASK1)
+    rawWriteU64(slab + LOFF_SCRATCH_MASK0, !0u64)
+    rawWriteU64(slab + LOFF_SCRATCH_MASK1, !0u64)
+    let n = rtApiFormatPrettyU64(12345678u64, page, 64u64)
+    let maxLen = rtApiFormatPrettyU64(!0u64, page + 64u64, 64u64)
+    let zeroLen = rtApiFormatPrettyU64(0u64, page + 128u64, 64u64)
+    let kept = rawReadU64(slab + LOFF_SCRATCH_MASK0) == !0u64 && rawReadU64(slab + LOFF_SCRATCH_MASK1) == !0u64
+    rawWriteU64(slab + LOFF_SCRATCH_MASK0, m0)
+    rawWriteU64(slab + LOFF_SCRATCH_MASK1, m1)
+    // "12,345,678"
+    if (n != 10u64 || rawReadU64(page) != 0x362C3534332C3231u64 || rawReadU8(page + 8u64) != 55u8 ||
+        rawReadU8(page + 9u64) != 56u8 || rawReadU8(page + 10u64) != 0u8) { return 2i32 }
+    // "18,446,744,073,709,551,615"
+    if (maxLen != 26u64 || rawReadU64(page + 64u64) != 0x372C3634342C3831u64 || rawReadU8(page + 89u64) != 53u8 ||
+        rawReadU8(page + 90u64) != 0u8) { return 3i32 }
+    if (zeroLen != 1u64 || rawReadU8(page + 128u64) != 48u8 || rawReadU8(page + 129u64) != 0u8) { return 4i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return if (kept) { 0i32 } else { 5i32 }
+}
+
+// Regression test for Wave 33 F6: a positive number needs at least one non-zero digit.
+@C
+func wave33PosNumberRejectsZero(): Int32 {
+    var word = 0u64
+    let p = UInt64(unsafe { CPointer<UInt64>(inout word).toUIntNative() })
+    rawWriteU64(p, 0x302Bu64) // "+0"
+    if (rtApiIsPosNumber(p, 2u64) || rtApiIsPosNumber(p, 1u64)) { return 1i32 }
+    rawWriteU64(p, 0x303030u64) // "000"
+    if (rtApiIsPosNumber(p, 1u64) || rtApiIsPosNumber(p, 2u64) || rtApiIsPosNumber(p, 3u64)) { return 2i32 }
+    rawWriteU64(p, 0x3030302Bu64) // "+000"
+    if (rtApiIsPosNumber(p, 4u64)) { return 3i32 }
+    rawWriteU64(p, 0x30312Bu64) // "+10"
+    if (!rtApiIsPosNumber(p, 3u64) || !rtApiIsPosNumber(p, 2u64)) { return 4i32 }
+    rawWriteU64(p, 0x373030u64) // "007"
+    if (!rtApiIsPosNumber(p, 3u64)) { return 5i32 }
+    rawWriteU64(p, 0x783031u64) // "10x"
+    if (rtApiIsPosNumber(p, 3u64)) { return 6i32 }
+    return 0i32
+}

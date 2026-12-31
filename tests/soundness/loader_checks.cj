@@ -1,7 +1,7 @@
 package rt_loader
 
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero, futexMutexLock, futexMutexUnlock, atomicLoadAcquireU32, atomicFetchAddU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicStoreReleaseU64, cpuPause}
-import rt_sys.{sysMprotect, VMEM_PROT_RW, vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32}
+import rt_sys.{sysMprotect, VMEM_PROT_RW, vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32, sysSyscall4}
 
 // Regression test for Bug 6: loaderIndexImageMetadata must reuse cleared
 // outer-extension slots after loaderPurgeImageMetadata instead of exhausting
@@ -1863,6 +1863,150 @@ func wave31LoaderIsTupleTypeOf(): Int32 {
         return 5i32
     }
 
+    let _ = vmemRelease(page, 8192u64)
+    return 0i32
+}
+
+// Regression test for Wave 33 F1: a failed name copy must fail the registration and
+// leave the symbol table untouched, never publish a NULL name.
+@C
+func wave33SymbolNameAllocFailure(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    rawWriteU64(page, 0x6D7973u64) // "sym"
+    let handle = 0x7777_0001u64
+    let cat = dynCatalog()
+    let reg = loaderRegistry()
+    if (cat == 0u64 || reg == 0u64) { return 2i32 }
+    let count = rawReadU64(cat + DYN_HDR_SYM_COUNT)
+    // Use up the arena chunk, then forbid new mappings (prlimit64 = 302, RLIMIT_AS = 9).
+    let pos = rawReadU64(reg + REG_OFF_ARENA_POS)
+    rawWriteU64(reg + REG_OFF_ARENA_POS, rawReadU64(reg + REG_OFF_ARENA_END))
+    let old = page + 256u64
+    let none = page + 512u64
+    if (sysSyscall4(302i64, 0i64, 9i64, 0i64, Int64(old)).isErr()) { return 3i32 }
+    rawWriteU64(none, 4096u64)
+    rawWriteU64(none + 8u64, rawReadU64(old + 8u64))
+    if (sysSyscall4(302i64, 0i64, 9i64, Int64(none), 0i64).isErr()) { return 4i32 }
+    let failed = loaderRegisterLibrarySymbol(handle, page, 0x1234u64)
+    let _ = sysSyscall4(302i64, 0i64, 9i64, Int64(old), 0i64)
+    if (failed != 0u64) { return 5i32 }
+    if (rawReadU64(cat + DYN_HDR_SYM_COUNT) != count) { return 6i32 }
+    rawWriteU64(reg + REG_OFF_ARENA_POS, pos)
+    // The table still works, and updating an entry allocates no second name.
+    if (loaderRegisterLibrarySymbol(handle, page, 0x1234u64) != 1u64) { return 7i32 }
+    let entry = rawReadU64(cat + DYN_HDR_SYMS) + count * DYN_SYM_BYTES
+    if (rawReadU64(cat + DYN_HDR_SYM_COUNT) != count + 1u64 || rawReadU64(entry + DYN_S_HANDLE) != handle ||
+        !omCStrEquals(rawReadU64(entry + DYN_S_NAME), page)) { return 8i32 }
+    let used = rawReadU64(reg + REG_OFF_ARENA_POS)
+    if (loaderRegisterLibrarySymbol(handle, page, 0x5678u64) != 1u64 || rawReadU64(entry + DYN_S_ADDR) != 0x5678u64 ||
+        rawReadU64(reg + REG_OFF_ARENA_POS) != used) { return 9i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}
+
+var g_w33Order: UInt64 = 0u64
+var g_w33Victim: UInt64 = 0u64
+var g_w33UnloadStarted: UInt32 = 0u32
+var g_w33UnloadDone: UInt32 = 0u32
+var g_w33DoneDuringInit: UInt32 = 0u32
+var g_w33Thread: UInt64 = 0u64
+
+@C
+func w33UnloadVictim(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_w33Order = g_w33Order * 10u64 + 1u64
+    let _ = loaderLibraryUnLoad(g_w33Victim)
+    return 0u64
+}
+
+@C
+func w33Plain(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_w33Order = g_w33Order * 10u64 + 2u64
+    return 0u64
+}
+
+@C
+func w33UnloadThread(hdr: UInt64): UInt64 {
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w33UnloadStarted) }, 1u32)
+    let ok = loaderLibraryUnLoad(hdr)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w33UnloadDone) }, 1u32)
+    return ok
+}
+
+@C
+func w33RacingInit(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_w33Order = g_w33Order * 10u64 + 3u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout g_w33Thread), 0u64, w33UnloadThread, g_w33Victim) } != 0i32) {
+        g_w33DoneDuringInit = 2u32
+        return 0u64
+    }
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w33UnloadStarted) }) == 0u32) {
+        let _ = sysSchedYield()
+    }
+    var i = 0
+    while (i < 20000) {
+        let _ = sysSchedYield()
+        i++
+    }
+    g_w33DoneDuringInit = atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w33UnloadDone) })
+    return 0u64
+}
+
+func w33Image(hdr: UInt64, first: CFunc<(UInt64, UInt64, UInt64) -> UInt64>, second: CFunc<(UInt64, UInt64, UInt64) -> UInt64>): Unit {
+    rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+    rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+    let range = hdr + CJ_HDR_OFF_TABLES + UInt64(CJ_TABLE_GLOBAL_INIT_FUNC) * CJ_TABLE_RANGE_BYTES
+    rawWriteU64(range, hdr + 1024u64)
+    rawWriteU64(range + 8u64, hdr + 1040u64)
+    rawWriteU64(hdr + 1024u64, UInt64(CPointer<Unit>(first).toUIntNative()))
+    rawWriteU64(hdr + 1032u64, UInt64(CPointer<Unit>(second).toUIntNative()))
+}
+
+// Regression test for Wave 33 F5: the pending-init drain must not use the header of an
+// image that was unloaded, must let initializers call the loader, and must keep an image
+// registered until its running initializers return.
+@C
+func wave33PendingInitUnload(): Int32 {
+    let page = vmemCommitAnon(8192u64)
+    if (page == 0u64) { return 1i32 }
+    let hdr1 = page
+    let hdr2 = page + 4096u64
+
+    // An initializer of image 1 unloads image 2, which is queued but has not run.
+    w33Image(hdr1, w33UnloadVictim, w33Plain)
+    w33Image(hdr2, w33Plain, w33Plain)
+    g_w33Victim = hdr2
+    if (loaderLibraryOnLoad(hdr1, 0u32) == 0u64 || loaderLibraryOnLoad(hdr2, 0u32) == 0u64) { return 2i32 }
+    let _ = loaderRunPendingInitializers(0u64)
+    if (g_w33Order != 12u64) { return 3i32 }
+    if (loaderImageSlot(hdr2) != 0u64 || loaderImageSlot(hdr1) == 0u64) { return 4i32 }
+    if (loaderLibraryUnLoad(hdr1) != 1u64) { return 5i32 }
+
+    // An initializer unloads its own image: no deadlock, and the walk stops.
+    g_w33Order = 0u64
+    g_w33Victim = hdr1
+    if (loaderLibraryOnLoad(hdr1, 0u32) == 0u64) { return 6i32 }
+    let _ = loaderRunPendingInitializers(0u64)
+    if (g_w33Order != 1u64 || loaderImageSlot(hdr1) != 0u64) { return 7i32 }
+
+    // Another thread's unload waits for both initializers, then succeeds.
+    g_w33Order = 0u64
+    g_w33Victim = hdr2
+    w33Image(hdr2, w33RacingInit, w33Plain)
+    if (loaderLibraryOnLoad(hdr2, 0u32) == 0u64) { return 8i32 }
+    let _ = loaderRunPendingInitializers(0u64)
+    if (g_w33DoneDuringInit != 0u32 || g_w33Order != 32u64) { return 9i32 }
+    var unloaded = 0u64
+    if (unsafe { pthread_join(g_w33Thread, CPointer<UInt64>(inout unloaded)) } != 0i32 || unloaded != 1u64) { return 10i32 }
+    if (loaderImageSlot(hdr2) != 0u64) { return 11i32 }
+
+    // Nothing is left pending or claimed: the image can be loaded and initialized again.
+    g_w33Order = 0u64
+    w33Image(hdr2, w33Plain, w33Plain)
+    if (loaderLibraryOnLoad(hdr2, 0u32) == 0u64) { return 12i32 }
+    let _ = loaderRunPendingInitializers(0u64)
+    let _ = loaderRunPendingInitializers(0u64)
+    if (g_w33Order != 22u64 || loaderLibraryUnLoad(hdr2) != 1u64) { return 13i32 }
     let _ = vmemRelease(page, 8192u64)
     return 0i32
 }
