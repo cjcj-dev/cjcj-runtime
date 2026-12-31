@@ -106,3 +106,15 @@ bash /root/cj_build/cjcj-runtime/packages/rt_wasm/tests/run_wasm32_test.sh
 | `CjWasmReactor.c` (142 LOC) | Reactor lifecycle state machine (`UNINIT -> INITIALIZING -> READY -> FAILED/DISPOSED`), `guestCalls` tracking, `_initialize` / `cjw_reactor_call` / `cjw_reactor_dispose`. |
 | `CjWasmJspi.c` + `CjWasmJspiAsm.s` | 1 MiB guarded fiber slab allocation (`aligned_alloc` + `CANARY`), assembly stack-pivot trampoline (`cjw_jspi_entry` / `cjw_fiber_import`), and multi-stack active-fiber switching. |
 | `CjWasmCatch.s` / `CjWasmCatchP2.s` / `CjWasmCleanup.cpp` / `CjwStartWasm.c` | Irreducible ~150 LOC Wasm assembly catch/cleanup landingpad glue and WASI startup image metadata registration (`__CJMetadataStart`). |
+
+## `wasm32-js` host layer
+
+`wasm32-js` modules import only from `cj`, plus `env.memory` and `env.cjw_thread_spawn` with shared memory.
+They never import `wasi_snapshot_preview1`. `wasm_js_host.cj` and `asm/wasm_js_host.cj` define every
+`__wasi_*` function of wasi-libc's `__wasilibc_real.o`. The runtime archive must come before `-lc`, so that
+object is never linked. The WASI targets do not contain this layer.
+
+Only descriptors 0 to 2 exist, and file system calls fail. The host leaves `cj.exit` by throwing. If the guest
+swallows that exception and exits again, the first exit code is reported.
+
+`tests/run_wasm32_js_test.sh` checks the replacement, the import lists and execution under Node.

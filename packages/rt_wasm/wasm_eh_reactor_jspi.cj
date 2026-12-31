@@ -185,12 +185,28 @@ public func CJ_MRT_Sleep(ns: Int64): Unit {
         let _ = unsafe { cjw_wasip3_sleep_ns(UInt64(ns)) }
         return
     }
+    let depth = unsafe { cjw_park_activity() }
+    hostSleep(ns)
+    unsafe { cjw_restore_activity(depth) }
+}
+
+@When[os == "JS"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func hostSleep(ns: Int64): Unit {
+    let _ = jsSleepNs(UInt64(ns))
+}
+
+@When[os != "JS"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func hostSleep(ns: Int64): Unit {
     var ts = CjwTimespec()
     ts.tvSec = ns / 1000000000i64
     ts.tvNsec = Int32(ns % 1000000000i64)
-    let depth = unsafe { cjw_park_activity() }
     while (unsafe { clock_nanosleep(cjw_monotonic_clock_id(), 0i32, inout ts, inout ts) } == CJW_EINTR) {}
-    unsafe { cjw_restore_activity(depth) }
 }
 
 @C

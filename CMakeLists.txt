@@ -888,13 +888,21 @@ if (CJCJ_BUILD_WASM)
         FLAGS ${_worker_flags})
     _global_asm("${_wasm_eh_jspi}" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/asm/wasm_eh_jspi.cj"
         CFG ",cjw_threads=${_worker_threads}" FLAGS ${_eh_jspi_flags})
+    set(_wasm_objs "${_worker}" "${_wasm_start}" "${_wasm_eh_jspi}")
+    # Only wasm32-js replaces wasi-libc's preview1 layer with JavaScript imports.
+    if (_platform STREQUAL "wasm32-js")
+        set(_wasm_js_host "${_out}/wasm_js_host.o")
+        _global_asm("${_wasm_js_host}" "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_wasm/asm/wasm_js_host.cj"
+            CFG ",cjw_threads=${_worker_threads}" FLAGS ${_worker_flags})
+        list(APPEND _wasm_objs "${_wasm_js_host}")
+    endif()
     add_custom_command(
         OUTPUT "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
         COMMAND "${CMAKE_COMMAND}" -E copy "${CJCJ_PKG_rt_wasm_A}" "${_wasm_runtime_a}"
-        COMMAND "${_cjcj_ar}" rcs "${_wasm_runtime_a}" "${_worker}" "${_wasm_start}" "${_wasm_eh_jspi}"
+        COMMAND "${_cjcj_ar}" rcs "${_wasm_runtime_a}" ${_wasm_objs}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_wasm_runtime_a}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a"
-        DEPENDS "${CJCJ_PKG_rt_wasm_A}" "${_worker}" "${_wasm_start}" "${_wasm_eh_jspi}"
+        DEPENDS "${CJCJ_PKG_rt_wasm_A}" ${_wasm_objs}
         VERBATIM)
     add_custom_target(cjcj-runtime-wasm ALL DEPENDS "${_wasm_runtime_a}" "${CJCJ_PKG_rt_wasm_MODULE}" "${CMAKE_BINARY_DIR}/runtime/lib/${_tuple}/libcangjie-runtime.a")
     install(FILES "${_wasm_runtime_a}" DESTINATION "lib/${_tuple}")

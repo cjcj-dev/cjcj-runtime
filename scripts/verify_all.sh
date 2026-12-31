@@ -81,7 +81,7 @@ if [[ "${SKIP_CROSS}" == 0 ]]; then
         cmake --build "${build}" --target cjcj-runtime-objects --parallel
         echo "  PASS: ${platform}"
     done
-    echo "[4/4] Wasm32 WASI configure and object compilation"
+    echo "[4/4] Wasm32 WASI and JS configure and object compilation"
     for mode in OFF ON; do
         build="${BUILD_ROOT}/wasm32-wasi-${mode}"
         cmake -S "${ROOT_DIR}" -B "${build}" \
@@ -89,6 +89,17 @@ if [[ "${SKIP_CROSS}" == 0 ]]; then
             -DCJCJ_BUILD_NATIVE=OFF -DCJCJ_BUILD_WASM=ON -DCJCJ_COMPILE_ONLY=ON -DCJW_THREADS="${mode}"
         cmake --build "${build}" --target cjcj-runtime-wasm --parallel
         echo "  PASS: wasm32-wasi threads=${mode}"
+        build="${BUILD_ROOT}/wasm32-js-${mode}"
+        cmake -S "${ROOT_DIR}" -B "${build}" \
+            -DCANGJIE_HOME="${SDK_DIR}" -DCJCJ_TARGET_PLATFORM=wasm32-js \
+            -DCJCJ_BUILD_NATIVE=OFF -DCJCJ_BUILD_WASM=ON -DCJCJ_COMPILE_ONLY=ON -DCJW_THREADS="${mode}"
+        cmake --build "${build}" --target cjcj-runtime-wasm --parallel
+        echo "  PASS: wasm32-js threads=${mode}"
+        # The JavaScript host layer must never reach a WASI archive.
+        if "${NM}" "${BUILD_ROOT}/wasm32-wasi-${mode}/runtime/lib/wasm32_wasi_cjnative/libcangjie-runtime.a" | grep -E 'cjw_js_| T __wasi_'; then
+            echo "ERROR: JavaScript host layer found in the wasm32-wasi runtime" >&2
+            exit 1
+        fi
     done
     wasm_node="${NODE_BIN:-${NODE:-node}}"
     has_wasm_runner=0
@@ -104,6 +115,12 @@ if [[ "${SKIP_CROSS}" == 0 ]]; then
     fi
     if [[ "${has_wasm_runner}" == 1 ]]; then
         CJC_SDK_DIR="${SDK_DIR}" bash "${ROOT_DIR}/packages/rt_wasm/tests/run_wasm32_test.sh"
+        if command -v "${wasm_node}" >/dev/null 2>&1 && [[ -d "${SDK_DIR}/modules/wasm32_js_cjnative" ]]; then
+            CJC_SDK_DIR="${SDK_DIR}" bash "${ROOT_DIR}/packages/rt_wasm/tests/run_wasm32_js_test.sh" \
+                "${BUILD_ROOT}/wasm32-js-OFF" "${BUILD_ROOT}/wasm32-js-ON"
+        else
+            echo "  wasm32-js execution skipped because Node or the wasm32-js SDK is unavailable"
+        fi
     else
         echo "  Wasm execution skipped because neither Node nor an exception-capable Wasmtime is available"
     fi
