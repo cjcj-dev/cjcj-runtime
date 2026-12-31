@@ -1015,7 +1015,8 @@ func widthControllerAndDisarm(): Int32 {
     si.nowNs += 1_000_000_000u64
     let diMem = widthCtlOnIdleWake(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs, 1_000_000_000u64)
     if (diMem.appliedTarget != 6u32 || diMem.reason != CTL_REASON_MEM_PRESSURE) { return 34i32 }
-    // Verify schedule-level `schmonStepWidthControllerOnIdleWake` restores SCH_WIDTH_LIMIT.
+    // Verify an idle-wake restore reaches SCH_WIDTH_LIMIT. Use a pressure-free snapshot:
+    // the host's own PSI may legitimately block the restore.
     var ctlLive = widthCtlInit(widthCtlDefaultConfig(2u32), 99u64)
     ctlLive.started = true
     ctlLive.pEff = 2u32
@@ -1024,10 +1025,25 @@ func widthControllerAndDisarm(): Int32 {
     ctlLive.cooldown = 2u32
     ctlLive.phase = CTL_PHASE_DRAIN
     rawWriteU32(sch + SCH_WIDTH_LIMIT, 1u32)
+    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    let liveNow = UInt64(schedMonotonicNanos())
+    var sl = WidthTelemetrySnapshot()
+    sl.nowNs = liveNow
+    sl.logicalCpus = pnum
+    let dLive = widthCtlOnIdleWake(
+        unsafe { CPointer<WidthController>(inout ctlLive) }, sl, schmonReadWidthObs(sch, pnum), 1_000_000_000u64
+    )
+    let _ = schmonPublishWidthDecision(sch, unsafe { CPointer<WidthController>(inout ctlLive) }, dLive, pnum, liveNow)
+    if (schedLiveWidthTarget(sch) != 2u32) { return 35i32 }
+    // The host-sampling wrapper must publish whatever its controller decided.
+    ctlLive.target = 1u32
+    ctlLive.cooldown = 2u32
+    ctlLive.phase = CTL_PHASE_DRAIN
+    rawWriteU32(sch + SCH_WIDTH_LIMIT, 0u32)
     let _ = schmonStepWidthControllerOnIdleWake(
         sch, unsafe { CPointer<WidthController>(inout ctlLive) },
         UInt64(schedMonotonicNanos()), 1_000_000_000u64
     )
-    if (schedLiveWidthTarget(sch) != 2u32) { return 35i32 }
+    if (rawReadU32(sch + SCH_WIDTH_LIMIT) != widthApplied(ctlLive)) { return 36i32 }
     return 0i32
 }

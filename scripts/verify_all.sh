@@ -95,7 +95,7 @@ if [[ "${SKIP_CROSS}" == 0 ]]; then
     if command -v "${wasm_node}" >/dev/null 2>&1; then
         has_wasm_runner=1
     else
-        for wt_cand in "${WASMTIME_BIN:-}" "$HOME/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
+        for wt_cand in "${WASMTIME_BIN:-}" "${HOME:-}/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
             if [[ -n "${wt_cand}" && -x "${wt_cand}" ]] && "${wt_cand}" -W help 2>&1 | grep -q 'exceptions\[=y|n\]'; then
                 has_wasm_runner=1
                 break

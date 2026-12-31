@@ -24,7 +24,7 @@ fi
 
 # Locate a Wasmtime binary that supports `-W exceptions=y` (standard try_table/exnref EH).
 wasmtime_eh=""
-for cand in "${WASMTIME_BIN:-}" "$HOME/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
+for cand in "${WASMTIME_BIN:-}" "${HOME:-}/.local/wasmtime/wasmtime" "$(command -v wasmtime 2>/dev/null || true)"; do
     if [[ -n "$cand" && -x "$cand" ]] && "$cand" -W help 2>&1 | grep -q 'exceptions\[=y|n\]'; then
         wasmtime_eh="$cand"
         break
