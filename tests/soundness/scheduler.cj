@@ -258,13 +258,15 @@ public func checkScheduleStorage(n: UInt32): Bool {
     let sch = makeTestSchedule(n)
     if (sch == 0u64) { return false }
     let base = rawReadU64(sch + 80u64)
-    if (base == 0u64 || sch % 64u64 != 0u64 || sch < base || sch - base >= 64u64) { return false }
+    if (base == 0u64 || sch % 128u64 != 0u64 || sch < base || sch - base >= 128u64) { return false }
     var i = 0u64
     while (i < UInt64(n)) {
         let p = procAt(sch, i)
-        if (p % 128u64 != 0u64 || p != procAt(sch, 0u64) + i * 4736u64 ||
-            rawReadU64(p + 256u64) != p + 264u64 || rawReadU64(p + 264u64) != p + 640u64 ||
-            rawReadU64(p + 272u64) != 511u64 || rawReadU64(p + 280u64) != 512u64) { return false }
+        if (p % 128u64 != 0u64 || p != procAt(sch, 0u64) + i * PROC_TOTAL_SIZE ||
+            rawReadU64(p + PROC_OFF_DEQUE) != p + PROC_OFF_DEQUE + 8u64 ||
+            rawReadU64(p + PROC_OFF_DEQUE + 8u64) != p + PROC_OFF_DEQUE_BUF ||
+            rawReadU64(p + PROC_OFF_DEQUE + 16u64) != 511u64 ||
+            rawReadU64(p + PROC_OFF_DEQUE + 24u64) != 512u64) { return false }
         if (maskHas(sch, i, IDLE_MASK) != (i != 0u64) || maskHas(sch, i, TIMER_MASK)) { return false }
         maskSet(sch, p, TIMER_MASK, true)
         if (!maskHas(sch, i, TIMER_MASK) || maskHas(sch, i, IDLE_MASK) != (i != 0u64)) { return false }
@@ -758,5 +760,159 @@ func standalonePreemptAndGuardConstruct(): Int32 {
     returnFromTask(cjt)
     if (rawReadU64(thr + THR_OFF_PREEMPT_FLAG) != workerTls + UInt64(TLD_PREEMPT_FLAG_OFFSET)) { return 9i32 }
     if (rawReadU64(thr + THR_OFF_PREEMPT_REQ) != workerTls + 48u64) { return 10i32 }
+    return 0i32
+}
+
+// Soundness checks for WidthController determinism, cgroup v2 / PSI parsers,
+// sustained CFS-throttle & PSI shedding/recovery, and schmon idle-disarm.
+@C
+func widthControllerAndDisarm(): Int32 {
+    // 1. Parser checks: cgroup v2 cpu.max, cpu.stat, and PSI some avg10.
+    var maxTxt: VArray<UInt8, $14> = [50u8, 53u8, 48u8, 48u8, 48u8, 48u8, 32u8, 49u8, 48u8, 48u8, 48u8, 48u8, 48u8, 10u8] // "250000 100000\n"
+    let (q1, p1) = widthParseCgroupCpuMax(UInt64(unsafe { CPointer<UInt8>(inout maxTxt).toUIntNative() }), 14u64)
+    if (q1 != 250_000u64 || p1 != 100_000u64) { return 1i32 }
+
+    var unlimTxt: VArray<UInt8, $11> = [109u8, 97u8, 120u8, 32u8, 49u8, 48u8, 48u8, 48u8, 48u8, 48u8, 10u8] // "max 100000\n"
+    let (q2, p2) = widthParseCgroupCpuMax(UInt64(unsafe { CPointer<UInt8>(inout unlimTxt).toUIntNative() }), 11u64)
+    if (q2 != 0u64 || p2 != 100_000u64) { return 2i32 }
+
+    // "nr_periods 42\nnr_throttled 7\nthrottled_usec 123456\n"
+    var statTxt: VArray<UInt8, $51> = [
+        110u8, 114u8, 95u8, 112u8, 101u8, 114u8, 105u8, 111u8, 100u8, 115u8, 32u8, 52u8, 50u8, 10u8,
+        110u8, 114u8, 95u8, 116u8, 104u8, 114u8, 111u8, 116u8, 116u8, 108u8, 101u8, 100u8, 32u8, 55u8, 10u8,
+        116u8, 104u8, 114u8, 111u8, 116u8, 116u8, 108u8, 101u8, 100u8, 95u8, 117u8, 115u8, 101u8, 99u8, 32u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 10u8
+    ]
+    let (nrPer, nrThr, thrUs) = widthParseCgroupCpuStat(UInt64(unsafe { CPointer<UInt8>(inout statTxt).toUIntNative() }), 51u64)
+    if (nrPer != 42u64 || nrThr != 7u64 || thrUs != 123_456u64) { return 3i32 }
+
+    // "some avg10=23.45 avg60=10.00 avg300=1.20 total=999\n"
+    var psiTxt: VArray<UInt8, $51> = [
+        115u8, 111u8, 109u8, 101u8, 32u8, 97u8, 118u8, 103u8, 49u8, 48u8, 61u8, 50u8, 51u8, 46u8, 52u8, 53u8,
+        32u8, 97u8, 118u8, 103u8, 54u8, 48u8, 61u8, 49u8, 48u8, 46u8, 48u8, 48u8, 32u8, 97u8, 118u8, 103u8,
+        51u8, 48u8, 48u8, 61u8, 49u8, 46u8, 50u8, 48u8, 32u8, 116u8, 111u8, 116u8, 97u8, 108u8, 61u8, 57u8, 57u8, 57u8, 10u8
+    ]
+    if (widthParsePsiSomeAvg10Bp(UInt64(unsafe { CPointer<UInt8>(inout psiTxt).toUIntNative() }), 51u64) != 2345u32) {
+        return 4i32
+    }
+
+    // 2. Determinism & 230ms +- 10% non-harmonic epoch jitter check.
+    let cfg = widthCtlDefaultConfig(8u32)
+    var ctlA = widthCtlInit(cfg, 0x1234_5678u64)
+    var ctlB = widthCtlInit(cfg, 0x1234_5678u64)
+    var ctlC = widthCtlInit(cfg, 0x8765_4321u64)
+    var snap = WidthTelemetrySnapshot()
+    snap.logicalCpus = 8u32
+    snap.nowNs = 1_000_000_000u64
+    var obs = WidthCtlObs()
+    obs.hasBacklog = true
+    obs.busySlots = 8u32
+    obs.totalSlots = 8u32
+    var sawDiffC = false
+    var i = 0u32
+    while (i < 8u32) {
+        snap.nowNs += 230_000_000u64
+        let dA = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlA) }, snap, obs)
+        let dB = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlB) }, snap, obs)
+        let dC = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlC) }, snap, obs)
+        if (dA.nextEpochNs != dB.nextEpochNs || dA.appliedTarget != dB.appliedTarget) { return 5i32 }
+        if (dA.nextEpochNs < 207_000_000u64 || dA.nextEpochNs > 253_000_000u64) { return 6i32 }
+        if (dA.nextEpochNs != dC.nextEpochNs) { sawDiffC = true }
+        i += 1u32
+    }
+    if (!sawDiffC) { return 7i32 }
+
+    // 3. Sustained CFS throttle shedding (sustain=2) + cooldown + recovery probe + warm floor.
+    var ctl = widthCtlInit(cfg, 42u64)
+    var s = WidthTelemetrySnapshot()
+    s.logicalCpus = 8u32
+    s.quotaUs = 800_000u64
+    s.periodUs = 100_000u64
+    s.nowNs = 1_000_000_000u64
+    let d0 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (d0.appliedTarget != 8u32 || d0.reason != CTL_REASON_INIT) { return 8i32 }
+
+    // 1st throttled epoch: strike 1/2 -> must NOT shed yet.
+    s.nowNs += d0.nextEpochNs
+    s.nrPeriods += 2u64
+    s.throttledUs += 400_000u64 // 400ms / (2 * 100ms) / 8 = 250 pm > 100 pm excess
+    let d1 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (d1.appliedTarget != 8u32 || d1.reason != CTL_REASON_CFS_THROTTLE || d1.resized) { return 9i32 }
+
+    // 2nd consecutive throttled epoch: strike 2/2 -> sheds 8 -> 6 (25% drop, Drain phase).
+    s.nowNs += d1.nextEpochNs
+    s.nrPeriods += 2u64
+    s.throttledUs += 400_000u64
+    let d2 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (d2.appliedTarget != 6u32 || d2.reason != CTL_REASON_CFS_THROTTLE || !d2.resized || d2.phase != CTL_PHASE_DRAIN) {
+        return 10i32
+    }
+
+    // Wait out 3 clean cooldown epochs -> target stays 6 during Drain, returns to Cruise.
+    var cd = 0u32
+    while (cd < 3u32) {
+        s.nowNs += 230_000_000u64
+        s.nrPeriods += 2u64
+        let dc = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+        if (dc.appliedTarget != 6u32) { return 11i32 }
+        cd += 1u32
+    }
+
+    // High memory pressure must block probe growth.
+    s.nowNs += 230_000_000u64
+    s.nrPeriods += 2u64
+    s.memPressureHigh = true
+    let dMem = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (dMem.appliedTarget != 6u32 || dMem.reason != CTL_REASON_MEM_PRESSURE) { return 12i32 }
+    s.memPressureHigh = false
+
+    // Clean epoch with backlog -> ProbeStart (6 -> 7).
+    s.nowNs += 230_000_000u64
+    s.nrPeriods += 2u64
+    let dProbe = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (dProbe.appliedTarget != 7u32 || dProbe.reason != CTL_REASON_PROBE_START || dProbe.phase != CTL_PHASE_PROBE_UP) {
+        return 13i32
+    }
+
+    // Clean follow-up epoch -> ProbeAccepted at 7, then idle warm-floor restores 7 -> 8!
+    s.nowNs += 230_000_000u64
+    s.nrPeriods += 2u64
+    let dAcc = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (dAcc.appliedTarget != 7u32 || dAcc.reason != CTL_REASON_PROBE_ACCEPTED) { return 14i32 }
+
+    var idleObs = WidthCtlObs()
+    idleObs.hasBacklog = false
+    idleObs.busySlots = 0u32
+    idleObs.totalSlots = 8u32
+    s.nowNs += 230_000_000u64
+    s.nrPeriods += 2u64
+    let dWarm = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, idleObs)
+    if (dWarm.appliedTarget != 8u32 || dWarm.reason != CTL_REASON_IDLE_HOLD) { return 15i32 }
+
+    // 4. PSI CPU pressure sustained shedding (sustain=2, half-entitlement floor respected).
+    s.nowNs += 230_000_000u64
+    s.psiCpuSomeAvg10Bp = 2500u32 // 25% > 15% threshold
+    let dPsi1 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (dPsi1.appliedTarget != 8u32 || dPsi1.reason != CTL_REASON_PSI_PRESSURE) { return 16i32 }
+    s.nowNs += 230_000_000u64
+    let dPsi2 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctl) }, s, obs)
+    if (dPsi2.appliedTarget != 6u32 || dPsi2.reason != CTL_REASON_PSI_PRESSURE || !dPsi2.resized) { return 17i32 }
+
+    // 5. Schmon idle-disarm check: when all processors are idle, zero queued work,
+    // zero timers, single schedule -> schmonDelay returns 0u64 (indefinite futex disarm)
+    // and leaves SCH_MON_WAIT == 1u32.
+    let sch = makeTestSchedule(2u32)
+    if (sch == 0u64) { return 18i32 }
+    // Initially P0 is busy (PROC_FREE_NUM == 1 < 2), so schmon stays armed (returns delay).
+    if (schmonDelay(sch, 10_000_000u64) != 10_000_000u64) { return 19i32 }
+    // Retire P0 so all processors are idle (PROC_FREE_NUM == 2 == PROC_NUM).
+    procRelease(curProcessor())
+    if (schmonDelay(sch, 10_000_000u64) != 0u64) { return 20i32 }
+    if (rawReadU32(sch + SCH_MON_WAIT) != 1u32) { return 21i32 }
+    // Enqueuing work in global runq prevents disarm and clears SCH_MON_WAIT.
+    let t = rawReadU64(testTasks(sch, 1u64))
+    let _ = schGlobalQueuePushOne(sch, t)
+    if (schmonDelay(sch, 10_000_000u64) != 10_000_000u64 || rawReadU32(sch + SCH_MON_WAIT) != 0u32) {
+        return 22i32
+    }
     return 0i32
 }

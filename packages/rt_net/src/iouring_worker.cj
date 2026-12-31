@@ -1,6 +1,14 @@
 // One issuer per scheduler Thread, independent of Processor migration.
 // Remote readers can consume queued bytes or request retirement. Only
 // the owning thread submits, cancels and drains kernel operations.
+//
+// Hardening invariants:
+// 1. 64-bit `user_data` packing `(tag, gen, slot)` for zero-alloc O(1) stale-CQE filtering.
+// 2. Idle & high-connection TCP read waits use multishot `IORING_OP_POLL_ADD` (0 PBUF_RING
+//    buffers pinned while idle, preventing `ENOBUFS` storms past 128 sockets).
+// 3. Strict `cancel != complete` teardown draining: `ASYNC_CANCEL` never clears `ST_ARMED`
+//    or decrements `in_flight`; FDs/slots are recycled only after `in_flight == 0` with a
+//    bumped generation.
 package rt_net
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -23,12 +31,14 @@ const IO_READ = 0i32
 const IO_WRITE = 1i32
 const IO_ACCEPT = 2i32
 const IO_POLL = 3i32
+const IO_POLL_READ = 4i32
 
 const IORING_SETUP_TASKRUN_FLAG = 0x200u32
 const IORING_SQ_CQ_OVERFLOW = 2u32
 const IORING_SQ_TASKRUN = 4u32
 
-// Worker state. A zero operation count permits the ordinary epoll/futex idle path.
+// Worker state (`20 KiB` = 4 KiB header & free stack + 16 KiB fixed one-shot op table).
+// A zero operation count permits the ordinary epoll/futex idle path.
 const IO_RING = 0u64
 const IO_HEAD = 8u64
 const IO_COUNT = 16u64
@@ -40,7 +50,12 @@ const IO_POOL_LOCK = 56u64
 const IO_POOL_TRIED = 60u64
 const IO_SEND_RESULT = 64u64
 const IO_RESCAN = 68u64
-const IO_BYTES = 4096u64
+const IO_FLUSH_GEN = 72u64
+const IO_OP_FREE_TOP = 80u64
+const IO_OP_INIT_NEXT = 84u64
+const IO_OP_FREE_STACK = 1024u64 // 1024 * 2B = 2048B
+const IO_OP_TABLE = 4096u64      // 1024 * 16B = 16384B: { opPtr@0, gen@8 }
+const IO_BYTES = 20480u64
 const IO_ENTRIES = 1024u64
 const POOL_ENTRIES = 256u64
 const POOL_STRIDE = 2048u64
@@ -48,11 +63,12 @@ const POOL_STRIDE = 2048u64
 const POOL_DATA = POOL_ENTRIES * POOL_STRIDE
 const POOL_BYTES = POOL_DATA + POOL_ENTRIES * 16u64
 
-// A stable, demand-paged slot per Schdfd. Its lock protects ownership and
-// the FIFO across CJThread migration. List links belong only to the issuer.
-// The extra Schdfd reference spans *all* shots and the cancel CQE, preventing
-// fd reuse even when the kernel has not yet consumed a batched SQE.
-const ST_SIZE = 128u64
+// A stable, demand-paged 256-byte (2 x 128B cache lines) slot per Schdfd.
+// Its lock protects ownership, readiness, generation, and FIFO across CJThread
+// migration. List links belong only to the issuer. The extra Schdfd reference
+// spans *all* shots and the cancel CQE (`ST_INFLIGHT == 0`), preventing fd
+// reuse while any kernel SQE remains live.
+const ST_SIZE = 256u64
 const ST_NEXT = 0u64
 const ST_OWNER = 8u64
 const ST_ENTRY = 16u64
@@ -63,21 +79,28 @@ const ST_KIND = 44u64
 const ST_FLAGS = 48u64
 const ST_ERROR = 52u64
 const ST_SKIP = 56u64
+const ST_INFLIGHT = 60u64
 const ST_QUEUE = 64u64
-const ST_WAITER = 112u64
-const ST_DEADLINE = 120u64
 // An accepted fd is unique until handed off or closed. Its own slot
 // supplies the FIFO node, independently of the listener's slot.
 const ST_ACCEPT_NODE = 96u64
+const ST_WAITER = 112u64
+const ST_DEADLINE = 120u64
+const ST_GEN = 128u64
+const ST_ARMED_UD = 136u64
+const ST_POLL_READY = 144u64
+const ST_POLL_EVENTS = 148u64
+
 const ST_ARMED = 1u32
 const ST_CANCEL = 2u32
 const ST_RETIRE = 4u32
 const ST_SPLIT = 8u32
 const MIGRATION_WAITS = 16u32
 
-// Intrusive completion slots live in the suspended native frames. The
-// owner unlinks each slot before publishing its CJThread to another worker.
-// A cancel has a distinct tag and holds a second reference until its CQE.
+// Intrusive one-shot completion slots live in the suspended native frames and
+// are indexed through `IO_OP_TABLE` via packed `(tag, gen, slot)` `user_data`.
+// Cancel has a distinct tag (`URING_TAG_ONESHOT_CANCEL`) and increments `OP_REFS`
+// so both op and cancel CQEs must drain (`in_flight == 0`) before reuse.
 const OP_NEXT = 0u64
 const OP_LINK = 8u64
 const OP_ENTRY = 16u64
@@ -86,6 +109,10 @@ const OP_DEADLINE = 32u64
 const OP_REFS = 40u64
 const OP_REASON = 48u64
 const OP_RESULT = 52u64
+const OP_SLOT = 56u64
+const OP_GEN = 64u64
+const OP_UD = 72u64
+
 @When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ioCloseEpoch = 0u64
 
@@ -97,6 +124,45 @@ func signalRingClose(): Unit {}
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func signalRingClose(): Unit {
     let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) }, 1u64)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func allocOpSlot(state: UInt64, op: UInt64): (UInt64, UInt64) {
+    var slotIdx = !0u64
+    let freeTop = rawReadU32(state + IO_OP_FREE_TOP)
+    if (freeTop > 0u32) {
+        let nextTop = freeTop - 1u32
+        rawWriteU32(state + IO_OP_FREE_TOP, nextTop)
+        slotIdx = UInt64(unsafe { CPointer<UInt16>(RawAddr.make(state + IO_OP_FREE_STACK + UInt64(nextTop) * 2u64).toBytePtr()).read() })
+    } else {
+        let initNext = rawReadU32(state + IO_OP_INIT_NEXT)
+        if (UInt64(initNext) < IO_ENTRIES) {
+            slotIdx = UInt64(initNext)
+            rawWriteU32(state + IO_OP_INIT_NEXT, initNext + 1u32)
+        }
+    }
+    if (slotIdx >= IO_ENTRIES) { return (!0u64, 0u64) }
+    let entryAddr = state + IO_OP_TABLE + slotIdx * 16u64
+    let gen = ioUringNextGen(rawReadU64(entryAddr + 8u64))
+    rawWriteU64(entryAddr, op)
+    rawWriteU64(entryAddr + 8u64, gen)
+    return (slotIdx, gen)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func releaseOpSlot(state: UInt64, slotIdx: UInt64): Unit {
+    if (slotIdx >= IO_ENTRIES) { return }
+    let entryAddr = state + IO_OP_TABLE + slotIdx * 16u64
+    let nextGen = ioUringNextGen(rawReadU64(entryAddr + 8u64))
+    rawWriteU64(entryAddr, 0u64)
+    rawWriteU64(entryAddr + 8u64, nextGen)
+    let freeTop = rawReadU32(state + IO_OP_FREE_TOP)
+    if (UInt64(freeTop) < IO_ENTRIES) {
+        unsafe { CPointer<UInt16>(RawAddr.make(state + IO_OP_FREE_STACK + UInt64(freeTop) * 2u64).toBytePtr()).write(UInt16(slotIdx)) }
+        rawWriteU32(state + IO_OP_FREE_TOP, freeTop + 1u32)
+    }
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -129,7 +195,8 @@ func workerRing(): UInt64 {
     if (state == 0u64) { ioUringDestroy(ring); return 0u64 }
     rawWriteU64(state + IO_RING, ring)
     rawWriteU64(state + IO_NEXT_DEADLINE, !0u64)
-    if (caps.hasBufRing && (caps.features & IORING_FEAT_NODROP) != 0u32) { let _ = ensureStreams() }
+    rawWriteU64(state + IO_FLUSH_GEN, 1u64)
+    if ((caps.features & IORING_FEAT_NODROP) != 0u32) { let _ = ensureStreams() }
     schedInstallWorkerIO(state, pumpWorkerRing)
     return state
 }
@@ -150,20 +217,26 @@ func socketCompletion(fd: Int32, kind: Int32, addr: UInt64, size: UInt64, flags:
     if (entry == 0u64 || (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
         return -ERRNO_SCHDFD_FD_CLOSING
     }
-    var slot = VArray<UInt64, $7>(repeat: 0u64)
+    var slot = VArray<UInt64, $10>(repeat: 0u64)
     let op = UInt64(unsafe { CPointer<UInt64>(inout slot).toUIntNative() })
+    let (opSlot, opGen) = allocOpSlot(state, op)
+    if (opSlot >= IO_ENTRIES) { return IO_FALLBACK }
+    let ud = ioUringPackUserData(URING_TAG_ONESHOT, opGen, opSlot)
     let ring = rawReadU64(state + IO_RING)
     let queued = if (kind == IO_ACCEPT) {
-        ioUringPrepAccept(ring, fd, addr, size, op)
+        ioUringPrepAccept(ring, fd, addr, size, ud)
     } else if (kind == IO_POLL) {
         let events = if (flags == SCHDFD_EV_READ) { EPOLLIN | EPOLLRDHUP } else { EPOLLOUT }
-        ioUringPrepPollAdd(ring, fd, events, op)
+        ioUringPrepPollAdd(ring, fd, events, ud)
     } else {
         let opcode = if (kind == IO_READ) { IORING_OP_RECV } else { IORING_OP_SEND }
         let msg = if (kind == IO_READ) { flags } else { flags | NET_MSG_NOSIGNAL }
-        ringEnqueue(ring, opcode, fd, addr, UInt32(size), UInt32(msg), op, 0u64, 0u16, false)
+        ringEnqueue(ring, opcode, fd, addr, UInt32(size), UInt32(msg), ud, 0u64, 0u16, false)
     }
-    if (!queued) { return IO_FALLBACK }
+    if (!queued) {
+        releaseOpSlot(state, opSlot)
+        return IO_FALLBACK
+    }
     var deadline = !0u64
     if (ns != !0u64) {
         let now = UInt64(schedMonotonicNanos())
@@ -179,6 +252,9 @@ func socketCompletion(fd: Int32, kind: Int32, addr: UInt64, size: UInt64, flags:
     rawWriteU64(op + OP_TASK, schedLiveCJThreadGetHandle())
     rawWriteU64(op + OP_DEADLINE, deadline)
     rawWriteU64(op + OP_REFS, 1u64)
+    rawWriteU64(op + OP_SLOT, opSlot)
+    rawWriteU64(op + OP_GEN, opGen)
+    rawWriteU64(op + OP_UD, ud)
     if (deadline < rawReadU64(state + IO_NEXT_DEADLINE)) { rawWriteU64(state + IO_NEXT_DEADLINE, deadline) }
     // The owner cannot harvest until Mcall has saved this CJThread.
     let _ = schedLiveCJThreadPark(0u64, 0u32, 0u64)
@@ -216,9 +292,12 @@ func checkCancellations(state: UInt64, exiting: Bool): UInt64 {
             let closing = exiting || (atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64
             let deadline = rawReadU64(op + OP_DEADLINE)
             if (closing || deadline <= now) {
-                if (ioUringPrepCancel(ring, op, op | 1u64)) {
+                let targetUd = rawReadU64(op + OP_UD)
+                let cancelUd = ioUringPackUserData(URING_TAG_ONESHOT_CANCEL, rawReadU64(op + OP_GEN), rawReadU64(op + OP_SLOT))
+                if (ioUringPrepCancel(ring, targetUd, cancelUd)) {
                     rawWriteU32(op + OP_REASON, UInt32(if (closing) { ERRNO_SCHDFD_FD_CLOSING } else { ERRNO_SCHDFD_TIMEOUT }))
-                    rawWriteU64(op + OP_REFS, 2u64)
+                    // Strict `cancel != complete`: wait for BOTH op and cancel CQEs (`in_flight == 2 -> 0`).
+                    rawWriteU64(op + OP_REFS, rawReadU64(op + OP_REFS) + 1u64)
                 } else {
                     next = now // retry on the next pass
                 }
@@ -241,30 +320,45 @@ func drainWorker(state: UInt64): Unit {
     if (head == tail) { return }
     let sch = schedLiveGetCJThreadScheduler()
     var readyCount = 0u32
-    // Consume directly from the shared CQ. Only advance the head after
-    // reading all fields. No scratch arrays or second pass over the CQEs.
+    // Consume directly from the shared CQ using O(1) `(tag, gen, slot)` dispatch.
     while (head != tail) {
         let addr = r.cqes + UInt64(head & r.cqMask) * 16u64
         let cqe = unsafe { CPointer<IoUringCqe>(RawAddr.make(addr).toBytePtr()).read() }
         head++
-        let tag = cqe.userData
-        if (tag == 0u64) {
-            rawWriteU32(state + IO_SEND_RESULT, UInt32(cqe.res))
-        } else if ((tag & 2u64) != 0u64) {
-            streamCompletion(state, tag, cqe.res, cqe.flags)
-        } else {
-            let op = tag & !1u64
-            if (op == tag) { rawWriteU32(op + OP_RESULT, UInt32(cqe.res)) }
-            let refs = rawReadU64(op + OP_REFS) - 1u64
-            rawWriteU64(op + OP_REFS, refs)
-            if (refs == 0u64) {
-                let link = rawReadU64(op + OP_LINK)
-                let next = rawReadU64(op + OP_NEXT)
-                rawWriteU64(link, next)
-                if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
-                rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
-                if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
+        let ud = cqe.userData
+        let tag = ioUringUnpackTag(ud)
+        let gen = ioUringUnpackGen(ud)
+        let slot = ioUringUnpackSlot(ud)
+        if (tag == URING_TAG_FLUSH_SEND) {
+            if (gen == rawReadU64(state + IO_FLUSH_GEN) && slot == 0u64) {
+                rawWriteU32(state + IO_SEND_RESULT, UInt32(cqe.res))
             }
+        } else if (tag == URING_TAG_ONESHOT || tag == URING_TAG_ONESHOT_CANCEL) {
+            if (slot < IO_ENTRIES) {
+                let entryAddr = state + IO_OP_TABLE + slot * 16u64
+                let op = rawReadU64(entryAddr)
+                let curGen = rawReadU64(entryAddr + 8u64)
+                if (!ioUringCqeIsStale(op != 0u64, curGen, slot, ud)) {
+                    if (tag == URING_TAG_ONESHOT) { rawWriteU32(op + OP_RESULT, UInt32(cqe.res)) }
+                    let refs = rawReadU64(op + OP_REFS) - 1u64
+                    rawWriteU64(op + OP_REFS, refs)
+                    if (refs == 0u64) {
+                        let link = rawReadU64(op + OP_LINK)
+                        let next = rawReadU64(op + OP_NEXT)
+                        rawWriteU64(link, next)
+                        if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
+                        releaseOpSlot(state, slot)
+                        rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
+                        if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
+                    }
+                }
+            }
+        } else if (tag == URING_TAG_ACCEPT || tag == URING_TAG_POLL ||
+            tag == URING_TAG_RECV || tag == URING_TAG_CANCEL) {
+            streamCompletion(state, tag, gen, slot, ud, cqe.res, cqe.flags)
+        } else if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u32) {
+            // Never leak a PBUF_RING buffer ID even on an unexpected CQE.
+            returnBuffer(state, UInt16(cqe.flags >> IORING_CQE_BUFFER_SHIFT))
         }
     }
     ringStore(r.cqHead, head)
@@ -317,7 +411,7 @@ func pumpWorkerRing(state: UInt64, mode: UInt64): UInt64 {
 }
 
 // 2-level demand-paged stream slot directory (matching schdfd.cj):
-// 2048 L1 pointers (16 KiB) -> lazy 1024 * ST_SIZE (128 KiB) L2 chunks per fd range.
+// 2048 L1 pointers (16 KiB) -> lazy 1024 * ST_SIZE (256 KiB) L2 chunks per fd range.
 const ST_L1_COUNT: UInt64 = 2048u64
 const ST_L1_BYTES: UInt64 = ST_L1_COUNT * 8u64
 const ST_L2_BITS: UInt64 = 10u64
@@ -375,15 +469,29 @@ func streamUnlock(addr: UInt64): Unit {
     atomicStoreReleaseU32(netU32Ptr(addr), 0u32)
 }
 
+// Arms multishot ACCEPT or multishot POLL_ADD (0 PBUF_RING buffers pinned on idle
+// or high-connection sockets, preventing ENOBUFS storms past 128 connections).
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func armStream(ring: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
-    if (kind == IO_ACCEPT) { return ioUringPrepAcceptMultishot(ring, fd, st | 2u64) }
-    return ioUringPrepRecvMultishot(ring, fd, st | 2u64)
+func armStreamWithUd(ring: UInt64, fd: Int32, kind: Int32, ud: UInt64): Bool {
+    if (kind == IO_ACCEPT) { return ioUringPrepAcceptMultishot(ring, fd, ud) }
+    if (kind == IO_POLL_READ) {
+        return ioUringPrepPollAddMultishot(ring, fd, EPOLLIN | EPOLLRDHUP, ud)
+    }
+    return ioUringPrepRecvMultishot(ring, fd, ud)
 }
 
-// Both accept and split receive now arm with the Schdfd read lock and
-// ST_LOCK held. The stream holds no reference to an SDK array.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func streamTagForKind(kind: Int32): UInt64 {
+    if (kind == IO_ACCEPT) { return URING_TAG_ACCEPT }
+    if (kind == IO_POLL_READ) { return URING_TAG_POLL }
+    return URING_TAG_RECV
+}
+
+// Both accept and split receive arm with the Schdfd read lock and ST_LOCK held.
+// TCP read waits use multishot POLL_ADD (`IO_POLL_READ`) so zero PBUF_RING slots
+// are ever pinned by idle sockets; callers read directly into their own buffers.
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
@@ -391,26 +499,16 @@ func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     let ring = rawReadU64(state + IO_RING)
     let entry = getSchdfdEntry(fd, false)
     if (entry == 0u64) { return false }
-    // Accept and one-shot I/O need no payload pool. Only allocate it
-    // when an empty TCP read is about to park on this issuer.
-    if (kind == IO_READ && unsafe { ringPtr(ring).read().buffers } == 0u64) {
-        if (rawReadU32(state + IO_POOL_TRIED) != 0u32) { return false }
-        rawWriteU32(state + IO_POOL_TRIED, 1u32)
-        if (!ioUringProbeCapabilities().hasBufRing) { return false }
-        let data = vmemCommitAnon(POOL_BYTES)
-        if (data == 0u64) { return false }
-        if (!ioUringRegisterBufRing(ring, 1u16, UInt32(POOL_ENTRIES), data, UInt32(POOL_STRIDE))) {
-            let _ = vmemRelease(data, POOL_BYTES)
-            return false
-        }
-    }
+    let streamKind = if (kind == IO_READ) { IO_POLL_READ } else { kind }
     let ref = netU64Ptr(entry + FD_OFF_REF)
     while (true) {
         let old = atomicLoadAcquireU64(ref)
         if (old == 0u64 || (old & SCHDFD_CLOSING_BIT) != 0u64) { return false }
         if (atomicCasBoolU64(ref, old, old + 1u64)) { break }
     }
-    if (!armStream(ring, st, fd, kind)) {
+    let gen = ioUringNextGen(rawReadU64(st + ST_GEN))
+    let ud = ioUringPackUserData(streamTagForKind(streamKind), gen, UInt64(fd))
+    if (!armStreamWithUd(ring, fd, streamKind, ud)) {
         schdfdDropRef(entry)
         return false
     }
@@ -419,9 +517,14 @@ func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
     rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) + 1u64)
     rawWriteU64(st + ST_OWNER, state)
     rawWriteU64(st + ST_ENTRY, entry)
-    rawWriteU32(st + ST_KIND, UInt32(kind))
+    rawWriteU32(st + ST_KIND, UInt32(streamKind))
     rawWriteU32(st + ST_FLAGS, ST_ARMED)
     rawWriteU32(st + ST_ERROR, UInt32(IO_FALLBACK))
+    rawWriteU32(st + ST_INFLIGHT, 1u32)
+    rawWriteU64(st + ST_GEN, gen)
+    rawWriteU64(st + ST_ARMED_UD, ud)
+    rawWriteU32(st + ST_POLL_READY, 0u32)
+    rawWriteU32(st + ST_POLL_EVENTS, 0u32)
     return true
 }
 
@@ -430,10 +533,12 @@ func startStream(state: UInt64, st: UInt64, fd: Int32, kind: Int32): Bool {
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func returnBuffer(state: UInt64, id: UInt16): Unit {
+    let ring = rawReadU64(state + IO_RING)
+    if (ring == 0u64) { return }
+    let r = unsafe { ringPtr(ring).read() }
+    if (r.buffers == 0u64 || UInt32(id) >= r.count) { return }
     streamLock(state + IO_POOL_LOCK)
-    // The worker consumes each CQE once and removes a node exactly once.
-    // Only public drain/recycle callers need the extra ownership bitmap.
-    ringProvide(unsafe { ringPtr(rawReadU64(state + IO_RING)).read() }, id)
+    ringProvide(r, id)
     streamUnlock(state + IO_POOL_LOCK)
 }
 
@@ -459,6 +564,12 @@ func popStream(st: UInt64, node: UInt64): Unit {
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32): Int32 {
+    if (Int32(rawReadU32(st + ST_KIND)) == IO_POLL_READ) {
+        // Multishot POLL_ADD never prefetches bytes into a PBUF_RING; clear
+        // sticky readiness and let the caller read directly into its buffer.
+        rawWriteU32(st + ST_POLL_READY, 0u32)
+        return IO_FALLBACK
+    }
     let node = rawReadU64(st + ST_HEAD)
     if (node == 0u64) {
         let err = Int32(rawReadU32(st + ST_ERROR))
@@ -497,6 +608,7 @@ func takeStream(st: UInt64, kind: Int32, buf: UInt64, len: UInt32, flags: Int32)
 
 // A detached slot can still carry the last split read or migration hint.
 // Schdfd has drained its references and close has not yet released the fd.
+// Preserve ST_GEN so recycled slots never collide with stale CQEs.
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func resetStreamHints(_: Int32): Unit {}
@@ -510,12 +622,14 @@ func resetStreamHints(fd: Int32): Unit {
     if (rawReadU64(st + ST_OWNER) == 0u64) {
         rawWriteU32(st + ST_FLAGS, 0u32)
         rawWriteU32(st + ST_SKIP, 0u32)
+        rawWriteU32(st + ST_POLL_READY, 0u32)
+        rawWriteU32(st + ST_POLL_EVENTS, 0u32)
     }
     streamUnlock(st + ST_LOCK)
 }
 
-// Restrict prefetch to an ordinary split TCP read that actually missed.
-// A standalone readiness wait must leave the bytes on the socket.
+// Record a split TCP read miss so the subsequent wait can arm multishot POLL_ADD.
+// Does not require PBUF_RING because idle waits never pin provided buffers.
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func noteReadMiss(_: Int32, _: Int32): Unit {}
@@ -524,12 +638,10 @@ func noteReadMiss(_: Int32, _: Int32): Unit {}
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func noteReadMiss(fd: Int32, flags: Int32): Unit {
     if (!hasStreamTable()) {
-        // A client may never have called accept. Probe once, without
-        // setting up any worker resources until the caller really waits.
         let bits = atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_ringCaps) })
         if ((bits & PROBED) != 0u64 && (bits & FORCED) == 0u64) { return }
         let caps = ioUringProbeCapabilities()
-        if (!caps.forced || !caps.supported || !caps.hasBufRing ||
+        if (!caps.forced || !caps.supported ||
             (caps.features & IORING_FEAT_NODROP) == 0u32 || !ensureStreams()) { return }
     }
     let st = streamSlot(fd, true)
@@ -587,7 +699,7 @@ func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, 
             streamUnlock(st + ST_LOCK)
             return IO_FALLBACK
         }
-    } else if (rawReadU64(st + ST_HEAD) == 0u64 && start) {
+    } else if (rawReadU64(st + ST_HEAD) == 0u64 && Int32(rawReadU32(st + ST_KIND)) != IO_POLL_READ && start) {
         pollStream(st, owner)
     }
     let result = takeStream(st, kind, buf, len, flags)
@@ -603,7 +715,9 @@ func streamRead(fd: Int32, kind: Int32, buf: UInt64, len: UInt32, flags: Int32, 
 func streamReady(st: UInt64): UInt64 {
     streamLock(st + ST_LOCK)
     let ready = rawReadU64(st + ST_OWNER) == 0u64 || rawReadU64(st + ST_HEAD) != 0u64 ||
+        rawReadU32(st + ST_POLL_READY) != 0u32 ||
         Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK
+    if (rawReadU32(st + ST_POLL_READY) != 0u32) { rawWriteU32(st + ST_POLL_READY, 0u32) }
     streamUnlock(st + ST_LOCK)
     return if (ready) { 1u64 } else { 0u64 }
 }
@@ -626,7 +740,7 @@ func wakeStream(st: UInt64, waiter: UInt64, err: Int32): Unit {
 func streamWait(_: Int32, _: UInt64, _: Bool): Int32 { return IO_FALLBACK }
 
 // Caller owns the Schdfd read lock. Migration must wait for the final
-// shot before switching to epoll, or the old receiver can steal bytes.
+// shot before switching to epoll, or the old receiver can race readiness.
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
@@ -647,7 +761,16 @@ func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
         }
         owner = state
     }
+    if (rawReadU32(st + ST_POLL_READY) != 0u32) {
+        rawWriteU32(st + ST_POLL_READY, 0u32)
+        streamUnlock(st + ST_LOCK)
+        return 0i32
+    }
     if (rawReadU64(st + ST_HEAD) != 0u64 || Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK) {
+        if (Int32(rawReadU32(st + ST_KIND)) == IO_POLL_READ && Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK) {
+            rawWriteU32(st + ST_ERROR, UInt32(IO_FALLBACK))
+            rescanOwner(st)
+        }
         streamUnlock(st + ST_LOCK)
         return 0i32
     }
@@ -704,53 +827,118 @@ func streamWait(fd: Int32, ns: UInt64, arm: Bool): Int32 {
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32): Unit {
-    let st = tag & !3u64
+func streamCompletion(
+    state: UInt64,
+    tag: UInt64,
+    gen: UInt64,
+    slot: UInt64,
+    ud: UInt64,
+    result: Int32,
+    flags: UInt32
+): Unit {
+    let st = streamSlot(Int32(slot), false)
+    if (st == 0u64) {
+        if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
+            returnBuffer(state, UInt16(flags >> IORING_CQE_BUFFER_SHIFT))
+        }
+        if (tag == URING_TAG_ACCEPT && result >= 0i32) { let _ = sysClose(result) }
+        return
+    }
     streamLock(st + ST_LOCK)
-    var status = rawReadU32(st + ST_FLAGS)
-    if ((tag & 1u64) != 0u64) {
-        rawWriteU32(st + ST_FLAGS, status & !ST_CANCEL)
-        rescanOwner(st)
+    let owner = rawReadU64(st + ST_OWNER)
+    let curGen = rawReadU64(st + ST_GEN)
+    if (owner != state || ioUringCqeIsStale(true, curGen, slot, ud)) {
         streamUnlock(st + ST_LOCK)
+        if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
+            returnBuffer(state, UInt16(flags >> IORING_CQE_BUFFER_SHIFT))
+        }
+        if (tag == URING_TAG_ACCEPT && result >= 0i32) { let _ = sysClose(result) }
+        return
+    }
+    var status = rawReadU32(st + ST_FLAGS)
+    if (tag == URING_TAG_CANCEL) {
+        // Strict `cancel != complete`: clear ST_CANCEL and decrement in_flight,
+        // leaving ST_ARMED intact until the terminal (!MORE) op CQE arrives.
+        if ((status & ST_CANCEL) != 0u32) {
+            rawWriteU32(st + ST_FLAGS, status & !ST_CANCEL)
+            let inf = rawReadU32(st + ST_INFLIGHT)
+            if (inf > 0u32) { rawWriteU32(st + ST_INFLIGHT, inf - 1u32) }
+            rescanOwner(st)
+        }
+        streamUnlock(st + ST_LOCK)
+        return
+    }
+    if ((status & ST_ARMED) == 0u32 || rawReadU64(st + ST_ARMED_UD) != ud) {
+        streamUnlock(st + ST_LOCK)
+        if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
+            returnBuffer(state, UInt16(flags >> IORING_CQE_BUFFER_SHIFT))
+        }
+        if (tag == URING_TAG_ACCEPT && result >= 0i32) { let _ = sysClose(result) }
         return
     }
     let ring = rawReadU64(state + IO_RING)
     let kind = Int32(rawReadU32(st + ST_KIND))
-    let got = if (kind == IO_ACCEPT) { result >= 0i32 } else { result > 0i32 }
+    var ready = false
     var node = 0u64
-    if (kind == IO_ACCEPT && got) {
-        if (result <= SCHDFD_MAX_FD) {
-            let childSt = streamSlot(result, true)
-            if (childSt != 0u64) {
-                node = childSt + ST_ACCEPT_NODE
+    var got = false
+    if (kind == IO_POLL_READ) {
+        if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
+            returnBuffer(state, UInt16(flags >> IORING_CQE_BUFFER_SHIFT))
+        }
+        got = result > 0i32
+        if (got) {
+            rawWriteU32(st + ST_POLL_EVENTS, UInt32(result))
+            ready = true
+            if (rawReadU64(st + ST_WAITER) == 0u64) {
+                rawWriteU32(st + ST_POLL_READY, 1u32)
+            }
+        }
+    } else {
+        got = if (kind == IO_ACCEPT) { result >= 0i32 } else { result > 0i32 }
+        if (kind == IO_ACCEPT && got) {
+            if (result <= SCHDFD_MAX_FD) {
+                let childSt = streamSlot(result, true)
+                if (childSt != 0u64) {
+                    node = childSt + ST_ACCEPT_NODE
+                } else {
+                    let _ = sysClose(result)
+                    rawWriteU32(st + ST_ERROR, UInt32(-ERRNO_SOCK_FD_NUM_OVER_LIMIT))
+                }
             } else {
                 let _ = sysClose(result)
                 rawWriteU32(st + ST_ERROR, UInt32(-ERRNO_SOCK_FD_NUM_OVER_LIMIT))
             }
-        } else {
-            let _ = sysClose(result)
-            rawWriteU32(st + ST_ERROR, UInt32(-ERRNO_SOCK_FD_NUM_OVER_LIMIT))
+        } else if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
+            let id = flags >> IORING_CQE_BUFFER_SHIFT
+            if (got) {
+                node = unsafe { ringPtr(ring).read().data } + POOL_DATA + UInt64(id) * 16u64
+            } else {
+                returnBuffer(state, UInt16(id))
+            }
         }
-    } else if ((flags & IORING_CQE_F_BUFFER) != 0u32) {
-        let id = flags >> IORING_CQE_BUFFER_SHIFT
-        if (got) {
-            node = unsafe { ringPtr(ring).read().data } + POOL_DATA + UInt64(id) * 16u64
-        } else {
-            returnBuffer(state, UInt16(id))
+        if (node != 0u64) {
+            rawWriteU64(node, 0u64)
+            rawWriteU64(node + 8u64, UInt64(result))
+            let tail = rawReadU64(st + ST_TAIL)
+            if (tail != 0u64) { rawWriteU64(tail, node) } else { rawWriteU64(st + ST_HEAD, node) }
+            rawWriteU64(st + ST_TAIL, node)
         }
-    }
-    if (node != 0u64) {
-        rawWriteU64(node, 0u64)
-        rawWriteU64(node + 8u64, UInt64(result))
-        let tail = rawReadU64(st + ST_TAIL)
-        if (tail != 0u64) { rawWriteU64(tail, node) } else { rawWriteU64(st + ST_HEAD, node) }
-        rawWriteU64(st + ST_TAIL, node)
     }
     if ((flags & IORING_CQE_F_MORE) == 0u32) {
         status = status & !ST_ARMED
+        rawWriteU64(st + ST_ARMED_UD, 0u64)
+        let inf = rawReadU32(st + ST_INFLIGHT)
+        if (inf > 0u32) { rawWriteU32(st + ST_INFLIGHT, inf - 1u32) }
         let fd = Int32(rawReadU32(rawReadU64(st + ST_ENTRY) + FD_OFF_FDVAL))
-        if (got && (status & ST_RETIRE) == 0u32 && armStream(ring, st, fd, kind)) {
-            status = status | ST_ARMED
+        if (got && (status & ST_RETIRE) == 0u32) {
+            let nextGen = ioUringNextGen(gen)
+            let nextUd = ioUringPackUserData(streamTagForKind(kind), nextGen, UInt64(fd))
+            if (armStreamWithUd(ring, fd, kind, nextUd)) {
+                status = status | ST_ARMED
+                rawWriteU64(st + ST_GEN, nextGen)
+                rawWriteU64(st + ST_ARMED_UD, nextUd)
+                rawWriteU32(st + ST_INFLIGHT, rawReadU32(st + ST_INFLIGHT) + 1u32)
+            }
         } else if (!got && result != -125i32 && result != -105i32 && result != -SYS_EINVAL &&
             result != -95i32 && result != -SYS_EINTR && result != -SYS_EAGAIN) {
             rawWriteU32(st + ST_ERROR, UInt32(result))
@@ -760,7 +948,7 @@ func streamCompletion(state: UInt64, tag: UInt64, result: Int32, flags: UInt32):
     }
     // A terminal failure such as ENOBUFS has no readable bytes. Wake
     // on detach in that case, after the owner has relinquished the fd.
-    let ready = node != 0u64 || Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK
+    if (node != 0u64 || Int32(rawReadU32(st + ST_ERROR)) != IO_FALLBACK) { ready = true }
     let waiter = rawReadU64(st + ST_WAITER)
     if (ready) { rawWriteU64(st + ST_WAITER, 0u64) }
     streamUnlock(st + ST_LOCK)
@@ -781,8 +969,13 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
         var status = rawReadU32(st + ST_FLAGS)
         if (closing) { status = status | ST_RETIRE }
         if ((status & (ST_ARMED | ST_RETIRE | ST_CANCEL)) == (ST_ARMED | ST_RETIRE)) {
-            if (ioUringPrepCancel(ring, st | 2u64, st | 3u64)) {
+            let targetUd = rawReadU64(st + ST_ARMED_UD)
+            let fd = Int32(rawReadU32(entry + FD_OFF_FDVAL))
+            let cancelUd = ioUringPackUserData(URING_TAG_CANCEL, rawReadU64(st + ST_GEN), UInt64(fd))
+            if (targetUd != 0u64 && ioUringPrepCancel(ring, targetUd, cancelUd)) {
+                // Strict `cancel != complete`: keep ST_ARMED set and count the cancel SQE.
                 status = status | ST_CANCEL
+                rawWriteU32(st + ST_INFLIGHT, rawReadU32(st + ST_INFLIGHT) + 1u32)
             } else {
                 rescanOwner(st)
             }
@@ -794,7 +987,7 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
                 let next = rawReadU64(node)
                 if (Int32(rawReadU32(st + ST_KIND)) == IO_ACCEPT) {
                     let _ = sysClose(Int32(rawReadU32(node + 8u64)))
-                } else {
+                } else if (Int32(rawReadU32(st + ST_KIND)) != IO_POLL_READ) {
                     let base = unsafe { ringPtr(ring).read().data }
                     returnBuffer(state, UInt16((node - base - POOL_DATA) / 16u64))
                 }
@@ -803,10 +996,17 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
             rawWriteU64(st + ST_HEAD, 0u64)
             rawWriteU64(st + ST_TAIL, 0u64)
         }
-        if ((status & (ST_ARMED | ST_CANCEL)) == 0u32 && (closing ||
+        // Strict teardown gate: NEVER recycle FD/slot until `in_flight == 0`
+        // (both terminal op CQE and cancel CQE have completed).
+        if (rawReadU32(st + ST_INFLIGHT) == 0u32 && (status & (ST_ARMED | ST_CANCEL)) == 0u32 && (closing ||
             (rawReadU64(st + ST_HEAD) == 0u64 && Int32(rawReadU32(st + ST_ERROR)) == IO_FALLBACK))) {
             rawWriteU64(link, rawReadU64(st + ST_NEXT))
             rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
+            // Bump generation before detaching so any belated CQE is rejected in O(1).
+            rawWriteU64(st + ST_GEN, ioUringNextGen(rawReadU64(st + ST_GEN)))
+            rawWriteU64(st + ST_ARMED_UD, 0u64)
+            rawWriteU32(st + ST_POLL_READY, 0u32)
+            rawWriteU32(st + ST_POLL_EVENTS, 0u32)
             // Complete the local waiter before handing the slot to a
             // different issuer. Remote waiters use the stable queue.
             let waiter = rawReadU64(st + ST_WAITER)
@@ -816,7 +1016,8 @@ func retireStreams(state: UInt64, exiting: Bool, now: UInt64): UInt64 {
             // A stolen reader has just paid for cancellation. Let shared
             // readiness handle a short burst before binding to another
             // issuer. Keep the single retry on unsupported operations.
-            let moved = (status & ST_RETIRE) != 0u32 && rawReadU32(st + ST_KIND) == UInt32(IO_READ)
+            let sk = Int32(rawReadU32(st + ST_KIND))
+            let moved = (status & ST_RETIRE) != 0u32 && (sk == IO_READ || sk == IO_POLL_READ)
             rawWriteU32(st + ST_SKIP, if (closing) { 0u32 } else if (moved) { MIGRATION_WAITS } else { 1u32 })
             streamUnlock(st + ST_LOCK)
             wakeStream(st, waiter, if (closing) { ERRNO_SCHDFD_FD_CLOSING } else { 0i32 })
@@ -864,8 +1065,11 @@ func flushWithSend(fd: Int32, buf: UInt64, len: UInt32): Int32 {
     let r = unsafe { ringPtr(ring).read() }
     let tail = rawReadU32(r.sqTail)
     if (tail == ringLoad(r.sqHead) || (r.features & IORING_FEAT_NODROP) == 0u32) { return IO_FALLBACK }
+    let fgen = ioUringNextGen(rawReadU64(state + IO_FLUSH_GEN))
+    rawWriteU64(state + IO_FLUSH_GEN, fgen)
+    let ud = ioUringPackUserData(URING_TAG_FLUSH_SEND, fgen, 0u64)
     if (!ringEnqueue(ring, IORING_OP_SEND, fd, buf, len, UInt32(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL),
-        0u64, 0u64, 0u16, false)) { return IO_FALLBACK }
+        ud, 0u64, 0u16, false)) { return IO_FALLBACK }
     rawWriteU32(state + IO_SEND_RESULT, UInt32(IO_FALLBACK))
     let _ = ioUringSubmit(ring)
     // No SQPOLL. A short submission leaves our final SQE unconsumed.

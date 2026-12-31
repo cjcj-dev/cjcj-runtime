@@ -18,6 +18,184 @@ public struct IoUringCaps {
     public var features: UInt32 = 0
 }
 
+// =============================================================================
+// Portable 64-bit `user_data` Packing `(tag, gen, slot)` & Close-Drain State
+// =============================================================================
+//
+// Layout (bits 61..63 stay 0):
+//   bits 58..60 ( 3 bits): operation tag (0..7)
+//   bits 32..57 (26 bits): non-zero generation (1..=0x03FF_FFFF, wraps past 0)
+//   bits  0..31 (32 bits): slot index / raw fd
+public const URING_UD_TAG_SHIFT: UInt64 = 58u64
+public const URING_UD_TAG_MASK: UInt64 = 0x7u64
+public const URING_UD_GEN_SHIFT: UInt64 = 32u64
+public const URING_UD_GEN_MASK: UInt64 = 0x03FF_FFFFu64
+public const URING_UD_SLOT_MASK: UInt64 = 0xFFFF_FFFFu64
+
+public const URING_TAG_FLUSH_SEND: UInt64 = 0u64
+public const URING_TAG_ONESHOT: UInt64 = 1u64
+public const URING_TAG_ONESHOT_CANCEL: UInt64 = 2u64
+public const URING_TAG_ACCEPT: UInt64 = 3u64
+public const URING_TAG_POLL: UInt64 = 4u64
+public const URING_TAG_RECV: UInt64 = 5u64
+public const URING_TAG_CANCEL: UInt64 = 6u64
+public const URING_TAG_TIMEOUT: UInt64 = 7u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringPackUserData(tag: UInt64, gen: UInt64, slot: UInt64): UInt64 {
+    return ((tag & URING_UD_TAG_MASK) << URING_UD_TAG_SHIFT) |
+        ((gen & URING_UD_GEN_MASK) << URING_UD_GEN_SHIFT) |
+        (slot & URING_UD_SLOT_MASK)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringUnpackTag(ud: UInt64): UInt64 {
+    return (ud >> URING_UD_TAG_SHIFT) & URING_UD_TAG_MASK
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringUnpackGen(ud: UInt64): UInt64 {
+    return (ud >> URING_UD_GEN_SHIFT) & URING_UD_GEN_MASK
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringUnpackSlot(ud: UInt64): UInt64 {
+    return ud & URING_UD_SLOT_MASK
+}
+
+// Advances a non-zero 26-bit generation (`1..=URING_UD_GEN_MASK`), wrapping past 0.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringNextGen(cur: UInt64): UInt64 {
+    let g = cur & URING_UD_GEN_MASK
+    return if (g == 0u64 || g >= URING_UD_GEN_MASK) { 1u64 } else { g + 1u64 }
+}
+
+// Zero-alloc O(1) stale-CQE predicate: rejects any CQE whose slot is inactive,
+// out of range, mismatched, or carries a retired generation.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringCqeIsStale(slotLive: Bool, slotGen: UInt64, expectedSlot: UInt64, cqeUd: UInt64): Bool {
+    if (!slotLive) { return true }
+    if (ioUringUnpackSlot(cqeUd) != (expectedSlot & URING_UD_SLOT_MASK)) { return true }
+    return ioUringUnpackGen(cqeUd) != (slotGen & URING_UD_GEN_MASK)
+}
+
+// Pure close-drain state machine enforcing `cancel != complete`:
+// `opArmed` clears only on a terminal (`!more`) op CQE, never on `ASYNC_CANCEL`
+// submission; `cancelPending` clears only on the matching cancel CQE; a slot/FD
+// can be recycled only when `closing && inFlight == 0 && !opArmed && !cancelPending`,
+// at which point `gen` advances so any belated CQE is rejected in O(1).
+@C
+public struct IoUringSlotDrain {
+    public var slot: UInt64 = 0u64
+    public var gen: UInt64 = 1u64
+    public var armedUd: UInt64 = 0u64
+    public var inFlight: UInt32 = 0u32
+    public var live: Bool = false
+    public var closing: Bool = false
+    public var opArmed: Bool = false
+    public var cancelPending: Bool = false
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainInit(slot: UInt64, gen: UInt64): IoUringSlotDrain {
+    var d = IoUringSlotDrain()
+    d.slot = slot & URING_UD_SLOT_MASK
+    let g = gen & URING_UD_GEN_MASK
+    d.gen = if (g == 0u64) { 1u64 } else { g }
+    d.live = true
+    return d
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainArm(d: CPointer<IoUringSlotDrain>, tag: UInt64): UInt64 {
+    unsafe {
+        var s = d.read()
+        if (!s.live || s.closing || s.opArmed) { return 0u64 }
+        let ud = ioUringPackUserData(tag, s.gen, s.slot)
+        s.armedUd = ud
+        s.opArmed = true
+        s.cancelPending = false
+        s.inFlight += 1u32
+        d.write(s)
+        return ud
+    }
+}
+
+// Marks the slot closing and returns `(targetUd, cancelUd)` if an `ASYNC_CANCEL`
+// SQE must be submitted. Does NOT decrement `inFlight` or clear `opArmed`!
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainBeginClose(d: CPointer<IoUringSlotDrain>): (UInt64, UInt64) {
+    unsafe {
+        var s = d.read()
+        s.closing = true
+        if (s.opArmed && !s.cancelPending && s.armedUd != 0u64) {
+            s.cancelPending = true
+            s.inFlight += 1u32
+            let target = s.armedUd
+            let cancelUd = ioUringPackUserData(URING_TAG_CANCEL, s.gen, s.slot)
+            d.write(s)
+            return (target, cancelUd)
+        }
+        d.write(s)
+        return (0u64, 0u64)
+    }
+}
+
+// Processes an op CQE (`!more` is terminal). Returns `true` if accepted (live),
+// `false` if stale.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainOnOpCqe(d: CPointer<IoUringSlotDrain>, cqeUd: UInt64, more: Bool): Bool {
+    unsafe {
+        var s = d.read()
+        if (ioUringCqeIsStale(s.live, s.gen, s.slot, cqeUd) || !s.opArmed || cqeUd != s.armedUd) {
+            return false
+        }
+        if (!more) {
+            s.opArmed = false
+            s.armedUd = 0u64
+            if (s.inFlight > 0u32) { s.inFlight -= 1u32 }
+            d.write(s)
+        }
+        return true
+    }
+}
+
+// Processes a `URING_TAG_CANCEL` CQE. Returns `true` if accepted (live), `false` if stale.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainOnCancelCqe(d: CPointer<IoUringSlotDrain>, cqeUd: UInt64): Bool {
+    unsafe {
+        var s = d.read()
+        if (ioUringUnpackTag(cqeUd) != URING_TAG_CANCEL ||
+            ioUringCqeIsStale(s.live, s.gen, s.slot, cqeUd) || !s.cancelPending) {
+            return false
+        }
+        s.cancelPending = false
+        if (s.inFlight > 0u32) { s.inFlight -= 1u32 }
+        d.write(s)
+        return true
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func ioUringDrainCanRecycle(s: IoUringSlotDrain): Bool {
+    return s.closing && s.inFlight == 0u32 && !s.opArmed && !s.cancelPending
+}
+
+// Recycles a drained slot (`inFlight == 0`), bumping `gen` so any belated CQE is stale.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringDrainRecycle(d: CPointer<IoUringSlotDrain>): Bool {
+    unsafe {
+        var s = d.read()
+        if (!ioUringDrainCanRecycle(s)) { return false }
+        s.gen = ioUringNextGen(s.gen)
+        s.live = false
+        s.closing = false
+        s.armedUd = 0u64
+        d.write(s)
+        return true
+    }
+}
+
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringProbeCapabilities(): IoUringCaps { return IoUringCaps() }
@@ -323,6 +501,15 @@ public func ioUringPrepNop(ring: UInt64, userData: UInt64): Bool {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringPrepPollAdd(ring: UInt64, fd: Int32, events: UInt32, userData: UInt64): Bool {
     return ringEnqueue(ring, IORING_OP_POLL_ADD, fd, 0u64, 0u32, events,
+        userData, 0u64, 0u16, false)
+}
+
+// Multishot POLL_ADD (`IORING_POLL_ADD_MULTI` in `sqe->len`): monitors readiness
+// without pinning any PBUF_RING buffers on idle or high-connection sockets.
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepPollAddMultishot(ring: UInt64, fd: Int32, events: UInt32, userData: UInt64): Bool {
+    return ringEnqueue(ring, IORING_OP_POLL_ADD, fd, 0u64, IORING_POLL_ADD_MULTI, events,
         userData, 0u64, 0u16, false)
 }
 

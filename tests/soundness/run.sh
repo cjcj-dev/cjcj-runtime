@@ -250,7 +250,8 @@ for name in heapLayout threadLayout schedulerLayout \
     syncStarvingHandoffNoSteal syncWave15FormalFixes timerPeriodicStopAndResetMoving \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
-    binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes; do
+    binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes \
+    widthControllerAndDisarm iouringUserDataAndDrain; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

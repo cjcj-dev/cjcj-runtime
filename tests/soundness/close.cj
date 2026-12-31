@@ -118,3 +118,182 @@ func sockBufDoubleClose(): Int32 {
     let _ = netPalClose(fds[1])
     return 0i32
 }
+
+// Soundness checks for io_uring 64-bit (tag, gen, slot) user_data packing,
+// O(1) stale-CQE rejection, strict `cancel != complete` close-drain accounting,
+// and >128-socket multishot POLL_ADD with zero PBUF_RING pinning / zero ENOBUFS.
+@C
+func iouringUserDataAndDrain(): Int32 {
+    // 1. Pack / unpack roundtrip across all 8 tags, 26-bit gen, and 32-bit slot.
+    var t = 0u64
+    while (t < 8u64) {
+        let g = if (t == 0u64) { 1u64 } else if (t == 7u64) { URING_UD_GEN_MASK } else { (t * 0x0012_3456u64) & URING_UD_GEN_MASK }
+        let s = if (t == 7u64) { URING_UD_SLOT_MASK } else { t * 100_003u64 }
+        let ud = ioUringPackUserData(t, g, s)
+        if ((ud >> 61u64) != 0u64) { return 1i32 }
+        if (ioUringUnpackTag(ud) != t || ioUringUnpackGen(ud) != g || ioUringUnpackSlot(ud) != s) {
+            return 2i32
+        }
+        t += 1u64
+    }
+    // 26-bit generation wraps past 0 (`0 -> 1`, `URING_UD_GEN_MASK -> 1`).
+    if (ioUringNextGen(0u64) != 1u64 || ioUringNextGen(1u64) != 2u64 ||
+        ioUringNextGen(URING_UD_GEN_MASK) != 1u64) { return 3i32 }
+
+    // 2. Zero-alloc O(1) stale-CQE filtering.
+    let liveUd = ioUringPackUserData(URING_TAG_POLL, 42u64, 17u64)
+    if (ioUringCqeIsStale(true, 42u64, 17u64, liveUd)) { return 4i32 }
+    if (!ioUringCqeIsStale(false, 42u64, 17u64, liveUd)) { return 5i32 }
+    if (!ioUringCqeIsStale(true, 43u64, 17u64, liveUd)) { return 6i32 }
+    if (!ioUringCqeIsStale(true, 42u64, 18u64, liveUd)) { return 7i32 }
+
+    // 3. Strict `cancel != complete` teardown: Order A (cancel CQE before terminal op CQE).
+    var dA = ioUringDrainInit(99u64, 1u64)
+    let pA = unsafe { CPointer<IoUringSlotDrain>(inout dA) }
+    let opUdA = ioUringDrainArm(pA, URING_TAG_POLL)
+    if (opUdA == 0u64 || dA.inFlight != 1u32 || !dA.opArmed) { return 8i32 }
+    let (tgtA, canUdA) = ioUringDrainBeginClose(pA)
+    if (tgtA != opUdA || ioUringUnpackTag(canUdA) != URING_TAG_CANCEL ||
+        dA.inFlight != 2u32 || !dA.opArmed || !dA.cancelPending) { return 9i32 }
+    // Cannot recycle while inFlight == 2.
+    if (ioUringDrainCanRecycle(dA) || ioUringDrainRecycle(pA)) { return 10i32 }
+    // Cancel CQE arrives first -> inFlight 2 -> 1, opArmed STILL true, cannot recycle!
+    if (!ioUringDrainOnCancelCqe(pA, canUdA) || dA.inFlight != 1u32 || !dA.opArmed ||
+        dA.cancelPending || ioUringDrainCanRecycle(dA)) { return 11i32 }
+    // Non-terminal multishot (`more=true`) op CQE leaves inFlight == 1, still cannot recycle!
+    if (!ioUringDrainOnOpCqe(pA, opUdA, true) || dA.inFlight != 1u32 || ioUringDrainCanRecycle(dA)) {
+        return 12i32
+    }
+    // Terminal (`more=false`) op CQE drops inFlight 1 -> 0 -> now recyclable!
+    if (!ioUringDrainOnOpCqe(pA, opUdA, false) || dA.inFlight != 0u32 || !ioUringDrainCanRecycle(dA)) {
+        return 13i32
+    }
+    if (!ioUringDrainRecycle(pA) || dA.gen != 2u64 || dA.live) { return 14i32 }
+    // Belated CQE with old generation must be rejected as stale!
+    if (ioUringDrainOnOpCqe(pA, opUdA, false) || ioUringDrainOnCancelCqe(pA, canUdA)) { return 15i32 }
+
+    // 4. Strict `cancel != complete` teardown: Order B (terminal op CQE before cancel CQE).
+    var dB = ioUringDrainInit(100u64, URING_UD_GEN_MASK)
+    let pB = unsafe { CPointer<IoUringSlotDrain>(inout dB) }
+    let opUdB = ioUringDrainArm(pB, URING_TAG_ACCEPT)
+    let (_, canUdB) = ioUringDrainBeginClose(pB)
+    if (dB.inFlight != 2u32) { return 16i32 }
+    // Op CQE arrives first -> inFlight 2 -> 1, still waiting on cancel CQE!
+    if (!ioUringDrainOnOpCqe(pB, opUdB, false) || dB.inFlight != 1u32 || ioUringDrainCanRecycle(dB)) {
+        return 17i32
+    }
+    // Cancel CQE arrives second -> inFlight 1 -> 0 -> recycle wraps gen to 1!
+    if (!ioUringDrainOnCancelCqe(pB, canUdB) || dB.inFlight != 0u32 || !ioUringDrainCanRecycle(dB)) {
+        return 18i32
+    }
+    if (!ioUringDrainRecycle(pB) || dB.gen != 1u64) { return 19i32 }
+
+    // 5. Live Linux multishot POLL_ADD over 160 (>128) sockets with ZERO PBUF_RING buffers:
+    // verifies zero ENOBUFS, exact (tag, gen, fd) matching, and full cancel+drain teardown.
+    if (ioUringIsSupported()) {
+        let ring = ioUringCreate(512u32, false)
+        if (ring == 0u64) { return 20i32 }
+        var rxFds = VArray<Int32, $160>(repeat: -1i32)
+        var txFds = VArray<Int32, $160>(repeat: -1i32)
+        var uds = VArray<UInt64, $160>(repeat: 0u64)
+        var i = 0
+        while (i < 160) {
+            var pair = VArray<Int32, $2>(repeat: -1i32)
+            if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout pair)) } != 0i32) {
+                ioUringDestroy(ring)
+                return 21i32
+            }
+            rxFds[i] = pair[0]
+            txFds[i] = pair[1]
+            let ud = ioUringPackUserData(URING_TAG_POLL, UInt64(i + 1), UInt64(pair[0]))
+            uds[i] = ud
+            if (!ioUringPrepPollAddMultishot(ring, pair[0], 0x2001u32, ud)) { // EPOLLIN | EPOLLRDHUP
+                ioUringDestroy(ring)
+                return 22i32
+            }
+            i += 1
+        }
+        if (ioUringSubmit(ring) != 160i32) {
+            ioUringDestroy(ring)
+            return 23i32
+        }
+        // Wake all 160 sockets: every CQE must match packed (URING_TAG_POLL, i+1, rxFd) with res > 0 (zero ENOBUFS!).
+        var payload = 0x5Au8
+        let pAddr = UInt64(unsafe { CPointer<UInt8>(inout payload).toUIntNative() })
+        i = 0
+        while (i < 160) {
+            if (netPalSendto(txFds[i], pAddr, 1u64, 0i32, 0u64, 0u32).raw != 1) {
+                ioUringDestroy(ring)
+                return 24i32
+            }
+            i += 1
+        }
+        var outUd = VArray<UInt64, $64>(repeat: 0u64)
+        var outRes = VArray<Int32, $64>(repeat: 0i32)
+        var outFlags = VArray<UInt32, $64>(repeat: 0u32)
+        let udPtr = UInt64(unsafe { CPointer<UInt64>(inout outUd).toUIntNative() })
+        let resPtr = UInt64(unsafe { CPointer<Int32>(inout outRes).toUIntNative() })
+        let flgPtr = UInt64(unsafe { CPointer<UInt32>(inout outFlags).toUIntNative() })
+        var seen = 0i32
+        var stillArmed = VArray<Bool, $160>(repeat: true)
+        while (seen < 160i32) {
+            let _ = ioUringSubmitAndWait(ring, 1u32, 1_000_000_000u64)
+            let n = ioUringDrainCqes(ring, udPtr, resPtr, flgPtr, 64u32)
+            if (n == 0u32) { ioUringDestroy(ring); return 25i32 }
+            var k = 0
+            while (k < Int64(n)) {
+                let u = outUd[k]
+                let r = outRes[k]
+                let f = outFlags[k]
+                if (r == -105i32 || r <= 0i32) { ioUringDestroy(ring); return 26i32 } // ENOBUFS or error
+                if (ioUringUnpackTag(u) != URING_TAG_POLL) { ioUringDestroy(ring); return 27i32 }
+                let idx = Int64(ioUringUnpackGen(u) - 1u64)
+                if (idx < 0 || idx >= 160 || Int32(ioUringUnpackSlot(u)) != rxFds[idx]) {
+                    ioUringDestroy(ring)
+                    return 28i32
+                }
+                if ((f & 2u32) == 0u32) { stillArmed[idx] = false } // !IORING_CQE_F_MORE
+                seen += 1i32
+                k += 1
+            }
+        }
+        // Cancel all remaining armed multishot polls and drain until in_flight == 0 before closing FDs!
+        var expectedDrain = 0i32
+        i = 0
+        while (i < 160) {
+            if (stillArmed[i]) {
+                let cancelUd = ioUringPackUserData(URING_TAG_CANCEL, UInt64(i + 1), UInt64(rxFds[i]))
+                if (!ioUringPrepCancel(ring, uds[i], cancelUd)) { ioUringDestroy(ring); return 29i32 }
+                expectedDrain += 2i32 // cancel CQE + terminal op CQE
+            }
+            i += 1
+        }
+        if (expectedDrain > 0i32) {
+            let _ = ioUringSubmit(ring)
+            var drained = 0i32
+            while (drained < expectedDrain) {
+                let _ = ioUringSubmitAndWait(ring, 1u32, 1_000_000_000u64)
+                let n = ioUringDrainCqes(ring, udPtr, resPtr, flgPtr, 64u32)
+                if (n == 0u32) { ioUringDestroy(ring); return 30i32 }
+                var k = 0
+                while (k < Int64(n)) {
+                    let tag = ioUringUnpackTag(outUd[k])
+                    if (tag == URING_TAG_CANCEL) {
+                        drained += 1i32
+                    } else if (tag == URING_TAG_POLL && (outFlags[k] & 2u32) == 0u32) {
+                        drained += 1i32
+                    }
+                    k += 1
+                }
+            }
+        }
+        ioUringDestroy(ring)
+        i = 0
+        while (i < 160) {
+            let _ = netPalClose(rxFds[i])
+            let _ = netPalClose(txFds[i])
+            i += 1
+        }
+    }
+    return 0i32
+}

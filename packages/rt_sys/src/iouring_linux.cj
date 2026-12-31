@@ -69,6 +69,8 @@ public const IORING_CQE_BUFFER_SHIFT: UInt32 = 16
 public const IORING_RECV_MULTISHOT: UInt16 = 2
 @When[os == "Linux" || env == "ohos"]
 public const IORING_ACCEPT_MULTISHOT: UInt16 = 1
+@When[os == "Linux" || env == "ohos"]
+public const IORING_POLL_ADD_MULTI: UInt32 = 1
 
 // Used to read the initial process environment without libc.
 @When[arch == "x86_64" && (os == "Linux" || env == "ohos")]

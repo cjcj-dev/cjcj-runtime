@@ -528,46 +528,47 @@ const THR_POLL_READY = THR_IO_STATE + 8u64
 const THR_RAND = THR_POLL_READY + 512u64 * 8u64
 const THR_TOTAL_ALLOC: UInt64 = THR_RAND + 8u64
 
-// Private Processor layout. Publishing into the single runnext slot
-// displaces its previous task into the FIFO ring shared with thieves.
+// Private Processor layout padded to 128-byte cache lines (Apple Silicon & x86 spatial
+// prefetchers). Publishing into the single runnext slot displaces its previous task into
+// the FIFO ring shared with thieves.
 const PROC_OFF_ID: UInt64 = 0u64                  // UInt32
 const PROC_OFF_RUNNEXT: UInt64 = 16u64            // UInt64 atomic (CJThread*)
 const PROC_OFF_CJT_NEXT: UInt64 = PROC_OFF_RUNNEXT // legacy source alias
 const PROC_OFF_SCHEDULE: UInt64 = 24u64
 
-const PROC_OFF_STATE: UInt64 = 64u64               // UInt32 atomic
-const PROC_OFF_THREAD: UInt64 = 72u64
-const PROC_OFF_PARRAY0: UInt64 = 80u64            // KEY_TIMER = 0
-const PROC_OFF_PARRAY1: UInt64 = 88u64
-const PROC_OFF_PARRAY2: UInt64 = 96u64
-const PROC_OFF_PARRAY3: UInt64 = 104u64
-const PROC_OFF_LAST_SCHED_CNT: UInt64 = 112u64
-const PROC_OFF_LAST_TIME: UInt64 = 120u64
+const PROC_OFF_STATE: UInt64 = 128u64             // UInt32 atomic (own 128B line)
+const PROC_OFF_THREAD: UInt64 = 136u64
+const PROC_OFF_PARRAY0: UInt64 = 144u64           // KEY_TIMER = 0
+const PROC_OFF_PARRAY1: UInt64 = 152u64
+const PROC_OFF_PARRAY2: UInt64 = 160u64
+const PROC_OFF_PARRAY3: UInt64 = 168u64
+const PROC_OFF_LAST_SCHED_CNT: UInt64 = 176u64
+const PROC_OFF_LAST_TIME: UInt64 = 184u64
 
-const PROC_OFF_FNUM: UInt64 = 128u64              // UInt32
-const PROC_OFF_STEAL_CUR: UInt64 = 132u64         // UInt32
-const PROC_OFF_FHEAD_PREV: UInt64 = 136u64
-const PROC_OFF_FHEAD_NEXT: UInt64 = 144u64
-const PROC_OFF_NEXT_TID: UInt64 = 152u64
-const PROC_OFF_END_TID: UInt64 = 160u64
-const PROC_OFF_HANDOFFS: UInt64 = 168u64            // UInt64 atomic
-const PROC_OFF_SCHED_CNT: UInt64 = 176u64
-const PROC_DIRECT = 184u64
+const PROC_OFF_FNUM: UInt64 = 256u64              // UInt32 (own 128B line)
+const PROC_OFF_STEAL_CUR: UInt64 = 260u64         // UInt32
+const PROC_OFF_FHEAD_PREV: UInt64 = 264u64
+const PROC_OFF_FHEAD_NEXT: UInt64 = 272u64
+const PROC_OFF_NEXT_TID: UInt64 = 280u64
+const PROC_OFF_END_TID: UInt64 = 288u64
+const PROC_OFF_HANDOFFS: UInt64 = 296u64          // UInt64 atomic
+const PROC_OFF_SCHED_CNT: UInt64 = 304u64
+const PROC_DIRECT = 312u64
 
-const PROC_OFF_SLAB_LOCK = 192u64
-const PROC_OFF_SLAB_LIST = 200u64
-const PROC_OFF_IDLE_NEXT = 216u64
-const PROC_OFF_INDEX = 224u64 // schedule-relative, unlike the global processor id
-const PROC_OFF_SPARES = 228u64
-const PROC_OFF_CACHE_SLABS = 232u64
+const PROC_OFF_SLAB_LOCK = 384u64                 // own 128B line for cross-P slab reclaim
+const PROC_OFF_SLAB_LIST = 392u64
+const PROC_OFF_IDLE_NEXT = 408u64
+const PROC_OFF_INDEX = 416u64 // schedule-relative, unlike the global processor id
+const PROC_OFF_SPARES = 420u64
+const PROC_OFF_CACHE_SLABS = 424u64
 
-const PROC_OFF_DEQUE: UInt64 = 256u64             // 384B: WorkStealDeque (128B aligned blocks)
+const PROC_OFF_DEQUE: UInt64 = 512u64             // 384B: WorkStealDeque (3 x 128B aligned blocks)
 const PROC_RUNQ_CAP = 512u64
 
-const PROC_OFF_DEQUE_BUF: UInt64 = 640u64         // holds a full two-direction epoll batch
+const PROC_OFF_DEQUE_BUF: UInt64 = 896u64         // holds a full two-direction epoll batch (4096B = 32 x 128B)
 const PROC_TOTAL_SIZE = PROC_OFF_DEQUE_BUF + PROC_RUNQ_CAP * 8u64
 
-// `Schedule` offsets:
+// `Schedule` offsets (hot atomics, locks, and bitmasks isolated on 128-byte cache lines):
 const SCH_OFF_STATE: UInt64 = 0u64                // UInt32 atomic
 const SCH_OFF_TYPE: UInt64 = 4u64                 // Int32
 const SCH_OFF_ALL_PREV: UInt64 = 8u64
@@ -610,27 +611,35 @@ const SCH_IDLE_HEAD = 272u64
 const SCH_DIRECT = 284u64
 const SCH_STARTING = 288u64
 
-const SCH_OFF_THR_SEARCH_NUM: UInt64 = 320u64     // UInt32 atomic
-const SCH_NEED_SPINNING = 324u64
+const SCH_OFF_THR_SEARCH_NUM: UInt64 = 384u64     // UInt32 atomic (own 128B line)
+const SCH_NEED_SPINNING = 388u64
 
-const SCH_OFF_PROC_FREE_NUM: UInt64 = 384u64      // UInt32 atomic
+const SCH_OFF_PROC_FREE_NUM: UInt64 = 512u64      // UInt32 atomic (own 128B line)
 
-const SCH_WAITERS = 448u64
+const SCH_WAITERS = 640u64                        // UInt32 atomic (own 128B line)
 
-const SCH_OFF_RUNQ_LOCK: UInt64 = 512u64           // UInt32 spinlock
-const SCH_OFF_RUNQ_PREV: UInt64 = 520u64
-const SCH_OFF_RUNQ_NEXT: UInt64 = 528u64
+const SCH_OFF_RUNQ_LOCK: UInt64 = 768u64          // UInt32 spinlock (own 128B line)
+const SCH_OFF_RUNQ_PREV: UInt64 = 776u64
+const SCH_OFF_RUNQ_NEXT: UInt64 = 784u64
 
-const SCH_OFF_RUNQ_NUM: UInt64 = 576u64            // UInt64 atomic
+const SCH_OFF_RUNQ_NUM: UInt64 = 896u64           // UInt64 atomic (own 128B line)
 
-const SCH_OFF_GFREE_LOCK: UInt64 = 640u64         // UInt32 spinlock
-const SCH_OFF_GFREE_NUM: UInt64 = 644u64          // UInt32 atomic
-const SCH_OFF_GFREE_PREV: UInt64 = 648u64
-const SCH_OFF_GFREE_NEXT: UInt64 = 656u64
+const SCH_OFF_GFREE_LOCK: UInt64 = 1024u64        // UInt32 spinlock (own 128B line)
+const SCH_OFF_GFREE_NUM: UInt64 = 1028u64         // UInt32 atomic
+const SCH_OFF_GFREE_PREV: UInt64 = 1032u64
+const SCH_OFF_GFREE_NEXT: UInt64 = 1040u64
 
-const SCH_MON_WAIT = 704u64
-const SCH_RETRY = 708u64
-const SCH_MASKS = 768u64 // pairs of idle/timer words per 32 processors
+const SCH_MON_WAIT = 1152u64                      // UInt32 atomic (own 128B line)
+const SCH_RETRY = 1156u64
+
+const SCH_WIDTH_LIMIT: UInt64 = 1280u64           // UInt32 atomic (own 128B line)
+const SCH_WIDTH_RECOMMENDED: UInt64 = 1284u64     // UInt32 atomic
+const SCH_WIDTH_PEFF: UInt64 = 1288u64            // UInt32 atomic
+const SCH_WIDTH_REASON: UInt64 = 1292u64          // UInt32 atomic
+const SCH_WIDTH_PHASE: UInt64 = 1296u64           // UInt32 atomic
+const SCH_WIDTH_STEPS: UInt64 = 1304u64           // UInt64 atomic
+
+const SCH_MASKS = 1408u64 // pairs of idle/timer words per 32 processors (128B aligned)
 
 const IDLE_MASK = 0u64
 const TIMER_MASK = 4u64
@@ -654,12 +663,12 @@ const MGR_OFF_POST_TASK_FN: UInt64 = 144u64
 const MGR_OFF_HIGHER_PRIO_FN: UInt64 = 152u64
 const MGR_OFF_UPDATE_STK_FN: UInt64 = 160u64
 const MGR_OFF_ARK_VM: UInt64 = 168u64
-// Private, cache-line spaced inventory shards. No change to CJ_GScheduleManager.
+// Private, 128-byte cache-line spaced inventory shards. No change to CJ_GScheduleManager.
 public const CJT_SHARDS = 64u64
 public const SHARD_LIST = 8u64
 const SHARD_COUNT = 24u64
 public const MGR_SHARDS_BASE = 256u64
-public const MGR_SHARD_STRIDE = 64u64
+public const MGR_SHARD_STRIDE = 128u64
 const MGR_TOTAL_ALLOC: UInt64 = MGR_SHARDS_BASE + CJT_SHARDS * MGR_SHARD_STRIDE
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
@@ -3177,18 +3186,41 @@ func threadAllocBindProcessor(proc: UInt64, searching: Bool): Bool {
     return bindReserved(rawReadU64(proc + PROC_OFF_SCHEDULE), proc, if (searching) { BIND_SEARCH } else { BIND_DONATE })
 }
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func effectiveWidth(sch: UInt64): UInt64 {
+    let total = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    let lim = UInt64(memLdU32(u64ToU32Ptr(sch + SCH_WIDTH_LIMIT), MEMORY_ORDER_ACQUIRE))
+    if (lim == 0u64 || lim > total) { return total }
+    return lim
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWidthTarget(sch: UInt64): UInt32 {
+    if (sch == 0u64) { return 0u32 }
+    return UInt32(effectiveWidth(sch))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveWidthRecommended(sch: UInt64): UInt32 {
+    if (sch == 0u64) { return 0u32 }
+    let rec = memLdU32(u64ToU32Ptr(sch + SCH_WIDTH_RECOMMENDED), MEMORY_ORDER_ACQUIRE)
+    return if (rec == 0u32) { rawReadU32(sch + SCH_OFF_PROC_NUM) } else { rec }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func startBurst(sch: UInt64): Unit {
     let total = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    let width = effectiveWidth(sch)
     var budget = BATCH_WAKE_LIMIT - 1u32
     while (budget != 0u32) {
         spinLockAddr(sch + SCH_IDLE_LOCK)
         let direct = rawReadU32(sch + SCH_DIRECT)
         let searching = memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE)
         let free = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
+        let active = if (total > UInt64(free)) { total - UInt64(free) } else { 0u64 }
         if (!scheduleLive(sch) || memLdU32(u64ToU32Ptr(sch + SCH_RETRY), MEMORY_ORDER_ACQUIRE) != 0u32 ||
             searching == 0u32 || direct >= BATCH_WAKE_LIMIT - 1u32 || searching + direct >= BATCH_WAKE_LIMIT ||
-            3u64 * UInt64(free) <= 2u64 * total ||
+            active >= width || 3u64 * UInt64(free) <= 2u64 * total ||
             memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) <= UInt64(direct) + 1u64) {
             spinUnlockAddr(sch + SCH_IDLE_LOCK)
             return
@@ -3211,9 +3243,12 @@ func startBurst(sch: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func searchCapacity(sch: UInt64): Bool {
     let total = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    let width = effectiveWidth(sch)
     let spinning = memLdU32(u64ToU32Ptr(sch + SCH_OFF_THR_SEARCH_NUM), MEMORY_ORDER_ACQUIRE)
     let free = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
-    return total >= 2u64 && 2u64 * UInt64(spinning) < total - UInt64(free)
+    let active = if (total > UInt64(free)) { total - UInt64(free) } else { 0u64 }
+    let cap = if (active < width) { active } else { width }
+    return width >= 2u64 && 2u64 * UInt64(spinning) < cap
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -3600,34 +3635,93 @@ func signalSchmon(): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schmonDelay(sch: UInt64, delay: UInt64): UInt64 {
+    let st0 = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+    if (st0 == SCHD_STATE_EXITING || st0 == SCHD_STATE_EXITED) { return 1u64 }
     let idle = u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM)
     let count = rawReadU32(sch + SCH_OFF_PROC_NUM)
     if (memLdU32(idle, MEMORY_ORDER_ACQUIRE) != count) {
         return if (memLdU32(u64ToU32Ptr(sch + SCH_RETRY), MEMORY_ORDER_ACQUIRE) != 0u32) { 1_000_000u64 } else { delay }
     }
-    // Publish the futex wait before rechecking activity and deadlines.
-    memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 1u32, MEMORY_ORDER_SEQ_CST)
+    // Dekker arm/park: publish SCH_MON_WAIT=1 with SEQ_CST before rechecking all
+    // activity, queued work, netpoll waiters, extra schedules, and timer deadlines.
+    // Returning 0u64 disarms schmon cleanly on futex (0% idle CPU) until woken.
+    let monWait = u64ToU32Ptr(sch + SCH_MON_WAIT)
+    memStU32(monWait, 1u32, MEMORY_ORDER_SEQ_CST)
     atomicFence(MEMORY_ORDER_SEQ_CST)
-    if (memLdU32(u64ToU32Ptr(sch + SCH_RETRY), MEMORY_ORDER_ACQUIRE) != 0u32) { return 1_000_000u64 }
-    if (memLdU32(idle, MEMORY_ORDER_SEQ_CST) != count) { return delay }
+    let st1 = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_SEQ_CST)
+    if (st1 == SCHD_STATE_EXITING || st1 == SCHD_STATE_EXITED) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return 1u64
+    }
+    if (memLdU32(u64ToU32Ptr(sch + SCH_RETRY), MEMORY_ORDER_ACQUIRE) != 0u32) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return 1_000_000u64
+    }
+    if (memLdU32(idle, MEMORY_ORDER_SEQ_CST) != count) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return delay
+    }
+    if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_SEQ_CST) != 0u64 ||
+        memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_SEQ_CST) != 0u64) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return delay
+    }
     if (netpollAnyWaiters(sch)) {
         let np = memLdU64(u64ToU64Ptr(sch + SCH_OFF_NP_FD), MEMORY_ORDER_ACQUIRE)
         if (np == 0u64 || memLdU32(u64ToU32Ptr(np + NP_CONSUMER), MEMORY_ORDER_ACQUIRE) != NP_BLOCKING) {
+            memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
             return delay
         }
     }
     let mgr = g_schedMgrPtr
-    if (mgr == 0u64) { return delay }
+    if (mgr == 0u64) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return delay
+    }
     spinLockAddr(mgr + MGR_OFF_SCH_LOCK)
     let head = mgr + MGR_OFF_ALL_SCH_PREV
     let single = rawReadU64(head + 8u64) == sch + SCH_OFF_ALL_PREV && rawReadU64(head) == sch + SCH_OFF_ALL_PREV
     spinUnlockAddr(mgr + MGR_OFF_SCH_LOCK)
-    if (!single) { return delay }
+    if (!single) {
+        memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+        return delay
+    }
     let until = timerEarliest(sch)
-    let now = UInt64(schedMonotonicNanos())
-    if (until != 0u64 && until <= now) { return delay }
-    if (until != 0u64 && until - now < 1_000_000_000u64) { return until - now }
-    return 1_000_000_000u64
+    if (until != 0u64) {
+        let now = UInt64(schedMonotonicNanos())
+        if (until <= now) {
+            memStU32(monWait, 0u32, MEMORY_ORDER_RELEASE)
+            return delay
+        }
+        return until - now
+    }
+    // All workers idle, zero queued work, zero pending timers: disarm indefinitely.
+    return 0u64
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonStepWidthController(
+    sch: UInt64,
+    ctl: CPointer<WidthController>,
+    now: UInt64
+): UInt64 {
+    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    let free = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
+    let snap = widthSampleHost(now, pnum)
+    var obs = WidthCtlObs()
+    obs.hasBacklog = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64 ||
+        memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_ACQUIRE) != 0u64
+    obs.busySlots = if (pnum > free) { pnum - free } else { 0u32 }
+    obs.totalSlots = pnum
+    let dec = widthCtlStep(ctl, snap, obs)
+    let applied = if (dec.appliedTarget == 0u32) { 1u32 } else if (dec.appliedTarget > pnum) { pnum } else { dec.appliedTarget }
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_LIMIT), applied, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_RECOMMENDED), dec.recommendedTarget, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_PEFF), dec.pEffInt, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_REASON), dec.reason, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_PHASE), dec.phase, MEMORY_ORDER_RELEASE)
+    memStU64(u64ToU64Ptr(sch + SCH_WIDTH_STEPS), unsafe { ctl.read().steps }, MEMORY_ORDER_RELEASE)
+    return if (dec.nextEpochNs > !0u64 - now) { !0u64 } else { now + dec.nextEpochNs }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -3637,6 +3731,10 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
     var delay = 20_000u64
     var idle = 0u32
     var lastPoll = 0u64
+    let initPnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    let bootNow = UInt64(schedMonotonicNanos())
+    var widthCtl = widthCtlInit(widthCtlDefaultConfig(initPnum), bootNow ^ sch)
+    var nextCtlNs = 0u64
     while (true) {
         let curW = memLdU32(unsafe { CPointer<UInt32>(inout g_schmonSleepWord) }, MEMORY_ORDER_ACQUIRE)
         let st = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
@@ -3648,6 +3746,11 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
             delay = if (delay > 5_000_000u64) { 10_000_000u64 } else { delay * 2u64 }
         }
         let sleep = schmonDelay(sch, delay)
+        let stPre = memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE)
+        if (stPre == SCHD_STATE_EXITING || stPre == SCHD_STATE_EXITED) {
+            memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 0u32, MEMORY_ORDER_RELEASE)
+            break
+        }
         let token = workerCall(MN_ENTER_SAFE, 0u64, 0u64)
         let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), curW, sleep)
         memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 0u32, MEMORY_ORDER_RELEASE)
@@ -3661,6 +3764,11 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
             break
         }
         let now = UInt64(schedMonotonicNanos())
+        // Adaptive cgroup v2 / PSI width control on jittered 230ms +- 10% epochs.
+        // Only runs when schmon is active (never wakes an idle-disarmed monitor).
+        if (nextCtlNs == 0u64 || now >= nextCtlNs) {
+            nextCtlNs = schmonStepWidthController(sch, unsafe { CPointer<WidthController>(inout widthCtl) }, now)
+        }
         schmonRescueWork(sch)
         // 1. Poll netpoll (non-blocking) and dispatch ready cjthreads
         if (netpollAnyWaiters(sch) && now >= lastPoll + 10_000_000u64) {
@@ -3795,11 +3903,13 @@ public func schedLiveScheduleAttrInitWithParams(
 
 // The mask tail has one idle/timer word pair per 32 processors. Both
 // the tail and group sizes fit UInt64 for any admitted UInt32 count.
+// Align to 128 bytes so all 128-byte-padded hot Schedule fields land on
+// distinct cache lines on Apple Silicon and x86 spatial prefetchers.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func allocScheduleStorage(n: UInt32): UInt64 {
     if (n == 0u32 || n == !0u32) { return 0u64 }
     let bytes = SCH_MASKS + ((UInt64(n) + 31u64) / 32u64) * 8u64
-    let (sch, base) = schedCallocAligned(bytes, 64u64)
+    let (sch, base) = schedCallocAligned(bytes, 128u64)
     if (sch != 0u64) { rawWriteU64(sch + SCH_ALLOC_BASE, base) }
     return sch
 }
@@ -3895,6 +4005,9 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     }
     rawWriteU32(sch + SCH_OFF_UNBOUND_WORKERS, 1u32)
     rawWriteU32(sch + SCH_OFF_PROC_NUM, pnum)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_LIMIT), pnum, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_RECOMMENDED), pnum, MEMORY_ORDER_RELEASE)
+    memStU32(u64ToU32Ptr(sch + SCH_WIDTH_PEFF), pnum, MEMORY_ORDER_RELEASE)
     rawWriteU64(sch + SCH_OFF_PROC_GROUP, pGroup)
     rawWriteU64(sch + SCH_OFF_PROC_GROUP_BASE, pGroupBase)
     var i: UInt32 = 0u32
