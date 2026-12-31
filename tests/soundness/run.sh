@@ -253,7 +253,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     threadStateAbi shutdownRace closeRace workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
     handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock \
-    dedupLockOrder shutdownPendingFutex sretRootRange outerExtSlotReuse \
+    dedupLockOrder shutdownPendingFutex sretRootRange fastMapCapacityOverflow outerExtSlotReuse \
     ehTableZgcRoot lsdaCleanupAndEncoding stackGuardPreemptPreserve \
     sockBufDoubleClose osAddrWaitTimeout semMultiPermit \
     multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak \

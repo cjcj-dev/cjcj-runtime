@@ -3,6 +3,19 @@ package rt_loader
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero, futexMutexLock, futexMutexUnlock, atomicLoadAcquireU32, atomicFetchAddU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicStoreReleaseU64, cpuPause}
 import rt_sys.{sysMprotect, VMEM_PROT_RW, vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32, sysSyscall4}
 
+// O132: doubling past the highest power of two used to wrap to zero and loop forever.
+@C
+func fastMapCapacityOverflow(): Int32 {
+    let limit = 1u64 << 63u64
+    if (tiFastMapNormalizeCapacity(0u64) != 8u64) { return 1i32 }
+    if (tiFastMapNormalizeCapacity(9u64) != 16u64) { return 2i32 }
+    if (tiFastMapNormalizeCapacity(limit - 1u64) != limit) { return 3i32 }
+    if (tiFastMapNormalizeCapacity(limit) != limit) { return 4i32 }
+    if (tiFastMapNormalizeCapacity(limit + 1u64) != 0u64) { return 5i32 }
+    if (tiFastMapNormalizeCapacity(!0u64) != 0u64) { return 6i32 }
+    return 0i32
+}
+
 // Regression test for Bug 6: loaderIndexImageMetadata must reuse cleared
 // outer-extension slots after loaderPurgeImageMetadata instead of exhausting
 // TIM_MAX_OUTER_EXTS across unload/reload cycles.

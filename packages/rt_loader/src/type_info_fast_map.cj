@@ -57,12 +57,15 @@ func tfmWordPtr(addr: UInt64): CPointer<UInt64> {
     return timU64Ptr(addr)
 }
 
-// `GenericTiDescFastMap::NormalizeCapacity`: smallest power of two that is >= 8 and >= `capacity`.
+// Round up to a power of two with a minimum of 8. Return 0 if it cannot fit in UInt64.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func tiFastMapNormalizeCapacity(capacity: UInt64): UInt64 {
+    if (capacity > (1u64 << 63u64)) {
+        return 0u64
+    }
     var normalized = 8u64
     while (normalized < capacity) {
         normalized = normalized << 1u64
