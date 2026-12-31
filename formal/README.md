@@ -48,7 +48,7 @@ Set a `CONSTANT` toggle to `FALSE` in the `.cfg` to see its counterexample.
 | Model | Source | Main invariants | Toggles |
 |---|---|---|---|
 | `PackageInitPurge` | `rt_loader/src/package_init.cj` | `NoStaleBind`, `NoForeignResult` | `Revalidate` |
-| `TimDescGrowPurge` | `rt_loader/src/type_info_manager.cj` | `NoStaleWrite`, `WriteHitsOwnDescriptor`, `NoCompactionDuringBuild` | `ReReadDescs`, `PurgeWaitsOwner` |
+| `TimDescGrowPurge` | [Descriptor growth](../packages/rt_loader/src/type_info_manager.cj), [generic builds](../packages/rt_loader/src/type_info_generic.cj), [image purge](../packages/rt_loader/src/type_info_registry.cj) | `NoStaleWrite`, `WriteHitsOwnDescriptor`, `NoCompactionDuringBuild` | `ReReadDescs`, `PurgeWaitsOwner` |
 | `WasmReenterMonitor` | `rt_wasm/wasm_threads.cj` | `SignalNeverLost`, `NoDanglingWaiter` | `TargetedWrite` |
 | `AtomicBufPool` | none in this tree | `ExclusiveOwnership`, `PooledNotActive` | `AtomicTake`, `PutAfterUse` |
 | Session copy | none in this tree | one round, no overflow | retry until stable |

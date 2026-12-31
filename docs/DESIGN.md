@@ -279,8 +279,11 @@ All functions in Layer 1 carry `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
 - **`packages/rt_obj/`** (coordinated with `@rt-obj-eh`):
   - `object_header.cj`: 8-byte `StateWord` (48-bit `TypeInfo*` + 16-bit `ObjectState` with `INVISIBLE_OBJECT_BIT = 1 << 2`), `BaseObject`, 16-byte `MArray` header, `TypeInfo` (96-byte native / 56-byte Wasm32) with L14 release-acquire `IsSuperReady` publication, `GCTib` inline-word & out-of-line bitmap walker.
   - `stackmap.cj`: Zero-allocation `StackMap` table decoder over `cjmeta_funcmap3` & `cjmeta_stackmap` — implements L7 single-pass binary search `FindRow` and inline `BitsManager`/`VarInt` (`StackMapTable.h:22-120`) without any heap allocation.
-  - `type_info_manager.cj`: Runtime generic `TypeInfo` instantiation (`CJ_MCC_GetOrCreateTypeInfo`), `TypeInfoLookupCache` (thread-local direct-mapped cache for `IsSubType`, `GetMTable`, `GetMethodOuterTI`), and package loader metadata registry.
   - `EH_DESIGN.md` -> `eh_tables.cj`: LSDA action/call-site decoder & DWARF/Cangjie frame metadata reader.
+- **[`packages/rt_loader/src/`](../packages/rt_loader/src/)**:
+  - `type_info_manager.cj` owns descriptor storage, UUIDs and catalogs. `type_info_registry.cj` indexes and purges image metadata.
+  - `type_info_generic.cj` implements `CJ_MCC_GetOrCreateTypeInfo` and builds reflection metadata. `type_info_dispatch.cj` handles VMT updates, method dispatch and subtype checks.
+  - `type_info_names.cj` resolves qualified and mangled names. `type_info_interfaces.cj` enumerates interfaces and checks generic constraints.
 
 ---
 

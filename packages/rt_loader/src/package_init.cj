@@ -112,7 +112,7 @@ const PI_T_STATE: UInt64 = 8u64
 @NoWriteBarrierRec
 @Frozen
 func piU32Ptr(addr: UInt64): CPointer<UInt32> {
-    return unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(addr)) }
+    return timU32Ptr(addr)
 }
 
 @OverflowWrapping

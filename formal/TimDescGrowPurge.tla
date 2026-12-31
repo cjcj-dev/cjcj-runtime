@@ -1,6 +1,7 @@
 -------------------------- MODULE TimDescGrowPurge --------------------------
 (* timGenericMiss / timGrowDescsLocked racing loaderPurgeImageMetadata      *)
-(* (packages/rt_loader/src/type_info_manager.cj).                           *)
+(* See type_info_generic.cj, type_info_manager.cj and type_info_registry.cj *)
+(* in packages/rt_loader/src.                                              *)
 (* The manager lock is dropped between Enter and Finish, so nested Enters,  *)
 (* other threads and purges interleave there.                               *)
 EXTENDS Naturals, Sequences

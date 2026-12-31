@@ -54,7 +54,7 @@ const TI_RANGE_BYTES: UInt64 = 16u64
 @NoWriteBarrierRec
 @Frozen
 func tfmWordPtr(addr: UInt64): CPointer<UInt64> {
-    return unsafe { CPointer<UInt64>(CPointer<UInt8>() + Int64(addr)) }
+    return timU64Ptr(addr)
 }
 
 // `GenericTiDescFastMap::NormalizeCapacity`: smallest power of two that is >= 8 and >= `capacity`.
