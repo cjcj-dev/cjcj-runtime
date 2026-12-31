@@ -5,10 +5,8 @@
 //   - L3 `rt_sched` (`work_deque.cj` Chase-Lev deque, `handshake.cj`, `safepoint.cj`)
 //   - L1 `rt_obj` (`TypeInfo` mTableDesc & `IsSuperReady` acquire/release publication)
 //
-// Backed in Stage A/B by `rt_asm` hardware instructions (`lock cmpxchg`, `lock xadd`,
-// `xchg`, `mfence` on x86_64; `ldar`, `stlr`, `ldaxr`/`stlxr`, `dmb ish` on AArch64) with
-// zero C/C++ shim and zero heap allocation; lowers directly to LLVM IR atomics in Stage C
-// (`COMPILER_PREREQS.md` PR-3).
+// The rt_asm wrappers call the shared LLVM atomic primitives in
+// rt_asm/src/ir/atomics_and_hooks.ll. Linux LTO can inline them into callers.
 
 package rt_mem
 

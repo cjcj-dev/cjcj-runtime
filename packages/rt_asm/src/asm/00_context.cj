@@ -117,10 +117,6 @@ globalAsm(#"
     .macro A64Adr reg, name
     adr     \reg, \name
     .endm
-    .macro A64Addr reg, name
-    adrp    \reg, \name
-    add     \reg, \reg, :lo12:\name
-    .endm
     .macro A64Load reg, tmp, name
     adrp    \tmp, \name
     ldr     \reg, [\tmp, :lo12:\name]
@@ -188,10 +184,6 @@ L_\name:
     .endm
     .macro A64Adr reg, name
     adr     \reg, L_\name
-    .endm
-    .macro A64Addr reg, name
-    adrp    \reg, _\name\()@PAGE
-    add     \reg, \reg, _\name\()@PAGEOFF
     .endm
     .macro A64Load reg, tmp, name
     adrp    \tmp, _\name\()@PAGE

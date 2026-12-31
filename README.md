@@ -1,6 +1,6 @@
 # `cjcj-runtime`
 
-The runtime builds 13 freestanding native packages and a separate Wasm32 package from Cangjie and target assembly.
+The runtime builds 13 freestanding native packages and a separate Wasm32 package from Cangjie, LLVM IR and target assembly.
 
 ## Standalone build
 
@@ -31,9 +31,11 @@ Run the [scheduler and GC checks](docs/linux_mn.md) against a standalone install
 bash tests/standalone/run_mn.sh "dist/runtime/lib/linux_$(uname -m)_cjnative"
 ```
 
-### Assembly
+### Assembly and native IR
 
-The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `cmake/GlobalAsm.cmake` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It passes only the LLVM `module asm` block to the target backend. This keeps host package metadata and initialization out of startup objects. Linux LTO links the runtime assembly into the package bitcode before prelink and optimization.
+The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `cmake/GlobalAsm.cmake` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It extracts only the LLVM `module asm` block to keep host package metadata and initialization out of target objects.
+
+[`atomics_and_hooks.ll`](packages/rt_asm/src/ir/atomics_and_hooks.ll) implements the native atomics, root slots and callback dispatch. CMake combines this IR with the platform assembly in one object. Clang compiles the combined IR at `-O2` for standalone objects. Linux LTO passes it to `llvm-link` with the freestanding packages before optimization. The Darwin syscall hooks are specific to Mach-O, and the ELF boundary markers ship separately in `cjNativeStartAndEnd.o`.
 
 The `// asm:` markers in `packages/rt_sched/sched_live.cj` bind scheduler offsets to the register layouts in `packages/rt_asm/src/asm/00_context.cj`. Run `bash packages/rt_asm/tests/run_tests.sh` to check stub symbols, layouts, and register preservation.
 
@@ -109,7 +111,7 @@ Supporting standalone build assets:
 ```text
 CMakeLists.txt             # Target and package selection
 cmake/                     # Native linking, aliases and symbol checks
-src/cjcj_abi_bridge.S      # Minimal freestanding _CGP* package lifecycle return stubs + internal atomic/TI placeholders
+src/cjcj_abi_bridge.S      # ELF TLS preservation, versioned signal forwarding and exception transfer
 src/local_export.map       # ELF version script closing .dynsym to canonical Cangjie runtime ABI exports
 scripts/build_standalone.sh# Ergonomic build + ABI/hygiene verifier (CANGJIE_HOME-only)
 scripts/verify_all.sh      # Cross-compilation, archive checks and WASI tests

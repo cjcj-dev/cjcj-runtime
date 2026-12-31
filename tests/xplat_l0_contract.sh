@@ -55,7 +55,7 @@ if grep -Fq 'ldp x28, x29, [sp, #0xf0]' "$ASM_DIR/asm/aarch64.cj"; then
     fail 'Darwin temporary safepoint x29 restore regression'
 fi
 
-# Check the actual ABI bodies, including the register shuffle before a hook.
+# Check the platform-specific ABI bodies.
 x64="$ASM_DIR/asm/x86_64.cj"
 a64="$ASM_DIR/asm/aarch64.cj"
 grep -Fxq '    syscall' "$x64" || fail 'x86 syscall missing'
@@ -64,19 +64,7 @@ grep -Fq 'svc #0' "$a64" || fail 'AArch64 svc missing'
 grep -Fq 'LeafOp  cj_cpu_pause, pause' "$x64" || fail 'x86 pause missing'
 [[ "$(grep -A1 -E '^ +Leaf +cj_cpu_ticks$' "$x64")" == *rdtsc ]] || fail 'x86 rdtsc missing'
 grep -Eq 'movq +%fs:0, ' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Linux FS TLS missing'
-grep -Fq 'lock cmpxchg\s %\d, (%rdi)' "$x64" || fail 'x86 CAS missing'
 grep -Fq 'LeafOp  cj_read_sp, leaq 8(%rsp), %rax' "$x64" || fail 'x86 readSp caller-SP contract missing'
-x64_hook="$(sed -n '/^\.macro HookCall /,/^\.endm/p' "$x64" | grep -vE '[.](if|endif)|%r8' | tr -s ' ' | sed 's/^ /    /')"
-a64_hook="$(sed -n '/A64Raw cj_sync_hook_call$/,/cfi_endproc/p' "$a64")"
-[[ "$x64_hook" == *$'movq %rsi, %rdi\n    movq %rdx, %rsi\n    movq %rcx, %rdx\n    callq *%rax'* ]] ||
-    fail 'x86 sync hook arguments missing'
-[[ "$a64_hook" == *$'mov x0, x1\n    mov x1, x2\n    mov x2, x3\n    blr x9'* ]] ||
-    fail 'AArch64 sync hook arguments missing'
-grep -Fq 'asm("lock xadd' "$ASM_DIR/rt_asm.cj" || fail 'x86 inline atomic add missing'
-grep -Fq 'asm("2: ldaxr' "$ASM_DIR/rt_asm.cj" || fail 'AArch64 inline atomic add missing'
-if grep -Fq 'var mask = !val' "$ASM_DIR/rt_asm.cj"; then
-    fail 'Darwin fetch_and still complements val'
-fi
 TEST_DIR="$ROOT_DIR/packages/rt_sync/tests"
 grep -Fq 'func testAsmSyncHookCallArgumentPassing' "$TEST_DIR/rt_sync_test.cj" || fail 'sync hook argument-passing live test missing'
 grep -Fq 'asmSyncHookCall(0u64, 0x1111u64, 0x2222u64, 0x3333u64)' "$TEST_DIR/rt_sync_test.cj" || fail 'sync hook exact-argument test call missing'
@@ -90,10 +78,13 @@ leaf_symbols=(
     'cj_atomic_store_u64' 'cj_atomic_cas_u64' 'cj_atomic_xchg_u64'
     'cj_atomic_fetch_add_u64' 'cj_atomic_fetch_or_u64' 'cj_atomic_fetch_and_u64'
     'cj_atomic_fence_acq' 'cj_atomic_fence_rel' 'cj_atomic_fence_seqcst'
-    'cj_sync_hook_call' 'cj_sync_set_hooks'
+    'cj_sync_hook_call' 'cj_sync_set_hooks' 'cj_sched_hook_call' 'cj_sched_set_hooks'
+    'cj_api_hook_call' 'cj_api_set_hooks' 'cj_call_fn3' 'cj_call_fn3_with_tls'
+    '__atomic_load_2' '__atomic_load_4' '__atomic_load_8' '__atomic_store_2'
+    '__atomic_store_4' '__atomic_store_8' '__atomic_fetch_or_2' '__atomic_fetch_and_2'
 )
 # Existing ABI entry points still serve external and indirect callers.
-# Verify their actual definitions in each object as well as the inline paths.
+# Check the combined platform object before ABI renaming or localization.
 NM="$SDK_DIR/third_party/llvm/bin/llvm-nm"
 need "$NM"
 
@@ -109,12 +100,22 @@ for row in "${MATRIX[@]}"; do
     IFS='|' read -r name target asm <<< "$row"
     out="$(mktemp -d "/tmp/cjcj-xplat-l0.${name}.XXXXXX")"
     cmake -DSOURCE="$ASM_DIR/asm/$asm" -DOUTPUT="$out/rt_asm.o" -DCLANG="$CLANG" \
-        -DLAYOUT=ON -DARCH="${target%%-*}" -DOS="${name%%-*}" -DTRIPLE="$target" \
+        -DLAYOUT=ON -DPACKAGE_IR=ON -DARCH="${target%%-*}" -DOS="${name%%-*}" -DTRIPLE="$target" \
         -P "$ROOT_DIR/cmake/GlobalAsm.cmake"
     "$NM" -gj --defined-only "$out/rt_asm.o" > "$out/symbols"
-    for leaf in "${leaf_symbols[@]}"; do
-        grep -Eq "^_?${leaf}$" "$out/symbols" || fail "$name missing $leaf"
+    prefix=""
+    required=("${leaf_symbols[@]}")
+    if [[ "$name" == darwin-* ]]; then
+        prefix="_"
+        required+=(cj_darwin_set_syscall_handler cj_rt_root_slots_bss)
+    fi
+    for leaf in "${required[@]}"; do
+        [[ $(grep -Fxc "$prefix$leaf" "$out/symbols") == 1 ]] || fail "$name expected exactly one $prefix$leaf"
     done
+    "$NM" -uj "$out/rt_asm.o" > "$out/undefined"
+    if grep -E '^_?__(atomic_|aarch64_)' "$out/undefined"; then
+        fail "$name requires external atomic support"
+    fi
     "$CJC" --freestanding --target="$target" -Woff unused -O2 \
         -p "$ASM_DIR" --output-type=staticlib -o "$out/librt_asm.a"
     "$CJC" --freestanding --target="$target" -Woff unused -O2 \

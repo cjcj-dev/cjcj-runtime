@@ -1,8 +1,8 @@
-// Layer 0a (`rt_asm`) — Pure-Cangjie Bare-Metal Assembly ABI Surface
+// Layer 0a (`rt_asm`) — Bare-Metal Native ABI Surface
 //
 // Invariants (DESIGN.md I1, I2, I3):
 //   - Every function carries @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec.
-//   - Leaf assembly primitives (syscall6, TLS/SP probes, cpu_pause, cpu_ticks, hardware
+//   - Leaf native primitives (syscall6, TLS/SP probes, cpu_pause, cpu_ticks, hardware
 //     atomics) carry @FastNative ("gc-leaf-function" -> direct register call, zero C2NStub).
 //   - Callback-invoking control-flow primitives (cj_ctx_swap, cj_stack_pivot_call,
 //     cj_safepoint_poll_trampoline) preserve C2N/N2C saferegion balance under Stage-A/B
@@ -127,7 +127,7 @@ public type CjSafepointFrame = CjSafepointFrameX64
 public type CjSafepointFrame = CjSafepointFrameA64
 
 // =============================================================================
-// 2. Foreign Assembly Declarations (globalAsm entry points)
+// 2. Foreign Declarations (assembly and LLVM IR entry points)
 // =============================================================================
 
 @FastNative
@@ -202,7 +202,7 @@ foreign func cj_cpu_ticks(): UInt64
 @FastNative
 foreign func cj_rt_root_slot(idx: UInt64): CPointer<UInt64>
 
-// Stage-A/B Hardware Lock-Free Atomics (asm/x86_64.cj and asm/aarch64.cj)
+// Hardware Lock-Free Atomics (ir/atomics_and_hooks.ll)
 @FastNative
 foreign func cj_atomic_load_u32(ptr: CPointer<UInt32>, order: Int32): UInt32
 @FastNative
@@ -457,56 +457,22 @@ public func asmRtRootSlot(idx: UInt64): CPointer<UInt64> {
     return unsafe { cj_rt_root_slot(idx) }
 }
 
-// Keep a compiler memory clobber on every operation. Match the out-of-line
-// primitives: x86 TSO needs xchg for seq_cst stores, ARM uses LDAR/STLR.
-// ARM fetch-add retains the baseline exclusive loop (no LSE requirement).
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
-    var value = 0u32
-    unsafe { asm("mov {value:e}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
-    return value
+public func asmAtomicLoadU32(ptr: CPointer<UInt32>, order: Int32): UInt32 {
+    return unsafe { cj_atomic_load_u32(ptr, order) }
 }
 
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicLoadU32(ptr: CPointer<UInt32>, _: Int32): UInt32 {
-    var value = 0u32
-    unsafe { asm("ldar {value:w}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
-    return value
-}
-
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, order: Int32): Unit {
-    if (order == 5i32) {
-        var word = val
-        unsafe { asm("xchg [{ptr}], {word:e}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
-    } else {
-        unsafe { asm("mov [{ptr}], {val:e}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
-    }
-}
-
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicStoreU32(ptr: CPointer<UInt32>, val: UInt32, _: Int32): Unit {
-    unsafe { asm("stlr {val:w}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { cj_atomic_store_u32(ptr, val, order) }
 }
 
 @OverflowWrapping
@@ -527,34 +493,13 @@ public func asmAtomicXchgU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     return unsafe { cj_atomic_xchg_u32(ptr, val) }
 }
 
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
-    var old = val
-    unsafe { asm("lock xadd [{ptr}], {old:e}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
-    return old
-}
-
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicFetchAddU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
-    var old = 0u32
-    var next = 0u32
-    var status = 0u32
-    unsafe {
-        asm("2: ldaxr {old:w}, [{ptr}]\nadd {next:w}, {old:w}, {val:w}\nstlxr {status:w}, {next:w}, [{ptr}]\ncbnz {status:w}, 2b",
-            old = out("reg") old, next = out("reg") next, status = out("reg") status,
-            ptr = in("reg") ptr, val = in("reg") val, options(nostack))
-    }
-    return old
+    return unsafe { cj_atomic_fetch_add_u32(ptr, val) }
 }
 
 @OverflowWrapping
@@ -575,53 +520,22 @@ public func asmAtomicFetchAndU32(ptr: CPointer<UInt32>, val: UInt32): UInt32 {
     return unsafe { cj_atomic_fetch_and_u32(ptr, val) }
 }
 
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
-    var value = 0u64
-    unsafe { asm("mov {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
-    return value
+public func asmAtomicLoadU64(ptr: CPointer<UInt64>, order: Int32): UInt64 {
+    return unsafe { cj_atomic_load_u64(ptr, order) }
 }
 
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicLoadU64(ptr: CPointer<UInt64>, _: Int32): UInt64 {
-    var value = 0u64
-    unsafe { asm("ldar {value}, [{ptr}]", value = out("reg") value, ptr = in("reg") ptr, options(nostack)) }
-    return value
-}
-
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, order: Int32): Unit {
-    if (order == 5i32) {
-        var word = val
-        unsafe { asm("xchg [{ptr}], {word}", word = inout("reg") word, ptr = in("reg") ptr, options(nostack)) }
-    } else {
-        unsafe { asm("mov [{ptr}], {val}", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
-    }
-}
-
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicStoreU64(ptr: CPointer<UInt64>, val: UInt64, _: Int32): Unit {
-    unsafe { asm("stlr {val}, [{ptr}]", val = in("reg") val, ptr = in("reg") ptr, options(nostack)) }
+    unsafe { cj_atomic_store_u64(ptr, val, order) }
 }
 
 @OverflowWrapping
@@ -642,34 +556,13 @@ public func asmAtomicXchgU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
     return unsafe { cj_atomic_xchg_u64(ptr, val) }
 }
 
-@When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
-    var old = val
-    unsafe { asm("lock xadd [{ptr}], {old}", old = inout("reg") old, ptr = in("reg") ptr, options(nostack)) }
-    return old
-}
-
-@When[arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func asmAtomicFetchAddU64(ptr: CPointer<UInt64>, val: UInt64): UInt64 {
-    var old = 0u64
-    var next = 0u64
-    var status = 0u32
-    unsafe {
-        asm("2: ldaxr {old}, [{ptr}]\nadd {next}, {old}, {val}\nstlxr {status:w}, {next}, [{ptr}]\ncbnz {status:w}, 2b",
-            old = out("reg") old, next = out("reg") next, status = out("reg") status,
-            ptr = in("reg") ptr, val = in("reg") val, options(nostack))
-    }
-    return old
+    return unsafe { cj_atomic_fetch_add_u64(ptr, val) }
 }
 
 @OverflowWrapping

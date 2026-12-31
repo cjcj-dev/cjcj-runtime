@@ -101,6 +101,23 @@ if (BINDINGS)
     file(READ "${BINDINGS}" bindings)
     string(APPEND preamble "${bindings}")
 endif()
+# Keep the platform object self-contained for package-level consumers. Under
+# Linux LTO the combined module gets the exact package layout before llvm-link.
+if (RUNTIME_IR)
+    file(READ "${RUNTIME_IR}" _native_ir)
+elseif (PACKAGE_IR)
+    # Hosted package harnesses supply their own lifecycle and TypeInfo symbols.
+    set(_target_kind "${OS}")
+    include("${CMAKE_CURRENT_LIST_DIR}/NativeIR.cmake")
+endif()
+if (_native_ir)
+    string(APPEND body "\n${_native_ir}")
+    list(APPEND FLAGS -O2)
+    if (ARCH MATCHES "^(aarch64|arm64)$")
+        # Freestanding builds cannot call compiler-rt's outlined atomics.
+        list(APPEND FLAGS -mno-outline-atomics)
+    endif()
+endif()
 if (LTO_MODULE)
     # llvm-link accepts textual IR. Use the freestanding package's exact target
     # metadata, since clang and cjc spell the AArch64 triple and layout differently.

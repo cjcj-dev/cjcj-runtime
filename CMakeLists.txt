@@ -301,7 +301,7 @@ file(MAKE_DIRECTORY "${_out}" "${_module_out}" "${_lib_out}")
 # Compile each assembly unit independently. Keep startup and compatibility
 # objects separate even when the runtime itself uses whole-program LTO.
 function(_global_asm output source)
-    cmake_parse_arguments(ASM "LAYOUT" "CFG;BINDINGS;LTO_MODULE" "FLAGS" ${ARGN})
+    cmake_parse_arguments(ASM "LAYOUT" "CFG;BINDINGS;LTO_MODULE;RUNTIME_IR" "FLAGS" ${ARGN})
     set(_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GlobalAsm.cmake")
     set(_deps "${_script}" "${_cjcj_frontend}" "${_cjcj_dis}" "${_cjcj_clang}")
     get_filename_component(_unit "${output}" NAME)
@@ -329,8 +329,9 @@ function(_global_asm output source)
             "-DARCH=${_target_arch}" "-DOS=${_os}" "-DTRIPLE=${_target_triple}"
             "-DFRONTEND=${_cjcj_frontend}" "-DDIS=${_cjcj_dis}" "-DSDK_ENV=${_compiler_env}"
             "-DCLANG=${_cjcj_clang}" "-DFLAGS=${ASM_FLAGS}" "-DCFG=${ASM_CFG}"
-            "-DLAYOUT=${ASM_LAYOUT}" "-DBINDINGS=${ASM_BINDINGS}" "-DLTO_MODULE=${ASM_LTO_MODULE}" -P "${_script}"
-        DEPENDS "${source}" ${_deps} ${ASM_BINDINGS} ${ASM_LTO_MODULE}
+            "-DRUNTIME_IR=${ASM_RUNTIME_IR}" "-DLAYOUT=${ASM_LAYOUT}" "-DBINDINGS=${ASM_BINDINGS}"
+            "-DLTO_MODULE=${ASM_LTO_MODULE}" -P "${_script}"
+        DEPENDS "${source}" ${_deps} ${ASM_BINDINGS} ${ASM_LTO_MODULE} ${ASM_RUNTIME_IR}
         COMMENT "globalAsm ${_platform}: ${source}" VERBATIM)
 endfunction()
 
@@ -846,7 +847,7 @@ if (CJCJ_BUILD_NATIVE)
         "g_cjHeapRangeStart=_CN6rt_zgc18g_cjHeapRangeStartE")
 
     # Additional freestanding value-type descriptors referenced on COFF/Mach-O
-    # (defined in `rt_mn.cj` on Windows and `native-aliases.S` on Darwin/iOS)
+    # (defined in `rt_mn.cj` on Windows and LLVM IR on Darwin/iOS)
     # that must be normalized out of global `.ti` scope.
     set(_extra_ti_symbols
         "rt_obj:StackSlotStream.ti"

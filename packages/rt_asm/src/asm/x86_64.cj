@@ -9,34 +9,12 @@ globalAsm(#"
     .p2align 3
     DataLabel g_cj_safepoint_handler
     .zero   8
-g_cj_sync_hooks:
-    .zero   8
-g_cj_sched_hooks:
-    .zero   8
-g_cj_api_hooks:
-    .zero   8
-    .ifdef .Ldarwin
-g_cj_darwin_syscall_handler:
-    .zero   8
-    .endif
-    .p2align 6
-    DataLabel cj_rt_root_slots_bss
-    .zero   64
 
     TextSection
     .p2align 4
 
 // 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
     .ifdef .Ldarwin
-    // Darwin has no stable raw syscall ABI: use the installed handler or libSystem.
-    LeafOp  cj_darwin_set_syscall_handler, movq %rdi, g_cj_darwin_syscall_handler(%rip)
-    Func    cj_sys_syscall6
-    movq    g_cj_darwin_syscall_handler(%rip), %rax
-    testq   %rax, %rax
-    jz      1f
-    jmpq    *%rax
-1:  jmp     cjDarwinSyscall6@PLT
-    EndFunc cj_sys_syscall6
     // fcntl is variadic, so %al must hold the number of vector arguments.
     Func    cj_darwin_fcntl
     xorl    %eax, %eax
@@ -226,7 +204,7 @@ g_cj_darwin_syscall_handler:
     Leave
     EndFunc cj_safepoint_poll_trampoline
 
-// 5. Hardware TLS, SP/FP probes, pause, cycle counter & BSS root slots
+// 5. Hardware TLS, SP/FP probes, pause, cycle counter
     LeafOp  cj_read_sp, leaq 8(%rsp), %rax
     LeafOp  cj_read_fp, movq %rbp, %rax
     .ifdef .Llinux
@@ -270,114 +248,8 @@ cj_tls_set_carrier:
     orq %rdx, %rax
     retq
     EndLeaf
-    Leaf    cj_rt_root_slot
-    andq $7, %rdi
-    leaq cj_rt_root_slots_bss(%rip), %rax
-    leaq (%rax,%rdi,8), %rax
-    retq
-    EndLeaf
 
-// 6. Hardware Lock-Free Atomics
-// Atomics for one operand width. Order 5 is seq_cst.
-.macro Atomics bits, s, a, c, d, src
-    LeafOp  cj_atomic_load_u\bits, mov\s (%rdi), %\a
-    Leaf    cj_atomic_store_u\bits
-    AtomicStore \s, \src
-    EndLeaf
-    Leaf    cj_atomic_cas_u\bits
-    mov\s   %\src, %\a
-    lock cmpxchg\s %\d, (%rdi)
-    retq
-    EndLeaf
-    Leaf    cj_atomic_xchg_u\bits
-    mov\s   %\src, %\a
-    xchg\s  %\a, (%rdi)
-    retq
-    EndLeaf
-    Leaf    cj_atomic_fetch_add_u\bits
-    mov\s   %\src, %\a
-    lock xadd\s %\a, (%rdi)
-    retq
-    EndLeaf
-    AtomicFetch or, \bits, \s, \a, \c, \src
-    AtomicFetch and, \bits, \s, \a, \c, \src
-.endm
-.macro AtomicFetch op, bits, s, a, c, src
-    Leaf    cj_atomic_fetch_\op\()_u\bits
-    mov\s   (%rdi), %\a
-1:  mov\s   %\a, %\c
-    \op\s   %\src, %\c
-    lock cmpxchg\s %\c, (%rdi)
-    jnz     1b
-    retq
-    EndLeaf
-.endm
-.macro AtomicStore s, src
-    cmpl    $5, %edx
-    je      1f
-    mov\s   %\src, (%rdi)
-    retq
-1:  xchg\s  %\src, (%rdi)
-    retq
-.endm
-    Atomics 32, l, eax, ecx, edx, esi
-    Atomics 64, q, rax, rcx, rdx, rsi
-    Leaf    cj_atomic_fence_acq
-    Alias   cj_atomic_fence_rel, cj_atomic_fence_acq
-    retq
-    EndLeaf
-    LeafOp  cj_atomic_fence_seqcst, mfence
-
-// 7. Frame-preserving hook tables (sync & sched) and zero-C2N indirect C callback trampoline
-    LeafOp  cj_sync_set_hooks, movq %rdi, g_cj_sync_hooks(%rip)
-    LeafOp  cj_sched_set_hooks, movq %rdi, g_cj_sched_hooks(%rip)
-
-// Call hooks[%rdi] with the remaining arguments shifted down. Return 0 if unset.
-.macro HookCall name, table, nullable, fourth
-    Func    \name
-    Enter
-    andq    $-16, %rsp
-    movq    \table(%rip), %rax
-    testq   %rax, %rax
-    je      1f
-    movq    (%rax,%rdi,8), %rax
-    .if \nullable
-    testq   %rax, %rax
-    je      1f
-    .endif
-    movq    %rsi, %rdi
-    movq    %rdx, %rsi
-    movq    %rcx, %rdx
-    .if \fourth
-    movq    %r8, %rcx
-    .endif
-    callq   *%rax
-1:  movq    %rbp, %rsp
-    Leave
-    EndFunc \name
-.endm
-    .equ .Lnullable_hooks, 0
-    .ifdef .Ldarwin
-    .equ .Lnullable_hooks, 1
-    .endif
-    HookCall cj_sync_hook_call, g_cj_sync_hooks, .Lnullable_hooks, 0
-    HookCall cj_sched_hook_call, g_cj_sched_hooks, .Lnullable_hooks, 1
-
-    Func    cj_call_fn3
-    Enter
-    andq $-16, %rsp
-    movq %rdi, %rax
-    testq %rax, %rax
-    je 1f
-    movq %rsi, %rdi
-    movq %rdx, %rsi
-    movq %rcx, %rdx
-    callq *%rax
-1:
-    movq %rbp, %rsp
-    Leave
-    EndFunc cj_call_fn3
-
+// The TLS variant switches the pinned register and exposes an exact return PC.
     Func    cj_call_fn3_with_tls
     Enter
     andq $-16, %rsp
@@ -407,49 +279,7 @@ cj_tls_set_carrier:
     ret
     EndLeaf
 
-    LeafOp  cj_api_set_hooks, movq %rdi, g_cj_api_hooks(%rip)
-    HookCall cj_api_hook_call, g_cj_api_hooks, 1, 1
-
     .ifdef .Ldarwin
-    // compiler-rt entry points that the Mach-O runtime must supply itself.
-    LeafOp  __atomic_load_2, movzwl (%rdi), %eax
-    LeafOp  __atomic_load_4, movl (%rdi), %eax
-    LeafOp  __atomic_load_8, movq (%rdi), %rax
-    LeafOp  __atomic_store_2, xchgw %si, (%rdi)
-    Leaf    __atomic_store_4
-    AtomicStore l, esi
-    EndLeaf
-    Leaf    __atomic_store_8
-    AtomicStore q, rsi
-    EndLeaf
-    .irp op, or, and
-    Leaf    __atomic_fetch_\op\()_2
-    movzwl  (%rdi), %eax
-1:  movl    %eax, %ecx
-    \op\()l  %esi, %ecx
-    lock cmpxchgw %cx, (%rdi)
-    jne     1b
-    movzwl  %ax, %eax
-    retq
-    EndLeaf
-    .endr
-
-    // Freestanding packages reference initializers that have nothing to do.
-.macro PkgInitStubs prefix
-    .irp sig, iiHv, ilHv, ifHv
-    .p2align 4
-    Leaf    _CGP\prefix\sig
-    retq
-    EndLeaf
-    .endr
-.endm
-    .irp pkg, 6rt_obj, 6rt_asm, 6rt_sys, 6rt_mem, 9rt_loader, 6rt_zgc, 8rt_sched
-    PkgInitStubs \pkg
-    .endr
-    .irp pkg, 12rt_zgc_cycle, 7rt_sync, 5rt_eh, 6rt_api, 7rt_diag, 6rt_net
-    PkgInitStubs \pkg
-    .endr
-
     // cjc emits both spellings of the personality routine.
     .p2align 4, 0x90
     .globl  ___cj_personality_v0$

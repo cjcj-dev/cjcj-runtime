@@ -27,6 +27,39 @@ endfunction()
 
 set(_asm_objects)
 set(_asm_ir)
+include("${CMAKE_CURRENT_LIST_DIR}/NativeIR.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ir_source}")
+
+# Hosted imports call the lifecycle hooks pruned by --freestanding.
+foreach(_pkg rt_obj rt_asm rt_sys rt_mem rt_loader rt_zgc rt_sched rt_zgc_cycle rt_sync rt_eh rt_api rt_diag rt_net)
+    string(LENGTH "${_pkg}" _len)
+    foreach(_hook ii il if)
+        string(APPEND _native_ir "define void @_CGP${_len}${_pkg}${_hook}Hv() { ret void }\n")
+    endforeach()
+endforeach()
+
+# Non-generic struct methods ignore the trailing TypeInfo argument. Preserve
+# distinct, aligned 96-byte placeholders and the native symbol rewrites.
+set(_ti_symbols
+    rt_obj:FramePrologueView.ti rt_obj:GCTibSlotStream.ti rt_obj:StackMapTableView.ti
+    rt_sched:ProcessorRunQueue.ti rt_sched:WorkStealDeque.ti
+    rt_zgc:ZAllocBuffer.ti rt_zgc:ZColorState.ti rt_zgc:ZForwarding.ti
+    rt_zgc:ZGranuleMap.ti rt_zgc:ZMarkStackEntry.ti rt_zgc:ZPage.ti rt_zgc_cycle:ZSlotIter.ti)
+if (_target_kind STREQUAL "darwin")
+    list(APPEND _ti_symbols ${_extra_ti_symbols})
+endif()
+foreach(_symbol IN LISTS _ti_symbols)
+    if (_target_kind STREQUAL "darwin")
+        # Keep the private extern spelling even in compile-only objects.
+        string(MAKE_C_IDENTIFIER "${_symbol}" _id)
+        set(_ti "@cjcj_${_id} = hidden")
+    else()
+        set(_ti "@\"${_symbol}\" =")
+    endif()
+    string(APPEND _native_ir "${_ti} constant [96 x i8] zeroinitializer, align 8\n")
+endforeach()
+set(_native_module "${_out}/atomics_and_hooks.ll")
+file(GENERATE OUTPUT "${_native_module}" CONTENT "${_native_ir}")
 if (_target_kind STREQUAL "elf")
     set(_stub_bindings "module asm \".equ .Ldirect_throw, 1\"\n")
     # Use assembler temporaries. A plain .set MCC_*, ... creates local
@@ -59,7 +92,9 @@ if (_target_kind STREQUAL "elf")
     file(GENERATE OUTPUT "${_out}/stub-bindings.ll" CONTENT "${_stub_bindings}")
     foreach(_name IN ITEMS ${_target_arch} cpu_gate_${_target_arch} rt_stubs_${_target_arch})
         set(_args)
-        if (_name MATCHES "^rt_stubs_")
+        if (_name STREQUAL _target_arch)
+            list(APPEND _args RUNTIME_IR "${_native_module}")
+        elseif (_name MATCHES "^rt_stubs_")
             list(APPEND _args BINDINGS "${_out}/stub-bindings.ll")
         endif()
         if (NOT _name MATCHES "^cpu_gate_")
@@ -79,11 +114,17 @@ if (_target_kind STREQUAL "elf")
     _assemble("${_out}/cjcj_abi_bridge.o" "${_src}/cjcj_abi_bridge.S" -fPIC)
     list(APPEND _asm_objects "${_out}/cjcj_abi_bridge.o")
     # These belong to each final image, never the runtime DSO.
-    foreach(_name IN ITEMS cjstart cjpgo cjNativeStartAndEnd)
+    # IR constants default to SHF_ALLOC. Keep the empty markers non-allocatable.
+    set(_marker "${_lib_out}/cjNativeStartAndEnd.o")
+    file(GENERATE OUTPUT "${_out}/bounds.ll" CONTENT "${_bounds_ir}")
+    add_custom_command(OUTPUT "${_marker}"
+        COMMAND ${_clang} -Wno-override-module -fno-addrsig -O2 -x ir -c "${_out}/bounds.ll" -o "${_out}/bounds.o"
+        COMMAND "${_cjcj_objcopy}" --set-section-flags=.cjnative.start=readonly
+            --set-section-flags=.cjnative.end=readonly "${_out}/bounds.o" "${_marker}"
+        DEPENDS "${_out}/bounds.ll" BYPRODUCTS "${_out}/bounds.o" VERBATIM)
+    list(APPEND _startup "${_marker}")
+    foreach(_name IN ITEMS cjstart cjpgo)
         set(_file "${_name}_${_target_arch}")
-        if (_name STREQUAL "cjNativeStartAndEnd")
-            set(_file cjnative_bounds)
-        endif()
         _global_asm("${_lib_out}/${_name}.o" "${_asm_dir}/${_file}.cj" FLAGS -fPIC)
         list(APPEND _startup "${_lib_out}/${_name}.o")
     endforeach()
@@ -105,7 +146,11 @@ else()
         set(_asm_units aarch64 rt_stubs_aarch64)
     endif()
     foreach(_unit IN LISTS _asm_units)
-        _global_asm("${_out}/${_unit}.o" "${_asm_dir}/${_unit}.cj" LAYOUT)
+        set(_args LAYOUT)
+        if (_unit STREQUAL "${_target_arch}" OR _unit STREQUAL "${_name}")
+            list(APPEND _args RUNTIME_IR "${_native_module}")
+        endif()
+        _global_asm("${_out}/${_unit}.o" "${_asm_dir}/${_unit}.cj" ${_args})
         list(APPEND _asm_objects "${_out}/${_unit}.o")
     endforeach()
     _global_asm("${_lib_out}/cjstart.o" "${_asm_dir}/cjstart_${_name}.cj")

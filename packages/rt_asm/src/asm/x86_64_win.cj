@@ -11,9 +11,8 @@
 //     `.seh_savereg`/`.seh_savexmm`/`.seh_endprologue`/`.seh_endproc` unwind metadata
 //
 // Ports all irreducible stubs matching:
-//   - `packages/rt_asm/src/asm/x86_64.cj` (L0a substrate, CJThread switch, atomics, hooks)
+//   - `packages/rt_asm/src/asm/x86_64.cj` (L0a substrate, CJThread switch)
 //   - `packages/rt_asm/src/asm/cpu_gate_x86_64.cj` (Win64 `_CGP_cjcj_cpu_gate`)
-//   - `src/cjcj_abi_bridge.S` (freestanding `_CGP*` stubs, `__atomic_*`, `*.ti`)
 //   - `runtime/src/arch/x86_64_windows/*.S` (C2N, N2C, I2N, CalleeSavedStub,
 //     HandleSafepoint, HandleReturnSafepoint, StackGrowStub, ThrowStackOverflowStub,
 //     ExclusiveScope, GetContextWin64, RestoreContextForEH, ApplyCangjieMethodStub)
@@ -140,12 +139,7 @@ globalAsm(#"
     .bss
     .p2align 3
 g_cj_safepoint_handler: .quad 0
-g_cj_sync_hooks:        .quad 0
-g_cj_sched_hooks:       .quad 0
-g_cj_api_hooks:         .quad 0
 g_cj_win_syscall_hook:  .quad 0
-    .p2align 6
-cj_rt_root_slots_bss:   .zero 64
 
     .text
     .p2align 4, 0x90
@@ -425,7 +419,7 @@ cj_safepoint_stub_entry:
     EndProc
 
 // =============================================================================
-// 5. Hardware TLS (TEB `%gs:0x30`), SP/FP Probes, Pause, Cycle Counter & BSS Root Slots
+// 5. Hardware TLS (TEB `%gs:0x30`), SP/FP Probes, Pause, Cycle Counter
 // =============================================================================
 
     FnOpU   cj_read_sp, leaq 8(%rsp), %rax
@@ -444,148 +438,7 @@ cj_safepoint_stub_entry:
     orq %rdx, %rax
     retq
 
-    FnU     cj_rt_root_slot
-    andq $7, %rcx
-    leaq cj_rt_root_slots_bss(%rip), %rax
-    leaq (%rax,%rcx,8), %rax
-    retq
-
-// =============================================================================
-// 6. Hardware Lock-Free Atomics (Win64 ABI: ptr=%rcx, val/exp=%rdx, order/des=%r8)
-// =============================================================================
-
-.macro AtomicLoop op, bits, s, a, d, t
-    FnU     cj_atomic_fetch_\op\()_u\bits
-    mov\s   (%rcx), %\a
-1:  mov\s   %\a, %\t
-    \op\s   %\d, %\t
-    lock cmpxchg\s %\t, (%rcx)
-    jnz     1b
-    retq
-.endm
-.macro Atomics bits, s, a, d, n, t
-    FnOpU   cj_atomic_load_u\bits, mov\s (%rcx), %\a
-    FnU     cj_atomic_store_u\bits
-    cmpl    $5, %r8d
-    je      1f
-    mov\s   %\d, (%rcx)
-    retq
-1:  xchg\s  %\d, (%rcx)
-    retq
-    FnU     cj_atomic_cas_u\bits
-    mov\s   %\d, %\a
-    lock cmpxchg\s %\n, (%rcx)
-    retq
-    FnU     cj_atomic_xchg_u\bits
-    mov\s   %\d, %\a
-    xchg\s  %\a, (%rcx)
-    retq
-    FnU     cj_atomic_fetch_add_u\bits
-    mov\s   %\d, %\a
-    lock xadd\s %\a, (%rcx)
-    retq
-    AtomicLoop or, \bits, \s, \a, \d, \t
-    AtomicLoop and, \bits, \s, \a, \d, \t
-.endm
-    Atomics 32, l, eax, edx, r8d, r9d
-    Atomics 64, q, rax, rdx, r8, r9
-
-    .def cj_atomic_fence_acq
-    .scl 2
-    .type 32
-    .endef
-    .globl cj_atomic_fence_acq
-    .globl cj_atomic_fence_rel
-cj_atomic_fence_acq:
-cj_atomic_fence_rel:
-    retq
-
-    FnOpU   cj_atomic_fence_seqcst, mfence
-
-// Internal C11-style acquire/release atomic helpers (`rt_obj/object_header.cj`, Win64 ABI)
-    FnOpU   __atomic_load_2, movzwl (%rcx), %eax
-
-    FnOpU   __atomic_load_4, movl (%rcx), %eax
-
-    FnOpU   __atomic_load_8, movq (%rcx), %rax
-
-    FnOpU   __atomic_store_2, xchgw %dx, (%rcx)
-
-    FnU     __atomic_store_4
-    cmpl $5, %r8d
-    je 1f
-    movl %edx, (%rcx)
-    retq
-1:
-    xchgl %edx, (%rcx)
-    retq
-
-    FnU     __atomic_store_8
-    cmpl $5, %r8d
-    je 1f
-    movq %rdx, (%rcx)
-    retq
-1:
-    xchgq %rdx, (%rcx)
-    retq
-
-    FnU     __atomic_fetch_or_2
-    movzwl (%rcx), %eax
-1:
-    movl %eax, %r9d
-    orl %edx, %r9d
-    lock cmpxchgw %r9w, (%rcx)
-    jne 1b
-                         movzwl %ax, %eax
-    retq
-
-    FnU     __atomic_fetch_and_2
-    movzwl (%rcx), %eax
-1:
-    movl %eax, %r9d
-    andl %edx, %r9d
-    lock cmpxchgw %r9w, (%rcx)
-    jne 1b
-                         movzwl %ax, %eax
-    retq
-
-// =============================================================================
-// 7. Frame-Preserving Hook Tables & Indirect C Callback Trampoline (Win64 ABI)
-// =============================================================================
-
-    FnOpU   cj_sync_set_hooks, movq %rcx, g_cj_sync_hooks(%rip)
-
-    FnOpU   cj_sched_set_hooks, movq %rcx, g_cj_sched_hooks(%rip)
-
-    FnOpU   cj_api_set_hooks, movq %rcx, g_cj_api_hooks(%rip)
-
-    // Call table[index] with the remaining arguments shifted down by one.
-.macro HookCall name, table, fourth
-    ProcU   \name
-    Push    rbp
-    Alloc   32
-    SetFrame 32
-    .seh_endprologue
-    movq    \table(%rip), %rax
-    testq   %rax, %rax
-    je      1f
-    movq    (%rax,%rcx,8), %rax
-    testq   %rax, %rax
-    je      1f
-    movq    %rdx, %rcx
-    movq    %r8, %rdx
-    movq    %r9, %r8
-    .if \fourth
-    movq    48(%rbp), %r9
-    .endif
-    callq   *%rax
-1:  Return
-    EndProc
-.endm
-    HookCall cj_sync_hook_call, g_cj_sync_hooks, 0
-
-    HookCall cj_sched_hook_call, g_cj_sched_hooks, 1
-
+// The TLS variant switches the pinned register and exposes an exact return PC.
     .def cj_call_fn3_with_tls
     .scl 2
     .type 32
@@ -616,24 +469,6 @@ cj_call_fn3_with_tls:
     EndProc
 
     FnOpU   cj_tls_call_return_pc, leaq .Lwin_tls_call_return(%rip), %rax
-
-    ProcU   cj_call_fn3
-    Push    rbp
-    Alloc   32
-    SetFrame 32
-    .seh_endprologue
-    movq    %rcx, %rax
-    testq   %rax, %rax
-    je      1f
-    movq    %rdx, %rcx
-    movq    %r8, %rdx
-    movq    %r9, %r8
-    callq   *%rax
-1:
-    Return
-    EndProc
-
-    HookCall cj_api_hook_call, g_cj_api_hooks, 1
 
 // =============================================================================
 // 8. Irreducible Win64 Runtime Stubs (`C2N`, `N2C`, `I2N`, `ApplyCangjieMethod`)
@@ -1542,56 +1377,6 @@ ApplyCangjieMethodStubFloat64:
     movq    (32 + 0xE8)(%rsp), %rsp
     jmpq    *%r11
     EndProc
-
-// =============================================================================
-// 12. Freestanding Package Lifecycle Return Stubs (`_CGP*`) & Struct `.ti` Placeholders
-// =============================================================================
-
-    .macro WinFreestandingPkgStub, symName
-    Fn      \symName
-    retq
-    .endm
-
-    .macro WinFreestandingPkgStubs, pkgLen, pkgName
-    WinFreestandingPkgStub _CGP\pkgLen\pkgName\()iiHv
-    WinFreestandingPkgStub _CGP\pkgLen\pkgName\()ilHv
-    WinFreestandingPkgStub _CGP\pkgLen\pkgName\()ifHv
-    .endm
-
-    WinFreestandingPkgStubs 6, rt_obj
-    WinFreestandingPkgStubs 6, rt_asm
-    WinFreestandingPkgStubs 6, rt_sys
-    WinFreestandingPkgStubs 6, rt_mem
-    WinFreestandingPkgStubs 9, rt_loader
-    WinFreestandingPkgStubs 6, rt_zgc
-    WinFreestandingPkgStubs 8, rt_sched
-    WinFreestandingPkgStubs 12, rt_zgc_cycle
-    WinFreestandingPkgStubs 7, rt_sync
-    WinFreestandingPkgStubs 5, rt_eh
-    WinFreestandingPkgStubs 6, rt_api
-    WinFreestandingPkgStubs 7, rt_diag
-    WinFreestandingPkgStubs 6, rt_net
-
-    .section .rdata,"dr"
-    .macro WinFreestandingStructTiStub, symName
-    .p2align 3
-    .globl "\symName"
-"\symName":
-    .zero 96
-    .endm
-
-    WinFreestandingStructTiStub rt_obj:FramePrologueView.ti
-    WinFreestandingStructTiStub rt_obj:GCTibSlotStream.ti
-    WinFreestandingStructTiStub rt_obj:StackMapTableView.ti
-    WinFreestandingStructTiStub rt_sched:ProcessorRunQueue.ti
-    WinFreestandingStructTiStub rt_zgc:ZAllocBuffer.ti
-    WinFreestandingStructTiStub rt_zgc:ZColorState.ti
-    WinFreestandingStructTiStub rt_zgc:ZForwarding.ti
-    WinFreestandingStructTiStub rt_zgc:ZGranuleMap.ti
-    WinFreestandingStructTiStub rt_zgc:ZMarkStackEntry.ti
-    WinFreestandingStructTiStub rt_zgc:ZPage.ti
-    WinFreestandingStructTiStub rt_sched:WorkStealDeque.ti
-    WinFreestandingStructTiStub rt_zgc_cycle:ZSlotIter.ti
 
 // =============================================================================
 // 13. Baseline-ISA Startup CPU Feature Gate (`_CGP_cjcj_cpu_gate`, Win64 ABI)

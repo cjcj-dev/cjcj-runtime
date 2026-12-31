@@ -15,35 +15,15 @@ globalAsm(#"
     .section __DATA,__bss
     A64Entry g_cj_safepoint_handler, 3
     .space 8
-_g_cj_sync_hooks:
-    .space 8
-_g_cj_sched_hooks:
-    .space 8
-_g_cj_api_hooks:
-    .space 8
-_g_cj_darwin_syscall_handler:
-    .space 8
     .else
     .bss
     .p2align 3
 g_cj_safepoint_handler:
     .quad 0
-g_cj_sync_hooks:
-    .quad 0
-g_cj_sched_hooks:
-    .quad 0
-g_cj_api_hooks:
-    .quad 0
-    .p2align 6
-cj_rt_root_slots_bss:
-    .zero 64
     .text
     .endif
 
     .ifdef .Ldarwin
-    A64Entry cj_rt_root_slots_bss, 6
-    .space 64
-
     .section __TEXT,__const
 .Lgate_head:
     .ascii "cjcj: CPU feature check failed; missing: LSE\n"
@@ -51,40 +31,7 @@ cj_rt_root_slots_bss:
 
     .section __TEXT,__text,regular,pure_instructions
 
-// =============================================================================
-// 1. Darwin Syscall Bridge Hook (`cj_sys_syscall6`)
-// =============================================================================
-
-    A64Func cj_darwin_set_syscall_handler
-    A64Store x0, x1, g_cj_darwin_syscall_handler
-    ret
-    A64End cj_darwin_set_syscall_handler
-    .endif
-
-    .ifdef .Ldarwin
-    A64Func cj_sys_syscall6, 0
-    A64Load x9, x9, g_cj_darwin_syscall_handler
-    cbz  x9, .Lsys6_default
-    br   x9
-.Lsys6_default:
-    A64Jump cjDarwinSyscall6
-    .else
-// 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
-    A64Func cj_sys_syscall6
-    mov x8, x0
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    mov x3, x4
-    mov x4, x5
-    mov x5, x6
-    svc #0
-    ret
-    .endif
-    A64End cj_sys_syscall6
-
-    .ifdef .Ldarwin
-// Darwin arm64 passes the variadic third fcntl argument on the stack.
+// 1. Darwin variadic fcntl bridge (passes the third argument on the stack).
     A64Func cj_darwin_fcntl, 0
     stp x29, x30, [sp, #-16]!
     .cfi_def_cfa_offset 16
@@ -99,6 +46,19 @@ cj_rt_root_slots_bss:
     .cfi_def_cfa sp, 0
     ret
     A64End cj_darwin_fcntl
+    .else
+// 1. Direct 6-arg Linux kernel syscall (returns raw Int64 in [-4095,-1] on err)
+    A64Func cj_sys_syscall6
+    mov x8, x0
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    mov x4, x5
+    mov x5, x6
+    svc #0
+    ret
+    A64End cj_sys_syscall6
     .endif
 
 .macro CjCtxSave c
@@ -365,7 +325,7 @@ cj_safepoint_stub_entry:
     .cfi_endproc
     A64Size cj_safepoint_poll_trampoline
 
-// 5. Hardware TLS, SP/FP probes, pause, cycle counter & BSS root slots
+// 5. Hardware TLS, SP/FP probes, pause, cycle counter
     A64Raw cj_read_sp
     mov x0, sp
     ret
@@ -428,261 +388,7 @@ cj_tls_set_carrier:
     mrs x0, cntvct_el0
     ret
 
-    A64Raw cj_rt_root_slot
-    and x0, x0, #7
-    A64Addr x1, cj_rt_root_slots_bss
-    add x0, x1, x0, lsl #3
-    ret
-
-// 6. Hardware Lock-Free Atomics (ARMv8.0-A LDXR/STXR + LDAR/STLR)
-    A64Raw cj_atomic_load_u32
-    ldar w0, [x0]
-    ret
-
-    A64Raw cj_atomic_store_u32
-    stlr w1, [x0]
-    ret
-
-    A64Raw cj_atomic_cas_u32
-1:  ldaxr w3, [x0]
-    cmp w3, w1
-    b.ne 2f
-    stlxr w4, w2, [x0]
-    cbnz w4, 1b
-    mov w0, w3
-    ret
-2:  clrex
-    mov w0, w3
-    ret
-
-    A64Raw cj_atomic_xchg_u32
-1:  ldaxr w3, [x0]
-    stlxr w4, w1, [x0]
-    cbnz w4, 1b
-    mov w0, w3
-    ret
-
-    A64Raw cj_atomic_fetch_add_u32
-1:  ldaxr w3, [x0]
-    add w5, w3, w1
-    stlxr w4, w5, [x0]
-    cbnz w4, 1b
-    mov w0, w3
-    ret
-
-    A64Raw cj_atomic_fetch_or_u32
-1:  ldaxr w3, [x0]
-    orr w5, w3, w1
-    stlxr w4, w5, [x0]
-    cbnz w4, 1b
-    mov w0, w3
-    ret
-
-    A64Raw cj_atomic_fetch_and_u32
-1:  ldaxr w3, [x0]
-    and w5, w3, w1
-    stlxr w4, w5, [x0]
-    cbnz w4, 1b
-    mov w0, w3
-    ret
-
-    A64Raw cj_atomic_load_u64
-    ldar x0, [x0]
-    ret
-
-    A64Raw cj_atomic_store_u64
-    stlr x1, [x0]
-    ret
-
-    A64Raw cj_atomic_cas_u64
-1:  ldaxr x3, [x0]
-    cmp x3, x1
-    b.ne 2f
-    stlxr w4, x2, [x0]
-    cbnz w4, 1b
-    mov x0, x3
-    ret
-2:  clrex
-    mov x0, x3
-    ret
-
-    A64Raw cj_atomic_xchg_u64
-1:  ldaxr x3, [x0]
-    stlxr w4, x1, [x0]
-    cbnz w4, 1b
-    mov x0, x3
-    ret
-
-    A64Raw cj_atomic_fetch_add_u64
-1:  ldaxr x3, [x0]
-    add x5, x3, x1
-    stlxr w4, x5, [x0]
-    cbnz w4, 1b
-    mov x0, x3
-    ret
-
-    A64Raw cj_atomic_fetch_or_u64
-1:  ldaxr x3, [x0]
-    orr x5, x3, x1
-    stlxr w4, x5, [x0]
-    cbnz w4, 1b
-    mov x0, x3
-    ret
-
-    A64Raw cj_atomic_fetch_and_u64
-1:  ldaxr x3, [x0]
-    and x5, x3, x1
-    stlxr w4, x5, [x0]
-    cbnz w4, 1b
-    mov x0, x3
-    ret
-
-    A64Raw cj_atomic_fence_acq
-    dmb ishld
-    ret
-    .ifdef .Ldarwin
-    .globl _cj_atomic_fence_rel
-    .globl _cj_atomic_fence_seqcst
-_cj_atomic_fence_rel:
-_cj_atomic_fence_seqcst:
-    .else
-    .globl  cj_atomic_fence_rel
-    .globl  cj_atomic_fence_seqcst
-cj_atomic_fence_rel:
-cj_atomic_fence_seqcst:
-    .endif
-    dmb ish
-    ret
-
-    .ifdef .Ldarwin
-// Internal `rt_obj` atomic helpers (Mach-O leading `_` on `__atomic_*`)
-    A64Func __atomic_load_2, 0
-    ldarh w0, [x0]
-    ret
-    A64End __atomic_load_2
-
-    A64Func __atomic_load_4, 0
-    ldar w0, [x0]
-    ret
-    A64End __atomic_load_4
-
-    A64Func __atomic_load_8, 0
-    ldar x0, [x0]
-    ret
-    A64End __atomic_load_8
-
-    A64Func __atomic_store_2, 0
-    stlrh w1, [x0]
-    ret
-    A64End __atomic_store_2
-
-    A64Func __atomic_store_4, 0
-    stlr w1, [x0]
-    ret
-    A64End __atomic_store_4
-
-    A64Func __atomic_store_8, 0
-    stlr x1, [x0]
-    ret
-    A64End __atomic_store_8
-
-    A64Func __atomic_fetch_or_2, 0
-1:  ldaxrh w2, [x0]
-    orr    w3, w2, w1
-    stlxrh w4, w3, [x0]
-    cbnz   w4, 1b
-    mov    w0, w2
-    ret
-    A64End __atomic_fetch_or_2
-
-    A64Func __atomic_fetch_and_2, 0
-1:  ldaxrh w2, [x0]
-    and    w3, w2, w1
-    stlxrh w4, w3, [x0]
-    cbnz   w4, 1b
-    mov    w0, w2
-    ret
-    A64End __atomic_fetch_and_2
-    .endif
-
-// 7. Frame-preserving hook tables (sync & sched) and zero-C2N indirect C callback trampoline
-    A64Raw cj_sync_set_hooks
-    A64Store x0, x9, g_cj_sync_hooks
-    ret
-
-    A64Raw cj_sched_set_hooks
-    A64Store x0, x9, g_cj_sched_hooks
-    ret
-
-    A64Raw cj_sync_hook_call
-    .cfi_startproc
-    stp x29, x30, [sp, #-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset x29, -16
-    .cfi_offset x30, -8
-    mov x29, sp
-    A64Load x9, x9, g_cj_sync_hooks
-    cbz x9, 1f
-    ldr x9, [x9, x0, lsl #3]
-    .ifdef .Ldarwin
-    cbz  x9, 1f
-    .endif
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    blr x9
-    b 2f
-1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16
-    .cfi_def_cfa_offset 0
-    ret
-    .cfi_endproc
-
-    A64Raw cj_sched_hook_call
-    .cfi_startproc
-    stp x29, x30, [sp, #-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset x29, -16
-    .cfi_offset x30, -8
-    mov x29, sp
-    A64Load x9, x9, g_cj_sched_hooks
-    cbz x9, 1f
-    ldr x9, [x9, x0, lsl #3]
-    .ifdef .Ldarwin
-    cbz  x9, 1f
-    .endif
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    mov x3, x4
-    blr x9
-    b 2f
-1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16
-    .cfi_def_cfa_offset 0
-    ret
-    .cfi_endproc
-
-    A64Raw cj_call_fn3
-    .cfi_startproc
-    stp x29, x30, [sp, #-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset x29, -16
-    .cfi_offset x30, -8
-    mov x29, sp
-    cbz x0, 1f
-    mov x9, x0
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    blr x9
-    b 2f
-1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16
-    .cfi_def_cfa_offset 0
-    ret
-    .cfi_endproc
-
+// The TLS variant switches the pinned register and exposes an exact return PC.
     A64Raw cj_call_fn3_with_tls
     .cfi_startproc
     stp x29, x30, [sp, #-16]!
@@ -718,37 +424,8 @@ cj_atomic_fence_seqcst:
 
     .ifdef .Ldarwin
 // =============================================================================
-// 8. Freestanding Package Lifecycle Stubs (`__CGP*`) & CPU Gate (`__CGP_cjcj_cpu_gate`)
+// 6. CPU Gate (`__CGP_cjcj_cpu_gate`)
 // =============================================================================
-
-.macro FreestandingPkgInitStub symName
-    .p2align 2
-    .globl _\symName
-_\symName:
-    .cfi_startproc
-    ret
-    .cfi_endproc
-.endm
-
-.macro FreestandingPkgInitStubs pkgLen, pkgName
-    FreestandingPkgInitStub _CGP\pkgLen\pkgName\()iiHv
-    FreestandingPkgInitStub _CGP\pkgLen\pkgName\()ilHv
-    FreestandingPkgInitStub _CGP\pkgLen\pkgName\()ifHv
-.endm
-
-    FreestandingPkgInitStubs 6, rt_obj
-    FreestandingPkgInitStubs 6, rt_asm
-    FreestandingPkgInitStubs 6, rt_sys
-    FreestandingPkgInitStubs 6, rt_mem
-    FreestandingPkgInitStubs 9, rt_loader
-    FreestandingPkgInitStubs 6, rt_zgc
-    FreestandingPkgInitStubs 8, rt_sched
-    FreestandingPkgInitStubs 12, rt_zgc_cycle
-    FreestandingPkgInitStubs 7, rt_sync
-    FreestandingPkgInitStubs 5, rt_eh
-    FreestandingPkgInitStubs 6, rt_api
-    FreestandingPkgInitStubs 7, rt_diag
-    FreestandingPkgInitStubs 6, rt_net
 
 // Apple Silicon (ARMv8.1+ A11/M1 and newer) unconditionally implements LSE atomics.
 // Bit 63 is reserved for the surgical negative test path.
@@ -769,36 +446,7 @@ _\symName:
 .Lgate_a64_ok:
     ret
     A64End _CGP_cjcj_cpu_gate
-    .endif
-
-    A64Raw cj_api_set_hooks
-    A64Store x0, x9, g_cj_api_hooks
-    ret
-
-    A64Raw cj_api_hook_call
-    .cfi_startproc
-    stp x29, x30, [sp, #-16]!
-    .cfi_def_cfa_offset 16
-    .cfi_offset x29, -16
-    .cfi_offset x30, -8
-    mov x29, sp
-    A64Load x9, x9, g_cj_api_hooks
-    cbz x9, 1f
-    ldr x9, [x9, x0, lsl #3]
-    cbz x9, 1f
-    mov x0, x1
-    mov x1, x2
-    mov x2, x3
-    mov x3, x4
-    blr x9
-    b 2f
-1:  mov x0, #0
-2:  ldp x29, x30, [sp], #16
-    .cfi_def_cfa_offset 0
-    ret
-    .cfi_endproc
-
-    .ifndef .Ldarwin
+    .else
     .section .note.GNU-stack,"",@progbits
     .endif
 "#, options(att_syntax))

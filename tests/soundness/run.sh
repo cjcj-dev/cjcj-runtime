@@ -7,6 +7,7 @@ build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 mkdir "$build/src"
 cp -R "$root"/{CMakeLists.txt,cmake,packages,scripts,src} "$build/src/"
+cp "$root/tests/soundness/atomics_and_hooks.cj" "$build/src/packages/rt_asm/src/"
 cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/lifecycle.cj" "$build/src/packages/rt_api/src/"
@@ -246,7 +247,7 @@ cmake --build "$build/out" --target cjcj-runtime-merged cjcj-runtime-artifacts -
     python3 "$root/tests/soundness/aliases.py"
 # Give each case a fresh process and a fresh scheduler.
 failed=0
-for name in heapLayout threadLayout schedulerLayout \
+for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
     burstBoundary burstRollback batchFairness freeSplice recvWindow zeroTimeoutReady spinnerWake \
     threadStateAbi shutdownRace closeRace workerCap idleHandoff \
