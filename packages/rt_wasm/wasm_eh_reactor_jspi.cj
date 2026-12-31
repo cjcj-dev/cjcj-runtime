@@ -77,6 +77,7 @@ public func cjw_inflight_exception(): UInt32 {
 @OverflowWrapping
 public func CJ_MCC_ThrowException(exception: UInt32): Unit {
     wasmWriteU32(unsafe { cjw_context() } + 16u32, exception)
+    workerSet(WORKER_UNWIND_EXC, 1u32)
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exception) }
     }
@@ -89,6 +90,7 @@ public func CJ_MCC_ThrowException(exception: UInt32): Unit {
 @OverflowWrapping
 public func CJ_MCC_WasmRethrow(): Unit {
     let exc = wasmReadU32(unsafe { cjw_context() } + 16u32)
+    workerSet(WORKER_UNWIND_EXC, 1u32)
     if (g_hasEhThrowHook != 0u8) {
         unsafe { g_ehThrowHook(exc) }
     }
@@ -117,6 +119,7 @@ public func CJ_MCC_PostThrowException(wrapper: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_BeginCatch(wrapper: UInt32): UInt32 {
+    workerSet(WORKER_UNWIND_EXC, 0u32)
     return unsafe { CJ_MCC_PostThrowException(wrapper) }
 }
 
@@ -125,6 +128,7 @@ public func CJ_MCC_BeginCatch(wrapper: UInt32): UInt32 {
 @NoStackGrow
 @OverflowWrapping
 public func CJ_MCC_EndCatch(): Unit {
+    workerSet(WORKER_UNWIND_EXC, 0u32)
     wasmWriteU32(unsafe { cjw_context() } + 16u32, 0u32)
 }
 
@@ -1110,12 +1114,15 @@ const JSPI_FIBER_OFFSET: UInt32 = JSPI_GUARD_BYTES + JSPI_STACK_BYTES
 
 @C
 public struct CjwJspiFiber {
-    public var hostSP: UInt32 = 0u32     // +0 (trampoline ABI)
-    public var parent: UInt32 = 0u32     // +4
-    public var host: UInt32 = 0u32       // +8
-    public var owner: UInt32 = 0u32      // +12
-    public var context: CjwExecContext = CjwExecContext() // +16
+    public var hostSP: UInt32 = 0u32        // +0 (trampoline ABI)
+    public var parent: UInt32 = 0u32        // +4
+    public var host: UInt32 = 0u32          // +8
+    public var owner: UInt32 = 0u32         // +12
+    public var context: CjwExecContext = CjwExecContext() // +16 (76B -> +16..+91)
+    public var prevSyncFiber: UInt32 = 0u32 // +92 (total = 96B, 16B aligned)
 }
+
+const FIBER_PREV_SYNC_OFF: UInt32 = 92u32
 
 @C
 struct CjwJspiSuspension {
@@ -1127,23 +1134,25 @@ struct CjwJspiSuspension {
     var activeDepth: UInt32 = 0u32
 }
 
-var g_activeFiber: UInt32 = 0u32
+// Global list of suspended host calls traced by GC during STW; all mutations
+// hold `cjw_heap_lock()`. Active fiber and host suspension are per-worker TLS
+// (`WORKER_ACTIVE_FIBER`, `WORKER_HOST_SUSPENSION` in `.tbss.cjw_worker`).
 var g_suspendedList: UInt32 = 0u32
-var g_hostSuspension: UInt32 = 0u32
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_active_fiber(): UInt32 { return g_activeFiber }
+public func cjw_active_fiber(): UInt32 { return workerGet(WORKER_ACTIVE_FIBER) }
 
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
 public func cjw_jspi_stack_limit(): UInt32 {
-    if (g_activeFiber == 0u32) { return 0u32 }
-    return g_activeFiber - JSPI_STACK_BYTES
+    let active = workerGet(WORKER_ACTIVE_FIBER)
+    if (active == 0u32) { return 0u32 }
+    return active - JSPI_STACK_BYTES
 }
 
 @When[arch == "wasm32"]
@@ -1154,7 +1163,7 @@ func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
     let slabAddr = fiberAddr - JSPI_FIBER_OFFSET
     let stackStart = slabAddr + JSPI_GUARD_BYTES
     let canary = wasmReadU32(stackStart - 4u32)
-    if (fiberAddr != g_activeFiber ||
+    if (fiberAddr != workerGet(WORKER_ACTIVE_FIBER) ||
         sp < stackStart || sp > fiberAddr || (sp & 15u32) != 0u32 ||
         canary != JSPI_CANARY) {
         cjwTrapNow()
@@ -1169,7 +1178,7 @@ func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
     let slabAddr = fiberAddr - JSPI_FIBER_OFFSET
     let stackStart = slabAddr + JSPI_GUARD_BYTES
     let canary = wasmReadU32(stackStart - 4u32)
-    if (fiberAddr != g_activeFiber ||
+    if (fiberAddr != workerGet(WORKER_ACTIVE_FIBER) ||
         (sp != 0u32 && (sp < stackStart || sp > fiberAddr || (sp & 15u32) != 0u32)) ||
         canary != JSPI_CANARY) {
         cjwTrapNow()
@@ -1182,8 +1191,8 @@ func checkFiberStack(fiberAddr: UInt32, sp: UInt32): Unit {
 func enterFiberEx(fiberAddr: UInt32, hostSP: UInt32, propagateExc: Bool): Unit {
     let _ = unsafe { cjw_host_context() }
     unsafe { cjw_heap_lock() }
-    // Write only header fields (+0..+12) so fiber->context (+16) mutated by
-    // cjw_switch_context is never overwritten with a stale struct snapshot.
+    // Write only header fields (+0..+12) and prevSyncFiber (+92) so
+    // fiber->context (+16) mutated by cjw_switch_context is never clobbered.
     let owner = wasmReadU32(fiberAddr + 12u32)
     var exc: UInt32 = 0u32
     if (propagateExc) {
@@ -1193,14 +1202,20 @@ func enterFiberEx(fiberAddr: UInt32, hostSP: UInt32, propagateExc: Bool): Unit {
             wasmWriteU32(cur + 16u32, 0u32)
         }
     }
+    let prevSync = workerGet(WORKER_SYNC_FIBER)
     wasmWriteU32(fiberAddr + 0u32, hostSP)
-    wasmWriteU32(fiberAddr + 4u32, g_activeFiber)
+    wasmWriteU32(fiberAddr + 4u32, workerGet(WORKER_ACTIVE_FIBER))
+    wasmWriteU32(fiberAddr + FIBER_PREV_SYNC_OFF, prevSync)
     let host = unsafe { cjw_switch_context(owner, false) }
     wasmWriteU32(fiberAddr + 8u32, host)
     if (exc != 0u32) {
         wasmWriteU32(owner + 16u32, exc)
+        workerSet(WORKER_UNWIND_EXC, 1u32)
+    } else {
+        workerSet(WORKER_UNWIND_EXC, 0u32)
     }
-    g_activeFiber = fiberAddr
+    workerSet(WORKER_SYNC_FIBER, 0u32)
+    workerSet(WORKER_ACTIVE_FIBER, fiberAddr)
     unsafe { cjw_heap_unlock() }
 }
 
@@ -1246,7 +1261,9 @@ public func cjw_fiber_suspend(fiberAddr: UInt32, sp: UInt32): UInt32 {
     let host = wasmReadU32(fiberAddr + 8u32)
     let owner = unsafe { cjw_switch_context(host, false) }
     wasmWriteU32(fiberAddr + 12u32, owner)
-    g_activeFiber = parent
+    workerSet(WORKER_ACTIVE_FIBER, parent)
+    workerSet(WORKER_SYNC_FIBER, fiberAddr)
+    workerSet(WORKER_UNWIND_EXC, 0u32)
     unsafe { cjw_heap_unlock() }
     return hostSP
 }
@@ -1259,11 +1276,12 @@ public func cjw_fiber_resume(fiberAddr: UInt32, hostSP: UInt32): Unit {
     enterFiberEx(fiberAddr, hostSP, false)
 }
 
-// On synchronous throw, the active fiber and execution context still match the
-// caller recorded at suspension and curSP lies at or below savedHostSP on that
-// same stack; restore savedHostSP so the throwing import's C frame is not leaked.
-// On asynchronous JSPI rejection, the caller may have suspended, returned, or
-// freed its fiber slab; adopt curSP (the live host/event-loop __stack_pointer).
+// Synchronous Cangjie throw from importFn sets WORKER_UNWIND_EXC while
+// WORKER_SYNC_FIBER still identifies this fiber, with the same owner/stack:
+// restore savedHostSP (discarding importFn's Wasm frame) and propagate the
+// unwinding exception. On synchronous JS throws (curSP == savedHostSP) or
+// asynchronous JSPI Promise rejections, adopt curSP and do NOT steal any
+// unrelated host inFlightException.
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -1274,16 +1292,21 @@ public func cjw_fiber_resume_unwind(fiberAddr: UInt32, curSP: UInt32, savedHostS
     let parent = wasmReadU32(fiberAddr + 4u32)
     let host = wasmReadU32(fiberAddr + 8u32)
     let curCtx = unsafe { cjw_context() }
-    let sameOwner = (g_activeFiber == parent) && (curCtx == host)
+    let syncMatched = workerGet(WORKER_SYNC_FIBER) == fiberAddr
+    let unwindingExc = workerGet(WORKER_UNWIND_EXC) != 0u32
+    workerSet(WORKER_SYNC_FIBER, 0u32)
+    workerSet(WORKER_UNWIND_EXC, 0u32)
+    let sameOwner = (workerGet(WORKER_ACTIVE_FIBER) == parent) && (curCtx == host)
     let inSameStack = if (parent != 0u32) {
         let stackStart = parent - JSPI_STACK_BYTES
         curSP >= stackStart && curSP <= savedHostSP && savedHostSP <= parent
     } else {
         curSP <= savedHostSP
     }
-    let hostSP = if (sameOwner && inSameStack) { savedHostSP } else { curSP }
+    let isSyncCangjieThrow = syncMatched && unwindingExc && sameOwner && inSameStack
+    let hostSP = if (isSyncCangjieThrow) { savedHostSP } else { curSP }
     unsafe { cjw_heap_unlock() }
-    enterFiberEx(fiberAddr, hostSP, true)
+    enterFiberEx(fiberAddr, hostSP, isSyncCangjieThrow)
 }
 
 @NoHeapAlloc
@@ -1295,12 +1318,18 @@ func destroyFiberEx(fiberAddr: UInt32, sp: UInt32, propagateExc: Bool): Unit {
     unsafe { cjw_heap_lock() }
     let parent = wasmReadU32(fiberAddr + 4u32)
     let host = wasmReadU32(fiberAddr + 8u32)
+    let prevSync = wasmReadU32(fiberAddr + FIBER_PREV_SYNC_OFF)
     let exc = if (propagateExc) { wasmReadU32(unsafe { cjw_context() } + 16u32) } else { 0u32 }
     let _ = unsafe { cjw_switch_context(host, true) }
     if (exc != 0u32) {
         wasmWriteU32(host + 16u32, exc)
+        workerSet(WORKER_SYNC_FIBER, prevSync)
+        workerSet(WORKER_UNWIND_EXC, 1u32)
+    } else {
+        workerSet(WORKER_SYNC_FIBER, 0u32)
+        workerSet(WORKER_UNWIND_EXC, 0u32)
     }
-    g_activeFiber = parent
+    workerSet(WORKER_ACTIVE_FIBER, parent)
     unsafe {
         cjw_heap_unlock()
         free(CPointer<Unit>(wasmMemPtr(fiberAddr - JSPI_FIBER_OFFSET)))
@@ -1363,7 +1392,7 @@ public func cjw_fiber_import(fiber: UInt32, importFn: CFunc<(CPointer<Unit>) -> 
 @NoStackGrow
 @OverflowWrapping
 public func cjw_jspi_fiber_call(owner: UInt32, importFn: CFunc<(CPointer<Unit>) -> Unit>, arg: CPointer<Unit>): Unit {
-    if (owner == 0u32 || owner != g_activeFiber) {
+    if (owner == 0u32 || owner != workerGet(WORKER_ACTIVE_FIBER)) {
         cjwTrapNow()
         return
     }
@@ -1383,7 +1412,9 @@ struct CjwSuspendedCall {
 func jspiEnterSuspend(recAddr: UInt32): Unit {
     unsafe { cjw_heap_lock() }
     let ctxAddr = unsafe { cjw_context() }
-    g_hostSuspension = recAddr
+    workerSet(WORKER_HOST_SUSPENSION, recAddr)
+    workerSet(WORKER_SYNC_FIBER, 0u32)
+    workerSet(WORKER_UNWIND_EXC, 0u32)
     let rp = CPointer<CjwJspiSuspension>(wasmMemPtr(recAddr))
     var rv = CjwJspiSuspension()
     rv.owner = ctxAddr
@@ -1414,7 +1445,7 @@ func jspiExitSuspend(recAddr: UInt32): Unit {
         prev = cur
         cur = wasmReadU32(cur)
     }
-    if (cur == 0u32 || g_hostSuspension != recAddr) {
+    if (cur == 0u32 || workerGet(WORKER_HOST_SUSPENSION) != recAddr) {
         unsafe { cjw_heap_unlock() }
         cjwTrapNow()
         return
@@ -1438,7 +1469,7 @@ func jspiExitSuspend(recAddr: UInt32): Unit {
         wasmWriteU32(rv.owner + CJW_CTX_IN_FLIGHT_EXC_OFF, rv.inFlightException)
     }
     unsafe { rp.write(0, CjwJspiSuspension()) }
-    g_hostSuspension = 0u32
+    workerSet(WORKER_HOST_SUSPENSION, 0u32)
     unsafe { cjw_heap_unlock() }
 }
 
@@ -1464,7 +1495,7 @@ func finishImportThunk(data: CPointer<Unit>, _: Bool): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_jspi_call(importFn: CFunc<(CPointer<Unit>) -> Unit>, arg: CPointer<Unit>): Unit {
-    if (g_activeFiber != 0u32 || g_hostSuspension != 0u32) {
+    if (workerGet(WORKER_ACTIVE_FIBER) != 0u32 || workerGet(WORKER_HOST_SUSPENSION) != 0u32) {
         cjwTrapNow()
         return
     }

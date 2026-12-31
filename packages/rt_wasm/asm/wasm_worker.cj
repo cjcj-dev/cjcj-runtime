@@ -15,6 +15,14 @@ cjw_memory_max_pages:
     .functype cjw_memory_max_pages () -> (i32)
     i32.const 65535
     end_function
+
+    // Direct Wasm `memory.size 0` query (returns exact 0..65536 pages without
+    // sbrk(0) 32-bit byte-wrap at 4 GiB / 65536 pages).
+    .globl cjw_wasm_memory_size_pages
+cjw_wasm_memory_size_pages:
+    .functype cjw_wasm_memory_size_pages () -> (i32)
+    memory.size 0
+    end_function
 "#, options(att_syntax))
 
 // wasi-libc initializes __tls_base separately on the main and pthread stacks.
@@ -86,14 +94,16 @@ cjw_worker_base:
 "#, options(att_syntax))
 
 // The compiler root and WORKER_ROOT share the first of five u32 slots,
-// followed by the 76-byte CjwExecContext.
+// followed by the 76-byte CjwExecContext and four per-worker JSPI/EH u32 slots
+// (WORKER_ACTIVE_FIBER@96, WORKER_HOST_SUSPENSION@100, WORKER_SYNC_FIBER@104,
+// WORKER_UNWIND_EXC@108). Total = 116 bytes (4-byte aligned).
 globalAsm(#"
     .p2align 2
     .globl __cj_root_top
     .type __cj_root_top,@object
 cjw_worker:
 __cj_root_top:
-    .skip 96
+    .skip 116
     .size __cj_root_top, 4
-    .size cjw_worker, 96
+    .size cjw_worker, 116
 "#, options(att_syntax))

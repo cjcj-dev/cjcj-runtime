@@ -61,6 +61,10 @@ const WORKER_HEAP_DEPTH: UInt32 = 8u32
 const WORKER_EXCLUSIVE_DEPTH: UInt32 = 12u32
 const WORKER_CATCH_DEPTH: UInt32 = 16u32
 const WORKER_LOCAL: UInt32 = 20u32
+const WORKER_ACTIVE_FIBER: UInt32 = 96u32
+const WORKER_HOST_SUSPENSION: UInt32 = 100u32
+const WORKER_SYNC_FIBER: UInt32 = 104u32
+const WORKER_UNWIND_EXC: UInt32 = 108u32
 
 @When[cjw_threads == "on"]
 const WASM_THREADS: Bool = true
@@ -72,7 +76,7 @@ const WASM_THREADS: Bool = false
 foreign func cjw_worker_base(): UInt32
 
 @When[arch != "wasm32"]
-var g_singleWorker = VArray<UInt32, $24>(repeat: 0u32)
+var g_singleWorker = VArray<UInt32, $29>(repeat: 0u32)
 
 @When[arch != "wasm32"]
 @NoHeapAlloc @NoStackGrow @OverflowWrapping
@@ -573,6 +577,10 @@ public func cjw_thread_detach(): Unit {
     wasmZeroMem(cur, UInt32(unsafe { sizeOf<CjwExecContext>() }))
     workerSet(WORKER_CONTEXT, 0u32)
     workerSet(WORKER_ROOT, 0u32)
+    workerSet(WORKER_ACTIVE_FIBER, 0u32)
+    workerSet(WORKER_HOST_SUSPENSION, 0u32)
+    workerSet(WORKER_SYNC_FIBER, 0u32)
+    workerSet(WORKER_UNWIND_EXC, 0u32)
     unlockRegistry()
     unsafe { cjw_heap_unlock() }
 }
@@ -972,8 +980,9 @@ func dispatchTask(task: UInt32): Bool {
 @OverflowWrapping
 public func cjw_wait_word(wordAddr: UInt32, expected: UInt32, ns: Int64): Bool {
     if (g_hasAtomicWaitHook != 0u8) {
+        let timeout = if (ns < 0i64 || ns == 0x7FFFFFFFFFFFFFFFi64) { -1i64 } else { ns }
         let depth = unsafe { cjw_park_activity() }
-        let status = unsafe { g_atomicWaitHook(wordAddr, expected, ns) }
+        let status = unsafe { g_atomicWaitHook(wordAddr, expected, timeout) }
         unsafe { cjw_restore_activity(depth) }
         return status != 2i32
     }

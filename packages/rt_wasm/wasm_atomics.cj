@@ -175,6 +175,27 @@ public func cjw_set_memory_hooks(growFn: CFunc<(UInt32) -> UInt32>, sizeFn: CFun
     g_hasCustomMemHooks = 1u8
 }
 
+@When[arch == "wasm32"]
+@FastNative
+foreign func cjw_wasm_memory_size_pages(): UInt32
+
+@When[arch == "wasm32"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func rawMemorySizePages(): UInt32 {
+    return unsafe { cjw_wasm_memory_size_pages() }
+}
+
+@When[arch != "wasm32"]
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func rawMemorySizePages(): UInt32 {
+    let bytes = UInt64(unsafe { sbrk(0) }.toUIntNative())
+    return UInt32(bytes >> 16u64)
+}
+
 @C
 @NoHeapAlloc
 @NoStackGrow
@@ -183,8 +204,7 @@ public func cjw_selfhost_memory_size(): UInt32 {
     if (g_hasCustomMemHooks != 0u8) {
         unsafe { return g_customMemSizeFn() }
     }
-    let bytes = UInt32(unsafe { sbrk(0) }.toUIntNative())
-    return bytes >> 16u32
+    return rawMemorySizePages()
 }
 
 @C
@@ -302,29 +322,16 @@ public struct CjwRedzoneEntry {
 }
 
 var g_shHeapLive: UInt8 = 0u8
-var g_shDiagReady: UInt8 = 0u8
+var g_shDiagReady: UInt32 = 0u32
 var g_shRedzoneEnabled: UInt8 = 0u8
 var g_shRzEntries: UInt32 = 0u32
 var g_shRzCount: UInt32 = 0u32
 var g_shRzCap: UInt32 = 0u32
-var g_shEnvScratch: UInt32 = 0u32
 
 var g_gcHookFn: CFunc<(Int32, CPointer<CjwGcStatsAbi>, CPointer<Unit>) -> Unit> =
     CFunc<(Int32, CPointer<CjwGcStatsAbi>, CPointer<Unit>) -> Unit>(CPointer<Unit>())
 var g_gcHookArg: CPointer<Unit> = CPointer<Unit>()
 var g_hasGcHook: UInt8 = 0u8
-
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-func envScratchPtr(): CPointer<UInt8> {
-    if (g_shEnvScratch == 0u32) {
-        let p = unsafe { calloc(32, 1) }
-        if (p.isNull()) { return CPointer<UInt8>() }
-        g_shEnvScratch = UInt32(p.toUIntNative())
-    }
-    return wasmMemPtr(g_shEnvScratch)
-}
 
 @NoHeapAlloc
 @NoStackGrow
@@ -378,10 +385,11 @@ func cjwAtExitVerify(): Unit {
 @NoStackGrow
 @OverflowWrapping
 func initSelfhostDiagnostics(): Unit {
-    if (g_shDiagReady != 0u8) { return }
-    g_shDiagReady = 1u8
-    let buf = envScratchPtr()
-    if (buf.isNull()) { return }
+    if (unsafe { ptrAtomicSwap<UInt32>(CPointer<UInt32>(inout g_shDiagReady), 1u32, CJW_MEM_ACQUIRE) } != 0u32) {
+        return
+    }
+    var nameBuf = VArray<UInt8, $32>(repeat: 0u8)
+    let buf = unsafe { CPointer<UInt8>(inout nameBuf) }
     writeEnvName(buf, 3u32) // CJ_WASM_HEAP_REDZONE
     if (envIsOne(buf)) {
         g_shRedzoneEnabled = 1u8
@@ -432,8 +440,8 @@ public func cjw_selfhost_prepare(): Unit {
 @NoStackGrow
 @OverflowWrapping
 public func cjw_selfhost_env(which: UInt32): UInt32 {
-    let buf = envScratchPtr()
-    if (buf.isNull()) { return if (which == 2u32) { 100u32 } else { 0u32 } }
+    var nameBuf = VArray<UInt8, $32>(repeat: 0u8)
+    let buf = unsafe { CPointer<UInt8>(inout nameBuf) }
     if (which == 0u32) {
         writeEnvName(buf, 0u32)
         return if (envIsOne(buf)) { 1u32 } else { 0u32 }

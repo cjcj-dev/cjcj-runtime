@@ -943,12 +943,13 @@ func collectLocked(): UInt64 {
         return 0u64
     }
     g_inGc = 1u8
+    refreshFastBudget()
+    unsafe { cjw_selfhost_gc_hook(0i32) }
     unsafe { cjw_world_stop() }
     refreshFastBudget()
     let startUs = unsafe { cjw_selfhost_now_us() }
     g_gcMemEnd = UInt64(wasmMemorySizePages()) * UInt64(CJW_WASM_PAGE)
     updateStaticTiLimit()
-    unsafe { cjw_selfhost_gc_hook(0i32) }
     g_stats_lastMarkedObjects = 0u64
     g_stats_lastMarkedBytes = 0u64
     g_markSp = 0u32
@@ -979,10 +980,10 @@ func collectLocked(): UInt64 {
     updateThreshold()
     let endUs = unsafe { cjw_selfhost_now_us() }
     if (startUs != 0u64 && endUs > startUs) { g_gcTimeUs += endUs - startUs }
-    unsafe { cjw_selfhost_gc_hook(1i32) }
-    g_inGc = 0u8
     unsafe { cjw_world_resume() }
     refreshFastBudget()
+    unsafe { cjw_selfhost_gc_hook(1i32) }
+    g_inGc = 0u8
     return freed
 }
 

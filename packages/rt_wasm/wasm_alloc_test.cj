@@ -558,6 +558,24 @@ func testJspiFiberPivotAndUnwind(): Unit {
         check(wasmReadU32(exportFiber + 0u32) == hostSp && cjw_active_fiber() == exportFiber, 86u32)
         cjw_fiber_destroy(exportFiber, exportFiber)
         check(cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 87u32)
+
+        // 7. Wave 18B FIND-2 & FIND-3: async JSPI rejection while host is at a deeper
+        //    linear stack (curSP < savedHostSP) and inside an unrelated catch block
+        //    must adopt curSP (not stale savedHostSP) and NOT steal host's inFlightException.
+        let deeperSavedSp = hostSp - 128u32
+        let deeperCurSp = hostSp - 256u32
+        let deeperFiber = cjw_fiber_create(deeperSavedSp)
+        let _ = cjw_fiber_suspend(deeperFiber, deeperFiber)
+        // Simulate host inside an active catch block (inFlightException != 0, WORKER_UNWIND_EXC == 0).
+        let hostCtx = cjw_context()
+        wasmWriteU32(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF, excObj)
+        let _ = CJ_MCC_BeginCatch(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF)
+        cjw_fiber_resume_unwind(deeperFiber, deeperCurSp, deeperSavedSp)
+        check(wasmReadU32(deeperFiber + 0u32) == deeperCurSp && cjw_active_fiber() == deeperFiber, 98u32)
+        check(cjw_inflight_exception() == 0u32 && wasmReadU32(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF) == excObj, 99u32)
+        cjw_fiber_destroy(deeperFiber, deeperFiber)
+        check(cjw_inflight_exception() == excObj, 100u32)
+        CJ_MCC_EndCatch()
     }
 }
 
@@ -1149,6 +1167,33 @@ func syncWaitNotifyWorker(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
     }
 }
 
+var g_w18bGcHookPhases: UInt32 = 0u32
+var g_w18bGcHookThreads: UInt32 = 0u32
+var g_w18bWaitSeenNs: Int64 = 0i64
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func w18bGcHookQueryThreads(phase: Int32, _: CPointer<CjwGcStatsAbi>, _: CPointer<Unit>): Unit {
+    if (phase == 0i32) { g_w18bGcHookPhases |= 1u32 }
+    if (phase == 1i32) { g_w18bGcHookPhases |= 2u32 }
+    // Acquires g_registryLock under threads=ON; would self-deadlock if called during STW lock.
+    let n = UInt32(unsafe { CJ_MCC_GetCJThreadNumber() })
+    if (n > g_w18bGcHookThreads) { g_w18bGcHookThreads = n }
+}
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func w18bAtomicWaitProbe(_: UInt32, _: UInt32, ns: Int64): Int32 {
+    g_w18bWaitSeenNs = ns
+    return 0i32
+}
+
+@C
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func w18bAtomicNotifyProbe(_: UInt32, _: Int32): Int32 {
+    return 0i32
+}
+
 var g_ctxWorkerDone: UInt32 = 0u32
 
 @C
@@ -1184,6 +1229,23 @@ func testReenterMonitorAndMtWait(): Unit {
         CJ_MCC_MutexUnlock(mtx)
         CJ_MCC_MutexUnlock(mtx)
         check(okBasic, 94u32)
+
+        // Wave 18B FIND-1, FIND-5, FIND-6 checks (run on both threads=OFF and threads=ON).
+        check(cjw_selfhost_memory_size() > 0u32, 101u32)
+        g_w18bGcHookPhases = 0u32
+        g_w18bGcHookThreads = 0u32
+        cjw_gc_set_hook(w18bGcHookQueryThreads, CPointer<Unit>())
+        let _ = cjw_gc_collect()
+        cjw_gc_set_hook(CFunc<(Int32, CPointer<CjwGcStatsAbi>, CPointer<Unit>) -> Unit>(CPointer<Unit>()), CPointer<Unit>())
+        check(g_w18bGcHookPhases == 3u32 && g_w18bGcHookThreads >= 1u32, 102u32)
+
+        let waitWord = wasmAllocStatic(4u32)
+        wasmWriteU32(waitWord, 0u32)
+        g_w18bWaitSeenNs = 0i64
+        cjw_set_atomic_wait_hooks(w18bAtomicWaitProbe, w18bAtomicNotifyProbe)
+        let _ = cjw_wait_word(waitWord, 0u32, 0x7FFFFFFFFFFFFFFFi64)
+        g_hasAtomicWaitHook = 0u8
+        check(g_w18bWaitSeenNs == -1i64, 103u32)
 
         if (!WASM_THREADS) { return }
 

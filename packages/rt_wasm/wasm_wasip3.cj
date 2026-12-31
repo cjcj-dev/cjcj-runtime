@@ -693,6 +693,10 @@ public func cjw_wasip3_callback(_: Int32, _: Int32, _: Int32): Int32 {
 @NoStackGrow
 @OverflowWrapping
 public func cabi_realloc(oldPtr: UInt32, oldSize: UInt32, align: UInt32, newSize: UInt32): UInt32 {
+    if (align == 0u32 || (align & (align - 1u32)) != 0u32) {
+        cjwTrapNow()
+        return 0u32
+    }
     if (newSize == 0u32) {
         if (oldSize != 0u32 && oldPtr != 0u32) {
             unsafe { free(CPointer<Unit>(wasmMemPtr(oldPtr))) }
