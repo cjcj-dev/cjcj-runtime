@@ -246,7 +246,7 @@ for name in heapLayout threadLayout schedulerLayout \
     localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
     waitqueueParkNoCjthread signalHandlerCapError \
     localRegionFormalFixes loaderFormalDlopenUnloadFixes \
-    zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock \
+    zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock zgcWave16FormalFixes \
     syncStarvingHandoffNoSteal syncWave15FormalFixes timerPeriodicStopAndResetMoving \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \

@@ -867,8 +867,12 @@ public func zTlabLiveFill(tlab: UInt64, start: UInt64, sizeBytes: UInt64, readyB
 @NoWriteBarrierRec
 public func zTlabLiveExtendedEnd(tlab: UInt64, sizeBytes: UInt64, step: UInt64): UInt64 {
     let top = zLd(tlab + ZNT_TOP)
-    let spare = zLd(tlab + ZNT_HARD_END) - top - sizeBytes
-    let ahead = if (spare < step + step / 2u64) { spare } else { step }
+    let hardEnd = zLd(tlab + ZNT_HARD_END)
+    if (top > hardEnd || sizeBytes > hardEnd - top) {
+        return 0u64
+    }
+    let spare = hardEnd - top - sizeBytes
+    let ahead = if (step <= !0u64 - step / 2u64 && spare >= step + step / 2u64) { step } else { spare }
     let newEnd = top + sizeBytes + ahead
     return if (newEnd <= zLd(tlab + ZNT_END)) { 0u64 } else { newEnd }
 }

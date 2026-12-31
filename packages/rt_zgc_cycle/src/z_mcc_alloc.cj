@@ -140,7 +140,7 @@ func zTryPinnedPage(h: UInt64, kind: UInt8, bytes: UInt64, base: UInt64): UInt64
         addr = zPageAllocObjectAtomic(zU64ToPagePtr(d), bytes, base)
     }
     if (addr == 0u64) {
-        d = zAllocPage(h, kind, zPageSizeFor(kind, bytes), 0u8)
+        d = zAllocPage(h, kind, zCyclePageSize(h, kind, bytes), 0u8)
         if (d != 0u64) {
             zSt(d + ZP_PINNED, 1u64)
             if (kind == Z_PAGE_TYPE_SMALL) {
@@ -242,6 +242,9 @@ public func zMccNewPinnedObject(klass: UInt64, size: UInt32): UInt64 {
     let rawBytes = if (UInt64(size) < minBytes) { minBytes } else { UInt64(size) }
     let bytes = zAlign(rawBytes, 8u64)
     let h = zRuntimeEnsureHeap()
+    if (h == 0u64) {
+        return 0u64
+    }
     let m = zRuntimeCurrentMutator(h)
     let addr = zAllocPinnedBytes(h, m, bytes)
     if (addr == 0u64) {

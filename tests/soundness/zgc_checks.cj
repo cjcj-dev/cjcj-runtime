@@ -18,7 +18,8 @@ import rt_sched.{
 import rt_zgc.{
     zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
     zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS,
-    zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZPointer, Z_PAGE_TYPE_SMALL
+    zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZPointer,
+    Z_PAGE_TYPE_SMALL, Z_PAGE_TYPE_LARGE, Z_GRANULE_SIZE
 }
 
 var g_dedupTestTi: UInt64 = 0u64
@@ -777,4 +778,75 @@ func zgcHeapDumpAllocLock(): Int32 {
     let _ = vmemRelease(pipeBuf, 4096u64)
     let _ = vmemRelease(readBuf, 4096u64)
     return Int32(atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }))
+}
+
+// Regression test for Wave 16 formal findings (Opus 55 rt_zgc_mem_page_alloc):
+//  - F4: zPageSizeFor(LARGE, near-UINT64_MAX) returns 0 instead of wrapping to 0 via zAlign
+//  - F5: zMutatorAlloc rejects RawArray count * unit overflow
+//  - F6: zTlabLiveExtendedEnd guards hardEnd - top < sizeBytes underflow & step + step/2 wrap
+//  - F8: zReserveNewLocked guards cap+size overflow and joins tail free VMEM extent at VIRTUAL_TOP
+@C
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zgcWave16FormalFixes(): Int32 {
+    // F4: LARGE wrap returns 0
+    if (zPageSizeFor(Z_PAGE_TYPE_LARGE, !0u64) != 0u64) { return 1i32 }
+    if (zPageSizeFor(Z_PAGE_TYPE_LARGE, !0u64 - Z_GRANULE_SIZE + 2u64) != 0u64) { return 2i32 }
+
+    // F6: zTlabLiveExtendedEnd underflow & step overflow
+    let tlab = vmemCommitAnon(4096u64)
+    if (tlab == 0u64) { return 3i32 }
+    zSt(tlab + ZNT_TOP, 0x2000u64)
+    zSt(tlab + ZNT_END, 0x2400u64)
+    zSt(tlab + ZNT_HARD_END, 0x2800u64)
+    if (zTlabLiveExtendedEnd(tlab, 0x1000u64, 0x400u64) != 0u64) {
+        let _ = vmemRelease(tlab, 4096u64)
+        return 4i32
+    }
+    // step = !0u64 must not wrap step + step / 2 to a small value
+    let ext = zTlabLiveExtendedEnd(tlab, 0x200u64, !0u64)
+    if (ext != 0x2800u64) {
+        let _ = vmemRelease(tlab, 4096u64)
+        return 5i32
+    }
+    let _ = vmemRelease(tlab, 4096u64)
+
+    // F5: zMutatorAlloc RawArray count * unit overflow returns 0
+    let h = zRuntimeHeapInit(32u64 << 20u64, 64u64 << 20u64, 1u64)
+    if (h == 0u64) { return 6i32 }
+    let m = zRuntimeCurrentMutator(h)
+    let arrTi = vmemCommitAnon(256u64)
+    if (m == 0u64 || arrTi == 0u64) { return 7i32 }
+    zSt8(arrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt32(arrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+    if (zMutatorAlloc(m, arrTi, (!0u64 / 8u64) + 1u64) != 0u64) {
+        let _ = vmemRelease(arrTi, 256u64)
+        return 8i32
+    }
+    let _ = vmemRelease(arrTi, 256u64)
+
+    // F8: zReserveNewLocked overflow guards and tail VMEM + bump coalescing at VIRTUAL_TOP
+    let u = Z_GRANULE_SIZE // 2 MiB
+    let h2 = zCreateWithGranules(7u64 * u, 10u64 * u, 1u64, 21u64)
+    if (h2 == 0u64) { return 9i32 }
+    zLock(h2, ZH_ALLOC_LOCK)
+    if (zReserveNewLocked(h2, 0u64) != Z_NO_OFFSET) { zUnlock(h2, ZH_ALLOC_LOCK); return 10i32 }
+    if (zReserveNewLocked(h2, !0u64) != Z_NO_OFFSET) { zUnlock(h2, ZH_ALLOC_LOCK); return 11i32 }
+    let s0 = zReserveNewLocked(h2, 6u64 * u)
+    if (s0 != 0u64) { zUnlock(h2, ZH_ALLOC_LOCK); return 12i32 }
+    // Free [0, 3u) and tail [4u, 6u) into VMEM; top=6u, tailAvail=4u, cap=1u.
+    zSub(h2 + ZH_CAPACITY, 5u64 * u)
+    zExtentInsert(h2, ZH_VMEM_LIST, ZH_VMEM_MAP, 0u64, 3u64 * u)
+    zExtentInsert(h2, ZH_VMEM_LIST, ZH_VMEM_MAP, 4u64 * u, 2u64 * u)
+    // Request 5u: neither VMEM (max 3u) nor bump (4u) fits alone, must join tail [4u, 6u) + [6u, 9u).
+    let sJoin = zReserveNewLocked(h2, 5u64 * u)
+    let newTop = zLd(h2 + ZH_VIRTUAL_TOP)
+    let newCap = zLd(h2 + ZH_CAPACITY)
+    zUnlock(h2, ZH_ALLOC_LOCK)
+    if (sJoin != 4u64 * u || newTop != 9u64 * u || newCap != 6u64 * u) {
+        return 13i32
+    }
+    return 0i32
 }

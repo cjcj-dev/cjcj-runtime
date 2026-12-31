@@ -769,11 +769,16 @@ func zAllocFromSlot(h: UInt64, slot: UInt64, kind: UInt8, bytes: UInt64, proacti
 public func zMutatorAlloc(m: UInt64, typeInfo: UInt64, count: UInt64): UInt64 {
     let isArray = zTypeKind(typeInfo) == TYPE_KIND_RAWARRAY
     let unit = zLd32(typeInfo + UInt64(TI64_INSTANCE_SIZE_OFFSET))
-    let bytes = if (isArray) {
-        zAlign(UInt64(ARRAY_HEADER_SIZE) + count * unit, 8u64)
+    var rawBytes = 0u64
+    if (isArray) {
+        if (unit > 0u64 && count > (!0u64 - UInt64(ARRAY_HEADER_SIZE) - 7u64) / unit) {
+            return 0u64
+        }
+        rawBytes = UInt64(ARRAY_HEADER_SIZE) + count * unit
     } else {
-        zAlign(UInt64(OBJECT_HEADER_SIZE) + unit, 8u64)
+        rawBytes = UInt64(OBJECT_HEADER_SIZE) + unit
     }
+    let bytes = zAlign(rawBytes, 8u64)
     let addr = zAllocRaw(m, bytes, false)
     if (addr == 0u64) {
         return 0u64

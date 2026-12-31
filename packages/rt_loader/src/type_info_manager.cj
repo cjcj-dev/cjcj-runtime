@@ -1968,14 +1968,11 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64, unstable: CP
         }
         return ti
     }
-    // Concrete ExtensionData (`argNum == 0`, `TargetIsTypeInfo()`) stores a
-    // TypeInfo* or SentinelI8Ptr (0x1), never an `outerTiFunc` callback
-    // (`ExtensionData.h:84-103`, `InterfaceExtensionDef.cj:446-515`).
-    if (rawReadU32(ed + ED_OFF_ARG_NUM) == 0u32) {
-        return entry
-    }
-    // Generic ExtensionData (`argNum > 0`): resolve the superTi matching `ed`'s
-    // target TypeTemplate before invoking `outerTiFunc(childTi)` (`ExtensionData.h:84-93`).
+    // Resolve the receiver superTi matching `ed`'s target. Both open generic
+    // targets (`argNum > 0`) and closed generic instance targets (e.g.
+    // `extend R<Int64> <: I`, where `InterfaceExtensionDef.cj` emits `argNum == 0`
+    // while still populating outer slots with `GetOuterTiFn` callbacks) must invoke
+    // `outerTiFunc(childTi)`; concrete non-generic targets return `entry` directly.
     var child = ti
     if (!edTargetMatchesTi(ed, child)) {
         var cur = rawReadU64(child + TI_OFF_SUPER)
@@ -1991,10 +1988,10 @@ func timOuterTI(ti: UInt64, itf: UInt64, index: UInt64, ed: UInt64, unstable: CP
             hops += 1u64
         }
     }
-    if (!tiIsGeneric(child) && !tiIsGenericInstance(child)) {
+    if (entry == 1u64 || (!tiIsGeneric(child) && !tiIsGenericInstance(child))) {
         return entry
     }
-    // Generic receiver: `OuterTiUnion.outerTiFunc(childTi)` (`ExtensionData.h:98`).
+    // Generic or closed-generic-instance receiver: `OuterTiUnion.outerTiFunc(childTi)` (`ExtensionData.h:98`).
     return asmCallFn3(entry, child, 0u64, 0u64)
 }
 

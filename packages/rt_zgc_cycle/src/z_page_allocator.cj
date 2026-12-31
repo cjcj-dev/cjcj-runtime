@@ -356,7 +356,8 @@ func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
         }
         let start = zLd(d + ZP_START)
         let size = zLd(d + ZP_SIZE)
-        let want = zAlign(bytes - done, Z_GRANULE_SIZE)
+        let rem = bytes - done
+        let want = if (rem > !0u64 - (Z_GRANULE_SIZE - 1u64)) { size } else { zAlign(rem, Z_GRANULE_SIZE) }
         let take = if (want < size) { want } else { size }
         let from = start + (size - take)
         let addr = zAddressOf(h, from)
@@ -371,7 +372,11 @@ func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
         zSub(h + ZH_CACHED, take)
         zSub(h + ZH_CAPACITY, take)
         zAdd(h + ZH_STAT_UNCOMMITTED, take)
-        done = done + take
+        if (take >= bytes - done) {
+            done = bytes
+        } else {
+            done = done + take
+        }
     }
     return done
 }
@@ -385,24 +390,46 @@ func zUncommitLocked(h: UInt64, bytes: UInt64): UInt64 {
 @NoWriteBarrierRec
 func zReserveNewLocked(h: UInt64, size: UInt64): UInt64 {
     let max = zLd(h + ZH_MAX_CAPACITY)
-    let wanted = zLd(h + ZH_CAPACITY) + size
-    if (wanted > max) {
-        if (wanted - max > zLd(h + ZH_CACHED)) {
+    if (size == 0u64 || size > max) {
+        return Z_NO_OFFSET
+    }
+    let cap = zLd(h + ZH_CAPACITY)
+    if (size > max - cap) {
+        let need = size - (max - cap)
+        if (need > zLd(h + ZH_CACHED)) {
             return Z_NO_OFFSET
         }
-        let _ = zUncommitLocked(h, wanted - max)
-        if (zLd(h + ZH_CAPACITY) + size > max) {
+        let _ = zUncommitLocked(h, need)
+        if (size > max - zLd(h + ZH_CAPACITY)) {
             return Z_NO_OFFSET
         }
     }
     var start = zExtentRemove(h, ZH_VMEM_LIST, ZH_VMEM_MAP, size)
     if (start == Z_NO_OFFSET) {
         let top = zLd(h + ZH_VIRTUAL_TOP)
-        if (size > zLd(h + ZH_VIRTUAL_SIZE) - top) {
-            return Z_NO_OFFSET
+        let tailAvail = zLd(h + ZH_VIRTUAL_SIZE) - top
+        let shift = zGranuleShift(h) & 63u64
+        if (top > 0u64) {
+            let lastIdx = (top >> shift) - 1u64
+            let tailExt = zLd(zLd(h + ZH_VMEM_MAP) + (lastIdx << 3u64))
+            if (tailExt != 0u64) {
+                let extStart = zLd(tailExt + ZP_START)
+                let extSize = zLd(tailExt + ZP_SIZE)
+                if (extStart + extSize == top && size > extSize && size - extSize <= tailAvail) {
+                    let extra = size - extSize
+                    zExtentUnlink(h, ZH_VMEM_LIST, ZH_VMEM_MAP, tailExt)
+                    start = extStart
+                    zStRel(h + ZH_VIRTUAL_TOP, top + extra)
+                }
+            }
         }
-        start = top
-        zStRel(h + ZH_VIRTUAL_TOP, top + size)
+        if (start == Z_NO_OFFSET) {
+            if (size > tailAvail) {
+                return Z_NO_OFFSET
+            }
+            start = top
+            zStRel(h + ZH_VIRTUAL_TOP, top + size)
+        }
     }
     zAdd(h + ZH_CAPACITY, size)
     return start
@@ -444,6 +471,9 @@ func zAllocRegularPage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8): UI
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zAllocatePage(h: UInt64, pageType: UInt8, size: UInt64, age: UInt8, regular: Bool): UInt64 {
+    if (size == 0u64) {
+        return 0u64
+    }
     zLock(h, ZH_ALLOC_LOCK)
     // Pinned runtime objects (including Future) have one retry after a
     // collection. Prevent competing eden refills and evacuation targets
@@ -608,6 +638,9 @@ public func zPageSizeFor(pageType: UInt8, bytes: UInt64): UInt64 {
     }
     if (pageType == Z_PAGE_TYPE_MEDIUM) {
         return Z_CYCLE_PAGE_SIZE_MEDIUM
+    }
+    if (bytes > !0u64 - (Z_GRANULE_SIZE - 1u64)) {
+        return 0u64
     }
     return zAlign(bytes, Z_GRANULE_SIZE)
 }

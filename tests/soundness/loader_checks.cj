@@ -557,9 +557,59 @@ func timOuterTiRawArray(): Int32 {
     }
     var unstable = 0u64
     let outer = timOuterTI(rawArrTi, itfTi, 0u64, ed, unsafe { CPointer<UInt64>(inout unstable) })
-    let _ = vmemRelease(page, 4096u64)
     if (outer != sentinelOuter || g_rawArrOuterSeen != rawArrTi) {
+        let _ = vmemRelease(page, 4096u64)
         return 4i32
+    }
+
+    // Closed generic instance extension (`extend R<Int64> <: I`): codegen emits
+    // argNum == 0 with target = closedTi, while outer slot holds a GetOuterTiFn.
+    let closedTi = page + 0x800u64
+    let closedEd = page + 0x900u64
+    let closedFt = page + 0xA00u64
+    rawWriteU8(closedTi + TI_OFF_TYPE, 0x01u8) // class
+    rawWriteU8(closedTi + TI_OFF_TYPE_ARGS_NUM, 1u8) // closed generic instance
+    rawWriteU64(closedTi + TI_OFF_SOURCE_GENERIC, tt)
+    rawWriteU32(closedEd + ED_OFF_ARG_NUM, 0u32)
+    rawWriteU8(closedEd + ED_OFF_FLAG, ED_FLAG_OUTER_TI_FAST_PATH)
+    timWriteU16LE(closedEd + ED_OFF_FUNC_TABLE_SIZE, 1u16)
+    rawWriteU64(closedEd + ED_OFF_TARGET, closedTi)
+    rawWriteU64(closedEd + ED_OFF_FUNC_TABLE, closedFt)
+    rawWriteU64(closedFt, 0xBEEFu64)
+    rawWriteU64(closedFt + 8u64, cbAddr)
+    g_rawArrOuterSeen = 0u64
+    let closedOuter = timOuterTI(closedTi, itfTi, 0u64, closedEd, unsafe { CPointer<UInt64>(inout unstable) })
+    if (closedOuter != sentinelOuter || g_rawArrOuterSeen != closedTi) {
+        let _ = vmemRelease(page, 4096u64)
+        return 5i32
+    }
+
+    // SentinelI8Ptr (0x1) on a closed generic instance must be returned directly, not called.
+    rawWriteU64(closedFt + 8u64, 1u64)
+    g_rawArrOuterSeen = 0u64
+    let sentinelRes = timOuterTI(closedTi, itfTi, 0u64, closedEd, unsafe { CPointer<UInt64>(inout unstable) })
+    if (sentinelRes != 1u64 || g_rawArrOuterSeen != 0u64) {
+        let _ = vmemRelease(page, 4096u64)
+        return 6i32
+    }
+
+    // Concrete non-generic target (argNum == 0, typeArgsNum == 0, not RawArray): return entry directly.
+    let concreteTi = page + 0xB00u64
+    let concreteEd = page + 0xC00u64
+    let concreteFt = page + 0xD00u64
+    rawWriteU8(concreteTi + TI_OFF_TYPE, 0x01u8)
+    rawWriteU8(concreteTi + TI_OFF_TYPE_ARGS_NUM, 0u8)
+    rawWriteU32(concreteEd + ED_OFF_ARG_NUM, 0u32)
+    rawWriteU8(concreteEd + ED_OFF_FLAG, ED_FLAG_OUTER_TI_FAST_PATH)
+    timWriteU16LE(concreteEd + ED_OFF_FUNC_TABLE_SIZE, 1u16)
+    rawWriteU64(concreteEd + ED_OFF_TARGET, concreteTi)
+    rawWriteU64(concreteEd + ED_OFF_FUNC_TABLE, concreteFt)
+    rawWriteU64(concreteFt, 0xDEADu64)
+    rawWriteU64(concreteFt + 8u64, sentinelOuter)
+    let concreteOuter = timOuterTI(concreteTi, itfTi, 0u64, concreteEd, unsafe { CPointer<UInt64>(inout unstable) })
+    let _ = vmemRelease(page, 4096u64)
+    if (concreteOuter != sentinelOuter) {
+        return 7i32
     }
     return 0i32
 }
