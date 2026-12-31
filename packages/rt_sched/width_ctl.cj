@@ -8,9 +8,11 @@
 // - Sheds concurrency only on sustained host contention (`sustainEpochs` consecutive
 //   epochs of excess CFS throttling beyond fractional-quota natural throttle, or
 //   PSI CPU `some avg10` pressure), never below half the effective entitlement.
-// - Probes back up by +1 after cooldown when backlog is present and uncontended
-//   (suppressed under high memory pressure), and restores the warm entitlement floor
-//   when idle and uncontended.
+// - Recovers a held-back target below half entitlement (e.g., after cgroup quota
+//   growth) toward half entitlement by at most 2x per clean, post-cooldown epoch,
+//   probes back up by +1 when backlog is present and uncontended (suppressed under
+//   high memory pressure), and restores the warm entitlement floor when idle and
+//   uncontended (including upon waking from a disarmed `schmon` idle period).
 // - Reads Linux cgroup v2 `cpu.max`, `cpu.stat`, `cpu.pressure`, `memory.pressure`
 //   (falling back to `/proc/pressure/{cpu,memory}`) via raw `openat`/`read`/`close`
 //   syscalls; cleanly falls back to a safe unthrottled no-op on non-Linux targets
@@ -483,7 +485,8 @@ public func widthCtlStep(
         return widthDecide(ctl, before, reason)
     }
 
-    // Recovery below entitlement: warm-floor restore when idle, or +1 probe when busy.
+    // Recovery below entitlement: warm-floor restore when idle, bounded catch-up
+    // toward half entitlement after quota growth, or +1 probe when busy.
     if (c.target < pEff) {
         let idle = !obs.hasBacklog && obs.busySlots == 0u32
         if (idle) {
@@ -500,6 +503,20 @@ public func widthCtlStep(
             unsafe { ctl.write(c) }
             return widthDecide(ctl, before, CTL_REASON_MEM_PRESSURE)
         }
+        let floor = widthFloorSlots(c.cEffPm, c.cfg.maxSlots)
+        let floorCap = if (floor < pEff) { floor } else { pEff }
+        if (c.target < floorCap) {
+            // Bounded catch-up (at most 2x per clean post-cooldown epoch, capped at
+            // half entitlement) after cgroup quota growth left a held-back target
+            // below the new half-entitlement floor. Stays in Cruise so ProbeUp
+            // remains strictly +1, preserving WidthBounds and NoThrash.
+            let doubled = widthMinU64(UInt64(c.target) * 2u64, UInt64(floorCap))
+            c.target = UInt32(if (doubled > UInt64(c.target)) { doubled } else { UInt64(c.target) + 1u64 })
+            c.phase = CTL_PHASE_CRUISE
+            c.probeRejects = 0u32
+            unsafe { ctl.write(c) }
+            return widthDecide(ctl, before, CTL_REASON_ENTITLEMENT_CHANGED)
+        }
         if (obs.hasBacklog || obs.busySlots >= c.target) {
             c.probeBaseUsedPm = usedPm
             c.target += 1u32
@@ -511,6 +528,63 @@ public func widthCtlStep(
 
     unsafe { ctl.write(c) }
     return widthDecide(ctl, before, reason)
+}
+
+// Minimum disarmed-idle duration before `schmon` reconciles idle-elapsed cooldown
+// and warm-floor width restoration on wakeup (one width epoch).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func widthCtlWarmRestoreThresholdNs(ctl: CPointer<WidthController>): UInt64 {
+    let base = unsafe { ctl.read().cfg.epochBaseNs }
+    return if (base == 0u64) { CTL_EPOCH_BASE_NS } else { base }
+}
+
+// Reconciles a `WidthController` when `schmon` wakes after a disarmed idle period
+// (`idleDurationNs >= widthCtlWarmRestoreThresholdNs(ctl)`):
+// - Converts elapsed idle wall time into clean cooldown epochs so `NoThrash` is
+//   preserved without leaving a shed width stuck after a quiet period.
+// - When strictly more than `cooldown` full idle epochs elapsed, cancels any stale
+//   in-flight probe and steps with idle observations so `keepWarmFloor` restores
+//   `target = pEff` immediately (still honoring quota shrink, live PSI/CFS
+//   contention, and `memPressureHigh`).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func widthCtlOnIdleWake(
+    ctl: CPointer<WidthController>,
+    snap: WidthTelemetrySnapshot,
+    obs: WidthCtlObs,
+    idleDurationNs: UInt64
+): WidthCtlDecision {
+    let epochBase = widthCtlWarmRestoreThresholdNs(ctl)
+    if (idleDurationNs < epochBase) {
+        return widthCtlStep(ctl, snap, obs)
+    }
+    var c = unsafe { ctl.read() }
+    if (!c.started) {
+        return widthCtlStep(ctl, snap, obs)
+    }
+    let idleEpochs = idleDurationNs / epochBase
+    let needCooldown = UInt64(c.cooldown)
+    c.throttleStrikes = 0u32
+    c.psiStrikes = 0u32
+    if (idleEpochs > needCooldown) {
+        c.cooldown = 0u32
+        c.phase = CTL_PHASE_CRUISE
+        c.probeBaseUsedPm = 0u64
+        unsafe { ctl.write(c) }
+        var idleObs = WidthCtlObs()
+        idleObs.hasBacklog = false
+        idleObs.busySlots = 0u32
+        idleObs.totalSlots = obs.totalSlots
+        return widthCtlStep(ctl, snap, idleObs)
+    }
+    let extraEpochs = idleEpochs - 1u64
+    if (extraEpochs > 0u64) {
+        c.cooldown -= UInt32(extraEpochs)
+        if (c.cooldown == 0u32 && c.phase == CTL_PHASE_DRAIN) {
+            c.phase = CTL_PHASE_CRUISE
+        }
+    }
+    unsafe { ctl.write(c) }
+    return widthCtlStep(ctl, snap, obs)
 }
 
 // =============================================================================

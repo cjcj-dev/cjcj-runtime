@@ -914,5 +914,120 @@ func widthControllerAndDisarm(): Int32 {
     if (schmonDelay(sch, 10_000_000u64) != 10_000_000u64 || rawReadU32(sch + SCH_MON_WAIT) != 0u32) {
         return 22i32
     }
+
+    // 6. Quota growth while held back below half the new entitlement:
+    //    must still honor cooldown & memHigh, then recover bounded <=2x/epoch up to
+    //    half entitlement before switching to +1 probes.
+    let cfg16 = widthCtlDefaultConfig(16u32)
+    var ctlGrow = widthCtlInit(cfg16, 0x55AAu64)
+    var sg = WidthTelemetrySnapshot()
+    sg.logicalCpus = 16u32
+    sg.quotaUs = 400_000u64
+    sg.periodUs = 100_000u64 // pEff = 4, floor = 2
+    sg.nowNs = 1_000_000_000u64
+    var og = WidthCtlObs()
+    og.hasBacklog = true
+    og.busySlots = 4u32
+    og.totalSlots = 16u32
+    let dg0 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+    if (dg0.appliedTarget != 4u32) { return 23i32 }
+    // Shed 4 -> 3 -> 2 via sustained PSI pressure (cooldown = 3).
+    sg.psiCpuSomeAvg10Bp = 2500u32
+    var k = 0u32
+    while (k < 4u32) {
+        sg.nowNs += 230_000_000u64
+        let _ = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+        k += 1u32
+    }
+    if (ctlGrow.target != 2u32 || ctlGrow.cooldown != 3u32) { return 24i32 }
+    // Grow quota 4 -> 16 (new floor = 8) while clean, but still in cooldown (3 epochs):
+    // NoThrash requires target stays at 2 until cooldown reaches 0.
+    sg.psiCpuSomeAvg10Bp = 0u32
+    sg.quotaUs = 1_600_000u64
+    og.busySlots = 2u32
+    var cdi = 0u32
+    while (cdi < 3u32) {
+        sg.nowNs += 230_000_000u64
+        let dcd = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+        if (dcd.appliedTarget != 2u32) { return 25i32 }
+        cdi += 1u32
+    }
+    // Memory pressure still blocks catch-up even after cooldown expires.
+    sg.nowNs += 230_000_000u64
+    sg.memPressureHigh = true
+    let dgMem = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+    if (dgMem.appliedTarget != 2u32 || dgMem.reason != CTL_REASON_MEM_PRESSURE) { return 26i32 }
+    sg.memPressureHigh = false
+    // Bounded 2x catch-up toward floor=8: 2 -> 4 -> 8 (Cruise), then +1 probe 8 -> 9 (ProbeUp).
+    sg.nowNs += 230_000_000u64
+    let dgUp1 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+    if (dgUp1.appliedTarget != 4u32 || dgUp1.phase != CTL_PHASE_CRUISE || dgUp1.reason != CTL_REASON_ENTITLEMENT_CHANGED) {
+        return 27i32
+    }
+    sg.nowNs += 230_000_000u64
+    let dgUp2 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+    if (dgUp2.appliedTarget != 8u32 || dgUp2.phase != CTL_PHASE_CRUISE || dgUp2.reason != CTL_REASON_ENTITLEMENT_CHANGED) {
+        return 28i32
+    }
+    sg.nowNs += 230_000_000u64
+    let dgUp3 = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlGrow) }, sg, og)
+    if (dgUp3.appliedTarget != 9u32 || dgUp3.phase != CTL_PHASE_PROBE_UP || dgUp3.reason != CTL_REASON_PROBE_START) {
+        return 29i32
+    }
+
+    // 7. Disarmed idle wakeup reconciliation (`widthCtlOnIdleWake` + `schmonStepWidthControllerOnIdleWake`):
+    //    shed 8 -> 6 with cooldown=3, verify short/partial idle respects cooldown, and
+    //    idleDuration >= (cooldown + 1) * epochBaseNs restores warm floor even when waking busy.
+    var ctlIdle = widthCtlInit(cfg, 0xCAFEu64)
+    var si = WidthTelemetrySnapshot()
+    si.logicalCpus = 8u32
+    si.quotaUs = 800_000u64
+    si.periodUs = 100_000u64
+    si.nowNs = 2_000_000_000u64
+    let _ = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs)
+    si.psiCpuSomeAvg10Bp = 2500u32
+    si.nowNs += 230_000_000u64
+    let _ = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs)
+    si.nowNs += 230_000_000u64
+    let diShed = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs)
+    if (diShed.appliedTarget != 6u32 || ctlIdle.cooldown != 3u32) { return 30i32 }
+    // Partial idle wake (2 epochs = 460ms <= cooldown 3): decrements cooldown 3 -> 1, does NOT restore.
+    si.psiCpuSomeAvg10Bp = 0u32
+    si.nowNs += 460_000_000u64
+    let diPart = widthCtlOnIdleWake(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs, 460_000_000u64)
+    if (diPart.appliedTarget != 6u32 || ctlIdle.cooldown != 1u32) { return 31i32 }
+    // Full disarmed idle wake (2 epochs = 460ms > remaining cooldown 1): immediately restores 6 -> 8
+    // even though live `obs` is already busy on wakeup!
+    si.nowNs += 460_000_000u64
+    let diFull = widthCtlOnIdleWake(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs, 460_000_000u64)
+    if (diFull.appliedTarget != 8u32 || diFull.reason != CTL_REASON_IDLE_HOLD || ctlIdle.cooldown != 0u32) {
+        return 32i32
+    }
+    // High memory pressure still prevents idle-wake restore.
+    si.psiCpuSomeAvg10Bp = 2500u32
+    si.nowNs += 230_000_000u64
+    let _ = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs)
+    si.nowNs += 230_000_000u64
+    let _ = widthCtlStep(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs)
+    if (ctlIdle.target != 6u32) { return 33i32 }
+    si.psiCpuSomeAvg10Bp = 0u32
+    si.memPressureHigh = true
+    si.nowNs += 1_000_000_000u64
+    let diMem = widthCtlOnIdleWake(unsafe { CPointer<WidthController>(inout ctlIdle) }, si, obs, 1_000_000_000u64)
+    if (diMem.appliedTarget != 6u32 || diMem.reason != CTL_REASON_MEM_PRESSURE) { return 34i32 }
+    // Verify schedule-level `schmonStepWidthControllerOnIdleWake` restores SCH_WIDTH_LIMIT.
+    var ctlLive = widthCtlInit(widthCtlDefaultConfig(2u32), 99u64)
+    ctlLive.started = true
+    ctlLive.pEff = 2u32
+    ctlLive.cEffPm = 2000u32
+    ctlLive.target = 1u32
+    ctlLive.cooldown = 2u32
+    ctlLive.phase = CTL_PHASE_DRAIN
+    rawWriteU32(sch + SCH_WIDTH_LIMIT, 1u32)
+    let _ = schmonStepWidthControllerOnIdleWake(
+        sch, unsafe { CPointer<WidthController>(inout ctlLive) },
+        UInt64(schedMonotonicNanos()), 1_000_000_000u64
+    )
+    if (schedLiveWidthTarget(sch) != 2u32) { return 35i32 }
     return 0i32
 }

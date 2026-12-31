@@ -3137,6 +3137,16 @@ func acceptSearchLocked(sch: UInt64): Unit {
     if (memLdU32(retry, MEMORY_ORDER_RELAXED) != 0u32) { memStU32(retry, 0u32, MEMORY_ORDER_RELEASE) }
 }
 
+// Single-searcher election backbone (0 -> 1 searcher).
+// Intentionally does NOT gate on `effectiveWidth` (likewise `popLocked`/`procAlloc`):
+// 1. Preserves zero single-wake latency regression and single-searcher liveness
+//    (`NoLostWakeup` / `WorkServed` / `TimerServed`).
+// 2. `schedLiveSyscallEnter` moves a P into `PROC_STATE_SYSCALL` without changing
+//    `PROC_FREE_NUM`, and `schmonCheckProcPreempt` only retakes syscall-blocked Ps
+//    when `PROC_FREE_NUM == 0`; refusing idle Ps in `elect`/`popLocked`/`procAlloc`
+//    while `PROC_FREE_NUM > 0` could deadlock if `effectiveWidth` Ps enter syscalls.
+// `SCH_WIDTH_LIMIT` (`effectiveWidth`) is enforced at concurrency fan-out and
+// work-stealing amplification gates (`startBurst` and `searchCapacity`).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func elect(sch: UInt64, receiver: UInt64): UInt32 {
     if (!scheduleLive(sch)) { return ELECT_STOP }
@@ -3700,20 +3710,13 @@ func schmonDelay(sch: UInt64, delay: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func schmonStepWidthController(
+func schmonPublishWidthDecision(
     sch: UInt64,
     ctl: CPointer<WidthController>,
+    dec: WidthCtlDecision,
+    pnum: UInt32,
     now: UInt64
 ): UInt64 {
-    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
-    let free = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
-    let snap = widthSampleHost(now, pnum)
-    var obs = WidthCtlObs()
-    obs.hasBacklog = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64 ||
-        memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_ACQUIRE) != 0u64
-    obs.busySlots = if (pnum > free) { pnum - free } else { 0u32 }
-    obs.totalSlots = pnum
-    let dec = widthCtlStep(ctl, snap, obs)
     let applied = if (dec.appliedTarget == 0u32) { 1u32 } else if (dec.appliedTarget > pnum) { pnum } else { dec.appliedTarget }
     memStU32(u64ToU32Ptr(sch + SCH_WIDTH_LIMIT), applied, MEMORY_ORDER_RELEASE)
     memStU32(u64ToU32Ptr(sch + SCH_WIDTH_RECOMMENDED), dec.recommendedTarget, MEMORY_ORDER_RELEASE)
@@ -3722,6 +3725,44 @@ func schmonStepWidthController(
     memStU32(u64ToU32Ptr(sch + SCH_WIDTH_PHASE), dec.phase, MEMORY_ORDER_RELEASE)
     memStU64(u64ToU64Ptr(sch + SCH_WIDTH_STEPS), unsafe { ctl.read().steps }, MEMORY_ORDER_RELEASE)
     return if (dec.nextEpochNs > !0u64 - now) { !0u64 } else { now + dec.nextEpochNs }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonReadWidthObs(sch: UInt64, pnum: UInt32): WidthCtlObs {
+    let free = memLdU32(u64ToU32Ptr(sch + SCH_OFF_PROC_FREE_NUM), MEMORY_ORDER_ACQUIRE)
+    var obs = WidthCtlObs()
+    obs.hasBacklog = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) != 0u64 ||
+        memLdU64(u64ToU64Ptr(sch + SCH_OFF_LAST_CJT), MEMORY_ORDER_ACQUIRE) != 0u64
+    obs.busySlots = if (pnum > free) { pnum - free } else { 0u32 }
+    obs.totalSlots = pnum
+    return obs
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonStepWidthController(
+    sch: UInt64,
+    ctl: CPointer<WidthController>,
+    now: UInt64
+): UInt64 {
+    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    let snap = widthSampleHost(now, pnum)
+    let obs = schmonReadWidthObs(sch, pnum)
+    let dec = widthCtlStep(ctl, snap, obs)
+    return schmonPublishWidthDecision(sch, ctl, dec, pnum, now)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func schmonStepWidthControllerOnIdleWake(
+    sch: UInt64,
+    ctl: CPointer<WidthController>,
+    now: UInt64,
+    idleDurationNs: UInt64
+): UInt64 {
+    let pnum = rawReadU32(sch + SCH_OFF_PROC_NUM)
+    let snap = widthSampleHost(now, pnum)
+    let obs = schmonReadWidthObs(sch, pnum)
+    let dec = widthCtlOnIdleWake(ctl, snap, obs, idleDurationNs)
+    return schmonPublishWidthDecision(sch, ctl, dec, pnum, now)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -3751,6 +3792,8 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
             memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 0u32, MEMORY_ORDER_RELEASE)
             break
         }
+        let disarmed = sleep == 0u64 || sleep > 10_000_000u64
+        let disarmStartNs = if (disarmed) { UInt64(schedMonotonicNanos()) } else { 0u64 }
         let token = workerCall(MN_ENTER_SAFE, 0u64, 0u64)
         let _ = sysFutexWaitRelNanos(UInt64(unsafe { CPointer<UInt8>(inout g_schmonSleepWord).toUIntNative() }), curW, sleep)
         memStU32(u64ToU32Ptr(sch + SCH_MON_WAIT), 0u32, MEMORY_ORDER_RELEASE)
@@ -3764,9 +3807,17 @@ func schedTrampSchmonEntry(sch: UInt64): UInt64 {
             break
         }
         let now = UInt64(schedMonotonicNanos())
+        let idleDuration = if (disarmed && now > disarmStartNs) { now - disarmStartNs } else { 0u64 }
+        let warmRestoreThreshold = widthCtlWarmRestoreThresholdNs(unsafe { CPointer<WidthController>(inout widthCtl) })
         // Adaptive cgroup v2 / PSI width control on jittered 230ms +- 10% epochs.
-        // Only runs when schmon is active (never wakes an idle-disarmed monitor).
-        if (nextCtlNs == 0u64 || now >= nextCtlNs) {
+        // Only runs when schmon is active (never wakes an idle-disarmed monitor),
+        // and reconciles idle-elapsed cooldown / warm-floor width restore upon
+        // waking from a disarmed idle period (`idleDuration >= warmRestoreThreshold`).
+        if (idleDuration >= warmRestoreThreshold) {
+            nextCtlNs = schmonStepWidthControllerOnIdleWake(
+                sch, unsafe { CPointer<WidthController>(inout widthCtl) }, now, idleDuration
+            )
+        } else if (nextCtlNs == 0u64 || now >= nextCtlNs) {
             nextCtlNs = schmonStepWidthController(sch, unsafe { CPointer<WidthController>(inout widthCtl) }, now)
         }
         schmonRescueWork(sch)
