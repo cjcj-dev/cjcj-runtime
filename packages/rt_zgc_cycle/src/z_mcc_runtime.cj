@@ -392,10 +392,11 @@ public func zRuntimeSignalReferenceStop(): Unit {
     let s = zRtStatePeek()
     if (s == 0u64) { return }
     zRtLock(s, ZRS_REF_LOCK)
-    atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
     let futexPtr = CPointer<UInt32>(zU64ToBytePtr(s + ZRS_PENDING_FUTEX))
     let cur = atomicLoadAcquireU32(futexPtr)
     atomicStoreReleaseU32(futexPtr, cur + 1u32)
+    // An acquire load observing shutdown must also see the new wait epoch.
+    atomicStoreReleaseU32(CPointer<UInt32>(zU64ToBytePtr(s + ZRS_RUNNING)), 0u32)
     zRtUnlock(s, ZRS_REF_LOCK)
     let _ = osAddrWakeAll32(futexPtr)
 }
