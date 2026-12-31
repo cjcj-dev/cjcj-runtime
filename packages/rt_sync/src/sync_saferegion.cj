@@ -425,15 +425,9 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
     if (slot == 0u64) {
         return
     }
-    // Invoke optional pluggable `@NoHeapAlloc` leave hook before resuming managed code.
-    if ((atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_HOOK_FLAGS)) & SR_HOOK_FLAG_SAFEREGION) != 0u32) {
-        let leaveRaw = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_LEAVE_HOOK))
-        if (leaveRaw != 0u64) {
-            let hookToken = rawReadU64(slot + SR_THR_OFF_HOOK_TOKEN)
-            let threadCtx = rawReadU64(slot + SR_THR_OFF_HOOK_CTX)
-            let ctx = if (threadCtx != 0u64) { threadCtx } else { atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_HOOK_CTX)) }
-            let _ = asmCallFn3(leaveRaw, hookToken, ctx, 0u64)
-        }
+    let depthPtr = syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH)
+    if (atomicLoadAcquireU32(depthPtr) == 0u32) {
+        return
     }
 
     // Dekker SeqCst exit gate against `gcPauseActive` (`Mutator.h:249-262`).
@@ -459,9 +453,20 @@ public func syncLeaveSaferegion(token: UInt64): Unit {
         }
         let _ = osAddrWait32(pausePtr, pauseVal, 0u64)
     }
-    atomicStoreReleaseU32(syncAddrToU32Ptr(slot + SR_THR_OFF_DEPTH), 0u32)
+    atomicStoreReleaseU32(depthPtr, 0u32)
     let leaves = syncAddrToU64Ptr(slot + SR_THR_OFF_LEAVES)
     atomicStoreReleaseU64(leaves, atomicLoadAcquireU64(leaves) + 1u64)
+
+    // Invoke optional pluggable `@NoHeapAlloc` leave hook AFTER clearing the STW pause gate.
+    if ((atomicLoadAcquireU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_HOOK_FLAGS)) & SR_HOOK_FLAG_SAFEREGION) != 0u32) {
+        let leaveRaw = atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_LEAVE_HOOK))
+        if (leaveRaw != 0u64) {
+            let hookToken = rawReadU64(slot + SR_THR_OFF_HOOK_TOKEN)
+            let threadCtx = rawReadU64(slot + SR_THR_OFF_HOOK_CTX)
+            let ctx = if (threadCtx != 0u64) { threadCtx } else { atomicLoadAcquireU64(syncAddrToU64Ptr(ctrl + SR_CTRL_OFF_HOOK_CTX)) }
+            let _ = asmCallFn3(leaveRaw, hookToken, ctx, 0u64)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

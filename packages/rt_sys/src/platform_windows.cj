@@ -691,9 +691,28 @@ public func sysClockMonotonicNanos(scratchTs: CPointer<KernelTimespec>): UInt64 
 public func sysNanosleep(reqPtr: CPointer<KernelTimespec>, remPtr: CPointer<KernelTimespec>): SysResult {
     let _ = remPtr
     let ts = unsafe { reqPtr.read() }
-    let totalMs = ts.tvSec * 1000i64 + (ts.tvNsec + 999999i64) / 1000000i64
-    let ms = if (totalMs <= 0i64) { 0u32 } else { UInt32(totalMs) }
-    unsafe { Sleep(ms) }
+    if (ts.tvSec < 0 || ts.tvNsec < 0 || ts.tvNsec >= 1_000_000_000) {
+        return SysResult.make(-Int64(SYS_EINVAL))
+    }
+    if (ts.tvSec == 0 && ts.tvNsec == 0) {
+        unsafe { Sleep(0u32) }
+        return SysResult.make(0i64)
+    }
+    let sec = UInt64(ts.tvSec)
+    let nsecMs = (UInt64(ts.tvNsec) + 999_999u64) / 1_000_000u64
+    let maxSec = !0u64 / 1000u64
+    var remMs = if (sec > maxSec) {
+        !0u64
+    } else {
+        let secMs = sec * 1000u64
+        if (nsecMs >= !0u64 - secMs) { !0u64 } else { secMs + nsecMs }
+    }
+    let maxChunk = UInt64(WIN_INFINITE - 1u32)
+    while (remMs > 0u64) {
+        let chunk = if (remMs > maxChunk) { maxChunk } else { remMs }
+        unsafe { Sleep(UInt32(chunk)) }
+        remMs = remMs - chunk
+    }
     return SysResult.make(0i64)
 }
 
@@ -762,9 +781,14 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
 public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
     tsPtr: CPointer<KernelTimespec>): Int32 {
     let ts = unsafe { tsPtr.read() }
-    if (ts.tvSec <= 0 && ts.tvNsec <= 0) { return -SYS_ETIMEDOUT }
-    let sec = if (ts.tvSec > 0) { UInt64(ts.tvSec) } else { 0u64 }
-    let nsec = if (ts.tvNsec > 0) { UInt64(ts.tvNsec) } else { 0u64 }
+    if (ts.tvSec < 0 || ts.tvNsec < 0 || ts.tvNsec >= 1_000_000_000) {
+        return -SYS_EINVAL
+    }
+    if (ts.tvSec == 0 && ts.tvNsec == 0) {
+        return -SYS_ETIMEDOUT
+    }
+    let sec = UInt64(ts.tvSec)
+    let nsec = UInt64(ts.tvNsec)
     let maxSec = !0u64 / 1_000_000_000u64
     let timeoutNs = if (sec > maxSec) {
         !0u64

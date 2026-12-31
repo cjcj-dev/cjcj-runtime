@@ -627,6 +627,26 @@ func finishMovingWorker(_: UInt64): UInt64 {
 
 // Regression test for TIMER-1 (stop during periodic callback) and TIMER-2
 // (timerResetAt waits out transient TIMER_MOVING state).
+var g_holOtherFired: UInt64 = 0u64
+var g_holProc: UInt64 = 0u64
+var g_holClock: UInt64 = 0u64
+var g_holPerHandle: UInt64 = 0u64
+
+@C
+func holOtherCb(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    g_holOtherFired += 1u64
+    return 0u64
+}
+
+@C
+func holPeriodicCb(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    // While this periodic timer is running (and its next tick is already <= now2),
+    // another trigger pass on the same proc must fire the second due timer instead of HoL blocking.
+    timerTriggerProc(g_holProc, g_holClock)
+    let _ = schedLiveTimerStop(g_holPerHandle)
+    return 0u64
+}
+
 @C
 func timerPeriodicStopAndResetMoving(): Int32 {
     let sch = testSchedule()
@@ -675,6 +695,23 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     if (resetRc != 0i32) { return 10i32 }
     let _ = schedLiveTimerStop(h2)
     let _ = schedLiveTimerRelease(h2)
+
+    // Wave 15 FIND-4: a running periodic timer whose next deadline is already <= now must
+    // NOT head-of-line block another due timer in the same heap.
+    g_holOtherFired = 0u64
+    g_holProc = proc
+    let perCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = holPeriodicCb
+    let othCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = holOtherCb
+    let hPer = schedLiveTimerNew(1u64, 1_000_000u64, UInt64(CPointer<Unit>(perCb).toUIntNative()), 0u64)
+    let hOth = schedLiveTimerNew(2u64, 0u64, UInt64(CPointer<Unit>(othCb).toUIntNative()), 0u64)
+    if (hPer == 0u64 || hOth == 0u64) { return 11i32 }
+    g_holPerHandle = hPer
+    var now2 = UInt64(schedMonotonicNanos()) + 10_000_000u64
+    g_holClock = UInt64(unsafe { CPointer<UInt64>(inout now2).toUIntNative() })
+    timerTriggerProc(proc, g_holClock)
+    let _ = schedLiveTimerRelease(hPer)
+    let _ = schedLiveTimerRelease(hOth)
+    if (g_holOtherFired != 1u64) { return 12i32 }
     return 0i32
 }
 
@@ -690,7 +727,8 @@ func standalonePreemptAndGuardConstruct(): Int32 {
     let workerTls = schedGetTls()
     let cjt = schedLiveTestStackCJThreadNew(sch)
     if (cjt == 0u64) { return 2i32 }
-    rawWriteU64(cjt + CJT_OFF_THREAD, thr)
+    // Mirror real CjRebind state: cjt->thread is 0 before dispatchSlot and after CJThreadMcall.
+    rawWriteU64(cjt + CJT_OFF_THREAD, 0u64)
     rawWriteU64(cjt + CJT_OFF_SCHEDULE, sch)
 
     let task = cjt + CJT_TLS

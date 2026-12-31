@@ -2133,6 +2133,21 @@ func schedTrampMraw(parkCjt: UInt64): UInt64 {
     memStU32(u64ToU32Ptr(parkCjt + CJT_OFF_STATE), CJTHREAD_STATE_PENDING, MEMORY_ORDER_RELEASE)
     let cjt0 = tlsGetCJThread()
     let nextCjt = rawReadU64(cjt0 + CJT_OFF_ARG_START)
+    let thr = curThread()
+    let nextBoundThr = rawReadU64(nextCjt + CJT_OFF_BOUND_THR)
+    let curBoundCjt = if (thr != 0u64) { rawReadU64(thr + THR_OFF_BOUND_CJT) } else { 0u64 }
+    if ((nextBoundThr != 0u64 && nextBoundThr != thr) ||
+        (curBoundCjt != 0u64 && curBoundCjt != nextCjt)) {
+        // Respect OS-thread binding: hand off `nextCjt` via the normal scheduler path.
+        let sch = rawReadU64(nextCjt + CJT_OFF_SCHEDULE)
+        memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_READY, MEMORY_ORDER_RELEASE)
+        let _ = schGlobalQueuePushOne(sch, nextCjt)
+        wakeAfterEnqueue(sch)
+        processorScheduleLoop()
+        return 0u64
+    }
+    let flg = rawReadU32(nextCjt + CJT_OFF_FLAGS)
+    rawWriteU32(nextCjt + CJT_OFF_FLAGS, flg & (!CJT_FLAG_AWAITING_FIRST))
     memStU32(u64ToU32Ptr(nextCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED)
     let tls = schedGetTls()
     rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(nextCjt))
@@ -3092,7 +3107,7 @@ func wakeProcessors(sch: UInt64, _: UInt64, limit: UInt32): UInt64 {
     let schType = Int32(rawReadU32(sch + SCH_OFF_TYPE))
     if (schType != SCHD_TYPE_DEFAULT) {
         let thr0 = rawReadU64(sch + SCH_OFF_THREAD0)
-        if (thr0 == 0u64) { return 0u64 }
+        if (thr0 == 0u64 || thr0 == curThread()) { return 0u64 }
         while (memLdU32(u64ToU32Ptr(thr0 + THR_OFF_STATE), MEMORY_ORDER_ACQUIRE) == THR_STATE_PRE_SLEEP) {
             asmCpuPause()
         }
@@ -4235,7 +4250,34 @@ func schedTrampSyscallExit0(cjt: UInt64): UInt64 {
     }
     memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_READY, MEMORY_ORDER_RELEASE)
     let sch = rawReadU64(cjt + CJT_OFF_SCHEDULE)
+    let boundThr = rawReadU64(cjt + CJT_OFF_BOUND_THR)
     let proc = procAlloc(sch, 0u64)
+    if (boundThr != 0u64) {
+        let tls = schedGetTls()
+        if (proc != 0u64) {
+            rawWriteU64(thr + THR_OFF_PROCESSOR, proc)
+            memStU64(u64ToU64Ptr(proc + PROC_OFF_THREAD), thr, MEMORY_ORDER_RELEASE)
+        } else {
+            rawWriteU64(thr + THR_OFF_CJTHREAD, rawReadU64(thr + THR_OFF_CJTHREAD0))
+            rawWriteU64(cjt + CJT_OFF_THREAD, 0u64)
+            let _ = schGlobalQueuePushOne(sch, cjt)
+            let _ = schedLiveProcessorWake(sch, 0u64)
+            // Never push a bound carrier onto the unbound idle list via threadStop(sch).
+            threadSleepLoop(thr)
+        }
+        let flg = rawReadU32(cjt + CJT_OFF_FLAGS)
+        rawWriteU32(cjt + CJT_OFF_FLAGS, flg & (!CJT_FLAG_AWAITING_FIRST))
+        if (g_workerHook == 0u64) { memStU32(u64ToU32Ptr(cjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELAXED) }
+        rawWriteU64(tls + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(cjt))
+        if (mutatorPtr != 0u64) {
+            let _ = rtHook(SCHED_HOOK_SET_MUTATOR_DISPATCH, tls, mutatorPtr, 0u64, 0u64)
+            let _ = rtHook(SCHED_HOOK_PREPARED_TO_RUN, mutatorPtr, tls, 0u64, 0u64)
+        }
+        unsafe {
+            CJThreadExecute(u64ToUnitPtr(cjt), CPointer<CPointer<Unit>>(u64ToU8Ptr(dispatchSlot(tls, cjt))))
+        }
+        return 0u64
+    }
     if (proc == 0u64) {
         rawWriteU64(thr + THR_OFF_CJTHREAD, rawReadU64(thr + THR_OFF_CJTHREAD0))
         rawWriteU64(cjt + CJT_OFF_THREAD, 0u64)
@@ -5407,6 +5449,9 @@ public func schedLiveExclusiveGetThreadContext(thread: UInt64): UInt64 {
 public func schedLiveExclusiveExecutor(thread: UInt64, newCjt: UInt64): UInt64 {
     if (thread == 0u64 || newCjt == 0u64) { return 0u64 }
     let newSch = rawReadU64(newCjt + CJT_OFF_SCHEDULE)
+    let flg = rawReadU32(newCjt + CJT_OFF_FLAGS)
+    rawWriteU32(newCjt + CJT_OFF_FLAGS, flg & (!CJT_FLAG_AWAITING_FIRST))
+    memStU32(u64ToU32Ptr(newCjt + CJT_OFF_STATE), CJTHREAD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
     rawWriteU64(thread + THR_OFF_CJTHREAD, newCjt)
     rawWriteU64(newCjt + CJT_OFF_THREAD, thread)
     if (newSch != 0u64) {

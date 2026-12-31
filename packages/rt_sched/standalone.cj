@@ -76,7 +76,9 @@ func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
     rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), cjtEffectiveGuard(cjt))
     let _ = workerCall(MN_DISPATCH, task, rawReadU64(cjt + CJT_OFF_STK_BASE))
     // Redirect schmon preemption writes from the worker TLD to the active task's TLD.
-    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    // `cjt->thread` is still 0 until CJThreadExecute rebinds it; read `thr` from `cjt0`.
+    let cjt0 = rawReadU64(tls + UInt64(TLD_CJTHREAD_OFFSET))
+    let thr = if (cjt0 != 0u64) { rawReadU64(cjt0 + CJT_OFF_THREAD) } else { 0u64 }
     if (thr != 0u64) {
         atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), task + UInt64(TLD_PREEMPT_FLAG_OFFSET))
         atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), task + 48u64)
@@ -86,9 +88,10 @@ func dispatchSlot(tls: UInt64, cjt: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func returnFromTask(cjt: UInt64): Unit {
+func returnFromTask(_: UInt64): Unit {
     if (g_workerHook == 0u64) { return }
-    let thr = rawReadU64(cjt + CJT_OFF_THREAD)
+    // CJThreadMcall has already cleared `cjt->thread` and rebound `cjt0->thread = thr`.
+    let thr = curThread()
     if (thr != 0u64) {
         atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_FLAG), 0u64)
         atomicStoreReleaseU64(u64ToU64Ptr(thr + THR_OFF_PREEMPT_REQ), 0u64)

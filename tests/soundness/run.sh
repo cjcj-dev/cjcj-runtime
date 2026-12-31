@@ -247,7 +247,7 @@ for name in heapLayout threadLayout schedulerLayout \
     waitqueueParkNoCjthread signalHandlerCapError \
     localRegionFormalFixes loaderFormalDlopenUnloadFixes \
     zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock \
-    syncStarvingHandoffNoSteal timerPeriodicStopAndResetMoving \
+    syncStarvingHandoffNoSteal syncWave15FormalFixes timerPeriodicStopAndResetMoving \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
     binaryParserBoundsAndOverflow stackMapBoundsAndOverflow; do

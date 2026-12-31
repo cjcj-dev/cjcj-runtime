@@ -568,6 +568,10 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
             if (st == TIMER_STOPPED || st == TIMER_MODIFIED_AHEAD || st == TIMER_MODIFIED_DELAYED) {
                 continue
             }
+            if (st == TIMER_MODIFYING || st == TIMER_MOVING) {
+                asmCpuPause()
+                continue
+            }
             break
         }
         if (memCasU32(stPtr, TIMER_WAITING, TIMER_RUNNING) != TIMER_WAITING) {
@@ -578,19 +582,27 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
         let args = rawReadU64(node + TN_OFF_ARGS)
         if (period > 0u64) {
             let next = timerCalcDeadline(ddl, period)
-            rawWriteU64(node + TN_OFF_DEADLINE, next)
-            rawWriteU64(buf + TW_WHEN, next)
-            timerSiftDown(heap, 0u64)
-            timerHeapUpdateDdl0(heap)
+            // Pop before unlocking so a running periodic timer never head-of-line blocks
+            // other due timers in the same heap; re-insert under TH_OFF_LOCK on return.
+            timerPop(heap)
             spinUnlockAddr(heap + TH_OFF_LOCK)
             let _ = asmCallFn3(fnPtr, args, 0u64, 0u64)
-            if (memCasU32(stPtr, TIMER_RUNNING, TIMER_WAITING) != TIMER_RUNNING) {
-                // Stopped during periodic callback (TIMER_RUNNING_STOPPED): finalize
-                // into TIMER_STOPPED now that callback has finished so it never fires again.
-                let _ = memAddU64(u64ToU64Ptr(heap + TH_OFF_STOPPED), 1u64)
-                memStU32(stPtr, TIMER_STOPPED, MEMORY_ORDER_RELEASE)
-            }
             spinLockAddr(heap + TH_OFF_LOCK)
+            if (memLdU32(stPtr, MEMORY_ORDER_ACQUIRE) == TIMER_RUNNING) {
+                rawWriteU64(node + TN_OFF_DEADLINE, next)
+                if (timerHeapDoAdd(heap, node)) {
+                    if (memCasU32(stPtr, TIMER_RUNNING, TIMER_WAITING) != TIMER_RUNNING) {
+                        // Stopped concurrently while we re-added it (TIMER_RUNNING_STOPPED).
+                        let _ = memAddU64(u64ToU64Ptr(heap + TH_OFF_STOPPED), 1u64)
+                        memStU32(stPtr, TIMER_STOPPED, MEMORY_ORDER_RELEASE)
+                    }
+                } else {
+                    timerRemoved(node)
+                }
+            } else {
+                // Stopped during periodic callback (TIMER_RUNNING_STOPPED): already popped.
+                timerRemoved(node)
+            }
         } else {
             timerPop(heap)
             spinUnlockAddr(heap + TH_OFF_LOCK)

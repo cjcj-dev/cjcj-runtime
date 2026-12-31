@@ -18,6 +18,7 @@
 // a C `void` function return `UInt64` 0 instead.
 package rt_sync
 
+import rt_asm.cjTrap
 import rt_mem.{
     atomicLoadAcquireU32,
     atomicLoadAcquireU64,
@@ -292,7 +293,10 @@ func liveStore64(addr: UInt64, value: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func syncLiveMutexInit(mutex: UInt64): Int32 {
+func syncLiveMutexInitImpl(mutex: UInt64): Int32 {
+    if (mutex == 0u64) {
+        return -1i32
+    }
     if (g_nativeCarriers) {
         return syncMutexInit(mutex)
     }
@@ -300,7 +304,16 @@ public func syncLiveMutexInit(mutex: UInt64): Int32 {
     rawWriteU8(mutex + LM_SEMA_INIT, 1u8)
     rawWriteU64(mutex + LM_OWNER, LIVE_NO_OWNER)
     rawWriteU64(mutex + LM_COUNT, 0u64)
+    liveStore64(mutex + LM_STATE, 0u64)
     return 0i32
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func syncLiveMutexInit(mutex: UInt64): Int32 {
+    return syncLiveMutexInitImpl(mutex)
 }
 
 @OverflowWrapping
@@ -356,6 +369,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
             next = next | LIVE_LOCKED
         }
         if (starving || locked) {
+            if (next > !0u64 - LIVE_WAITER_UNIT) { cjTrap() }
             next = next + LIVE_WAITER_UNIT
         }
         if (starved && locked) {
@@ -735,7 +749,7 @@ public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): 
     if (g_nativeCarriers) {
         return condWaitOnNode(mutex, node, timeoutNs)
     }
-    if (timeoutNs <= 0) {
+    if (mutex == 0u64 || node == 0u64 || timeoutNs <= 0) {
         return false
     }
     let pin = livePinMutex(mutex)
@@ -824,8 +838,15 @@ public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: 
     if (g_nativeCarriers) {
         return syncMultiConditionMonitorWait(monitor, queue, timeoutNs)
     }
+    if (monitor == 0u64 || queue == 0u64) {
+        return false
+    }
+    let node = rawReadU64(queue + LQ_WAIT_NATIVE)
+    if (node == 0u64) {
+        return false
+    }
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
-    return syncLiveMonitorPark(mutex, rawReadU64(queue + LQ_WAIT_NATIVE), timeoutNs)
+    return syncLiveMonitorPark(mutex, node, timeoutNs)
 }
 
 @OverflowWrapping
@@ -837,7 +858,13 @@ public func syncLiveMultiMonitorNotify(_: UInt64, queue: UInt64): UInt64 {
         syncMultiConditionMonitorNotify(0u64, queue)
         return 0u64
     }
-    liveWakeOne(rawReadU64(queue + LQ_WAIT_NATIVE))
+    if (queue == 0u64) {
+        return 0u64
+    }
+    let node = rawReadU64(queue + LQ_WAIT_NATIVE)
+    if (node != 0u64) {
+        liveWakeOne(node)
+    }
     return 0u64
 }
 
@@ -850,7 +877,13 @@ public func syncLiveMultiMonitorNotifyAll(_: UInt64, queue: UInt64): UInt64 {
         syncMultiConditionMonitorNotifyAll(0u64, queue)
         return 0u64
     }
-    liveWakeAll(rawReadU64(queue + LQ_WAIT_NATIVE), 0u64)
+    if (queue == 0u64) {
+        return 0u64
+    }
+    let node = rawReadU64(queue + LQ_WAIT_NATIVE)
+    if (node != 0u64) {
+        liveWakeAll(node, 0u64)
+    }
     return 0u64
 }
 
