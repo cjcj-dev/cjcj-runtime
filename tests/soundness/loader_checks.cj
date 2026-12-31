@@ -1425,6 +1425,42 @@ func binaryParserBoundsAndOverflow(): Int32 {
         return 10i32
     }
 
+    // Two non-contiguous LC_SEGMENT_64 segments covering only endpoints [0x4000, 0x4100)
+    // and [0x4120, 0x4200) with a 32-byte gap: endpoints pass machoContainsAddr,
+    // but machoContainsRange and machoFindCjMetadataHeader MUST reject the gap.
+    rawMemZero(moBase, 384u64)
+    rawWriteU32(moBase, MACHO_MH_MAGIC_64)
+    rawWriteU32(moBase + 16u64, 2u32)   // ncmds = 2
+    rawWriteU32(moBase + 20u64, 224u32) // sizeofcmds = (72 + 80) + 72
+    // Segment 0: __DATA_CONST [0x4000, 0x4100) with section __cjmetaheader [0x4000, 0x4150)
+    rawWriteU32(moBase + 32u64, MACHO_LC_SEGMENT_64)
+    rawWriteU32(moBase + 36u64, 152u32)
+    rawWriteU64(moBase + 40u64, 0x435f415441445f5fu64)
+    rawWriteU64(moBase + 48u64, 0x0000000054534e4fu64)
+    rawWriteU64(moBase + 56u64, 0x4000u64)
+    rawWriteU64(moBase + 64u64, 0x100u64)
+    rawWriteU32(moBase + 92u64, 3u32)
+    rawWriteU32(moBase + 96u64, 1u32)
+    rawWriteU64(moBase + 104u64, 0x6174656d6a635f5fu64)
+    rawWriteU64(moBase + 112u64, 0x0000726564616568u64)
+    rawWriteU64(moBase + 136u64, 0x4000u64)
+    rawWriteU64(moBase + 144u64, CJ_HDR_SIZE_V2)
+    // Segment 1 at offset 184: [0x4120, 0x4200)
+    rawWriteU32(moBase + 184u64, MACHO_LC_SEGMENT_64)
+    rawWriteU32(moBase + 188u64, 72u32)
+    rawWriteU64(moBase + 208u64, 0x4120u64)
+    rawWriteU64(moBase + 216u64, 0xE0u64)
+    rawWriteU32(moBase + 244u64, 3u32)
+    let gapMap = MachoMapping.make(moBase, 384u64, 0i64)
+    if (!machoContainsAddr(gapMap, 0x4000u64) || !machoContainsAddr(gapMap, 0x4000u64 + CJ_HDR_SIZE_V2 - 1u64)) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 11i32
+    }
+    if (machoContainsRange(gapMap, 0x4000u64, CJ_HDR_SIZE_V2) || machoFindCjMetadataHeader(gapMap) != 0u64) {
+        let _ = vmemRelease(mem, 8192u64)
+        return 12i32
+    }
+
     let _ = vmemRelease(mem, 8192u64)
     return 0i32
 }

@@ -348,10 +348,10 @@ public func schedLiveSchdpollDel(schArg: UInt64, fd: Int32, pd: UInt64, netpollS
         schedFree(pd)
         return 0i32
     }
+    var ret: Int32 = 0i32
     if (netpollState == NETPOLL_ADDED) {
         let npfd = rawReadU64(sch + SCH_OFF_NP_FD)
-        let ret = schedLiveNetpollDel(npfd, fd)
-        if (ret != 0i32) { return ret }
+        ret = schedLiveNetpollDel(npfd, fd)
     }
     if (pd != 0u64) {
         spinLockAddr(sch + SCH_OFF_NP_CLOSING_LOCK)
@@ -359,7 +359,7 @@ public func schedLiveSchdpollDel(schArg: UInt64, fd: Int32, pd: UInt64, netpollS
         rawWriteU64(sch + SCH_OFF_NP_CLOSING_PD, pd)
         spinUnlockAddr(sch + SCH_OFF_NP_CLOSING_LOCK)
     }
-    return 0i32
+    return ret
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -653,7 +653,7 @@ public func schedLiveSchdpollNotifyDel(fd: Int32, pd: UInt64): Int32 {
     let sch = g_schedManagerAbi.words[1]
     if (pd == 0u64 || sch == 0u64) { return ERRNO_SCHD_INVALID }
     let result = schedLiveSchdpollDel(sch, fd, pd, NETPOLL_ADDED)
-    if (result == 0i32) { let _ = atomicFetchSubU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32) }
+    let _ = atomicFetchSubU32(u64ToU32Ptr(sch + SCH_WAITERS), 1u32)
     return result
 }
 

@@ -449,14 +449,15 @@ public func machoFindCjSectionByKind(m: MachoMapping, kind: Int64): MachoSection
     return MachoSection()
 }
 
-// Returns true when `addr` lies inside any mapped (`initprot != 0`, `vmsize != 0`)
-// `LC_SEGMENT_64` of `m` (slide-adjusted; mirrors `ElfUnloadQuiescence.cpp:1260-1265`).
+// Returns true when the entire half-open range `[addr, addr + size)` lies inside
+// a single mapped (`initprot != 0`, `vmsize != 0`), non-wrapping `LC_SEGMENT_64` of `m`.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func machoContainsAddr(m: MachoMapping, addr: UInt64): Bool {
-    if (!machoIsValid64(m) || addr == 0u64) { return false }
+public func machoContainsRange(m: MachoMapping, addr: UInt64, size: UInt64): Bool {
+    if (!machoIsValid64(m) || addr == 0u64 || size == 0u64) { return false }
+    if (size - 1u64 > !0u64 - addr) { return false }
     let ncmds = UInt64(rawReadU32(m.base + MACHO_HDR_OFF_NCMDS))
     let cmdsEnd = MACHO_HEADER64_BYTES + UInt64(rawReadU32(m.base + MACHO_HDR_OFF_SIZEOFCMDS))
     var off = MACHO_HEADER64_BYTES
@@ -473,8 +474,11 @@ public func machoContainsAddr(m: MachoMapping, addr: UInt64): Bool {
             let vmsize = rawReadU64(lc + MACHO_SEG64_OFF_VMSIZE)
             if (initprot != 0i32 && vmsize != 0u64) {
                 let start = machoApplySlide(rawReadU64(lc + MACHO_SEG64_OFF_VMADDR), m.slide)
-                if (addr >= start && (addr - start) < vmsize) {
-                    return true
+                if (vmsize - 1u64 <= !0u64 - start && addr >= start) {
+                    let delta = addr - start
+                    if (delta < vmsize && size <= vmsize - delta) {
+                        return true
+                    }
                 }
             }
         }
@@ -482,6 +486,16 @@ public func machoContainsAddr(m: MachoMapping, addr: UInt64): Bool {
         i = i + 1u64
     }
     return false
+}
+
+// Returns true when `addr` lies inside any mapped (`initprot != 0`, `vmsize != 0`)
+// `LC_SEGMENT_64` of `m` (slide-adjusted; mirrors `ElfUnloadQuiescence.cpp:1260-1265`).
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func machoContainsAddr(m: MachoMapping, addr: UInt64): Bool {
+    return machoContainsRange(m, addr, 1u64)
 }
 
 // Locates the slide-adjusted `CJFileHeaderV2` address inside `__DATA_CONST,__cjmetaheader`.
@@ -496,8 +510,7 @@ public func machoFindCjMetadataHeader(m: MachoMapping): UInt64 {
         return 0u64
     }
     let hdr = sec.runtimeAddr
-    let last = hdr + (CJ_HDR_SIZE_V2 - 1u64)
-    if (last < hdr || !machoContainsAddr(m, hdr) || !machoContainsAddr(m, last)) {
+    if (!machoContainsRange(m, hdr, CJ_HDR_SIZE_V2)) {
         return 0u64
     }
     if (!cjHeaderIsValid(hdr)) {

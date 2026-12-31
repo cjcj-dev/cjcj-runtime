@@ -443,10 +443,13 @@ public func ehCallInitializer(fn: UInt64, tls: UInt64): UInt64 {
     // Unit has no defined return register. Only an escaping exception is failure.
     let _ = asmCallFn3WithTls(fn, 0u64, 0u64, 0u64, tls)
     rawWriteU64(wrapper + EH_SLOT_OFF_INIT_RETURN, previous)
+    let guardTls = if (tls != 0u64) { tls } else { sysCarrierTls() }
     if (rawReadU64(wrapper + EH_SLOT_OFF_EX_REF) != 0u64) {
         ehClearWrapper(wrapper)
+        ehReArmStackGuard(guardTls)
         return 1u64
     }
+    ehReArmStackGuard(guardTls)
     return 0u64
 }
 

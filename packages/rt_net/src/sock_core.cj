@@ -352,7 +352,11 @@ public func netSockBind(sock: Int64, addrPtr: UInt64, backlog: Int32): Int64 {
         if (np != 0i32) { let _ = netSockErrnoSet(np); return -1 }
     } else {
         // UDP and RAW bind only (no listen)
+        let entry = getSchdfdEntry(rawFd, false)
+        let pin = schdfdPin(entry)
+        if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1 }
         let br = netPalBind(rawFd, saPtr, saLen)
+        schdfdDropRef(entry)
         if (br.isErr()) {
             let _ = netSockErrnoSet(br.errno())
             return -1
@@ -376,12 +380,23 @@ public func netSockListen(sock: Int64, backlog: Int32): Int64 {
         let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
         return -1
     }
+    let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
+    if (lk != 0i32) {
+        let _ = netSockErrnoSet(lk)
+        return -1
+    }
     let lr = netPalListen(rawFd, backlog)
     if (lr.isErr()) {
+        let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
         let _ = netSockErrnoSet(lr.errno())
         return -1
     }
-    let _ = netSchdfdNetpollAdd(rawFd)
+    let np = netSchdfdNetpollAdd(rawFd)
+    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
+    if (np != 0i32) {
+        let _ = netSockErrnoSet(np)
+        return -1
+    }
     return netSockHandleMake(UInt32(rawFd), netType, SOCK_HANDLE_LISTENER)
 }
 
@@ -994,6 +1009,16 @@ public func netSockRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32, flags: In
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
+    let result = recvNonBlockPinned(rawFd, netType, buf, len, flags)
+    schdfdDropRef(entry)
+    return result
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func recvNonBlockPinned(rawFd: Int32, netType: UInt32, buf: UInt64, len: UInt32, flags: Int32): Int32 {
     if (netType == NET_TYPE_TCP) {
         let shot = streamRead(rawFd, IO_READ, buf, len, flags, true)
         if (shot != IO_FALLBACK) {
@@ -1182,15 +1207,20 @@ public func netSockSendtoNonBlock(
     }
     let saPtr = rawReadU64(toAddrPtr)
     let saLen = rawReadU32(toAddrPtr + 8u64)
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
+    var result: Int32 = -1i32
     while (true) {
         let r = netPalSendto(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, saPtr, saLen)
-        if (r.isOk()) { return r.valI32() }
+        if (r.isOk()) { result = r.valI32(); break }
         let e = r.errno()
         if (e == SYS_EINTR) { continue }
         let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
-        return -1i32
+        break
     }
-    return -1i32
+    schdfdDropRef(entry)
+    return result
 }
 
 // `CJ_MRT_SockRecvfromTimeout`
@@ -1316,15 +1346,20 @@ public func netSockRecvfromNonBlock(
     } else {
         UInt64(unsafe { CPointer<UInt8>(inout dummyLen).toUIntNative() })
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
+    var result: Int32 = -1i32
     while (true) {
         let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags | NET_MSG_DONTWAIT, saPtr, saLenPtr)
-        if (r.isOk()) { return r.valI32() }
+        if (r.isOk()) { result = r.valI32(); break }
         let e = r.errno()
         if (e == SYS_EINTR) { continue }
         let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
-        return -1i32
+        break
     }
-    return -1i32
+    schdfdDropRef(entry)
+    return result
 }
 
 // =============================================================================
@@ -1349,7 +1384,11 @@ public func netSockKeepAliveSet(sock: Int64, cfgPtr: UInt64): Int32 {
         let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
     let err = netPalKeepAliveSet(rawFd, cfgPtr)
+    schdfdDropRef(entry)
     if (err != 0i32) {
         let _ = netSockErrnoSet(err)
         return -1i32
@@ -1371,7 +1410,11 @@ public func netSockLocalAddrGet(sock: Int64, addrPtr: UInt64): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
     let r = netPalGetSockName(rawFd, rawReadU64(addrPtr), addrPtr + 8u64)
+    schdfdDropRef(entry)
     if (r.isErr()) {
         let _ = netSockErrnoSet(r.errno())
         return -1i32
@@ -1393,7 +1436,11 @@ public func netSockPeerAddrGet(sock: Int64, addrPtr: UInt64): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
     let r = netPalGetPeerName(rawFd, rawReadU64(addrPtr), addrPtr + 8u64)
+    schdfdDropRef(entry)
     if (r.isErr()) {
         let _ = netSockErrnoSet(r.errno())
         return -1i32
@@ -1417,7 +1464,11 @@ public func netSockOptionSet(
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
     let r = netPalSetSockOpt(rawFd, level, optname, optval, UInt32(optlen))
+    schdfdDropRef(entry)
     if (r.isErr()) {
         let _ = netSockErrnoSet(r.errno())
         return -1i32
@@ -1441,7 +1492,11 @@ public func netSockOptionGet(
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) { let _ = netSockErrnoSet(pin); return -1i32 }
     let r = netPalGetSockOpt(rawFd, level, optname, optval, optlenPtr)
+    schdfdDropRef(entry)
     if (r.isErr()) {
         let _ = netSockErrnoSet(r.errno())
         return -1i32
@@ -1497,13 +1552,21 @@ public func netSockWritevNonBlock(fd: Int32, ptr1: UInt64, len1: UInt32, ptr2: U
         let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
         return -1i32
     }
+    let entry = getSchdfdEntry(fd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) {
+        let _ = netSockErrnoSet(pin)
+        return -1i32
+    }
+    var result: Int32 = -1i32
     while (true) {
         let r = netPalWritev(fd, ptr1, len1, ptr2, len2)
-        if (r.isOk()) { return r.valI32() }
+        if (r.isOk()) { result = r.valI32(); break }
         let e = r.errno()
         if (e == SYS_EINTR) { continue }
         let _ = netSockErrnoSet(if (e == SYS_EAGAIN) { ERRNO_SOCK_EAGAIN } else { e })
-        return -1i32
+        break
     }
-    return -1i32
+    schdfdDropRef(entry)
+    return result
 }

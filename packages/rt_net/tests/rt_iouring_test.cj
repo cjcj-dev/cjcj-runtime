@@ -333,9 +333,11 @@ func live(out: UInt64): Unit {
     rawWriteU64(header, 0x4845414445520d0au64)
     rawWriteU64(body, 0x0123456789abcdefu64)
     rawWriteU64(body + 8184u64, 0xfedcba9876543210u64)
+    check(netSchdfdRegister(server) == 0i32, 95)
     check(netSockWritevNonBlock(server, 0u64, 8u32, body, 8192u32) == -1i32 &&
         netSockErrnoGet() == ERRNO_SOCK_ARG_INVALID, 94)
     check(netSockWritevNonBlock(server, header, 8u32, body, 8192u32) == 8200i32, 87)
+    let _ = netSchdfdDeregister(server)
     recvBytes(client, input, 8200u64)
     check(rawMemCompare(input, header, 8u64) == 0i32 && rawMemCompare(input + 8u64, body, 8192u64) == 0i32, 88)
     testTcp(ring, client, server, out)

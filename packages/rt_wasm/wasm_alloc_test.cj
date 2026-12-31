@@ -536,6 +536,28 @@ func testJspiFiberPivotAndUnwind(): Unit {
         g_jspiFiberAddr = 0u32
         cjw_jspi_entry(jspiNormalBody, CPointer<Unit>())
         check(g_jspiFiberAddr != 0u32 && cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 78u32)
+
+        // 6. Async JSPI rejection after an outer fiber exited (slab freed) or an
+        //    ordinary export returned (SP raised) must adopt curSP, not stale savedHostSP.
+        let outerFiber = cjw_fiber_create(hostSp)
+        let innerSavedSp = outerFiber - 64u32
+        let innerFiber = cjw_fiber_create(innerSavedSp)
+        let _ = cjw_fiber_suspend(innerFiber, innerFiber)
+        cjw_fiber_destroy(outerFiber, outerFiber)
+        // Event loop now has g_activeFiber == 0 and curSP == hostSp; innerFiber's savedHostSP
+        // pointed inside the freed outerFiber slab.
+        cjw_fiber_resume_unwind(innerFiber, hostSp, innerSavedSp)
+        check(wasmReadU32(innerFiber + 0u32) == hostSp && cjw_active_fiber() == innerFiber, 85u32)
+        cjw_fiber_destroy(innerFiber, innerFiber)
+
+        // Ordinary export raised SP back to hostSp after suspending at loweredSp.
+        let loweredSp = hostSp - 128u32
+        let exportFiber = cjw_fiber_create(loweredSp)
+        let _ = cjw_fiber_suspend(exportFiber, exportFiber)
+        cjw_fiber_resume_unwind(exportFiber, hostSp, loweredSp)
+        check(wasmReadU32(exportFiber + 0u32) == hostSp && cjw_active_fiber() == exportFiber, 86u32)
+        cjw_fiber_destroy(exportFiber, exportFiber)
+        check(cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 87u32)
     }
 }
 

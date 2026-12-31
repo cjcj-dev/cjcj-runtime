@@ -125,6 +125,9 @@ var g_pendingInitCount: UInt64 = 0u64
 // Process exit can run .fini_array while other carriers still walk stack
 // maps and static roots. Their images stay mapped until the OS reclaims them.
 var g_processExiting = 0u32
+// Serializes image registration+indexing against unregister+purge so a concurrent
+// reload cannot have its freshly indexed TypeInfo wiped by an in-flight unload.
+var g_imageLifecycleLock = FutexMutex()
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func loaderBeginProcessExit(): Unit {
@@ -396,8 +399,11 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
     if (address == 0u64) {
         return 0u64
     }
+    let lifeLock = unsafe { CPointer<FutexMutex>(inout g_imageLifecycleLock) }
+    futexMutexLock(lifeLock)
     let idx = loaderRegisterImage(address)
     if (idx < 0) {
+        futexMutexUnlock(lifeLock)
         return 0u64
     }
     let _ = loaderIndexImageMetadata(address)
@@ -434,6 +440,7 @@ public func loaderLibraryOnLoad(address: UInt64, enableGC: UInt32): UInt64 {
         }
         futexMutexUnlock(regLock)
     }
+    futexMutexUnlock(lifeLock)
     return 1u64
 }
 
@@ -635,11 +642,14 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     if (reg == 0u64) {
         return 0u64
     }
+    let lifeLock = unsafe { CPointer<FutexMutex>(inout g_imageLifecycleLock) }
+    futexMutexLock(lifeLock)
     let regLock = registryLock(reg)
     futexMutexLock(regLock)
     let sIdx = findSlotLocked(reg, address)
     if (sIdx < 0) {
         futexMutexUnlock(regLock)
+        futexMutexUnlock(lifeLock)
         return 0u64
     }
     let slot = loaderSlotAddr(reg, sIdx)
@@ -647,6 +657,7 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     // Retained images keep their published metadata resident until process exit.
     if ((flags & SLOT_FLAG_RETAINED) != 0u64) {
         futexMutexUnlock(regLock)
+        futexMutexUnlock(lifeLock)
         return 0u64
     }
     if (g_pendingInitHdr == address) { g_pendingInitHdr = 0u64 }
@@ -663,6 +674,7 @@ public func loaderLibraryUnLoad(address: UInt64): UInt64 {
     let ok = loaderUnregisterImage(address)
     let r2 = loaderPurgeImageMetadata(address)
     let r3 = loaderPackageInitPurgeImage(address)
+    futexMutexUnlock(lifeLock)
     if (ok) {
         return 1u64 | ((r1 + r2 + r3) & 0u64)
     }
@@ -1183,8 +1195,29 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
         futexMutexUnlock(lock)
         return LOADER_E_OK
     }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_processExiting) }) != 0u32) {
+        futexMutexUnlock(lock)
+        return LOADER_E_OK
+    }
     let handle = rawReadU64(entry + DYN_L_HANDLE)
     let hdr = rawReadU64(entry + DYN_L_IMAGE_HDR)
+    var sharedHdr = false
+    if (hdr != 0u64) {
+        let libs = rawReadU64(cat + DYN_HDR_LIBS)
+        let libCnt = rawReadU64(cat + DYN_HDR_LIB_COUNT)
+        var k = 0u64
+        while (k < libCnt) {
+            let other = libs + k * DYN_LIB_BYTES
+            if (other != entry &&
+                rawReadU64(other + DYN_L_BASE_NAME) != 0u64 &&
+                rawReadU64(other + DYN_L_IMAGE_HDR) == hdr &&
+                (rawReadU64(other + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) == 0u64) {
+                sharedHdr = true
+                break
+            }
+            k = k + 1u64
+        }
+    }
     rawWriteU64(entry + DYN_L_FLAGS, flags | DYN_LIB_FLAG_CLOSING)
     futexMutexUnlock(lock)
 
@@ -1195,8 +1228,12 @@ public func loaderUnloadCJLibrary(libName: UInt64): Int32 {
         sysSchedYield()
         loaderLeaveSafe(safeIn, safeTok)
     }
+    // During process exit, keep both metadata and mappings alive for other threads.
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_processExiting) }) != 0u32) {
+        return LOADER_E_OK
+    }
     var unloaded = 0u64
-    if (hdr != 0u64) {
+    if (hdr != 0u64 && !sharedHdr) {
         unloaded = loaderLibraryUnLoad(hdr)
     }
     let dlcloseHook = loaderGetRuntimeHook(LOADER_HOOK_DLCLOSE)

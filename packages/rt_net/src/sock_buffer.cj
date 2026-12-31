@@ -311,16 +311,24 @@ public func netTcpRecvNonBlock(sock: Int64, buf: UInt64, len: UInt32): Int32 {
         UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
         return -1i32
     }
-    while (true) {
-        let r = netPalRecvfrom(rawFd, buf, UInt64(len), NET_MSG_DONTWAIT, 0u64, 0u64)
-        if (r.isOk()) { return r.valI32() }
-        let e = r.errno()
-        if (e == SYS_EINTR) { continue }
-        if (e == SYS_EAGAIN) { return -2i32 }
-        let _ = netSockErrnoSet(e)
+    let entry = getSchdfdEntry(rawFd, false)
+    let pin = schdfdPin(entry)
+    if (pin != 0i32) {
+        let _ = netSockErrnoSet(pin)
         return -1i32
     }
-    return -1i32
+    var result: Int32 = -1i32
+    while (true) {
+        let r = netPalRecvfrom(rawFd, buf, UInt64(len), NET_MSG_DONTWAIT, 0u64, 0u64)
+        if (r.isOk()) { result = r.valI32(); break }
+        let e = r.errno()
+        if (e == SYS_EINTR) { continue }
+        if (e == SYS_EAGAIN) { result = -2i32; break }
+        let _ = netSockErrnoSet(e)
+        break
+    }
+    schdfdDropRef(entry)
+    return result
 }
 
 // `CJ_GetOptionInt` (`utils.c:89-98`)

@@ -566,8 +566,11 @@ def main():
     start = time.time()
     states = {}
     print("== Exhaustive BFS: concurrency protocols")
-    states["PackageInitPurge"] = check_fixed("PackageInitPurge", PackageInit())
+    pi_fixed = PackageInit(bump=True, check_strand=True)
+    pi_fixed.invariants.update(PackageInit().invariants)
+    states["PackageInitPurge"] = check_fixed("PackageInitPurge", pi_fixed)
     check_buggy("PackageInitPurge", "no-revalidation", PackageInit(revalidate=False), "NoStaleBind")
+    check_buggy("PackageInitPurge", "zero-futex-on-purge", PackageInit(bump=False, check_strand=True), "NoStrandedSleeper")
     states["TimDescGrowPurge"] = check_fixed("TimDescGrowPurge", TimDesc())
     check_buggy("TimDescGrowPurge", "cached-descs", TimDesc(reread=False), "NoStaleWrite")
     check_buggy("TimDescGrowPurge", "purge-ignores-owner", TimDesc(purge_waits=False), "NoCompactionDuringBuild")
@@ -585,17 +588,6 @@ def main():
     check_buggy("SockBufRefcount", "fetch-add-from-zero", RefCount("fetchadd"), "NoUseAfterFree")
     check_buggy("SockBufRefcount", "closer-skips-drop", RefCount("skipdrop"), "NoLeakAfterClose")
     check_json()
-
-    print("== Liveness probe: PackageInit futex word across purge")
-    r = explore(PackageInit(check_strand=True))
-    if r.broken:
-        report("FIND", "PackageInitPurge/as-written",
-               "purge zeroes the futex word; a waiter can sleep with no waker: " + " > ".join(r.trace))
-    else:
-        report("PASS", "PackageInitPurge/as-written", "no stranded sleeper")
-    remedy = PackageInit(bump=True, check_strand=True)
-    remedy.invariants.update(PackageInit().invariants)
-    check_fixed("PackageInitPurge+futex-bump-on-purge", remedy)
 
     print("== TLA+ / CBMC")
     for mod in states:

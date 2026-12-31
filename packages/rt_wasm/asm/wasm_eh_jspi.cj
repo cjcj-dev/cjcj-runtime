@@ -23,7 +23,7 @@ __cpp_exception:
     .functype cjw_fiber_destroy_unwind (i32, i32) -> ()
     .functype cjw_fiber_suspend (i32, i32) -> (i32)
     .functype cjw_fiber_resume (i32, i32) -> ()
-    .functype cjw_fiber_resume_unwind (i32, i32) -> ()
+    .functype cjw_fiber_resume_unwind (i32, i32, i32) -> ()
 
     .section .text.cjw_wasm_throw,"",@
     .hidden cjw_wasm_throw
@@ -136,7 +136,9 @@ cjw_jspi_entry:
     end_function
 
     // void cjw_fiber_import(fiber, importFn, arg). Pivots back to hostSP across the import.
-    // Save the returned hostSP in local 4 so unwind does not leak a throwing import's frame into fiber->hostSP.
+    // Pass both current __stack_pointer and suspension-time hostSP (local 4) to
+    // cjw_fiber_resume_unwind so synchronous throws discard the import's frame while
+    // asynchronous JSPI rejections resume with the live event-loop __stack_pointer.
     .section .text.cjw_fiber_import,"",@
     .hidden cjw_fiber_import
     .globl cjw_fiber_import
@@ -156,6 +158,7 @@ cjw_fiber_import:
     call_indirect (i32) -> ()
     catch_all
     local.get 0
+    global.get __stack_pointer
     local.get 4
     local.get 3
     global.set __stack_pointer
@@ -269,7 +272,9 @@ cjw_jspi_entry:
     end_function
 
     // void cjw_fiber_import(fiber, importFn, arg) in standard try_table encoding.
-    // Save the returned hostSP in local 4 so unwind does not leak a throwing import's frame into fiber->hostSP.
+    // Pass both current __stack_pointer and suspension-time hostSP (local 4) to
+    // cjw_fiber_resume_unwind so synchronous throws discard the import's frame while
+    // asynchronous JSPI rejections resume with the live event-loop __stack_pointer.
     .section .text.cjw_fiber_import,"",@
     .hidden cjw_fiber_import
     .globl cjw_fiber_import
@@ -298,6 +303,7 @@ cjw_fiber_import:
     end_block
     local.set 5
     local.get 0
+    global.get __stack_pointer
     local.get 4
     local.get 3
     global.set __stack_pointer

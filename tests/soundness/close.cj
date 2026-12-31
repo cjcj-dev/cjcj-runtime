@@ -35,6 +35,10 @@ func closeRace(): Int32 {
     var byte = 1u8
     let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
     if (netSockSendNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 6 }
+    if (netSockRecvNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 13 }
+    if (netTcpRecvNonBlock(sock, buf, 1u32) != -1i32) { return 14 }
+    if (netSockRecvfromNonBlock(sock, buf, 1u32, 0i32, 0u64) != -1i32) { return 15 }
+    if (netSockWritevNonBlock(fd, buf, 1u32, 0u64, 0u32) != -1i32) { return 16 }
     if (netPalSendto(fd, buf, 1u64, 0i32, 0u64, 0u32).isErr()) { return 7 }
     schdfdDropRef(entry)
     var result = 1u64
@@ -43,6 +47,10 @@ func closeRace(): Int32 {
     if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 9 }
     if (fds[0] != fd || netSockClose(sock) != -1i32) { return 10 }
     if (netSockSendNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 11 }
+    if (netSockRecvNonBlock(sock, buf, 1u32, 0i32) != -1i32) { return 17 }
+    if (netTcpRecvNonBlock(sock, buf, 1u32) != -1i32) { return 18 }
+    if (netSockRecvfromNonBlock(sock, buf, 1u32, 0i32, 0u64) != -1i32) { return 19 }
+    if (netSockWritevNonBlock(fd, buf, 1u32, 0u64, 0u32) != -1i32) { return 20 }
     if (netSchdfdRegister(fd) != 0i32 || netSockSendNonBlock(sock, buf, 1u32, 0i32) != 1i32) { return 12 }
     return netSockClose(sock)
 }

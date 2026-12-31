@@ -566,10 +566,13 @@ func schdfdWaitUntil(entry: UInt64, fd: Int32, evType: Int32, timeoutNs: UInt64,
         if ((atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_REF)) & SCHDFD_CLOSING_BIT) != 0u64) {
             return ERRNO_SCHDFD_FD_CLOSING
         }
+        if (ok) {
+            return 0i32
+        }
         if ((atomicLoadAcquireU32(maskPtr) & maskBit) != 0u32) {
             return ERRNO_SCHDFD_TIMEOUT
         }
-        return if (ok) { 0i32 } else { ERRNO_SCHDFD_FD_CLOSING }
+        return ERRNO_SCHDFD_FD_CLOSING
     }
 
     // PAL callers have no PollDesc wakeup. Bound each poll so close can

@@ -6,7 +6,7 @@ package rt_sched
 import rt_sys.{WinOverlappedEntry, sysPollCreate, sysPollAddHandle, sysPollWaitEx,
     sysPollPost, winCloseHandle, winSkipCompletion, winCancelIo}
 @When[os == "Windows"]
-import rt_mem.{rawReadU64, rawWriteU64, rawWriteU32, atomicLoadAcquireU32,
+import rt_mem.{rawReadU64, rawWriteU64, rawWriteU32, atomicLoadAcquireU32, atomicLoadAcquireU64,
     atomicCasValU64, atomicStoreReleaseU32, atomicStoreReleaseU64}
 
 // Each direction owns a Win64 OVERLAPPED for the lifetime of the entry.
@@ -153,13 +153,18 @@ public func schedWinAwait(pd: UInt64, fd: Int32, ev: Int32, mask: UInt64, immedi
     let addr = pollWaiter(pd, ev)
     let slot = u64ToU64Ptr(addr)
     let park: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampPollWaitPark
+    let ov = schedWinOverlapped(pd, ev)
     var cancelled = false
     while (true) {
-        if (atomicCasValU64(slot, PD_READY, PD_NOWAIT) == PD_READY) { return }
+        if (atomicCasValU64(slot, PD_READY, PD_NOWAIT) == PD_READY) {
+            // Guard against a stale completion packet waking a still-pending overlapped op (STATUS_PENDING = 0x103).
+            if (immediate || (atomicLoadAcquireU64(u64ToU64Ptr(ov)) & 0xFFFF_FFFFu64) != 0x103u64) { return }
+            continue
+        }
         if (atomicCasValU64(slot, PD_NOWAIT, PD_WAIT) != PD_NOWAIT) { continue }
         if (!cancelled && ((atomicLoadAcquireU32(flags) | atomicLoadAcquireU32(u64ToU32Ptr(mask))) & bit) != 0u32) {
             cancelled = true
-            winCancelIo(UInt64(fd), schedWinOverlapped(pd, ev))
+            winCancelIo(UInt64(fd), ov)
         }
         let _ = schedLiveCJThreadPark(UInt64(CPointer<Unit>(park).toUIntNative()), 0u32, addr)
     }

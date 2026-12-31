@@ -1259,11 +1259,30 @@ public func cjw_fiber_resume(fiberAddr: UInt32, hostSP: UInt32): Unit {
     enterFiberEx(fiberAddr, hostSP, false)
 }
 
+// On synchronous throw, the active fiber and execution context still match the
+// caller recorded at suspension and curSP lies at or below savedHostSP on that
+// same stack; restore savedHostSP so the throwing import's C frame is not leaked.
+// On asynchronous JSPI rejection, the caller may have suspended, returned, or
+// freed its fiber slab; adopt curSP (the live host/event-loop __stack_pointer).
 @C
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
-public func cjw_fiber_resume_unwind(fiberAddr: UInt32, hostSP: UInt32): Unit {
+public func cjw_fiber_resume_unwind(fiberAddr: UInt32, curSP: UInt32, savedHostSP: UInt32): Unit {
+    let _ = unsafe { cjw_host_context() }
+    unsafe { cjw_heap_lock() }
+    let parent = wasmReadU32(fiberAddr + 4u32)
+    let host = wasmReadU32(fiberAddr + 8u32)
+    let curCtx = unsafe { cjw_context() }
+    let sameOwner = (g_activeFiber == parent) && (curCtx == host)
+    let inSameStack = if (parent != 0u32) {
+        let stackStart = parent - JSPI_STACK_BYTES
+        curSP >= stackStart && curSP <= savedHostSP && savedHostSP <= parent
+    } else {
+        curSP <= savedHostSP
+    }
+    let hostSP = if (sameOwner && inSameStack) { savedHostSP } else { curSP }
+    unsafe { cjw_heap_unlock() }
     enterFiberEx(fiberAddr, hostSP, true)
 }
 
