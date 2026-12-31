@@ -307,7 +307,7 @@ function(_global_asm output source)
     get_filename_component(_unit "${output}" NAME)
     if (ASM_LAYOUT)
         list(APPEND _deps "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/asm/00_context.cj"
-            "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/sched_live.cj")
+            "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_sched/sched_layout.cj")
     endif()
     if (_target_arch STREQUAL "x86_64")
         list(APPEND _deps "${CMAKE_CURRENT_SOURCE_DIR}/packages/rt_asm/src/asm/00_x86_64.cj")

@@ -37,7 +37,7 @@ The current freestanding frontend accepts `globalAsm` but omits it from its outp
 
 [`atomics_and_hooks.ll`](packages/rt_asm/src/ir/atomics_and_hooks.ll) implements the native atomics, root slots and callback dispatch. CMake combines this IR with the platform assembly in one object. Clang compiles the combined IR at `-O2` for standalone objects. Linux LTO passes it to `llvm-link` with the freestanding packages before optimization. The Darwin syscall hooks are specific to Mach-O, and the ELF boundary markers ship separately in `cjNativeStartAndEnd.o`.
 
-The `// asm:` markers in `packages/rt_sched/sched_live.cj` bind scheduler offsets to the register layouts in `packages/rt_asm/src/asm/00_context.cj`. Run `bash packages/rt_asm/tests/run_tests.sh` to check stub symbols, layouts, and register preservation.
+The `// asm:` markers in `packages/rt_sched/sched_layout.cj` bind scheduler offsets to the register layouts in `packages/rt_asm/src/asm/00_context.cj`. Run `bash packages/rt_asm/tests/run_tests.sh` to check stub symbols, layouts, and register preservation.
 
 ### Native outputs
 

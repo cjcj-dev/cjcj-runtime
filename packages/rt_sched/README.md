@@ -26,6 +26,21 @@
 - [`context_switch_abi.md`](./context_switch_abi.md): Exact binary offset & register protocol for the ~100-line `rt_asm` context-switch stub (`x86_64` SysV/Win64 & `AArch64` Linux/Darwin).
 - [`tests/rt_sched_test.cj`](./tests/rt_sched_test.cj) + [`tests/run_tests.sh`](./tests/run_tests.sh): 9 unit & multi-threaded concurrency test suites covering ABI offsets, bare-metal monotonic clock/sleep positive control, Chase-Lev 20,000-task 5-thread stress, **30,000-task 5-thread live concurrent `dequeGrowWithDesc` (`16 -> 1024+`) + steal stress**, Handshake 700-round 5-thread stress, incarnation/detach safety, and 256 KiB `StableStack` retention/guard invariants.
 
+### Live scheduler
+
+All of the following files compile together in `rt_sched`. The assembly build also
+reads the `// asm:` constants in [`sched_layout.cj`](sched_layout.cj) for each target.
+
+| Area | Sources |
+|---|---|
+| ABI, hooks and shared storage | `sched_layout.cj`, `sched_state.cj`, `sched_primitives.cj` |
+| CJThread creation, roots, stacks and TLS | `sched_thread.cj`, `sched_stack.cj`, `sched_tls.cj` |
+| Queues, parking and wakeups | `sched_queue.cj`, `sched_reschedule.cj`, `sched_waitqueue.cj` |
+| Carriers, work search and blocking calls | `sched_carrier.cj`, `sched_worker.cj`, `sched_syscall.cj` |
+| Startup, monitoring and shutdown | `sched_lifecycle.cj`, `sched_monitor.cj`, `timer_live.cj` |
+| Runtime initialization and arguments | `sched_runtime.cj`, `sched_args.cj` |
+| Accessors, foreign threads and compiler entry points | `sched_api.cj`, `sched_foreign.cj`, `sched_mcc.cj` |
+
 ---
 
 ## 3 · Standalone Build & Test Verification (`v0.0.6 cjc`, Read-Only SDK, Zero `.c` Files)

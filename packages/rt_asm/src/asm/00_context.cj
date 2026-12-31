@@ -1,5 +1,5 @@
 // Register offsets used by the scheduler switch and exclusive-scope stubs.
-// The PC, frame pointer, sizes and thread offsets are supplied by sched_live.cj.
+// The PC, frame pointer, sizes and thread offsets are supplied by sched_layout.cj.
 package rt_asm
 
 @When[asm_arch == "x86_64"]

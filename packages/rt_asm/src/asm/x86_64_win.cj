@@ -138,7 +138,7 @@ globalAsm(#"
     callq   MRT_CompleteWindowsExceptionReturn
 .endm
 
-// CJThreadContext byte offsets come from 00_context.cj and sched_live.cj.
+// CJThreadContext byte offsets come from 00_context.cj and sched_layout.cj.
 
     .equ .LC2NStubFrameSize, (8 * 46)
     .equ .LN2CStubFrameSize, (8 * 52)

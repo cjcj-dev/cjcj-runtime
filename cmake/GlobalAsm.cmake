@@ -89,7 +89,7 @@ set(preamble "")
 if (LAYOUT)
     # This frontend accepts literal const operands but rejects named UInt64
     # constants. Give the assembler the scheduler's values without duplicating them.
-    file(STRINGS "${packages}/rt_sched/sched_live.cj" offsets REGEX "// asm: ")
+    file(STRINGS "${packages}/rt_sched/sched_layout.cj" offsets REGEX "// asm: ")
     foreach(offset IN LISTS offsets)
         if (NOT offset MATCHES "^([a-z ]*)const [A-Z0-9_]+: UInt64 = (CJT_OFF_CONTEXT [+] )?(0x[0-9A-Fa-f]+|[0-9]+)u64 // asm: ([A-Z0-9_]+)$")
             message(FATAL_ERROR "Invalid context offset: ${offset}")
