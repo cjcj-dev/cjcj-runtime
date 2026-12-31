@@ -234,8 +234,7 @@ public func schedLiveCanSpin(): Bool {
     let proc = curProcessor()
     if (proc == 0u64) { return false }
     if (memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED) != 0u64) { return false }
-    if (!dequeIsEmpty(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))) { return false }
-    return true
+    return dequeIsEmpty(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -315,8 +314,7 @@ public func schedLiveScheduleGetProcessorNum(): UInt32 {
 public func schedLiveScheduleAnyCJThreadOrTimer(): Bool {
     let sch = g_schedManagerAbi.words[1]
     if (sch == 0u64) { return false }
-    if (scheduleHasAnyWork(sch)) { return true }
-    return timerAnyExistenceInSchedule(sch)
+    return scheduleHasAnyWork(sch) || timerAnyExistenceInSchedule(sch)
 }
 
 // `CJTHREAD_PSTATE_*` (`schedule.h`)

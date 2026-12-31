@@ -629,9 +629,8 @@ func timerTriggerProc(proc: UInt64, nowOutPtr: UInt64): Unit {
 func timerCheckReadyProc(proc: UInt64, now: UInt64): Bool {
     let heap = memLdU64(u64ToU64Ptr(proc + PROC_OFF_PARRAY0), MEMORY_ORDER_ACQUIRE)
     if (heap == 0u64) { return false }
-    let ddl0 = timerWakeTime(heap)
-    if (ddl0 == 0u64) { return false }
-    return ddl0 <= now
+    let deadline = timerWakeTime(heap)
+    return deadline != 0u64 && deadline <= now
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

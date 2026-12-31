@@ -24,8 +24,6 @@ public const CJW_FRAMERANGES_COUNT_OFFSET: UInt32 = 0u32
 public const CJW_FRAMERANGES_DATA_OFFSET: UInt32 = 4u32
 public const CJW_FRAMERANGE_SIZE: UInt32 = 8u32
 
-// ---- Global Shadow Root Top (__cj_root_top) -----------------------------------
-
 // ---- Static Root Table Registry (CjWasmHeap.c:110-112, 640-661) ---------------
 @C
 public struct CjwRootTable {

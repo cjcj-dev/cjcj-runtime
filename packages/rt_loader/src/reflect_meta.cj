@@ -510,10 +510,7 @@ public func loaderGetMethodModifier(methodInfo: CPointer<Unit>): UInt32 {
 @Frozen
 public func loaderMethodEntryPointIsNull(methodInfo: CPointer<Unit>): Bool {
     let mi = addrOfUnit(methodInfo)
-    if (mi == 0u64) {
-        return true
-    }
-    return rawReadU64(mi + MI_OFF_ENTRYPOINT) == 0u64
+    return mi == 0u64 || rawReadU64(mi + MI_OFF_ENTRYPOINT) == 0u64
 }
 
 @OverflowWrapping

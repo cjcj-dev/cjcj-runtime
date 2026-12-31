@@ -204,8 +204,7 @@ func diagWriteHeader(fd: Int32, kind: UInt8): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func diagDumpHeap(fd: Int32): Bool {
-    if (!diagWriteHeader(fd, 1u8)) { return false }
-    return diagWriteU64(fd, 0u64)
+    return diagWriteHeader(fd, 1u8) && diagWriteU64(fd, 0u64)
 }
 
 // `CJ_MCC_StartCpuProfiling` (`CompilerCalls.cpp:764`)

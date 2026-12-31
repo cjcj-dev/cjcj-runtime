@@ -251,10 +251,10 @@ public func cjFuncMapIsValid(r: CjTableRange, entryBytes: UInt64, entryAlign: UI
     if (r.begin == 0u64 || r.end <= r.begin || entryBytes == 0u64 || entryAlign == 0u64) {
         return false
     }
-    if ((entryAlign & (entryAlign - 1u64)) == 0u64 && (entryBytes & (entryBytes - 1u64)) == 0u64) {
-        return (r.begin & (entryAlign - 1u64)) == 0u64 && ((r.end - r.begin) & (entryBytes - 1u64)) == 0u64
-    }
-    return false
+    let alignMask = entryAlign - 1u64
+    let sizeMask = entryBytes - 1u64
+    return (entryAlign & alignMask) == 0u64 && (entryBytes & sizeMask) == 0u64 &&
+        (r.begin & alignMask) == 0u64 && ((r.end - r.begin) & sizeMask) == 0u64
 }
 
 // `CjFile.cpp:18-24` (`ReadGCFlags`): all-zero when the table is absent or truncated.

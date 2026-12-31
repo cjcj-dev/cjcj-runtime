@@ -776,8 +776,7 @@ public func zPageListSize(listPtr: CPointer<IntrusiveList>): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zPageListIsEmpty(listPtr: CPointer<IntrusiveList>): Bool {
-    if (listPtr.isNull()) { return true }
-    return intrusiveListIsEmpty(listPtr)
+    return listPtr.isNull() || intrusiveListIsEmpty(listPtr)
 }
 
 @OverflowWrapping
@@ -848,8 +847,7 @@ public func zPageListNext(listPtr: CPointer<IntrusiveList>, pagePtr: CPointer<ZP
 @NoStackGrow
 @NoWriteBarrierRec
 public func zPageListVerify(listPtr: CPointer<IntrusiveList>): Bool {
-    if (listPtr.isNull()) { return false }
-    return intrusiveListVerify(listPtr)
+    return !listPtr.isNull() && intrusiveListVerify(listPtr)
 }
 
 // =============================================================================

@@ -78,9 +78,8 @@ public func ioUringNextGen(cur: UInt64): UInt64 {
 // out of range, mismatched, or carries a retired generation.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 public func ioUringCqeIsStale(slotLive: Bool, slotGen: UInt64, expectedSlot: UInt64, cqeUd: UInt64): Bool {
-    if (!slotLive) { return true }
-    if (ioUringUnpackSlot(cqeUd) != (expectedSlot & URING_UD_SLOT_MASK)) { return true }
-    return ioUringUnpackGen(cqeUd) != (slotGen & URING_UD_GEN_MASK)
+    return !slotLive || ioUringUnpackSlot(cqeUd) != (expectedSlot & URING_UD_SLOT_MASK) ||
+        ioUringUnpackGen(cqeUd) != (slotGen & URING_UD_GEN_MASK)
 }
 
 // Pure close-drain state machine enforcing `cancel != complete`:

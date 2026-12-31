@@ -780,22 +780,10 @@ public struct ZColorState {
         let markedYoungMeta = storeMeta & Z_POINTER_MARKED_YOUNG_MASK
         let markedOldMeta = storeMeta & (Z_POINTER_MARKED_OLD_MASK | Z_POINTER_FINALIZABLE_MASK)
         let rememberedMeta = storeMeta & Z_POINTER_REMEMBERED_MASK
-        if (!zIsPowerOf2(markedYoungMeta)) {
-            return false
-        }
-        if (!zIsPowerOf2(markedOldMeta)) {
-            return false
-        }
-        if (rememberedMeta == 0u64) {
-            return false
-        }
-        if ((markedYoungMeta | markedOldMeta | rememberedMeta) != storeMeta) {
-            return false
-        }
-        if ((value & Z_POINTER_RESERVED_MASK) != 0u64) {
-            return false
-        }
-        return true
+        return zIsPowerOf2(markedYoungMeta) && zIsPowerOf2(markedOldMeta) &&
+            rememberedMeta != 0u64 &&
+            (markedYoungMeta | markedOldMeta | rememberedMeta) == storeMeta &&
+            (value & Z_POINTER_RESERVED_MASK) == 0u64
     }
 
     // Uncolored address validation (zAddress.inline.hpp:428-459)
@@ -808,16 +796,7 @@ public struct ZColorState {
             return true
         }
         let value = addr.raw
-        if ((value & 7u64) != 0u64) {
-            return false
-        }
-        if ((value & heapBase) == 0u64) {
-            return false
-        }
-        if (value >= (heapBase + offsetMax)) {
-            return false
-        }
-        return true
+        return (value & 7u64) == 0u64 && (value & heapBase) != 0u64 && value < heapBase + offsetMax
     }
 
     // =========================================================================

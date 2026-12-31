@@ -375,10 +375,7 @@ func peMatchSectionName(img: PeImage, hdr: PeHeaderInfo, shAddr: UInt64,
         }
         k = k + 1
     }
-    if (nameLen < 8 && rawReadU8(shAddr + UInt64(nameLen)) != 0u8) {
-        return false
-    }
-    return true
+    return nameLen == 8 || rawReadU8(shAddr + UInt64(nameLen)) == 0u8
 }
 
 // Finds a PE section by exact name (`name` = `nameLen` bytes, no NUL required).

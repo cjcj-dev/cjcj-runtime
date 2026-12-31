@@ -167,10 +167,7 @@ func machoNameEq(fieldAddr: UInt64, name: CPointer<UInt8>, nameLen: Int64): Bool
         }
         i = i + 1
     }
-    if (nameLen < MACHO_NAME_MAX_LEN) {
-        return rawReadU8(fieldAddr + UInt64(nameLen)) == 0u8
-    }
-    return true
+    return nameLen == MACHO_NAME_MAX_LEN || rawReadU8(fieldAddr + UInt64(nameLen)) == 0u8
 }
 
 // Compares a 16-byte Mach-O name field against two packed little-endian UInt64 words.
@@ -194,10 +191,7 @@ public func machoIsValid64(m: MachoMapping): Bool {
         return false
     }
     let sizeofcmds = UInt64(rawReadU32(m.base + MACHO_HDR_OFF_SIZEOFCMDS))
-    if (sizeofcmds > m.size - MACHO_HEADER64_BYTES) {
-        return false
-    }
-    return true
+    return sizeofcmds <= m.size - MACHO_HEADER64_BYTES
 }
 
 @OverflowWrapping

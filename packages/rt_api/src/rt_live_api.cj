@@ -601,10 +601,7 @@ public func rtApiLiveSetRuntimeFiniFlag(): Int32 {
 @NoWriteBarrierRec
 public func rtApiLiveIsRuntimeFinished(): Bool {
     let slab = apiLiveSlab()
-    if (slab == 0u64) {
-        return false
-    }
-    return isLiveFinished(slab)
+    return slab != 0u64 && isLiveFinished(slab)
 }
 
 @OverflowWrapping

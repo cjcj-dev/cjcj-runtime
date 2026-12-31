@@ -606,10 +606,7 @@ public func syncLiveFutureIsComplete(future: UInt64): Bool {
 @NoWriteBarrierRec
 public func syncLiveFutureNodeIsComplete(node: UInt64): Bool {
     let future = liveNodeOwner(node)
-    if (future == 0u64) {
-        return true
-    }
-    return syncLiveFutureIsComplete(future)
+    return future == 0u64 || syncLiveFutureIsComplete(future)
 }
 
 @OverflowWrapping

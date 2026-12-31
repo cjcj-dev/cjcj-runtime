@@ -592,8 +592,7 @@ public func vmemGuardPages(addr: UInt64, sizeBytes: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemRelease(addr: UInt64, sizeBytes: UInt64): Bool {
-    if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    return sysMunmap(addr, sizeBytes).isOk()
+    return addr != 0u64 && sizeBytes != 0u64 && sysMunmap(addr, sizeBytes).isOk()
 }
 
 // ZGC multi-mapping / paging-file section backing helpers (`CreateFileMappingW` / `MapViewOfFileEx`).

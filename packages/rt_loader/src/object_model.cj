@@ -75,10 +75,7 @@ func omIsEnumKind(kind: UInt8): Bool {
 @NoWriteBarrierRec
 @Frozen
 func omFlag(value: Bool): UInt32 {
-    if (value) {
-        return 1u32
-    }
-    return 0u32
+    return if (value) { 1u32 } else { 0u32 }
 }
 
 // `MODIFIER_REFLECT_VER_BIT1..3` are the consecutive bits 28..30.

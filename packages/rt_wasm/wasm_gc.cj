@@ -154,8 +154,7 @@ func checkHeaderAndIsLeaf(refAddr: UInt32, ti: UInt32): Bool {
         let ck = cjwTiKind(comp)
         return !cjwKindIsRef(ck) && ck != CJW_KIND_VARRAY && (cjwTiFlag(comp) & CJW_FLAG_HAS_REF_FIELD_BIT) == 0u8
     }
-    if (kind == CJW_KIND_WEAKREF) { return false }
-    return (cjwTiFlag(ti) & CJW_FLAG_HAS_REF_FIELD_BIT) == 0u8
+    return kind != CJW_KIND_WEAKREF && (cjwTiFlag(ti) & CJW_FLAG_HAS_REF_FIELD_BIT) == 0u8
 }
 
 @NoHeapAlloc

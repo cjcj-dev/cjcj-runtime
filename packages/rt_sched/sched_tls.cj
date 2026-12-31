@@ -339,10 +339,7 @@ public func schedLiveVerifyThreadLocalDataLayout(): Bool {
 // `CJ_MCC_CheckThreadLocalDataOffset` / `MRT_CheckThreadLocalDataOffset` (`ThreadLocal.cpp:320-379`).
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveCheckThreadLocalDataOffset(): UInt64 {
-    if (!schedLiveVerifyThreadLocalDataLayout()) {
-        return 1u64
-    }
-    return 0u64
+    return if (schedLiveVerifyThreadLocalDataLayout()) { 0u64 } else { 1u64 }
 }
 
 // A reused OS thread must present a fresh CJThread identity to Future
