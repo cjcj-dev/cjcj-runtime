@@ -4,7 +4,7 @@
 //
 // Replaces C++ `runtime/src/Signal/SignalStack.cpp` (454 LOC).
 // - Pending signal counters + futex semaphore are 100% async-signal-safe (atomic
-//   fetch_add + Linux `SYS_futex(FUTEX_WAKE_PRIVATE)` — zero libc `sem_post`!).
+//   CAS + Linux `SYS_futex(FUTEX_WAKE_PRIVATE)` — zero libc `sem_post`!).
 // - Synchronous faults (`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGABRT`/`SIGTRAP`)
 //   route immediately to the platform handler hook (`SignalManager::HandlePlatformSignal`).
 // - Asynchronous signals enqueue to the pure-Cangjie managed CJThread dispatcher.
@@ -36,8 +36,8 @@ import rt_mem.{
     rawMemCopy,
     atomicLoadU32 as memLdU32,
     atomicStoreU32 as memStU32,
-    atomicCasValU32 as memCasU32,
-    atomicFetchAddU32 as memAddU32
+    atomicTryDecrementU32,
+    atomicSaturatingIncrementU32
 }
 
 // =============================================================================
@@ -248,9 +248,9 @@ func signalWake(addr: UInt64): Unit { let _ = sysFutexWakeAddr(addr, 1i32) }
 func notifyPendingSignal(sig: Int32): Unit {
     if (sig < 0i32 || sig > SIG_NSIG) { return }
     let base = UInt64(unsafe { CPointer<UInt8>(inout g_sigPending).toUIntNative() })
-    let _ = memAddU32(u64ToU32Ptr(base + UInt64(sig) * 4u64), 1u32)
+    let _ = atomicSaturatingIncrementU32(u64ToU32Ptr(base + UInt64(sig) * 4u64))
     let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
-    let _ = memAddU32(u64ToU32Ptr(semAddr), 1u32)
+    let _ = atomicSaturatingIncrementU32(u64ToU32Ptr(semAddr))
     signalWake(semAddr)
 }
 
@@ -260,8 +260,7 @@ func takePendingSignal(): Int32 {
     var s: Int32 = 0i32
     while (s <= SIG_NSIG) {
         let p = u64ToU32Ptr(base + UInt64(s) * 4u64)
-        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
-        if (cur > 0u32 && memCasU32(p, cur, cur - 1u32) == cur) {
+        if (atomicTryDecrementU32(p, memLdU32(p, MEMORY_ORDER_ACQUIRE))) {
             return s
         }
         s = s + 1i32
@@ -347,12 +346,7 @@ func blockForSignal(): Unit {
     let _ = schedLiveSyscallEnter()
     let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
     let p = u64ToU32Ptr(semAddr)
-    while (true) {
-        let cur = memLdU32(p, MEMORY_ORDER_ACQUIRE)
-        if (cur > 0u32) {
-            if (memCasU32(p, cur, cur - 1u32) == cur) { break }
-            continue
-        }
+    while (!atomicTryDecrementU32(p, memLdU32(p, MEMORY_ORDER_ACQUIRE))) {
         let _ = sysFutexWaitRelNanos(semAddr, 0u32, SIGNAL_WAIT_NS)
     }
     let _ = schedLiveSyscallExit()

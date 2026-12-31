@@ -1,6 +1,6 @@
 package rt_api
 
-import rt_sched.{testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock,
+import rt_sched.{testTakePendingSignal, g_sigPending, testSchedule, checkCallback, reapCallback, exchangePermits, schedMonotonicNanos, schedSetVdsoClock,
     checkSearchRollback, checkMonitorRescue, checkScheduleStorage, checkFailedSchedule}
 import rt_loader.elfVdsoClockGettime
 import rt_sys.{KernelTimespec, sysClockMonotonicNanos}
@@ -11,7 +11,7 @@ import rt_asm.{
 }
 import rt_mem.{
     rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64,
-    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, cpuPause,
+    atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicTryDecrementU32, cpuPause,
     MmapSlabAllocator, mmapSlabInit, mmapSlabAlloc, mmapSlabFree, mmapSlabDestroy, mmapSlabMappedPages
 }
 import rt_obj.{
@@ -817,5 +817,61 @@ func wave1718FormalFixes(): Int32 {
         i += 1
     }
     if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }) != 1u32) { return 20i32 }
+    return 0i32
+}
+
+@C
+func addPendingSignals(table: UInt64): UInt64 {
+    var i = 0u32
+    while (i < 100000u32) {
+        let _ = rtSigPendingAdd(table, 1i32)
+        i += 1u32
+    }
+    return 0u64
+}
+
+@C
+func pendingSignalRace(): Int32 {
+    let table = UInt64(unsafe { CPointer<UInt8>(inout g_sigPending).toUIntNative() })
+    let low = liveU32Ptr(table + 4u64)
+    let high = liveU32Ptr(table + 8u64)
+
+    // Force the exact read -> add -> failed CAS interleaving. Also check
+    // a competing consumer draining the slot between the read and CAS.
+    atomicStoreReleaseU32(low, 1u32)
+    let sample = atomicLoadAcquireU32(low)
+    let _ = rtSigPendingAdd(table, 1i32)
+    if (!atomicTryDecrementU32(low, sample) || atomicLoadAcquireU32(low) != 1u32) { return 1i32 }
+    if (rtSigPendingTake(table, 1i32) != 1i32 || atomicTryDecrementU32(low, sample) ||
+        atomicLoadAcquireU32(low) != 0u32) { return 2i32 }
+
+    // The initial reserve guarantees a nonempty low slot throughout every
+    // scan, even if the producer does not run until after the final take.
+    atomicStoreReleaseU32(low, 100001u32)
+    atomicStoreReleaseU32(high, 1u32)
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, addPendingSignals, table) } != 0i32) {
+        return 3i32
+    }
+    var i = 0u32
+    while (i < 100000u32) {
+        if ((i & 1u32) == 0u32) {
+            if (rtSigPendingTake(table, 1i32) != 1i32) { return 4i32 }
+        } else if ((i & 2u32) == 0u32) {
+            if (rtSigPendingTake(table, 2i32) != 1i32) { return 5i32 }
+        } else if (testTakePendingSignal() != 1i32) { return 6i32 }
+        i += 1u32
+    }
+    if (unsafe { pthread_join(tid, 0u64) } != 0i32 || atomicLoadAcquireU32(low) != 100001u32 ||
+        atomicLoadAcquireU32(high) != 1u32) { return 7i32 }
+
+    atomicStoreReleaseU32(low, 0x7FFF_FFFFu32)
+    if (rtSigPendingAdd(table, 1i32) != 0x7FFF_FFFFu64 || rtSigPendingTake(table, 2i32) != 1i32 ||
+        atomicLoadAcquireU32(low) != 0x7FFF_FFFFu32) { return 8i32 }
+    atomicStoreReleaseU32(low, 0xFFFF_FFFFu32)
+    if (rtSigPendingAdd(table, 1i32) != 0xFFFF_FFFFu64 || testTakePendingSignal() != 1i32 ||
+        atomicLoadAcquireU32(low) != 0xFFFF_FFFEu32) { return 9i32 }
+    atomicStoreReleaseU32(low, 0u32)
+    if (testTakePendingSignal() != 2i32 || rtSigPendingTake(table, 2i32) != -1i32) { return 10i32 }
     return 0i32
 }

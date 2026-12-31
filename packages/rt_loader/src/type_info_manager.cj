@@ -1155,27 +1155,28 @@ func timParseEnumInfo(tt: UInt64, argSize: UInt32, args: UInt64, ti: UInt64): Un
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func timCalculateGcTib(ti: UInt64): Unit {
+func timCalculateGcTib(ti: UInt64): Bool {
     let slots = tiGcTibSlots(ti)
     if (slots < 64u32) {
         let scratch = loaderArenaAlloc(8u64)
         if (scratch == 0u64) {
-            return
+            return false
         }
         rawWriteU64(scratch, 0u64)
-        let _ = tiGcTibBuild(ti, scratch)
+        if (tiGcTibBuild(ti, scratch) != 0u64) { return false }
         let bits = rawReadU64(scratch)
         rawWriteU64(ti + TI_OFF_GCTIB, bits | (1u64 << 63u64))
-        return
+        return true
     }
     let numBytes = (UInt64(slots) + 7u64) >> 3u64
     let stdGcTib = loaderArenaAlloc(4u64 + numBytes)
     if (stdGcTib == 0u64) {
-        return
+        return false
     }
     rawWriteU32(stdGcTib, UInt32(numBytes))
-    let _ = tiGcTibBuild(ti, stdGcTib + 4u64)
+    if (tiGcTibBuild(ti, stdGcTib + 4u64) != 0u64) { return false }
     rawWriteU64(ti + TI_OFF_GCTIB, stdGcTib)
+    return true
 }
 
 @OverflowWrapping
@@ -1250,27 +1251,26 @@ func timBuildNewTypeInfo(tt: UInt64, argSize: UInt32, args: UInt64, shell: UInt6
             rawWriteU64(ti + TI_OFF_FIELDS, fields)
         }
         let state = loaderArenaAlloc(16u64)
-        if (state != 0u64) {
-            rawWriteU32(state + TL_STATE_OFF_OFFSET, 0u32)
-            rawWriteU32(state + TL_STATE_OFF_ALIGN, 1u32)
-            rawWriteU32(state + TL_STATE_OFF_HAS_REF, 0u32)
-            if (kindByte == TL_KIND_TUPLE || kindI8 == META_KIND_FUNC) {
-                let _ = tiLayoutArgs(state, ti, argSize, args)
-            } else {
-                let fieldFns = rawReadU64(tt + TT_OFF_FIELD_FNS)
-                var fIdx = 0u32
-                while (UInt64(fIdx) < fnCount && fieldFns != 0u64) {
-                    let fnPtr = rawReadU64(fieldFns + UInt64(fIdx) * 8u64)
-                    let fieldTi = timExecGenericFn(fnPtr, argSize, args)
-                    if (fieldTi != 0u64) {
-                        let _ = tiLayoutAdd(state, ti, fIdx, fieldTi)
-                    }
-                    fIdx = fIdx + 1u32
-                }
+        if (state == 0u64) { return 0u64 }
+        rawWriteU32(state + TL_STATE_OFF_OFFSET, 0u32)
+        rawWriteU32(state + TL_STATE_OFF_ALIGN, 1u32)
+        rawWriteU32(state + TL_STATE_OFF_HAS_REF, 0u32)
+        if (kindByte == TL_KIND_TUPLE || kindI8 == META_KIND_FUNC) {
+            if (tiLayoutArgs(state, ti, argSize, args) != 0u64) { return 0u64 }
+        } else {
+            let fieldFns = rawReadU64(tt + TT_OFF_FIELD_FNS)
+            if (fnCount != 0u64 && fieldFns == 0u64) { return 0u64 }
+            var fIdx = 0u32
+            while (UInt64(fIdx) < fnCount) {
+                let fnPtr = rawReadU64(fieldFns + UInt64(fIdx) * 8u64)
+                let fieldTi = timExecGenericFn(fnPtr, argSize, args)
+                if (fieldTi == 0u64 || tiLayoutAdd(state, ti, fIdx, fieldTi) != 0u64) { return 0u64 }
+                fIdx = fIdx + 1u32
             }
-            let _ = tiLayoutFinish(state, ti, TIM_SYNC_PAYLOAD_BYTES)
         }
-        timCalculateGcTib(ti)
+        if (tiLayoutFinish(state, ti, TIM_SYNC_PAYLOAD_BYTES) != 0u64 || !timCalculateGcTib(ti)) {
+            return 0u64
+        }
         let superFn = rawReadU64(tt + TT_OFF_SUPER_FN)
         if (superFn != 0u64) {
             let sup = timExecGenericFn(superFn, argSize, args)
@@ -1465,8 +1465,9 @@ func timGenericMiss(tt: UInt64, argSize: UInt32, typeArgs: UInt64): UInt64 {
             rawWriteU64(curDesc + GTD_OFF_TYPE_INFO, resultTi)
             rawWriteU64(curDesc + GTD_OFF_ARGS, rawReadU64(resultTi + TI_OFF_TYPE_ARGS))
         } else {
-            rawWriteU32(curDesc + GTD_OFF_STATUS, 0u32)
-            rawWriteU64(curDesc + GTD_OFF_TYPE_INFO, 0u64)
+            // Only this builder can append descriptors. Discard the entire
+            // unpublished suffix, including children pointing back to shell.
+            rawWriteU64(mgr + TIM_OFF_DESC_COUNT, descCnt)
         }
         // The name catalog has lock-free readers too. A completed nested
         // descriptor can still refer back to an unfinished enclosing shell.

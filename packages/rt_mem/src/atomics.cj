@@ -91,6 +91,32 @@ public func atomicCasBoolU32(ptr: CPointer<UInt32>, expected: UInt32, desired: U
     return asmAtomicCasU32(ptr, expected, desired) == expected
 }
 
+// Pending counters must never wrap to zero. Return the previous count even
+// when a notification coalesces at capacity.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func atomicSaturatingIncrementU32(ptr: CPointer<UInt32>): UInt32 {
+    var count = atomicLoadAcquireU32(ptr)
+    while (count != 0xFFFF_FFFFu32) {
+        let prev = atomicCasValU32(ptr, count, count + 1u32)
+        if (prev == count) { break }
+        count = prev
+    }
+    return count
+}
+
+// A failed CAS gives the next sample. Only an observed zero permits a
+// caller scanning pending counters to move on to the next slot.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+public func atomicTryDecrementU32(ptr: CPointer<UInt32>, sample: UInt32): Bool {
+    var count = sample
+    while (count != 0u32) {
+        let prev = atomicCasValU32(ptr, count, count - 1u32)
+        if (prev == count) { return true }
+        count = prev
+    }
+    return false
+}
+
 // C11 `compare_exchange_strong` updating `*expectedPtr` on failure (`rt_sched` compatible)
 @OverflowWrapping
 @NoHeapAlloc

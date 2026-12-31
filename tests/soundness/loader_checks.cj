@@ -1,7 +1,7 @@
 package rt_loader
 
 import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWriteU64, rawMemZero, futexMutexLock, futexMutexUnlock, atomicLoadAcquireU32, atomicFetchAddU32, atomicStoreReleaseU32, atomicLoadAcquireU64, atomicStoreReleaseU64, cpuPause}
-import rt_sys.{vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32}
+import rt_sys.{sysMprotect, VMEM_PROT_RW, vmemCommitAnon, vmemGuardPages, vmemRelease, sysSchedYield, osAddrWakeAll32}
 
 // Regression test for Bug 6: loaderIndexImageMetadata must reuse cleared
 // outer-extension slots after loaderPurgeImageMetadata instead of exhausting
@@ -1554,5 +1554,131 @@ func binaryParserBoundsAndOverflow(): Int32 {
     }
 
     let _ = vmemRelease(mem, 8192u64)
+    return 0i32
+}
+
+// Both callers saw an empty registry slot. Delay publication of one private
+// mapping until the other has won, then probe both ends of the losing slab.
+@C
+func pkgInitCoordinatorRace(): Int32 {
+    let reg = loaderRegistry()
+    if (reg == 0u64 || piCoordinatorPeek() != 0u64) { return 1i32 }
+    let loser = anonMap(PI_COORD_BYTES)
+    if (loser == 0u64 || sysMprotect(loser, pageRound(PI_COORD_BYTES), VMEM_PROT_RW).isErr()) {
+        return 2i32
+    }
+    let winner = piCoordinator()
+    if (winner == 0u64 || winner == loser) { return 3i32 }
+    let slot = timU64Ptr(reg + REG_OFF_PKG_INIT)
+    if (piInitAndPublishCoordinator(slot, loser) != winner || piCoordinatorPeek() != winner) { return 4i32 }
+    let last = loser + pageRound(PI_COORD_BYTES) - 4096u64
+    if (!sysMprotect(loser, 4096u64, VMEM_PROT_RW).isErr() ||
+        !sysMprotect(last, 4096u64, VMEM_PROT_RW).isErr()) { return 5i32 }
+    if (rawReadU64(winner + PI_HDR_NEXT_TOKEN) != 1u64 ||
+        rawReadU64(winner + PI_HDR_UNITS_ADDR) != winner + PI_HDR_BYTES) { return 6i32 }
+    return 0i32
+}
+
+// Resolve a pointer to the enclosing shell before returning the field type.
+// The child must remain private if the enclosing layout subsequently fails.
+@C
+func recursiveLayoutField(_: UInt64, args: UInt64, _: UInt64): UInt64 {
+    let parent = rawReadU64(args + 8u64)
+    let child = rawReadU64(args + 16u64)
+    let shell = loaderGetOrCreateTypeInfo(parent, 1u32, args)
+    if (shell == 0u64) { return 0u64 }
+    rawWriteU64(args + 24u64, shell)
+    let ptr = loaderGetOrCreateTypeInfo(child, 1u32, args + 24u64)
+    rawWriteU64(args + 32u64, ptr)
+    return rawReadU64(args)
+}
+
+@C
+func failedLayoutPublication(): Int32 {
+    let mgr = timManager()
+    let page = vmemCommitAnon(4096u64)
+    if (mgr == 0u64 || page == 0u64) { return 1i32 }
+    let tt = page
+    let child = page + 128u64
+    let field = page + 256u64
+    let args = page + 384u64
+    let name = page + 512u64
+    let fns = page + 640u64
+    rawWriteU8(name, b'T')
+    rawWriteU64(tt + TT_OFF_NAME, name)
+    rawWriteU64(child + TT_OFF_NAME, name)
+    rawWriteU64(field + TI_OFF_NAME, name)
+    rawWriteU8(child + OM_TT_OFF_TYPE, XM_KIND_CPOINTER)
+    rawWriteU8(field + TI_OFF_TYPE, 255u8) // tiTypeSize returns TL_ERR | 255
+    rawWriteU8(field + TI_OFF_ALIGN, 8u8)
+    rawWriteU64(args, field)
+    rawWriteU64(args + 8u64, tt)
+    rawWriteU64(args + 16u64, child)
+    let before = rawReadU64(mgr + TIM_OFF_DESC_COUNT)
+    let catalog = rawReadU64(mgr + TIM_OFF_TI_COUNT)
+    rawWriteU8(tt + OM_TT_OFF_TYPE, TL_KIND_TUPLE)
+    if (loaderGetOrCreateTypeInfo(tt, 1u32, args) != 0u64) { return 2i32 }
+
+    rawWriteU8(tt + OM_TT_OFF_TYPE, TL_KIND_STRUCT)
+    timWriteU16LE(tt + TT_OFF_FIELD_NUM, 1u16)
+    timWriteU16LE(tt + TT_OFF_TYPE_ARGS_NUM, 1u16)
+    rawWriteU64(tt + TT_OFF_FIELD_FNS, fns)
+    let fn: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = recursiveLayoutField
+    rawWriteU64(fns, UInt64(CPointer<Unit>(fn).toUIntNative()))
+    if (loaderGetOrCreateTypeInfo(tt, 1u32, args) != 0u64) { return 3i32 }
+    let shell = rawReadU64(args + 24u64)
+    let ptr = rawReadU64(args + 32u64)
+    if (shell == 0u64 || ptr == 0u64 || timTiUuid(shell) != 0u32 || timTiUuid(ptr) != 0u32) { return 4i32 }
+    if (timAcquire(mgr + TIM_OFF_BUILD_OWNER) != 0u64 || rawReadU64(mgr + TIM_OFF_DESC_COUNT) != before ||
+        rawReadU64(mgr + TIM_OFF_TI_COUNT) != catalog) { return 5i32 }
+
+    // Retry the same key after correcting the metadata. Neither cache should
+    // return the failed shell, and both members of the new graph must be ready.
+    rawWriteU8(field + TI_OFF_TYPE, 12u8)
+    rawWriteU32(field + TI_OFF_INSTANCE_SIZE, 8u32)
+    let ready = loaderGetOrCreateTypeInfo(tt, 1u32, args)
+    let newPtr = rawReadU64(args + 32u64)
+    if (ready == 0u64 || ready == shell || newPtr == 0u64 || newPtr == ptr ||
+        timTiUuid(ready) == 0u32 || timTiUuid(newPtr) == 0u32 ||
+        rawReadU32(ready + TI_OFF_INSTANCE_SIZE) != 8u32 ||
+        loaderGetOrCreateTypeInfo(tt, 1u32, args) != ready) { return 6i32 }
+    return 0i32
+}
+
+@C
+func layoutRangeErrors(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let ti = page
+    let state = page + 128u64
+    let ref = page + 256u64
+    let fields = page + 512u64
+    rawWriteU64(ti + TI_OFF_FIELDS, fields)
+    rawWriteU64(ti + TI_OFF_FIELD_OFFSETS, page + 1024u64)
+    rawWriteU8(ref + TI_OFF_TYPE, TL_KIND_REF)
+    rawWriteU32(state + TL_STATE_OFF_OFFSET, 0xFFFF_FFF8u32)
+    if (tiLayoutAdd(state, ti, 0u32, ref) != TL_ERR_RANGE) { return 2i32 }
+    rawWriteU32(state + TL_STATE_OFF_OFFSET, 0xFFFF_FFF9u32)
+    rawWriteU32(state + TL_STATE_OFF_ALIGN, 8u32)
+    if (tiLayoutFinish(state, ti, 0u32) != TL_ERR_RANGE) { return 3i32 }
+    rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, 0xFFFF_FFFFu32)
+    if (tiGcTibSlots(ti) != 0x2000_0000u32) { return 4i32 }
+
+    // Both bitmap encodings must reject a reference past the last slot
+    // without attaching a partially initialized bitmap to the TypeInfo.
+    rawWriteU8(ti + TI_OFF_FLAG, OM_FLAG_HAS_REF_FIELD)
+    rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, 0u32)
+    timWriteU16LE(ti + TI_OFF_FIELD_NUM, 1u16)
+    rawWriteU64(fields, ref)
+    if (timCalculateGcTib(ti) || rawReadU64(ti + TI_OFF_GCTIB) != 0u64) { return 5i32 }
+    rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, 512u32)
+    timWriteU16LE(ti + TI_OFF_FIELD_NUM, 65u16)
+    var i = 1u64
+    while (i < 65u64) {
+        rawWriteU64(fields + i * 8u64, ref)
+        i += 1u64
+    }
+    if (timCalculateGcTib(ti) || rawReadU64(ti + TI_OFF_GCTIB) != 0u64) { return 6i32 }
+    let _ = vmemRelease(page, 4096u64)
     return 0i32
 }

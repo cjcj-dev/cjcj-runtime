@@ -15,10 +15,10 @@ import rt_mem.{
     atomicLoadAcquireU32,
     atomicStoreReleaseU32,
     atomicExchangeU32,
-    atomicFetchAddU32,
+    atomicSaturatingIncrementU32,
     atomicFetchOrU32,
     atomicFetchAndU32,
-    atomicCasBoolU32,
+    atomicTryDecrementU32,
     atomicLoadU64,
     atomicFenceSeqCst,
     rawReadU8,
@@ -94,7 +94,7 @@ public func rtSigRoute(signal: Int32): Int32 {
     return RT_SIG_ROUTE_NOTIFY
 }
 
-// Count one pending `signal` in the `std::atomic<int>` table. The caller posts the semaphore.
+// Count one pending signal in the unsigned 32-bit table. The caller posts the semaphore.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -103,7 +103,7 @@ public func rtSigPendingAdd(table: UInt64, signal: Int32): UInt64 {
     if (table == 0u64 || signal <= 0i32 || signal >= RT_SIG_PENDING_CAP) {
         return 0u64
     }
-    return UInt64(atomicFetchAddU32(liveU32Ptr(table + UInt64(signal) * 4u64), 1u32))
+    return UInt64(atomicSaturatingIncrementU32(liveU32Ptr(table + UInt64(signal) * 4u64)))
 }
 
 // Consume one pending signal in 1..=last, lowest number first; -1 when none is pending.
@@ -118,9 +118,7 @@ public func rtSigPendingTake(table: UInt64, last: Int32): Int32 {
     var signal: Int32 = 1i32
     while (signal <= last) {
         let slot = liveU32Ptr(table + UInt64(signal) * 4u64)
-        let pending = atomicLoadAcquireU32(slot)
-        if (pending != 0u32 && pending < 0x8000_0000u32 &&
-            atomicCasBoolU32(slot, pending, pending - 1u32)) {
+        if (atomicTryDecrementU32(slot, atomicLoadAcquireU32(slot))) {
             return signal
         }
         signal = signal + 1i32

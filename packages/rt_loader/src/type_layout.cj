@@ -23,7 +23,7 @@ const TL_FLAG_SYNC_CLASS: UInt8 = 0x3Cu8
 const TL_PTR_SIZE: UInt32 = 8u32
 
 // Results with this bit set are errors: the low byte holds the unexpected type kind, or
-// `TL_ERR_RANGE` is set when a reference field lies outside the object's GC bitmap.
+// `TL_ERR_RANGE` marks an unrepresentable layout or a reference outside the GC bitmap.
 const TL_ERR: UInt64 = 0x8000_0000_0000_0000u64
 const TL_ERR_RANGE: UInt64 = 0x8000_0000_0000_0100u64
 
@@ -45,6 +45,16 @@ const TL_PI_BYTES: UInt64 = 32u64
 @Frozen
 func tlAlign(value: UInt32, align: UInt32): UInt32 {
     return (value + align - 1u32) & !(align - 1u32)
+}
+
+// Keep both padding and field extent wide until the result fits the ABI.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func tlCheckedEnd(offset: UInt32, align: UInt32, size: UInt64): UInt64 {
+    if (size >= TL_ERR) { return size }
+    let mask = UInt64(align) - 1u64
+    let end = ((UInt64(offset) + mask) & !mask) + size
+    if (end > 0xFFFF_FFFFu64) { return TL_ERR_RANGE }
+    return end
 }
 
 @OverflowWrapping
@@ -137,7 +147,7 @@ public func tiTypeSize(ti: UInt64): UInt64 {
         return TL_ERR | UInt64(kind)
     }
     let count = tlFieldNum(ti)
-    var total = 0u32
+    var total = 0u64
     var idx = 0u32
     if (kind == XM_KIND_VARRAY) {
         let component = rawReadU64(ti + XM_TI_OFF_COMPONENT)
@@ -148,11 +158,12 @@ public func tiTypeSize(ti: UInt64): UInt64 {
                 return size
             }
             while (idx < count) {
-                total = tlAlign(total, align) + UInt32(size)
+                total = tlCheckedEnd(UInt32(total), align, size)
+                if (total >= TL_ERR) { return total }
                 idx = idx + 1u32
             }
         }
-        return UInt64(tlAlign(total, align))
+        return tlCheckedEnd(UInt32(total), align, 0u64)
     }
     // An enum without fields records its size directly.
     if (kind == TL_KIND_ENUM && count == 0u32) {
@@ -161,15 +172,12 @@ public func tiTypeSize(ti: UInt64): UInt64 {
     while (idx < count) {
         let field = tlFieldType(ti, idx)
         if (!tlIsEmpty(field)) {
-            let size = tiTypeSize(field)
-            if (size >= TL_ERR) {
-                return size
-            }
-            total = tlAlign(total, tlFieldAlign(field)) + UInt32(size)
+            total = tlCheckedEnd(UInt32(total), tlFieldAlign(field), tiTypeSize(field))
+            if (total >= TL_ERR) { return total }
         }
         idx = idx + 1u32
     }
-    return UInt64(tlAlign(total, UInt32(rawReadU8(ti + TI_OFF_ALIGN))))
+    return tlCheckedEnd(UInt32(total), UInt32(rawReadU8(ti + TI_OFF_ALIGN)), 0u64)
 }
 
 // One field of `TypeInfoManager::FillOffsets`: record its type and offset in `ti` and advance `state`.
@@ -188,16 +196,14 @@ public func tiLayoutAdd(state: UInt64, ti: UInt64, index: UInt32, field: UInt64)
         rawWriteU32(state + TL_STATE_OFF_HAS_REF, 1u32)
     }
     let align = tlFieldAlign(field)
-    let offset = tlAlign(rawReadU32(state + TL_STATE_OFF_OFFSET), align)
-    rawWriteU32(rawReadU64(ti + TI_OFF_FIELD_OFFSETS) + UInt64(index) * 4u64, offset)
+    let size = tiTypeSize(field)
+    let end = tlCheckedEnd(rawReadU32(state + TL_STATE_OFF_OFFSET), align, size)
+    if (end >= TL_ERR) { return end }
+    rawWriteU32(rawReadU64(ti + TI_OFF_FIELD_OFFSETS) + UInt64(index) * 4u64, UInt32(end - size))
     if (align > rawReadU32(state + TL_STATE_OFF_ALIGN)) {
         rawWriteU32(state + TL_STATE_OFF_ALIGN, align)
     }
-    let size = tiTypeSize(field)
-    if (size >= TL_ERR) {
-        return size
-    }
-    rawWriteU32(state + TL_STATE_OFF_OFFSET, offset + UInt32(size))
+    rawWriteU32(state + TL_STATE_OFF_OFFSET, UInt32(end))
     return 0u64
 }
 
@@ -238,7 +244,9 @@ public func tiLayoutFinish(state: UInt64, ti: UInt64, syncPayload: UInt32): UInt
     if ((rawReadU8(ti + TI_OFF_FLAG) & TL_FLAG_SYNC_CLASS) != 0u8) {
         rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, syncPayload)
     } else {
-        rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, tlAlign(rawReadU32(state + TL_STATE_OFF_OFFSET), align))
+        let size = tlCheckedEnd(rawReadU32(state + TL_STATE_OFF_OFFSET), align, 0u64)
+        if (size >= TL_ERR) { return size }
+        rawWriteU32(ti + TI_OFF_INSTANCE_SIZE, UInt32(size))
     }
     return 0u64
 }
@@ -250,7 +258,7 @@ public func tiLayoutFinish(state: UInt64, ti: UInt64, syncPayload: UInt32): UInt
 @NoWriteBarrierRec
 @Frozen
 public func tiGcTibSlots(ti: UInt64): UInt32 {
-    return (rawReadU32(ti + TI_OFF_INSTANCE_SIZE) + TL_PTR_SIZE - 1u32) >> 3
+    return UInt32((UInt64(rawReadU32(ti + TI_OFF_INSTANCE_SIZE)) + 7u64) >> 3)
 }
 
 // `TypeGCInfo::FillTypeGCInfo` / `FillArrayTypeGCInfo`: mark the references of one value of type `ti`
@@ -276,8 +284,10 @@ func tlMarkValue(ti: UInt64, bits: UInt64, slots: UInt32, base: UInt32, offset: 
         }
         return end
     }
-    let start = tlAlign(offset, tlFieldAlign(ti))
-    let slot = base + (start >> 3)
+    let size = tiTypeSize(ti)
+    let end = tlCheckedEnd(offset, tlFieldAlign(ti), size)
+    if (end >= TL_ERR) { return end }
+    let slot = base + (UInt32(end - size) >> 3)
     if (tlIsRef(ti)) {
         if (slot >= slots) {
             return TL_ERR_RANGE
@@ -290,11 +300,7 @@ func tlMarkValue(ti: UInt64, bits: UInt64, slots: UInt32, base: UInt32, offset: 
             return err
         }
     }
-    let size = tiTypeSize(ti)
-    if (size >= TL_ERR) {
-        return size
-    }
-    return UInt64(start + UInt32(size))
+    return end
 }
 
 // Mask of bitmap bit `slot` inside its byte.

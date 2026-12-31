@@ -261,6 +261,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     rtApplyOffHeapRootNode enumCtorConcurrentParse timGenericDescGrowth \
     buildPkgSnapshotOver64 timOuterTiRawArray recursiveOptionEnumKind \
     ehDemangleStackTraceFix pkgInitPurgeRevalidate \
+    pkgInitCoordinatorRace pendingSignalRace failedLayoutPublication layoutRangeErrors \
     localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
     waitqueueParkNoCjthread signalHandlerCapError \
     localRegionFormalFixes loaderFormalDlopenUnloadFixes \

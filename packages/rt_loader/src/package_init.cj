@@ -20,6 +20,7 @@ package rt_loader
 import rt_asm.cjTrap
 import rt_sys.{
     sysGetTid,
+    sysMunmap,
     sysWrite,
     osAddrWait32,
     osAddrWakeAll32
@@ -84,6 +85,8 @@ const PI_HDR_UNITS_ADDR: UInt64 = 32u64
 const PI_HDR_WAITERS_ADDR: UInt64 = 40u64
 const PI_HDR_TOKENS_ADDR: UInt64 = 48u64
 const PI_HDR_BYTES: UInt64 = 64u64
+const PI_COORD_BYTES: UInt64 = PI_HDR_BYTES + PI_MAX_UNITS * PI_UNIT_BYTES +
+    PI_MAX_WAITERS * PI_WAITER_BYTES + PI_MAX_TOKENS * PI_TOKEN_BYTES
 
 // Per-unit `PackageInitState` offsets (64B).
 const PI_U_PACKAGE: UInt64 = 0u64
@@ -173,14 +176,16 @@ func piCoordinator(): UInt64 {
     if (cur != 0u64) {
         return cur
     }
-    let totalBytes = PI_HDR_BYTES +
-        PI_MAX_UNITS * PI_UNIT_BYTES +
-        PI_MAX_WAITERS * PI_WAITER_BYTES +
-        PI_MAX_TOKENS * PI_TOKEN_BYTES
-    let mem = anonMap(totalBytes)
+    let mem = anonMap(PI_COORD_BYTES)
     if (mem == 0u64) {
         return 0u64
     }
+    return piInitAndPublishCoordinator(slotPtr, mem)
+}
+
+// The caller owns the new mapping until the CAS transfers it to the registry.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func piInitAndPublishCoordinator(slotPtr: CPointer<UInt64>, mem: UInt64): UInt64 {
     futexMutexInit(piLockPtr(mem))
     rawWriteU64(mem + PI_HDR_NEXT_TOKEN, 1u64)
     let unitsAddr = mem + PI_HDR_BYTES
@@ -193,6 +198,7 @@ func piCoordinator(): UInt64 {
     if (prev == 0u64) {
         return mem
     }
+    let _ = sysMunmap(mem, pageRound(PI_COORD_BYTES))
     return prev
 }
 

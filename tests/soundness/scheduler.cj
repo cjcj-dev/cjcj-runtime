@@ -1057,3 +1057,6 @@ func widthControllerAndDisarm(): Int32 {
     if (rawReadU32(sch + SCH_WIDTH_LIMIT) != widthApplied(ctlLive)) { return 36i32 }
     return 0i32
 }
+
+// Expose the live dispatcher scan to the shared-table contention test.
+public func testTakePendingSignal(): Int32 { return takePendingSignal() }
