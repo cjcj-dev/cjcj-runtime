@@ -1,7 +1,11 @@
 package rt_net
 
-import rt_mem.{atomicLoadAcquireU64, rawReadU32}
-import rt_sys.sysSchedYield
+import rt_mem.{atomicLoadAcquireU64, rawReadU32, rawReadU64, rawWriteU32, rawWriteU64}
+import rt_sys.{
+    sysSchedYield, vmemCommitAnon, vmemRelease,
+    SYS_EAGAIN, SYS_EINTR,
+    IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_DEFER_TASKRUN
+}
 
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
@@ -412,5 +416,437 @@ func iouringBatchedSubmitAndDrain(): Int32 {
         let _ = netPalClose(txFds[j])
         j += 1
     }
+    return 0i32
+}
+
+// =============================================================================
+// Per-P Sharded io_uring + Registered Fixed Buffers + SO_REUSEPORT Soundness Test
+// =============================================================================
+
+@C
+struct PerPShardWorkerArg {
+    var group: UInt64 = 0u64
+    var shardIdx: UInt32 = 0u32
+    var saPtr: UInt64 = 0u64
+    var doneFlag: UInt64 = 0u64
+}
+
+@C
+func perPShardEchoWorker(argAddr: UInt64): UInt64 {
+    let arg = unsafe { CPointer<PerPShardWorkerArg>(CPointer<UInt8>() + Int64(argAddr)).read() }
+    let rc = ioUringShardInitOnThread(arg.group, arg.shardIdx, arg.saPtr, 16u32, 128i32)
+    if (rc != 0i32) { return 100u64 + UInt64(-rc) }
+    let shd = ioUringShardPtr(arg.group, arg.shardIdx)
+    let ring = ioUringShardRing(shd)
+    let useFixed = ioUringShardHasFixedBufs(shd)
+    var conns = VArray<Int32, $64>(repeat: -1i32)
+    var connBufIdx = VArray<Int32, $64>(repeat: -1i32)
+    var connGen = VArray<UInt64, $64>(repeat: 1u64)
+    var connInFlight = VArray<UInt32, $64>(repeat: 0u32)
+    var fallbackSlab = 0u64
+    if (!useFixed) {
+        fallbackSlab = vmemCommitAnon(64u64 * 256u64)
+        if (fallbackSlab == 0u64) {
+            let _ = ioUringShardTeardownOnThread(arg.group, arg.shardIdx)
+            return 101u64
+        }
+    }
+    var outUd = VArray<UInt64, $32>(repeat: 0u64)
+    var outRes = VArray<Int32, $32>(repeat: 0i32)
+    var outFlags = VArray<UInt32, $32>(repeat: 0u32)
+    let udPtr = UInt64(unsafe { CPointer<UInt64>(inout outUd).toUIntNative() })
+    let resPtr = UInt64(unsafe { CPointer<Int32>(inout outRes).toUIntNative() })
+    let flgPtr = UInt64(unsafe { CPointer<UInt32>(inout outFlags).toUIntNative() })
+
+    var totalConnInFlight = 0u32
+    while (!ioUringShardShouldStop(shd) || totalConnInFlight != 0u32) {
+        let n = ioUringSubmitAndDrain(ring, 1u32, 5_000_000u64, udPtr, resPtr, flgPtr, 32u32)
+        if (n <= 0i32) { continue }
+        ioUringBatchBegin(ring)
+        var k = 0
+        while (k < Int64(n)) {
+            let ud = outUd[k]
+            let res = outRes[k]
+            let flg = outFlags[k]
+            let tag = ioUringUnpackTag(ud)
+            if (tag == URING_TAG_ACCEPT || tag == URING_TAG_CANCEL) {
+                let cfd = ioUringShardOnAcceptCqe(shd, ud, res, flg)
+                if (cfd >= 0i32) {
+                    var slot = -1
+                    var s = 0
+                    while (s < 64) {
+                        if (conns[s] < 0i32) { slot = s; break }
+                        s += 1
+                    }
+                    if (slot < 0) {
+                        let _ = netPalClose(cfd)
+                        ioUringShardNoteConnClosed(shd)
+                    } else {
+                        let bidx = if (useFixed) { ioUringFixedBufAcquire(ring) } else { Int32(slot) }
+                        if (bidx < 0i32) {
+                            let _ = netPalClose(cfd)
+                            ioUringShardNoteConnClosed(shd)
+                        } else {
+                            conns[slot] = cfd
+                            connBufIdx[slot] = bidx
+                            connGen[slot] = ioUringNextGen(connGen[slot])
+                            let rud = ioUringPackUserData(URING_TAG_RECV, connGen[slot], UInt64(slot))
+                            let ok = if (useFixed) {
+                                ioUringPrepReadFixed(ring, cfd, UInt16(bidx), 0u32, 64u32, rud)
+                            } else {
+                                ioUringPrepRecv(ring, cfd, fallbackSlab + UInt64(slot) * 256u64, 64u32, rud)
+                            }
+                            if (ok) {
+                                connInFlight[slot] = 1u32
+                                totalConnInFlight += 1u32
+                            } else {
+                                if (useFixed) { let _ = ioUringFixedBufRelease(ring, UInt16(bidx)) }
+                                let _ = netPalClose(cfd)
+                                conns[slot] = -1i32
+                                connBufIdx[slot] = -1i32
+                                ioUringShardNoteConnClosed(shd)
+                            }
+                        }
+                    }
+                }
+            } else if (tag == URING_TAG_RECV) {
+                let slot = Int64(ioUringUnpackSlot(ud))
+                if (slot >= 0 && slot < 64 && conns[slot] >= 0i32 &&
+                    !ioUringCqeIsStale(true, connGen[slot], UInt64(slot), ud)) {
+                    if (connInFlight[slot] > 0u32) {
+                        connInFlight[slot] -= 1u32
+                        totalConnInFlight -= 1u32
+                    }
+                    if (res > 0i32) {
+                        let bidx = connBufIdx[slot]
+                        let wud = ioUringPackUserData(URING_TAG_FLUSH_SEND, connGen[slot], UInt64(slot))
+                        let ok = if (useFixed) {
+                            ioUringPrepWriteFixed(ring, conns[slot], UInt16(bidx), 0u32, UInt32(res), wud)
+                        } else {
+                            ioUringPrepSend(ring, conns[slot], fallbackSlab + UInt64(slot) * 256u64, UInt32(res), wud)
+                        }
+                        if (ok) {
+                            connInFlight[slot] += 1u32
+                            totalConnInFlight += 1u32
+                        } else {
+                            if (useFixed) { let _ = ioUringFixedBufRelease(ring, UInt16(bidx)) }
+                            let _ = netPalClose(conns[slot])
+                            conns[slot] = -1i32
+                            connBufIdx[slot] = -1i32
+                            ioUringShardNoteConnClosed(shd)
+                        }
+                    } else {
+                        if (useFixed && connBufIdx[slot] >= 0i32) {
+                            let _ = ioUringFixedBufRelease(ring, UInt16(connBufIdx[slot]))
+                        }
+                        let _ = netPalClose(conns[slot])
+                        conns[slot] = -1i32
+                        connBufIdx[slot] = -1i32
+                        ioUringShardNoteConnClosed(shd)
+                    }
+                }
+            } else if (tag == URING_TAG_FLUSH_SEND) {
+                let slot = Int64(ioUringUnpackSlot(ud))
+                if (slot >= 0 && slot < 64 && conns[slot] >= 0i32 &&
+                    !ioUringCqeIsStale(true, connGen[slot], UInt64(slot), ud)) {
+                    if (connInFlight[slot] > 0u32) {
+                        connInFlight[slot] -= 1u32
+                        totalConnInFlight -= 1u32
+                    }
+                    if (res > 0i32 && !ioUringShardShouldStop(shd)) {
+                        ioUringShardNoteReqs(shd, 1u64)
+                        let bidx = connBufIdx[slot]
+                        let rud = ioUringPackUserData(URING_TAG_RECV, connGen[slot], UInt64(slot))
+                        let ok = if (useFixed) {
+                            ioUringPrepReadFixed(ring, conns[slot], UInt16(bidx), 0u32, 64u32, rud)
+                        } else {
+                            ioUringPrepRecv(ring, conns[slot], fallbackSlab + UInt64(slot) * 256u64, 64u32, rud)
+                        }
+                        if (ok) {
+                            connInFlight[slot] += 1u32
+                            totalConnInFlight += 1u32
+                        } else {
+                            if (useFixed) { let _ = ioUringFixedBufRelease(ring, UInt16(bidx)) }
+                            let _ = netPalClose(conns[slot])
+                            conns[slot] = -1i32
+                            connBufIdx[slot] = -1i32
+                            ioUringShardNoteConnClosed(shd)
+                        }
+                    } else {
+                        if (res > 0i32) { ioUringShardNoteReqs(shd, 1u64) }
+                        if (useFixed && connBufIdx[slot] >= 0i32) {
+                            let _ = ioUringFixedBufRelease(ring, UInt16(connBufIdx[slot]))
+                        }
+                        let _ = netPalClose(conns[slot])
+                        conns[slot] = -1i32
+                        connBufIdx[slot] = -1i32
+                        ioUringShardNoteConnClosed(shd)
+                    }
+                }
+            }
+            k += 1
+        }
+        let _ = ioUringBatchCommit(ring)
+    }
+    var s = 0
+    while (s < 64) {
+        if (conns[s] >= 0i32) {
+            if (useFixed && connBufIdx[s] >= 0i32) {
+                let _ = ioUringFixedBufRelease(ring, UInt16(connBufIdx[s]))
+            }
+            let _ = netPalClose(conns[s])
+            conns[s] = -1i32
+        }
+        s += 1
+    }
+    if (fallbackSlab != 0u64) { let _ = vmemRelease(fallbackSlab, 64u64 * 256u64) }
+    let tdRc = ioUringShardTeardownOnThread(arg.group, arg.shardIdx)
+    return if (tdRc == 0i32) { 0u64 } else { 200u64 + UInt64(-tdRc) }
+}
+
+@C
+func iouringPerPShardsAndFixedBufs(): Int32 {
+    let caps = ioUringProbeCapabilities()
+    if (!caps.supported) { return 0i32 }
+    // Verify probed setup flags match capability booleans.
+    if (caps.deferTaskrun && (caps.setupFlags & (IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN)) !=
+        (IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN)) {
+        return 1i32
+    }
+
+    // 1. Registered fixed buffer pool bounds, acquire/release, unregister guard, and resize.
+    let ring = ioUringCreate(64u32, true)
+    if (ring == 0u64) { return 2i32 }
+    if (caps.hasFixedBufs) {
+        if (!ioUringAllocFixedBufferPool(ring, 4u32, 256u32)) { ioUringDestroy(ring); return 3i32 }
+        if (!ioUringHasFixedBuffers(ring) || ioUringFixedBufCount(ring) != 4u32 ||
+            ioUringFixedBufStride(ring) != 256u32 || ioUringFixedBufInUse(ring) != 0u32) {
+            ioUringDestroy(ring)
+            return 4i32
+        }
+        // Acquire all 4 slots; 5th must fail.
+        var ids = VArray<Int32, $4>(repeat: -1i32)
+        var i = 0
+        while (i < 4) {
+            ids[i] = ioUringFixedBufAcquire(ring)
+            if (ids[i] < 0i32 || ids[i] >= 4i32) { ioUringDestroy(ring); return 5i32 }
+            i += 1
+        }
+        if (ioUringFixedBufAcquire(ring) != -1i32 || ioUringFixedBufInUse(ring) != 4u32) {
+            ioUringDestroy(ring)
+            return 6i32
+        }
+        // Lifecycle safety: unregister MUST fail while buffers are in use!
+        if (ioUringUnregisterFixedBuffers(ring)) { ioUringDestroy(ring); return 7i32 }
+
+        // Strict bounds checks on READ_FIXED / WRITE_FIXED: reject OOB idx, offset, len, and ptr.
+        var pair = VArray<Int32, $2>(repeat: -1i32)
+        if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout pair)) } != 0i32) {
+            ioUringDestroy(ring)
+            return 8i32
+        }
+        let b0 = UInt16(ids[0])
+        let b0Addr = ioUringFixedBufAddr(ring, b0)
+        if (b0Addr == 0u64 || ioUringFixedBufAddr(ring, 4u16) != 0u64) { ioUringDestroy(ring); return 9i32 }
+        if (ioUringPrepWriteFixed(ring, pair[0], 4u16, 0u32, 8u32, 1u64)) { ioUringDestroy(ring); return 10i32 }
+        if (ioUringPrepWriteFixed(ring, pair[0], b0, 250u32, 8u32, 1u64)) { ioUringDestroy(ring); return 11i32 }
+        if (ioUringPrepReadFixed(ring, pair[1], b0, 0u32, 257u32, 1u64)) { ioUringDestroy(ring); return 12i32 }
+        if (ioUringPrepWriteFixedPtr(ring, pair[0], b0, b0Addr - 1u64, 4u32, 1u64)) { ioUringDestroy(ring); return 13i32 }
+
+        // Real WRITE_FIXED -> READ_FIXED data integrity roundtrip on socketpair.
+        let b1 = UInt16(ids[1])
+        let b1Addr = ioUringFixedBufAddr(ring, b1)
+        rawWriteU64(b0Addr, 0x0123_4567_89AB_CDEFu64)
+        rawWriteU64(b1Addr, 0u64)
+        if (!ioUringPrepWriteFixed(ring, pair[0], b0, 0u32, 8u32, 501u64) ||
+            !ioUringPrepReadFixed(ring, pair[1], b1, 0u32, 8u32, 502u64)) {
+            ioUringDestroy(ring)
+            return 14i32
+        }
+        var outUd = VArray<UInt64, $4>(repeat: 0u64)
+        var outRes = VArray<Int32, $4>(repeat: 0i32)
+        var outFlg = VArray<UInt32, $4>(repeat: 0u32)
+        let udPtr = UInt64(unsafe { CPointer<UInt64>(inout outUd).toUIntNative() })
+        let resPtr = UInt64(unsafe { CPointer<Int32>(inout outRes).toUIntNative() })
+        let flgPtr = UInt64(unsafe { CPointer<UInt32>(inout outFlg).toUIntNative() })
+        let drained = ioUringSubmitAndDrain(ring, 2u32, 1_000_000_000u64, udPtr, resPtr, flgPtr, 4u32)
+        if (drained != 2i32 || outRes[0] != 8i32 || outRes[1] != 8i32 ||
+            rawReadU64(b1Addr) != 0x0123_4567_89AB_CDEFu64) {
+            ioUringDestroy(ring)
+            return 15i32
+        }
+        let _ = netPalClose(pair[0])
+        let _ = netPalClose(pair[1])
+
+        // Release all 4 buffers; double-release must fail; unregister + resize must succeed.
+        i = 0
+        while (i < 4) {
+            if (!ioUringFixedBufRelease(ring, UInt16(ids[i]))) { ioUringDestroy(ring); return 16i32 }
+            i += 1
+        }
+        if (ioUringFixedBufRelease(ring, b0)) { ioUringDestroy(ring); return 17i32 }
+        if (!ioUringUnregisterFixedBuffers(ring) || ioUringHasFixedBuffers(ring)) {
+            ioUringDestroy(ring)
+            return 18i32
+        }
+        if (!ioUringAllocFixedBufferPool(ring, 8u32, 512u32) || ioUringFixedBufCount(ring) != 8u32) {
+            ioUringDestroy(ring)
+            return 19i32
+        }
+    }
+    ioUringDestroy(ring)
+
+    // 2. Multi-shard Per-P io_uring + SO_REUSEPORT concurrent TCP echo + clean teardown.
+    let shards = 4u32
+    let group = ioUringShardGroupCreate(shards, 256u32, 64u32, 256u32)
+    if (group == 0u64 || ioUringShardGroupCount(group) != shards) { return 20i32 }
+    ioUringBindShardGroupToProcessors(group)
+
+    // Reserve an ephemeral port on 127.0.0.1 with SO_REUSEPORT so all 4 shards bind the same port.
+    var sa = VArray<UInt64, $4>(repeat: 0u64)
+    let saPtr = UInt64(unsafe { CPointer<UInt64>(inout sa).toUIntNative() })
+    rawWriteU32(saPtr, UInt32(NET_AF_INET))
+    rawWriteU32(saPtr + 4u64, 0x0100007fu32) // 127.0.0.1
+    let seedFd = ioUringCreateReusePortListener(saPtr, 16u32, 128i32, false)
+    if (seedFd < 0i32) {
+        let _ = ioUringShardGroupDestroy(group)
+        return 21i32
+    }
+    var saLen = 16u32
+    if (netPalGetSockName(seedFd, saPtr, UInt64(unsafe { CPointer<UInt32>(inout saLen).toUIntNative() })).isErr()) {
+        let _ = netPalClose(seedFd)
+        let _ = ioUringShardGroupDestroy(group)
+        return 22i32
+    }
+
+    var args = VArray<PerPShardWorkerArg, $4>(repeat: PerPShardWorkerArg())
+    var tids = VArray<UInt64, $4>(repeat: 0u64)
+    var s = 0
+    while (s < 4) {
+        var wa = PerPShardWorkerArg()
+        wa.group = group
+        wa.shardIdx = UInt32(s)
+        wa.saPtr = saPtr
+        args[s] = wa
+        let argPtr = UInt64(unsafe { (CPointer<PerPShardWorkerArg>(inout args) + s).toUIntNative() })
+        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + s, 0u64, perPShardEchoWorker, argPtr) } != 0i32) {
+            ioUringShardRequestStopAll(group)
+            let _ = netPalClose(seedFd)
+            return 23i32
+        }
+        s += 1
+    }
+    // Wait for all 4 shards to become RUNNING, then close the seed listener so all connects hit shards.
+    s = 0
+    while (s < 4) {
+        let shd = ioUringShardPtr(group, UInt32(s))
+        while (ioUringShardState(shd) == URING_SHARD_STATE_INIT) { sysSchedYield() }
+        if (ioUringShardState(shd) != URING_SHARD_STATE_RUNNING) {
+            ioUringShardRequestStopAll(group)
+            let _ = netPalClose(seedFd)
+            return 24i32
+        }
+        s += 1
+    }
+    let _ = netPalClose(seedFd)
+    // Verify per-P O(1) lookup hook resolves non-zero rings for processors 0..7,
+    // and that group destroy is rejected while shards are running.
+    if (ioUringRingForProcessor(0u64) == 0u64 || ioUringRingForProcessor(5u64) == 0u64 ||
+        ioUringShardGroupDestroy(group)) {
+        ioUringShardRequestStopAll(group)
+        return 25i32
+    }
+
+    // Open 32 concurrent client connections, send 16 echo messages each (512 total across 4 shards).
+    var cfds = VArray<Int32, $32>(repeat: -1i32)
+    var c = 0
+    while (c < 32) {
+        let cfd = netPalCreateSocket(NET_AF_INET, NET_SOCK_STREAM, 0i32).valI32()
+        if (cfd < 0i32) { ioUringShardRequestStopAll(group); return 26i32 }
+        let _ = netPalSetTcpNoDelay(cfd, true)
+        let cr = netPalConnect(cfd, saPtr, 16u32)
+        if (cr.isErr() && cr.errno() != NET_EINPROGRESS) {
+            let _ = netPalClose(cfd)
+            ioUringShardRequestStopAll(group)
+            return 27i32
+        }
+        cfds[c] = cfd
+        c += 1
+    }
+    // Wait briefly for nonblocking connects to finish via poll, then run 16 echo rounds across all 32 conns.
+    var txBuf = VArray<UInt64, $4>(repeat: 0u64)
+    var rxBuf = VArray<UInt64, $4>(repeat: 0u64)
+    let txPtr = UInt64(unsafe { CPointer<UInt64>(inout txBuf).toUIntNative() })
+    let rxPtr = UInt64(unsafe { CPointer<UInt64>(inout rxBuf).toUIntNative() })
+    c = 0
+    while (c < 32) {
+        if (netPalWaitFdReady(cfds[c], true, 1_000_000_000u64) <= 0i32) {
+            ioUringShardRequestStopAll(group)
+            return 28i32
+        }
+        c += 1
+    }
+    var round = 0u64
+    while (round < 16u64) {
+        c = 0
+        while (c < 32) {
+            txBuf[0] = 0xCAFE_0000_0000_0000u64 | (round << 16u64) | UInt64(c)
+            txBuf[1] = 0xBEEF_1111_2222_3333u64 ^ round
+            if (netPalSendto(cfds[c], txPtr, 16u64, 0i32, 0u64, 0u32).raw != 16) {
+                ioUringShardRequestStopAll(group)
+                return 29i32
+            }
+            c += 1
+        }
+        c = 0
+        while (c < 32) {
+            var got = 0u64
+            while (got < 16u64) {
+                let r = netPalRecvfrom(cfds[c], rxPtr + got, 16u64 - got, 0i32, 0u64, 0u64)
+                if (r.isOk() && r.raw > 0) {
+                    got += UInt64(r.raw)
+                } else if (r.isErr() && (r.errno() == SYS_EAGAIN || r.errno() == SYS_EINTR)) {
+                    let _ = netPalWaitFdReady(cfds[c], false, 1_000_000_000u64)
+                } else {
+                    ioUringShardRequestStopAll(group)
+                    return 30i32
+                }
+            }
+            let expect0 = 0xCAFE_0000_0000_0000u64 | (round << 16u64) | UInt64(c)
+            let expect1 = 0xBEEF_1111_2222_3333u64 ^ round
+            if (rxBuf[0] != expect0 || rxBuf[1] != expect1) {
+                ioUringShardRequestStopAll(group)
+                return 31i32
+            }
+            c += 1
+        }
+        round += 1u64
+    }
+    // Close all 32 client sockets, request clean shard teardown, and join all 4 shard threads.
+    c = 0
+    while (c < 32) {
+        let _ = netPalClose(cfds[c])
+        c += 1
+    }
+    ioUringShardRequestStopAll(group)
+    var totalAccepted = 0u64
+    var totalReqs = 0u64
+    s = 0
+    while (s < 4) {
+        var joinRes = 0u64
+        if (unsafe { pthread_join(tids[s], CPointer<UInt64>(inout joinRes)) } != 0i32 || joinRes != 0u64) {
+            return 32i32
+        }
+        let shd = ioUringShardPtr(group, UInt32(s))
+        if (ioUringShardState(shd) != URING_SHARD_STATE_STOPPED ||
+            ioUringShardInFlight(shd) != 0u32) {
+            return 33i32
+        }
+        totalAccepted += ioUringShardAcceptedTotal(shd)
+        totalReqs += ioUringShardReqsTotal(shd)
+        s += 1
+    }
+    if (totalAccepted != 32u64 || totalReqs != 512u64) { return 34i32 }
+    if (!ioUringShardGroupDestroy(group)) { return 35i32 }
     return 0i32
 }

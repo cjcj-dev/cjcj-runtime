@@ -18,7 +18,7 @@ testbin="$work/uring"
 "$sdk/bin/cjc" --freestanding -O2 --import-path "$build/target" --output-type=staticlib \
     "$root/packages/rt_net/tests/rt_iouring_test.cj" -o "$work/libtest.a"
 "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main=uringTestMain,--gc-sections \
-    "$work/libtest.a" "$build/lib/linux_x86_64_cjnative/libcangjie-runtime.a" -o "$testbin"
+    "$work/libtest.a" "$build/lib/linux_x86_64_cjnative/libcangjie-runtime.a" -lpthread -o "$testbin"
 
 trace="$work/trace"
 CJCJ_IO_URING=0 strace -qq -e io_uring_setup -o "$trace" "$testbin" 0
@@ -30,20 +30,26 @@ for err in ENOSYS EPERM; do
         -e "inject=io_uring_setup:error=$err" "$testbin" 0
 done
 strace -qq -e io_uring_setup -o "$trace" -e inject=io_uring_setup:error=EINVAL:when=1 "$testbin" basic
+strace -qq -e io_uring_setup -o "$trace" -e inject=io_uring_setup:error=EINVAL:when=1..2 "$testbin" coop
+strace -qq -e io_uring_setup -o "$trace" -e inject=io_uring_setup:error=EINVAL:when=1..3 "$testbin" zero
 strace -qq -e io_uring_register -o "$trace" -e inject=io_uring_register:error=EINVAL "$testbin" no-buffers
 strace -qq -e io_uring_enter -o "$trace" -e inject=io_uring_enter:error=EINTR:when=1 "$testbin" retry
 [[ "$(grep -c '^io_uring_enter(' "$trace")" == 2 ]]
-echo "PASS probe, environment, denial, basic setup fallback and interrupted submission"
+echo "PASS probe, environment, denial, multi-tier EINVAL fallback (DEFER->COOP_SINGLE->COOP->basic) and interrupted submission"
 timeout 60 "$testbin"
-echo "PASS ABI, hooks, saferegions, timer, 1000 NOPs, TCP accept/poll, 10000 HTTP echoes, 64 multishot receives and cancel"
+echo "PASS ABI, hooks, saferegions, timer, 1000 NOPs, TCP accept/poll, 10000 HTTP echoes, 64 multishot receives, fixed buffers, 4-shard Per-P SO_REUSEPORT echo and cancel"
 
 # Alternate modes for five runs each and report the median without tracing.
 for ((trial=0; trial<5; trial++)); do
-    for mode in uring ppoll; do
+    for mode in uring ppoll multi; do
         timeout 60 "$testbin" "$mode" > "$work/time"
         paste -sd ' ' "$work/time" >> "$work/$mode.times"
     done
 done
+read -r m_requests m_ns < <(sort -k2,2n "$work/multi.times" | sed -n 3p)
+awk -v n="$m_requests" -v ns="$m_ns" 'BEGIN {
+    printf "perp_4shard_fixed requests=%d median_ns=%d RPS=%.3f\n", n, ns, n*1e9/ns
+}'
 
 # Count actual calls on an identical replay,
 # excluding setup, warmup, timing and teardown. Each request includes one

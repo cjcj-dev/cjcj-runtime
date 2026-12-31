@@ -271,7 +271,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
     binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes \
     widthControllerAndDisarm iouringUserDataAndDrain \
-    syncLockdepCycleCheck iouringBatchedSubmitAndDrain; do
+    syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

@@ -454,6 +454,34 @@ public func netPalRecv(fd: Int32, buf: UInt64, len: UInt64, flags: Int32): SysRe
     return netPalRecvfrom(fd, buf, len, flags, 0u64, 0u64)
 }
 
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPalSetReuseAddr(fd: Int32, enable: Bool): SysResult {
+    var val: Int32 = if (enable) { 1i32 } else { 0i32 }
+    let ptr = UInt64(unsafe { CPointer<Int32>(inout val).toUIntNative() })
+    return netPalSetSockOpt(fd, NET_SOL_SOCKET, NET_SO_REUSEADDR, ptr, 4u32)
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPalSetReusePort(fd: Int32, enable: Bool): SysResult {
+    var val: Int32 = if (enable) { 1i32 } else { 0i32 }
+    let ptr = UInt64(unsafe { CPointer<Int32>(inout val).toUIntNative() })
+    return netPalSetSockOpt(fd, NET_SOL_SOCKET, NET_SO_REUSEPORT, ptr, 4u32)
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPalSetReusePort(_: Int32, _: Bool): SysResult {
+    return SysResult.make(-Int64(ERRNO_SOCK_NOT_SUPPORTED))
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func netPalSetTcpNoDelay(fd: Int32, enable: Bool): SysResult {
+    var val: Int32 = if (enable) { 1i32 } else { 0i32 }
+    let ptr = UInt64(unsafe { CPointer<Int32>(inout val).toUIntNative() })
+    return netPalSetSockOpt(fd, NET_SOL_TCP, NET_TCP_NODELAY, ptr, 4u32)
+}
+
 // =============================================================================
 // 4. Darwin (`kqueue` / POSIX) PAL — Implemented in `net_pal_darwin.cj`
 // =============================================================================

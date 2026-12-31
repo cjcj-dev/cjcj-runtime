@@ -13,9 +13,13 @@ import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 public struct IoUringCaps {
     public var supported: Bool = false
     public var deferTaskrun: Bool = false
+    public var coopTaskrun: Bool = false
+    public var singleIssuer: Bool = false
     public var hasBufRing: Bool = false
+    public var hasFixedBufs: Bool = false
     public var forced: Bool = false
     public var features: UInt32 = 0
+    public var setupFlags: UInt32 = 0
 }
 
 // =============================================================================
@@ -204,7 +208,15 @@ public func ioUringProbeCapabilities(): IoUringCaps { return IoUringCaps() }
 public func ioUringIsSupported(): Bool { return ioUringProbeCapabilities().supported }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
-const DEFER_FLAGS = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN
+const DEFER_FLAGS = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const COOP_SINGLE_FLAGS = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const COOP_FLAGS = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const FIXED_BUF_MAX_COUNT: UInt32 = 1024u32
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const FIXED_BUF_MAX_BYTES: UInt64 = 0x4000_0000u64
 
 // Off-heap descriptor. Only registration changes the cached addresses.
 // With no SQPOLL the shared tail can be published immediately after each
@@ -214,6 +226,7 @@ const DEFER_FLAGS = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IOR
 struct IoUringRing {
     var fd: Int32 = -1
     var features: UInt32 = 0
+    var setupFlags: UInt32 = 0
     var sq: UInt64 = 0
     var sqBytes: UInt64 = 0
     var cq: UInt64 = 0
@@ -235,6 +248,15 @@ struct IoUringRing {
     var sqLocalTail: UInt32 = 0
     var sqCachedHead: UInt32 = 0
     var sqBatchDepth: UInt32 = 0
+    var fixedData: UInt64 = 0
+    var fixedBytes: UInt64 = 0
+    var fixedMeta: UInt64 = 0
+    var fixedMetaBytes: UInt64 = 0
+    var fixedStride: UInt32 = 0
+    var fixedCount: UInt32 = 0
+    var fixedInUse: UInt32 = 0
+    var fixedFreeTop: UInt32 = 0
+    var fixedOwned: UInt8 = 0
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -268,11 +290,22 @@ func ringRelease(r: IoUringRing): Unit {
     if (r.buffers != 0u64) {
         let _ = ringRegister(r.fd, IORING_UNREGISTER_PBUF_RING, 0u64, 0u32, r.group)
     }
+    if (r.fixedData != 0u64) {
+        let _ = sysIoUringRegister(r.fd, IORING_UNREGISTER_BUFFERS, 0u64, 0u32)
+    }
     let _ = vmemRelease(r.sqes, (UInt64(r.sqMask) + 1u64) * 64u64)
     if (r.cq != r.sq) { let _ = vmemRelease(r.cq, r.cqBytes) }
     let _ = vmemRelease(r.sq, r.sqBytes)
     let _ = sysClose(r.fd)
-    let _ = vmemRelease(r.buffers, UInt64(r.count) * 17u64)
+    if (r.buffers != 0u64) {
+        let _ = vmemRelease(r.buffers, UInt64(r.count) * 17u64)
+    }
+    if (r.fixedMeta != 0u64) {
+        let _ = vmemRelease(r.fixedMeta, r.fixedMetaBytes)
+    }
+    if (r.fixedOwned != 0u8 && r.fixedData != 0u64) {
+        let _ = vmemRelease(r.fixedData, r.fixedBytes)
+    }
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -289,6 +322,7 @@ func ringSetup(entries: UInt32, flags: UInt32): SysResult {
     var r = IoUringRing()
     r.fd = setup.valI32()
     r.features = params.features
+    r.setupFlags = flags
     r.sqBytes = UInt64(params.sqOff.array) + UInt64(params.sqEntries) * 4u64
     r.cqBytes = UInt64(params.cqOff.cqes) + UInt64(params.cqEntries) * 16u64
     let shared = (params.features & IORING_FEAT_SINGLE_MMAP) != 0u32
@@ -328,14 +362,70 @@ func ringSetup(entries: UInt32, flags: UInt32): SysResult {
     return SysResult.make(Int64(addr))
 }
 
+// Graceful multi-tier setup fallback:
+//   DEFER_FLAGS (SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG)
+//   -> COOP_SINGLE_FLAGS (SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG)
+//   -> COOP_FLAGS (COOP_TASKRUN | TASKRUN_FLAG)
+//   -> 0 (basic ring)
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ringSetupWithFallback(entries: UInt32, preferredFlags: UInt32): UInt64 {
+    var flags = preferredFlags
+    var res = ringSetup(entries, flags)
+    if (res.isOk()) { return res.valU64() }
+    if (res.errno() != SYS_EINVAL) { return 0u64 }
+    if (flags != COOP_SINGLE_FLAGS && (flags & IORING_SETUP_DEFER_TASKRUN) != 0u32) {
+        flags = COOP_SINGLE_FLAGS
+        res = ringSetup(entries, flags)
+        if (res.isOk()) { return res.valU64() }
+        if (res.errno() != SYS_EINVAL) { return 0u64 }
+    }
+    if (flags != COOP_FLAGS && (flags & IORING_SETUP_SINGLE_ISSUER) != 0u32) {
+        flags = COOP_FLAGS
+        res = ringSetup(entries, flags)
+        if (res.isOk()) { return res.valU64() }
+        if (res.errno() != SYS_EINVAL) { return 0u64 }
+    }
+    if (flags != 0u32) {
+        res = ringSetup(entries, 0u32)
+        if (res.isOk()) { return res.valU64() }
+    }
+    return 0u64
+}
+
 // Call once per Processor after the startup probe. A failed per-P allocation
 // returns zero so the caller can keep its existing poller.
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringCreate(entries: UInt32, useDeferTaskrun: Bool): UInt64 {
+    let caps = ioUringProbeCapabilities()
+    if (!caps.supported) { return 0u64 }
+    if (!useDeferTaskrun) {
+        let result = ringSetup(entries, 0u32)
+        return if (result.isErr()) { 0u64 } else { result.valU64() }
+    }
+    return ringSetupWithFallback(entries, caps.setupFlags)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringCreateWithFlags(entries: UInt32, preferredFlags: UInt32): UInt64 {
     if (!ioUringIsSupported()) { return 0u64 }
-    let result = ringSetup(entries, if (useDeferTaskrun) { DEFER_FLAGS } else { 0u32 })
-    return if (result.isErr()) { 0u64 } else { result.valU64() }
+    return ringSetupWithFallback(entries, preferredFlags)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringRingFlags(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    return unsafe { ringPtr(ring).read().setupFlags }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringRingFd(ring: UInt64): Int32 {
+    if (ring == 0u64) { return -1i32 }
+    return unsafe { ringPtr(ring).read().fd }
 }
 
 // Quiesce the owner and cancel/drain outstanding I/O before freeing payloads.
@@ -416,6 +506,12 @@ const BUF_RING = 16u64
 @When[os == "Linux" && env != "android" && env != "ohos"]
 const FORCED = 32u64
 @When[os == "Linux" && env != "android" && env != "ohos"]
+const COOP_TASKRUN = 64u64
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const SINGLE_ISSUER = 128u64
+@When[os == "Linux" && env != "android" && env != "ohos"]
+const FIXED_BUFS = 256u64
+@When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ringCaps = 0u64
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -425,10 +521,20 @@ func ringProbe(): UInt64 {
     if (mode == 48u8) { return PROBED }
     var bits = if (mode == 49u8) { PROBED | FORCED } else { PROBED }
     var setup = ringSetup(2u32, DEFER_FLAGS)
-    if (setup.errno() == SYS_EINVAL) {
-        setup = ringSetup(2u32, 0u32)
-    } else if (setup.isOk()) {
-        bits = bits | DEFERRED
+    if (setup.isOk()) {
+        bits = bits | DEFERRED | COOP_TASKRUN | SINGLE_ISSUER
+    } else if (setup.errno() == SYS_EINVAL) {
+        setup = ringSetup(2u32, COOP_SINGLE_FLAGS)
+        if (setup.isOk()) {
+            bits = bits | COOP_TASKRUN | SINGLE_ISSUER
+        } else if (setup.errno() == SYS_EINVAL) {
+            setup = ringSetup(2u32, COOP_FLAGS)
+            if (setup.isOk()) {
+                bits = bits | COOP_TASKRUN
+            } else if (setup.errno() == SYS_EINVAL) {
+                setup = ringSetup(2u32, 0u32)
+            }
+        }
     }
     // Even a forced request cannot override ENOSYS or a seccomp denial.
     if (setup.isErr()) { return bits }
@@ -440,6 +546,14 @@ func ringProbe(): UInt64 {
         if (ringRegister(r.fd, IORING_REGISTER_PBUF_RING, page, 2u32, 0u16).isOk()) {
             bits = bits | BUF_RING
             let _ = ringRegister(r.fd, IORING_UNREGISTER_PBUF_RING, 0u64, 0u32, 0u16)
+        }
+        var iov = IoUringIovec()
+        iov.base = page
+        iov.len = SYS_DEFAULT_PAGE_SIZE
+        let iovAddr = unsafe { UInt64(CPointer<IoUringIovec>(inout iov).toUIntNative()) }
+        if (sysIoUringRegister(r.fd, IORING_REGISTER_BUFFERS, iovAddr, 1u32).isOk()) {
+            bits = bits | FIXED_BUFS
+            let _ = sysIoUringRegister(r.fd, IORING_UNREGISTER_BUFFERS, 0u64, 0u32)
         }
         let _ = vmemRelease(page, SYS_DEFAULT_PAGE_SIZE)
     }
@@ -463,9 +577,21 @@ public func ioUringProbeCapabilities(): IoUringCaps {
     var caps = IoUringCaps()
     caps.supported = (bits & SUPPORTED) != 0u64
     caps.deferTaskrun = (bits & DEFERRED) != 0u64
+    caps.coopTaskrun = (bits & COOP_TASKRUN) != 0u64
+    caps.singleIssuer = (bits & SINGLE_ISSUER) != 0u64
     caps.hasBufRing = (bits & BUF_RING) != 0u64
+    caps.hasFixedBufs = (bits & FIXED_BUFS) != 0u64
     caps.forced = (bits & FORCED) != 0u64
     caps.features = UInt32(bits >> 32u64)
+    caps.setupFlags = if (caps.deferTaskrun) {
+        DEFER_FLAGS
+    } else if (caps.singleIssuer && caps.coopTaskrun) {
+        COOP_SINGLE_FLAGS
+    } else if (caps.coopTaskrun) {
+        COOP_FLAGS
+    } else {
+        0u32
+    }
     return caps
 }
 
@@ -474,8 +600,9 @@ public func ioUringProbeCapabilities(): IoUringCaps {
 // locally and defer the atomic release publish to `sqTail` until commit/submit.
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
-    opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool): Bool {
+func ringEnqueueEx(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
+    opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool,
+    bufIndex: UInt16): Bool {
     if (ring == 0u64) { return false }
     let rp = ringPtr(ring)
     var r = unsafe { rp.read() }
@@ -498,7 +625,7 @@ func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt
     rawWriteU32(slot + 24u64, len)
     rawWriteU32(slot + 28u64, opFlags)
     rawWriteU64(slot + 32u64, userData)
-    rawWriteU64(slot + 40u64, if (selectBuffer) { UInt64(r.group) } else { 0u64 })
+    rawWriteU64(slot + 40u64, if (selectBuffer) { UInt64(r.group) } else { UInt64(bufIndex) })
     rawWriteU64(slot + 48u64, 0u64)
     rawWriteU64(slot + 56u64, 0u64)
     r.sqLocalTail = tail + 1u32
@@ -507,6 +634,13 @@ func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt
         ringStore(r.sqTail, tail + 1u32)
     }
     return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func ringEnqueue(ring: UInt64, opcode: UInt8, fd: Int32, addr: UInt64, len: UInt32,
+    opFlags: UInt32, userData: UInt64, off: UInt64, priority: UInt16, selectBuffer: Bool): Bool {
+    return ringEnqueueEx(ring, opcode, fd, addr, len, opFlags, userData, off, priority, selectBuffer, 0u16)
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -712,6 +846,251 @@ public func ioUringRecycleBuf(ring: UInt64, id: UInt16): Bool {
     return true
 }
 
+// =============================================================================
+// Registered Fixed Buffer Pool (`IORING_REGISTER_BUFFERS` / `READ_FIXED` / `WRITE_FIXED`)
+// =============================================================================
+// Strict bounds checking on every SQE and lifecycle safety on unregister/destroy:
+// - `ioUringUnregisterFixedBuffers` refuses while `fixedInUse != 0`.
+// - Backing memory (`fixedData`) is released only AFTER kernel unregistration
+//   (or `close(ring_fd)` during `ioUringDestroy`).
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func fixedStackOff(count: UInt32): UInt64 {
+    return (UInt64(count) + 1u64) & !1u64
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func ringCheckFixedBounds(r: IoUringRing, bufIdx: UInt16, addr: UInt64, len: UInt32): Bool {
+    if (r.fixedData == 0u64 || UInt32(bufIdx) >= r.fixedCount) { return false }
+    let slotBase = r.fixedData + UInt64(bufIdx) * UInt64(r.fixedStride)
+    let stride64 = UInt64(r.fixedStride)
+    let len64 = UInt64(len)
+    if (addr < slotBase || len64 > stride64) { return false }
+    return (addr - slotBase) <= (stride64 - len64)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringRegisterFixedBuffers(ring: UInt64, count: UInt32, data: UInt64, stride: UInt32): Bool {
+    if (ring == 0u64 || data == 0u64 || stride == 0u32 || count == 0u32 || count > FIXED_BUF_MAX_COUNT) {
+        return false
+    }
+    let totalBytes = UInt64(count) * UInt64(stride)
+    if (totalBytes == 0u64 || totalBytes > FIXED_BUF_MAX_BYTES || !ioUringProbeCapabilities().hasFixedBufs) {
+        return false
+    }
+    var r = unsafe { ringPtr(ring).read() }
+    if (r.fixedData != 0u64) { return false }
+    let iovBytes = UInt64(count) * 16u64
+    let iovBase = vmemCommitAnon(iovBytes)
+    if (iovBase == 0u64) { return false }
+    var i = 0u32
+    while (i < count) {
+        let off = iovBase + UInt64(i) * 16u64
+        rawWriteU64(off, data + UInt64(i) * UInt64(stride))
+        rawWriteU64(off + 8u64, UInt64(stride))
+        i++
+    }
+    let reg = sysIoUringRegister(r.fd, IORING_REGISTER_BUFFERS, iovBase, count)
+    let _ = vmemRelease(iovBase, iovBytes)
+    if (reg.isErr()) { return false }
+
+    let stackBase = fixedStackOff(count)
+    let metaBytes = stackBase + UInt64(count) * 2u64
+    let meta = vmemCommitAnon(metaBytes)
+    if (meta == 0u64) {
+        let _ = sysIoUringRegister(r.fd, IORING_UNREGISTER_BUFFERS, 0u64, 0u32)
+        return false
+    }
+    // Initialize LIFO free stack so first acquire returns index 0, 1, 2, ...
+    i = 0u32
+    while (i < count) {
+        let idx = UInt16(count - 1u32 - i)
+        unsafe { CPointer<UInt16>(RawAddr.make(meta + stackBase + UInt64(i) * 2u64).toBytePtr()).write(idx) }
+        i++
+    }
+    r.fixedData = data
+    r.fixedBytes = totalBytes
+    r.fixedMeta = meta
+    r.fixedMetaBytes = metaBytes
+    r.fixedStride = stride
+    r.fixedCount = count
+    r.fixedInUse = 0u32
+    r.fixedFreeTop = count
+    r.fixedOwned = 0u8
+    unsafe { ringPtr(ring).write(r) }
+    return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringAllocFixedBufferPool(ring: UInt64, count: UInt32, stride: UInt32): Bool {
+    if (ring == 0u64 || stride == 0u32 || count == 0u32 || count > FIXED_BUF_MAX_COUNT) { return false }
+    let totalBytes = UInt64(count) * UInt64(stride)
+    if (totalBytes == 0u64 || totalBytes > FIXED_BUF_MAX_BYTES || !ioUringProbeCapabilities().hasFixedBufs) {
+        return false
+    }
+    let existing = unsafe { ringPtr(ring).read().fixedData }
+    if (existing != 0u64) { return false }
+    let slab = vmemCommitAnon(totalBytes)
+    if (slab == 0u64) { return false }
+    if (!ioUringRegisterFixedBuffers(ring, count, slab, stride)) {
+        let _ = vmemRelease(slab, totalBytes)
+        return false
+    }
+    var r = unsafe { ringPtr(ring).read() }
+    r.fixedOwned = 1u8
+    unsafe { ringPtr(ring).write(r) }
+    return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringUnregisterFixedBuffers(ring: UInt64): Bool {
+    if (ring == 0u64) { return false }
+    var r = unsafe { ringPtr(ring).read() }
+    if (r.fixedData == 0u64 || r.fixedInUse != 0u32) { return false }
+    if (sysIoUringRegister(r.fd, IORING_UNREGISTER_BUFFERS, 0u64, 0u32).isErr()) { return false }
+    let data = r.fixedData
+    let bytes = r.fixedBytes
+    let meta = r.fixedMeta
+    let metaBytes = r.fixedMetaBytes
+    let owned = r.fixedOwned
+    r.fixedData = 0u64
+    r.fixedBytes = 0u64
+    r.fixedMeta = 0u64
+    r.fixedMetaBytes = 0u64
+    r.fixedStride = 0u32
+    r.fixedCount = 0u32
+    r.fixedInUse = 0u32
+    r.fixedFreeTop = 0u32
+    r.fixedOwned = 0u8
+    unsafe { ringPtr(ring).write(r) }
+    if (meta != 0u64) { let _ = vmemRelease(meta, metaBytes) }
+    if (owned != 0u8 && data != 0u64) { let _ = vmemRelease(data, bytes) }
+    return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringHasFixedBuffers(ring: UInt64): Bool {
+    if (ring == 0u64) { return false }
+    return unsafe { ringPtr(ring).read().fixedData != 0u64 }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufAddr(ring: UInt64, bufIdx: UInt16): UInt64 {
+    if (ring == 0u64) { return 0u64 }
+    let r = unsafe { ringPtr(ring).read() }
+    if (r.fixedData == 0u64 || UInt32(bufIdx) >= r.fixedCount) { return 0u64 }
+    return r.fixedData + UInt64(bufIdx) * UInt64(r.fixedStride)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufStride(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    return unsafe { ringPtr(ring).read().fixedStride }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufCount(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    return unsafe { ringPtr(ring).read().fixedCount }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufInUse(ring: UInt64): UInt32 {
+    if (ring == 0u64) { return 0u32 }
+    return unsafe { ringPtr(ring).read().fixedInUse }
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufAcquire(ring: UInt64): Int32 {
+    if (ring == 0u64) { return -1i32 }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    if (r.fixedData == 0u64 || r.fixedFreeTop == 0u32) { return -1i32 }
+    let nextTop = r.fixedFreeTop - 1u32
+    let stackBase = fixedStackOff(r.fixedCount)
+    let idx = unsafe {
+        CPointer<UInt16>(RawAddr.make(r.fixedMeta + stackBase + UInt64(nextTop) * 2u64).toBytePtr()).read()
+    }
+    rawWriteU8(r.fixedMeta + UInt64(idx), 1u8)
+    r.fixedFreeTop = nextTop
+    r.fixedInUse += 1u32
+    unsafe { rp.write(r) }
+    return Int32(idx)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringFixedBufRelease(ring: UInt64, bufIdx: UInt16): Bool {
+    if (ring == 0u64) { return false }
+    let rp = ringPtr(ring)
+    var r = unsafe { rp.read() }
+    if (r.fixedData == 0u64 || UInt32(bufIdx) >= r.fixedCount) { return false }
+    let ownAddr = r.fixedMeta + UInt64(bufIdx)
+    if (rawReadU8(ownAddr) == 0u8 || r.fixedInUse == 0u32 || r.fixedFreeTop >= r.fixedCount) {
+        return false
+    }
+    rawWriteU8(ownAddr, 0u8)
+    let stackBase = fixedStackOff(r.fixedCount)
+    unsafe {
+        CPointer<UInt16>(RawAddr.make(r.fixedMeta + stackBase + UInt64(r.fixedFreeTop) * 2u64).toBytePtr()).write(bufIdx)
+    }
+    r.fixedFreeTop += 1u32
+    r.fixedInUse -= 1u32
+    unsafe { rp.write(r) }
+    return true
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepReadFixedPtr(ring: UInt64, fd: Int32, bufIdx: UInt16, addr: UInt64,
+    len: UInt32, userData: UInt64): Bool {
+    if (ring == 0u64) { return false }
+    let r = unsafe { ringPtr(ring).read() }
+    if (!ringCheckFixedBounds(r, bufIdx, addr, len)) { return false }
+    return ringEnqueueEx(ring, IORING_OP_READ_FIXED, fd, addr, len, 0u32,
+        userData, 0u64, 0u16, false, bufIdx)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepWriteFixedPtr(ring: UInt64, fd: Int32, bufIdx: UInt16, addr: UInt64,
+    len: UInt32, userData: UInt64): Bool {
+    if (ring == 0u64) { return false }
+    let r = unsafe { ringPtr(ring).read() }
+    if (!ringCheckFixedBounds(r, bufIdx, addr, len)) { return false }
+    return ringEnqueueEx(ring, IORING_OP_WRITE_FIXED, fd, addr, len, 0u32,
+        userData, 0u64, 0u16, false, bufIdx)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepReadFixed(ring: UInt64, fd: Int32, bufIdx: UInt16, offsetInBuf: UInt32,
+    len: UInt32, userData: UInt64): Bool {
+    let base = ioUringFixedBufAddr(ring, bufIdx)
+    if (base == 0u64) { return false }
+    return ioUringPrepReadFixedPtr(ring, fd, bufIdx, base + UInt64(offsetInBuf), len, userData)
+}
+
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func ioUringPrepWriteFixed(ring: UInt64, fd: Int32, bufIdx: UInt16, offsetInBuf: UInt32,
+    len: UInt32, userData: UInt64): Bool {
+    let base = ioUringFixedBufAddr(ring, bufIdx)
+    if (base == 0u64) { return false }
+    return ioUringPrepWriteFixedPtr(ring, fd, bufIdx, base + UInt64(offsetInBuf), len, userData)
+}
+
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringSubmit(ring: UInt64): Int32 {
@@ -733,7 +1112,7 @@ public func ioUringSubmitBatch(ring: UInt64, minComplete: UInt32, timeoutNs: UIn
     let r = unsafe { ringPtr(ring).read() }
     if (minComplete == 0u32) {
         if (pending == 0u32) {
-            if (!getEvents || (ringLoad(r.sqFlags) & 6u32) == 0u32) { // IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN
+            if (!getEvents || (ringLoad(r.sqFlags) & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) == 0u32) {
                 return 0i32
             }
             return sysIoUringEnter(r.fd, 0u32, 0u32, IORING_ENTER_GETEVENTS, 0u64, 0u64).valI32()
@@ -790,7 +1169,7 @@ public func ioUringSubmitAndDrain(ring: UInt64, minComplete: UInt32, timeoutNs: 
     let pending = ioUringFlushSq(ring)
     let r = unsafe { ringPtr(ring).read() }
     let ready = ringLoad(r.cqTail) - rawReadU32(r.cqHead)
-    let needTaskrun = (ringLoad(r.sqFlags) & 6u32) != 0u32
+    let needTaskrun = (ringLoad(r.sqFlags) & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0u32
     let needWait = minComplete > ready
     if (pending > 0u32 || needWait || (ready == 0u32 && needTaskrun)) {
         let rc = ioUringSubmitBatch(ring, if (needWait) { minComplete } else { 0u32 }, timeoutNs, true)

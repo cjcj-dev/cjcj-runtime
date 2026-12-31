@@ -33,11 +33,9 @@ const IO_ACCEPT = 2i32
 const IO_POLL = 3i32
 const IO_POLL_READ = 4i32
 
-const IORING_SETUP_TASKRUN_FLAG = 0x200u32
-const IORING_SQ_CQ_OVERFLOW = 2u32
-const IORING_SQ_TASKRUN = 4u32
-
 // Worker state (`20 KiB` = 4 KiB header & free stack + 16 KiB fixed one-shot op table).
+// Line 0 (0..127): strictly owner-thread-private hot fields.
+// Line 1 (128..255): cross-thread remote wake/pool lock fields (128B isolated).
 // A zero operation count permits the ordinary epoll/futex idle path.
 const IO_RING = 0u64
 const IO_HEAD = 8u64
@@ -46,13 +44,13 @@ const IO_NEXT_DEADLINE = 24u64
 const IO_CLOSE_EPOCH = 32u64
 const IO_STREAMS = 40u64
 const IO_TICK = 48u64
-const IO_POOL_LOCK = 56u64
-const IO_POOL_TRIED = 60u64
-const IO_SEND_RESULT = 64u64
-const IO_RESCAN = 68u64
-const IO_FLUSH_GEN = 72u64
-const IO_OP_FREE_TOP = 80u64
-const IO_OP_INIT_NEXT = 84u64
+const IO_POOL_TRIED = 56u64
+const IO_SEND_RESULT = 60u64
+const IO_FLUSH_GEN = 64u64
+const IO_OP_FREE_TOP = 72u64
+const IO_OP_INIT_NEXT = 76u64
+const IO_RESCAN = 128u64         // Line 1: cross-thread rescan signal (isolated from Line 0)
+const IO_POOL_LOCK = 132u64      // Line 1: cross-thread PBUF_RING return lock
 const IO_OP_FREE_STACK = 1024u64 // 1024 * 2B = 2048B
 const IO_OP_TABLE = 4096u64      // 1024 * 16B = 16384B: { opPtr@0, gen@8 }
 const IO_BYTES = 20480u64
@@ -115,15 +113,33 @@ const OP_UD = 72u64
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 var g_ioCloseEpoch = 0u64
+@When[os == "Linux" && env != "android" && env != "ohos"]
+var g_oneshotInFlight = 0u64
 
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func signalRingClose(): Unit {}
+func signalRingCloseForFd(_: Int32): Unit {}
 
+// Targeted per-shard close notification: wakes ONLY the owning worker shard
+// when the closed fd is a tracked stream, avoiding global cache-line invalidation
+// across unrelated shards. Still bumps `g_ioCloseEpoch` when any one-shot op is
+// active (or when the fd had no stream owner).
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func signalRingClose(): Unit {
-    let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) }, 1u64)
+func signalRingCloseForFd(fd: Int32): Unit {
+    var notifiedOwner = false
+    let st = streamSlot(fd, false)
+    if (st != 0u64) {
+        streamLock(st + ST_LOCK)
+        if (rawReadU64(st + ST_OWNER) != 0u64) {
+            rescanOwner(st)
+            notifiedOwner = true
+        }
+        streamUnlock(st + ST_LOCK)
+    }
+    if (!notifiedOwner || atomicLoadAcquireU64(unsafe { CPointer<UInt64>(inout g_oneshotInFlight) }) != 0u64) {
+        let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_ioCloseEpoch) }, 1u64)
+    }
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -179,12 +195,10 @@ func workerRing(): UInt64 {
     rawWriteU64(slot, 1u64)
     let caps = ioUringProbeCapabilities()
     if (!caps.supported || !caps.forced) { return 0u64 }
-    // Allow task work on ordinary syscall returns (notably sendto), so
-    // a ready CQ can be harvested without entering the kernel again.
-    let setup = ringSetup(UInt32(IO_ENTRIES), IORING_SETUP_SINGLE_ISSUER |
-        IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG)
-    if (setup.isErr()) { return 0u64 }
-    let ring = setup.valU64()
+    // Prefer SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG (zero cross-CPU IPIs),
+    // gracefully falling back to COOP_TASKRUN / basic ring on older kernels.
+    let ring = ioUringCreate(UInt32(IO_ENTRIES), true)
+    if (ring == 0u64) { return 0u64 }
     // A sandbox can permit setup but deny enter. Verify it before
     // parking any tasks or giving the kernel a payload address.
     if (ioUringSubmitAndWait(ring, 0u32, 0u64) < 0i32) {
@@ -248,6 +262,7 @@ func socketCompletion(fd: Int32, kind: Int32, addr: UInt64, size: UInt64, flags:
     if (head != 0u64) { rawWriteU64(head + OP_LINK, op + OP_NEXT) }
     rawWriteU64(state + IO_HEAD, op)
     rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) + 1u64)
+    let _ = atomicFetchAddU64(unsafe { CPointer<UInt64>(inout g_oneshotInFlight) }, 1u64)
     rawWriteU64(op + OP_ENTRY, entry)
     rawWriteU64(op + OP_TASK, schedLiveCJThreadGetHandle())
     rawWriteU64(op + OP_DEADLINE, deadline)
@@ -359,6 +374,7 @@ func drainWorker(state: UInt64): Unit {
                             if (next != 0u64) { rawWriteU64(next + OP_LINK, link) }
                             releaseOpSlot(state, slot)
                             rawWriteU64(state + IO_COUNT, rawReadU64(state + IO_COUNT) - 1u64)
+                            let _ = atomicFetchSubU64(unsafe { CPointer<UInt64>(inout g_oneshotInFlight) }, 1u64)
                             if (schedLiveCJThreadReadyForBroadcast(rawReadU64(op + OP_TASK), sch)) { readyCount++ }
                         }
                     }
@@ -683,9 +699,8 @@ func pollStream(st: UInt64, owner: UInt64): Unit {
     let ring = rawReadU64(owner + IO_RING)
     let r = unsafe { ringPtr(ring).read() }
     if (rawReadU32(r.cqHead) == ringLoad(r.cqTail)) {
-        if ((ringLoad(r.sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32) {
-            let _ = ioUringSubmitAndWait(ring, 0u32, 0u64)
-        } else if (ioUringSubmit(ring) <= 0i32) {
+        if (ioUringSubmitBatch(ring, 0u32, 0u64, true) <= 0i32 &&
+            rawReadU32(r.cqHead) == ringLoad(r.cqTail)) {
             return
         }
     }

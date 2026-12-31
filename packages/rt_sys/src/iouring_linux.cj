@@ -22,9 +22,15 @@ public const IORING_OFF_SQES: UInt64 = 0x10000000
 @When[os == "Linux" || env == "ohos"]
 public const IORING_SETUP_COOP_TASKRUN: UInt32 = 0x100
 @When[os == "Linux" || env == "ohos"]
+public const IORING_SETUP_TASKRUN_FLAG: UInt32 = 0x200
+@When[os == "Linux" || env == "ohos"]
 public const IORING_SETUP_SINGLE_ISSUER: UInt32 = 0x1000
 @When[os == "Linux" || env == "ohos"]
 public const IORING_SETUP_DEFER_TASKRUN: UInt32 = 0x2000
+@When[os == "Linux" || env == "ohos"]
+public const IORING_SQ_CQ_OVERFLOW: UInt32 = 2
+@When[os == "Linux" || env == "ohos"]
+public const IORING_SQ_TASKRUN: UInt32 = 4
 @When[os == "Linux" || env == "ohos"]
 public const IORING_FEAT_SINGLE_MMAP: UInt32 = 1
 @When[os == "Linux" || env == "ohos"]
@@ -38,6 +44,10 @@ public const IORING_ENTER_EXT_ARG: UInt32 = 8
 
 @When[os == "Linux" || env == "ohos"]
 public const IORING_OP_NOP: UInt8 = 0
+@When[os == "Linux" || env == "ohos"]
+public const IORING_OP_READ_FIXED: UInt8 = 4
+@When[os == "Linux" || env == "ohos"]
+public const IORING_OP_WRITE_FIXED: UInt8 = 5
 @When[os == "Linux" || env == "ohos"]
 public const IORING_OP_POLL_ADD: UInt8 = 6
 @When[os == "Linux" || env == "ohos"]
@@ -53,6 +63,10 @@ public const IORING_OP_SEND: UInt8 = 26
 @When[os == "Linux" || env == "ohos"]
 public const IORING_OP_RECV: UInt8 = 27
 
+@When[os == "Linux" || env == "ohos"]
+public const IORING_REGISTER_BUFFERS: UInt32 = 0
+@When[os == "Linux" || env == "ohos"]
+public const IORING_UNREGISTER_BUFFERS: UInt32 = 1
 @When[os == "Linux" || env == "ohos"]
 public const IORING_REGISTER_PBUF_RING: UInt32 = 22
 @When[os == "Linux" || env == "ohos"]
@@ -172,6 +186,13 @@ public struct IoUringGeteventsArg {
     public var sigmaskSize: UInt32 = 0
     public var minWaitUsec: UInt32 = 0
     public var ts: UInt64 = 0
+}
+
+@When[os == "Linux" || env == "ohos"]
+@C
+public struct IoUringIovec {
+    public var base: UInt64 = 0
+    public var len: UInt64 = 0
 }
 
 @When[os == "Linux" || env == "ohos"]

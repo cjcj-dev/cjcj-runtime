@@ -21,6 +21,7 @@ import rt_mem.{
     futexMutexTryLock,
     futexMutexLock,
     futexMutexUnlock,
+    rawReadU32,
     rawWriteU32,
     rawReadU64,
     rawWriteU64,
@@ -347,7 +348,9 @@ func closeEntry(entry: UInt64): Unit {
         if ((old & SCHDFD_CLOSING_BIT) != 0u64) { return }
         if (atomicCasValU64(refPtr, old, old | SCHDFD_CLOSING_BIT) == old) { break }
     }
-    if ((atomicLoadAcquireU64(refPtr) & !SCHDFD_CLOSING_BIT) > 1u64) { signalRingClose() }
+    if ((atomicLoadAcquireU64(refPtr) & !SCHDFD_CLOSING_BIT) > 1u64) {
+        signalRingCloseForFd(Int32(rawReadU32(entry + FD_OFF_FDVAL)))
+    }
     // The waiter owns its embedded deadline through unlock. Wake it and
     // let it drain any in-flight callback before dropping its reference.
     let pd = atomicLoadAcquireU64(netU64Ptr(entry + FD_OFF_PD))
