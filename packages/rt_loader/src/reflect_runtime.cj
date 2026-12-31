@@ -505,7 +505,7 @@ public func loaderGetEnumTag(obj: UInt64, ti: UInt64): Int32 {
         return 0i32
     }
     if (!isTempEnum && (rawReadU32(ei + EI_OFF_MODIFIER) & XM_MODIFIER_ENUM_KIND2) != 0u32) {
-        return Int32(Int8(rawReadU8(obj + 8u64)))
+        return Int32(rawReadU8(obj + 8u64))
     }
     return Int32(rawReadU32(obj + 8u64))
 }

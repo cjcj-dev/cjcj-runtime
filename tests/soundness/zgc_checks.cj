@@ -8,8 +8,9 @@ import rt_sys.{
 }
 import rt_obj.{
     TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_SOURCE_GENERIC_OFFSET,
-    TI64_FLAG_OFFSET, TI64_GCTIB_OFFSET,
-    TYPE_KIND_RAWARRAY, TYPE_KIND_CLASS, ARRAY_HEADER_SIZE
+    TI64_FLAG_OFFSET, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET,
+    TYPE_KIND_RAWARRAY, TYPE_KIND_CLASS, TYPE_KIND_STRUCT, TYPE_KIND_UINT64,
+    TYPE_FLAG_HAS_REF_FIELD, GCTIB_INLINE_SIGN_BIT, ARRAY_HEADER_SIZE
 }
 import rt_sched.{
     schedLiveMccSetCurrentCJThreadObject, schedLiveMccGetCurrentCJThreadObject,
@@ -1187,4 +1188,360 @@ func zgcMakeLoadGoodAarch64Routing(): Int32 {
     zStRel(youngTblSlot, savedYoung)
     let _ = vmemRelease(fwdMem, 4096u64)
     return rc
+}
+
+// Regression test: zMccArrayCopyStruct must run GC barriers (coloring on
+// plain->heap, healing stale colors on heap->heap and overlapping backward
+// shifts, uncoloring on heap->plain) instead of taking the raw memmove fallback.
+@C
+@OverflowWrapping
+func zgcArrayCopyStructBarriers(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let meta = vmemCommitAnon(4096u64)
+    let plainBuf = vmemCommitAnon(4096u64)
+    if (meta == 0u64 || plainBuf == 0u64) { return 2i32 }
+
+    let objTi = meta
+    let structTi = meta + 256u64
+    let arrTi = meta + 512u64
+
+    zSt8(objTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(objTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    // 16-byte struct: word 0 = ref, word 1 = scalar.
+    zSt8(structTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_STRUCT)) & 0xFFu64)
+    zSt8(structTi + UInt64(TI64_FLAG_OFFSET), UInt64(TYPE_FLAG_HAS_REF_FIELD))
+    zSt32(structTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+    zSt(structTi + UInt64(TI64_GCTIB_OFFSET), GCTIB_INLINE_SIGN_BIT | 1u64)
+
+    zSt8(arrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(arrTi + UInt64(TI64_SUPER_OFFSET), structTi)
+    zSt32(arrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+
+    let refA = zMccNewObject(objTi, 32u32)
+    let refB = zMccNewObject(objTi, 32u32)
+    let refC = zMccNewObject(objTi, 32u32)
+    let srcArr = zMccNewArray(arrTi, 4)
+    let dstArr = zMccNewArray(arrTi, 4)
+    if (refA == 0u64 || refB == 0u64 || refC == 0u64 || srcArr == 0u64 || dstArr == 0u64) {
+        return 3i32
+    }
+    let srcBase = srcArr + UInt64(ARRAY_HEADER_SIZE)
+    let dstBase = dstArr + UInt64(ARRAY_HEADER_SIZE)
+
+    let cfg0 = zColor(h)
+    var rc = 0i32
+
+    // 1. Plain -> Heap: reference slots must become store-good colored pointers.
+    zSt(plainBuf, refA)
+    zSt(plainBuf + 8u64, 0xAAAA_0001u64)
+    zSt(plainBuf + 16u64, refB)
+    zSt(plainBuf + 24u64, 0xBBBB_0002u64)
+    let _ = zMccArrayCopyStruct(dstArr, dstBase, 32u64, 0u64, plainBuf, 32u64)
+    let goodA0 = cfg0.storeGood(ZAddress.make(refA)).raw
+    let goodB0 = cfg0.storeGood(ZAddress.make(refB)).raw
+    if (goodA0 == refA || goodB0 == refB) { rc = 4i32 }
+    if (rc == 0i32 && (zLdAcq(dstBase) != goodA0 || zLd(dstBase + 8u64) != 0xAAAA_0001u64)) { rc = 5i32 }
+    if (rc == 0i32 && (zLdAcq(dstBase + 16u64) != goodB0 || zLd(dstBase + 24u64) != 0xBBBB_0002u64)) { rc = 6i32 }
+
+    // 2. Heap -> Heap after color flip: stale store-bad pointers must heal to cfg1.storeGood.
+    let goodC0 = cfg0.storeGood(ZAddress.make(refC)).raw
+    zStRel(srcBase, goodA0)
+    zSt(srcBase + 8u64, 0x1111_0001u64)
+    zStRel(srcBase + 16u64, goodC0)
+    zSt(srcBase + 24u64, 0x2222_0002u64)
+
+    var cfg1 = cfg0
+    cfg1.flipYoungMarkStart()
+    zSetColor(h, cfg1)
+    let goodA1 = cfg1.storeGood(ZAddress.make(refA)).raw
+    let goodC1 = cfg1.storeGood(ZAddress.make(refC)).raw
+    if (rc == 0i32 && (goodA1 == goodA0 || (goodA0 & cfg1.storeBadMask) == 0u64)) { rc = 7i32 }
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyStruct(dstArr, dstBase, 32u64, srcArr, srcBase, 32u64)
+        if (zLdAcq(dstBase) != goodA1 || zLd(dstBase + 8u64) != 0x1111_0001u64) { rc = 8i32 }
+        if (rc == 0i32 && (zLdAcq(dstBase + 16u64) != goodC1 || zLd(dstBase + 24u64) != 0x2222_0002u64)) { rc = 9i32 }
+    }
+
+    // 3. Overlapping backward shift inside dstArr ([0..1] -> [1..2]) after second flip.
+    var cfg2 = cfg1
+    cfg2.flipYoungMarkStart()
+    zSetColor(h, cfg2)
+    let goodA2 = cfg2.storeGood(ZAddress.make(refA)).raw
+    let goodC2 = cfg2.storeGood(ZAddress.make(refC)).raw
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyStruct(dstArr, dstBase + 16u64, 32u64, dstArr, dstBase, 32u64)
+        if (zLdAcq(dstBase + 16u64) != goodA2 || zLd(dstBase + 24u64) != 0x1111_0001u64) { rc = 10i32 }
+        if (rc == 0i32 && (zLdAcq(dstBase + 32u64) != goodC2 || zLd(dstBase + 40u64) != 0x2222_0002u64)) { rc = 11i32 }
+    }
+
+    // 4. Heap -> Plain: reference slots must be uncolored.
+    if (rc == 0i32) {
+        zSt(plainBuf, 0u64)
+        zSt(plainBuf + 8u64, 0u64)
+        zSt(plainBuf + 16u64, 0u64)
+        zSt(plainBuf + 24u64, 0u64)
+        let _ = zMccArrayCopyStruct(0u64, plainBuf, 32u64, dstArr, dstBase + 16u64, 32u64)
+        if (zLd(plainBuf) != refA || zLd(plainBuf + 8u64) != 0x1111_0001u64) { rc = 12i32 }
+        if (rc == 0i32 && (zLd(plainBuf + 16u64) != refC || zLd(plainBuf + 24u64) != 0x2222_0002u64)) { rc = 13i32 }
+    }
+
+    // 5. Fallback path when gctib == 0 must safely copy raw bytes via zRawMemMove.
+    if (rc == 0i32) {
+        zSt(structTi + UInt64(TI64_GCTIB_OFFSET), 0u64)
+        zSt(plainBuf + 64u64, 0xCAFE_0001u64)
+        zSt(plainBuf + 72u64, 0xCAFE_0002u64)
+        zSt(plainBuf + 128u64, 0u64)
+        zSt(plainBuf + 136u64, 0u64)
+        let _ = zMccArrayCopyStruct(dstArr, plainBuf + 128u64, 16u64, 0u64, plainBuf + 64u64, 16u64)
+        if (zLd(plainBuf + 128u64) != 0xCAFE_0001u64 || zLd(plainBuf + 136u64) != 0xCAFE_0002u64) { rc = 14i32 }
+    }
+
+    zSetColor(h, cfg0)
+    let _ = vmemRelease(plainBuf, 4096u64)
+    let _ = vmemRelease(meta, 4096u64)
+    return rc
+}
+
+// Regression test: zMccArrayCopyGeneric must enforce its empty/null guard and
+// dispatch scalar, reference, and ref-bearing struct arrays accurately.
+@C
+@OverflowWrapping
+func zgcArrayCopyGenericDispatch(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let meta = vmemCommitAnon(4096u64)
+    if (meta == 0u64) { return 2i32 }
+
+    let objTi = meta
+    let refArrTi = meta + 256u64
+    let structTi = meta + 512u64
+    let structArrTi = meta + 768u64
+    let u64Ti = meta + 1024u64
+    let u64ArrTi = meta + 1280u64
+
+    zSt8(objTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(objTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    zSt8(refArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(refArrTi + UInt64(TI64_SUPER_OFFSET), objTi)
+    zSt32(refArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+
+    zSt8(structTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_STRUCT)) & 0xFFu64)
+    zSt8(structTi + UInt64(TI64_FLAG_OFFSET), UInt64(TYPE_FLAG_HAS_REF_FIELD))
+    zSt32(structTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+    zSt(structTi + UInt64(TI64_GCTIB_OFFSET), GCTIB_INLINE_SIGN_BIT | 1u64)
+
+    zSt8(structArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(structArrTi + UInt64(TI64_SUPER_OFFSET), structTi)
+    zSt32(structArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+
+    zSt8(u64Ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_UINT64)) & 0xFFu64)
+    zSt32(u64Ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+
+    zSt8(u64ArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(u64ArrTi + UInt64(TI64_SUPER_OFFSET), u64Ti)
+    zSt32(u64ArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+
+    let refA = zMccNewObject(objTi, 32u32)
+    let refB = zMccNewObject(objTi, 32u32)
+    let uSrc = zMccNewArray(u64ArrTi, 3)
+    let uDst = zMccNewArray(u64ArrTi, 3)
+    let rSrc = zMccNewObjArray(refArrTi, 2)
+    let rDst = zMccNewObjArray(refArrTi, 2)
+    let sSrc = zMccNewArray(structArrTi, 2)
+    let sDst = zMccNewArray(structArrTi, 2)
+    if (refA == 0u64 || refB == 0u64 || uSrc == 0u64 || uDst == 0u64 ||
+        rSrc == 0u64 || rDst == 0u64 || sSrc == 0u64 || sDst == 0u64) {
+        return 3i32
+    }
+
+    let uSrcBase = uSrc + UInt64(ARRAY_HEADER_SIZE)
+    let uDstBase = uDst + UInt64(ARRAY_HEADER_SIZE)
+    let rSrcBase = rSrc + UInt64(ARRAY_HEADER_SIZE)
+    let rDstBase = rDst + UInt64(ARRAY_HEADER_SIZE)
+    let sSrcBase = sSrc + UInt64(ARRAY_HEADER_SIZE)
+    let sDstBase = sDst + UInt64(ARRAY_HEADER_SIZE)
+
+    let cfg0 = zColor(h)
+    var rc = 0i32
+
+    // 1. Empty/null guards must be no-ops and leave destination untouched.
+    zSt(uSrcBase, 0x1111_2222_3333_4444u64)
+    zSt(uDstBase, 0xDEAD_BEEF_CAFE_0001u64)
+    let _ = zMccArrayCopyGeneric(uDst, uDstBase, 0u64, uSrc, uSrcBase, 8u64)
+    let _ = zMccArrayCopyGeneric(uDst, uDstBase, 8u64, uSrc, uSrcBase, 0u64)
+    let _ = zMccArrayCopyGeneric(uDst, uDstBase, 8u64, 0u64, uSrcBase, 8u64)
+    if (zLd(uDstBase) != 0xDEAD_BEEF_CAFE_0001u64) { rc = 4i32 }
+
+    // 2. Scalar array copy must actually copy min(srcSize, dstSize) bytes.
+    zSt(uSrcBase, 0x101u64)
+    zSt(uSrcBase + 8u64, 0x202u64)
+    zSt(uSrcBase + 16u64, 0x303u64)
+    zSt(uDstBase, 0x901u64)
+    zSt(uDstBase + 8u64, 0x902u64)
+    zSt(uDstBase + 16u64, 0x903u64)
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyGeneric(uDst, uDstBase, 16u64, uSrc, uSrcBase, 24u64)
+        if (zLd(uDstBase) != 0x101u64 || zLd(uDstBase + 8u64) != 0x202u64 || zLd(uDstBase + 16u64) != 0x903u64) {
+            rc = 5i32
+        }
+    }
+
+    // 3. Reference array dispatch -> zMccArrayCopyRef (heals stale colors).
+    let goodA0 = cfg0.storeGood(ZAddress.make(refA)).raw
+    let goodB0 = cfg0.storeGood(ZAddress.make(refB)).raw
+    zStRel(rSrcBase, goodA0)
+    zStRel(rSrcBase + 8u64, goodB0)
+
+    var cfg1 = cfg0
+    cfg1.flipYoungMarkStart()
+    zSetColor(h, cfg1)
+    let goodA1 = cfg1.storeGood(ZAddress.make(refA)).raw
+    let goodB1 = cfg1.storeGood(ZAddress.make(refB)).raw
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyGeneric(rDst, rDstBase, 16u64, rSrc, rSrcBase, 16u64)
+        if (zLdAcq(rDstBase) != goodA1 || zLdAcq(rDstBase + 8u64) != goodB1) { rc = 6i32 }
+    }
+
+    // 4. Ref-bearing struct array dispatch -> zMccArrayCopyStruct (heals stale colors).
+    zStRel(sSrcBase, goodB0)
+    zSt(sSrcBase + 8u64, 0x7777u64)
+    zStRel(sSrcBase + 16u64, goodA0)
+    zSt(sSrcBase + 24u64, 0x8888u64)
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyGeneric(sDst, sDstBase, 32u64, sSrc, sSrcBase, 32u64)
+        if (zLdAcq(sDstBase) != goodB1 || zLd(sDstBase + 8u64) != 0x7777u64) { rc = 7i32 }
+        if (rc == 0i32 && (zLdAcq(sDstBase + 16u64) != goodA1 || zLd(sDstBase + 24u64) != 0x8888u64)) { rc = 8i32 }
+    }
+
+    zSetColor(h, cfg0)
+    let _ = vmemRelease(meta, 4096u64)
+    return rc
+}
+
+// Regression test: zCopySmallFast must use overlap-safe memmove whenever dst
+// and src overlap (in particular right-shift where dst - src < len while
+// wrapping src - dst >= len), and copy all disjoint fast-path sizes accurately.
+@C
+@OverflowWrapping
+func zgcCopySmallFastOverlap(): Int32 {
+    let buf = vmemCommitAnon(4096u64)
+    if (buf == 0u64) { return 1i32 }
+
+    // 1. Overlapping aligned right-shift for 24, 32, and 64 bytes:
+    //    dst - src = 8 < len, src - dst = (0 - 8) mod 2^64 >= len.
+    //    If && were mutated to ||, rawMemCopy's forward unroll overwrites every
+    //    subsequent word with word 0.
+    var lens = VArray<UInt64, $3>(repeat: 0u64)
+    lens[0] = 24u64
+    lens[1] = 32u64
+    lens[2] = 64u64
+    var li: Int64 = 0
+    while (li < 3) {
+        let len = lens[li]
+        let words = len >> 3u64
+        var w = 0u64
+        while (w < words + 2u64) {
+            zSt(buf + (w << 3u64), 0xA000_0000_0000_0000u64 | (UInt64(li) << 16u64) | (w + 1u64))
+            w += 1u64
+        }
+        zCopySmallFast(buf + 8u64, buf, len)
+        if (zLd(buf) != (0xA000_0000_0000_0000u64 | (UInt64(li) << 16u64) | 1u64)) {
+            let _ = vmemRelease(buf, 4096u64)
+            return Int32(2 + li * 2)
+        }
+        w = 0u64
+        while (w < words) {
+            let expected = 0xA000_0000_0000_0000u64 | (UInt64(li) << 16u64) | (w + 1u64)
+            if (zLd(buf + ((w + 1u64) << 3u64)) != expected) {
+                let _ = vmemRelease(buf, 4096u64)
+                return Int32(3 + li * 2)
+            }
+            w += 1u64
+        }
+        li += 1
+    }
+
+    // 2. Overlapping aligned left-shift for 32 bytes.
+    var w = 0u64
+    while (w < 6u64) {
+        zSt(buf + (w << 3u64), 0xB000_0000_0000_0000u64 | (w + 1u64))
+        w += 1u64
+    }
+    zCopySmallFast(buf, buf + 8u64, 32u64)
+    w = 0u64
+    while (w < 4u64) {
+        if (zLd(buf + (w << 3u64)) != (0xB000_0000_0000_0000u64 | (w + 2u64))) {
+            let _ = vmemRelease(buf, 4096u64)
+            return 10i32
+        }
+        w += 1u64
+    }
+
+    // 3. Overlapping unaligned right-shift (dst = buf + 3, src = buf, len = 24).
+    var i = 0u64
+    while (i < 40u64) {
+        zSt8(buf + i, (i + 1u64) & 0xFFu64)
+        i += 1u64
+    }
+    zCopySmallFast(buf + 3u64, buf, 24u64)
+    i = 0u64
+    while (i < 24u64) {
+        if (zLd8(buf + 3u64 + i) != ((i + 1u64) & 0xFFu64)) {
+            let _ = vmemRelease(buf, 4096u64)
+            return 11i32
+        }
+        i += 1u64
+    }
+
+    // 4. Overlapping 16-byte aligned right-shift (load-both-before-store fast path).
+    zSt(buf, 0xC001u64)
+    zSt(buf + 8u64, 0xC002u64)
+    zSt(buf + 16u64, 0xC003u64)
+    zCopySmallFast(buf + 8u64, buf, 16u64)
+    if (zLd(buf + 8u64) != 0xC001u64 || zLd(buf + 16u64) != 0xC002u64) {
+        let _ = vmemRelease(buf, 4096u64)
+        return 12i32
+    }
+
+    // 5. Disjoint fast paths: 1, 4, 8, 16, 24, 72 bytes.
+    let dst = buf + 512u64
+    var dLens = VArray<UInt64, $6>(repeat: 0u64)
+    dLens[0] = 1u64
+    dLens[1] = 4u64
+    dLens[2] = 8u64
+    dLens[3] = 16u64
+    dLens[4] = 24u64
+    dLens[5] = 72u64
+    var di: Int64 = 0
+    while (di < 6) {
+        let dl = dLens[di]
+        i = 0u64
+        while (i < dl + 8u64) {
+            zSt8(buf + i, ((i + UInt64(di) * 13u64 + 7u64) & 0xFFu64))
+            zSt8(dst + i, 0xEEu64)
+            i += 1u64
+        }
+        zCopySmallFast(dst, buf, dl)
+        i = 0u64
+        while (i < dl) {
+            if (zLd8(dst + i) != ((i + UInt64(di) * 13u64 + 7u64) & 0xFFu64)) {
+                let _ = vmemRelease(buf, 4096u64)
+                return Int32(13 + di)
+            }
+            i += 1u64
+        }
+        if (zLd8(dst + dl) != 0xEEu64) {
+            let _ = vmemRelease(buf, 4096u64)
+            return Int32(20 + di)
+        }
+        di += 1
+    }
+
+    let _ = vmemRelease(buf, 4096u64)
+    return 0i32
 }

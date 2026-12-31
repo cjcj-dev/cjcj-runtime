@@ -1682,3 +1682,63 @@ func layoutRangeErrors(): Int32 {
     let _ = vmemRelease(page, 4096u64)
     return 0i32
 }
+
+// Regression test: loaderGetEnumTag on ENUM_KIND2 must zero-extend the 1-byte
+// tag (UInt8 -> Int32) rather than sign-extending via Int8, so tags >= 128
+// (e.g. 128, 200, 255) remain positive and resolve their EnumCtorInfo entry.
+@C
+func enumKind2TagUnsigned(): Int32 {
+    let page = vmemCommitAnon(16384u64)
+    if (page == 0u64) { return 1i32 }
+
+    let parentTi = page + 0x100u64
+    let ei = page + 0x200u64
+    let fakeObj = page + 0x300u64
+    let ctors = page + 0x1000u64 // 256 * ENUM_CTOR_INFO_BYTES (16) = 4096 bytes
+
+    // Non-TEMP_ENUM (META_KIND_ENUM == 23) with ENUM_KIND2 | PARSED and 256 ctors.
+    rawWriteU8(parentTi + TI_OFF_TYPE, 23u8)
+    rawWriteU64(parentTi + TI_OFF_REFLECT, ei)
+    rawWriteU64(parentTi + TI_OFF_FIELDS, 0u64)
+
+    rawWriteU64(ei + EI_OFF_CTORS, ctors - (ei + EI_OFF_CTORS))
+    rawWriteU32(ei + EI_OFF_MODIFIER, XM_MODIFIER_ENUM_KIND2 | EI_MODIFIER_PARSED)
+    rawWriteU32(ei + EI_OFF_CTOR_CNT, 256u32)
+
+    rawWriteU64(fakeObj, parentTi)
+
+    // Non-zero upper bytes detect any accidental 32-bit read on the KIND2 arm.
+    var tags = VArray<UInt8, $6>(repeat: 0u8)
+    tags[0] = 0u8
+    tags[1] = 1u8
+    tags[2] = 127u8
+    tags[3] = 128u8
+    tags[4] = 200u8
+    tags[5] = 255u8
+    var i: Int64 = 0
+    while (i < 6) {
+        let t = tags[i]
+        rawWriteU32(fakeObj + 8u64, 0x5A3C_9100u32 | UInt32(t))
+        if (loaderGetEnumTag(fakeObj, parentTi) != Int32(t)) {
+            let _ = vmemRelease(page, 16384u64)
+            return Int32(2 + i)
+        }
+        let expectedCtor = ctors + UInt64(t) * ENUM_CTOR_INFO_BYTES
+        if (loaderGetEnumConstructorInfoFromAny(fakeObj) != expectedCtor) {
+            let _ = vmemRelease(page, 16384u64)
+            return Int32(10 + i)
+        }
+        i += 1
+    }
+
+    // Non-KIND2 enum must still read the full 32-bit tag.
+    rawWriteU32(ei + EI_OFF_MODIFIER, FI_MODIFIER_ENUM_KIND1 | EI_MODIFIER_PARSED)
+    rawWriteU32(fakeObj + 8u64, 0x0000_0180u32)
+    if (loaderGetEnumTag(fakeObj, parentTi) != 384i32) {
+        let _ = vmemRelease(page, 16384u64)
+        return 20i32
+    }
+
+    let _ = vmemRelease(page, 16384u64)
+    return 0i32
+}
