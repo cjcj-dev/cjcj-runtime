@@ -1,6 +1,6 @@
 // Pure-Cangjie Zero-Allocation `cjmeta_funcmap3` & `cjmeta_stackmap` Decoder (`rt_obj`)
 //
-// Zero-Allocation Bootstrap Invariants (DESIGN.md I1, I2):
+// Zero-Allocation Bootstrap Invariants:
 //   - Every function and struct method carries `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @OverflowWrapping`.
 //   - Zero heap vectors (`std::vector<SlotBits>` / `std::vector<U32>` eliminated completely!):
 //     all bitstreams (`FramePrologue`, `StackMapTable`, `RegTable`, `SlotTableView`,

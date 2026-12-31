@@ -79,9 +79,9 @@ rm -rf /tmp/build_rt_sched
 
 ---
 
-## 4 · Stage-C Compiler Intrinsics Roadmap (`COMPILER_PREREQS.md`)
+## 4 · Stage-C Compiler Intrinsics Roadmap
 
-1. **Raw-Pointer Memory-Ordered Atomic `@Intrinsic`s (`COMPILER_PREREQS.md` PR-3)**:
+1. **Raw-Pointer Memory-Ordered Atomic `@Intrinsic`s**:
    - Stage B routes all `rt_sched` atomics through `rt_mem` -> `rt_asm` hardware instructions (`lock cmpxchg`, `lock xadd`, `xchg`, `mfence` / `ldar`, `stlr`, `ldaxr`/`stlxr`, `dmb ish`) with **0 lines of C**. Stage C lowers `rt_mem.atomic*` directly to LLVM IR `load atomic` / `store atomic` / `cmpxchg` / `atomicrmw` / `fence`.
 2. **CPU Spin-Pause Intrinsic (`cpuPause()`)**:
    - Lower `rt_asm.asmCpuPause()` directly to `llvm.x86.sse2.pause` (`pause`) on x86_64 and `llvm.aarch64.hint(1)` (`yield`) on AArch64.
@@ -89,5 +89,5 @@ rm -rf /tmp/build_rt_sched
    - Replaces manual 128-byte padding fields (`pad0_3..pad0_15` in `WorkStealDeque` and `ProcessorRunQueue`) and checks `CJTHREAD_ID_OFFSET_X86_64 == 0x150` at compile time.
 4. **TLS Register Intrinsic (`currentThreadLocalData(): CPointer<UInt8>`)**:
    - Inlines `rt_asm.asmManagedTls()` (`%r15` on x86_64 / `x28` on AArch64) directly inside `@RuntimeFn` functions.
-5. **Indirect `CFunc` / `@RuntimeFn` Function-Pointer Calls Without `CJ_MCC_C2NStub` (`COMPILER_PREREQS.md` PR-1)**:
+5. **Indirect `CFunc` / `@RuntimeFn` Function-Pointer Calls Without `CJ_MCC_C2NStub`**:
    - In Stage-B `cjc 0.0.6`, calling a `CFunc` variable directly emits `CJ_MCC_C2NStub`. `rt_sched` bridges `HandshakeClosureFn` dispatch via Layer 0a `@FastNative cj_stack_pivot_call` (`packages/rt_asm/src/{x86_64.S:97,aarch64.S:107}`) so `_CN8rt_sched*` has **0 `CJ_MCC_C2NStub` relocations** and **0 `.c` files**. Once PR-1 lands `@FastNative CFunc<...>` / `@RuntimeFn` function pointers, `closureFn(thread, closureCtx)` lowers directly to an indirect register call.

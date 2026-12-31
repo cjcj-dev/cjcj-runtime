@@ -83,7 +83,7 @@ bash /root/cj_build/cjcj-runtime/packages/rt_wasm/tests/run_wasm32_test.sh
 
 ## 5. Exact Remaining Gaps to Replace `CjWasmHeap.c` + Wasm32 Runtime 1:1
 
-### A. Compiler Prerequisites (empirically discovered & aligned with `COMPILER_PREREQS.md`)
+### A. Compiler Prerequisites
 
 1. **`CJ_MCC_*` symbol collision during package-init lowering**: Defining `@C public func CJ_MCC_NewArray*` in a Cangjie package currently collides with compiler-injected `@<pkg>.cjstring.materialize.*` -> `@llvm.cj.malloc.array` lowering in `opt -passes=cangjie-o0`, triggering `llvm::CallBase::setCalledFunction: Assertion getType() == FTy->getReturnType() failed` when compiling on x86_64 host (`ptr addrspace(1)` vs `i32`). Requires freestanding `--no-pkg-init-materialize` / `--no-gc-lowering` mode and bare `@RuntimeFn` symbol export (hence `cjw_mcc_*` names in this host-executable PoC).
 2. **`VArray[runtime_i]` incompatible with `@NoHeapAlloc`**: Dynamic `VArray` indexing copies the entire global `VArray` onto the stack and emits an `IndexOutOfBoundsException` allocation (`llvm.cj.malloc.object`), causing `@NoHeapAlloc` compile rejection. Needs unchecked indexing / `rodata` pointer lowering for static runtime tables.

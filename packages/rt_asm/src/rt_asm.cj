@@ -1,6 +1,6 @@
 // Layer 0a (`rt_asm`) — Bare-Metal Native ABI Surface
 //
-// Invariants (DESIGN.md I1, I2, I3):
+// Invariants:
 //   - Every function carries @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec.
 //   - Leaf native primitives (syscall6, TLS/SP probes, cpu_pause, cpu_ticks, hardware
 //     atomics) carry @FastNative ("gc-leaf-function" -> direct register call, zero C2NStub).

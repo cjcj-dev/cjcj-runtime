@@ -7,7 +7,7 @@
 //
 // Zero `.c` shims, zero `std.sync.Atomic*` heap classes, and zero GC barriers.
 //
-// Invariant I1 & I2 (`DESIGN.md:29-31`, `COMPILER_PREREQS.md:25,38`):
+// Atomic access requirements
 // - Every function carries `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`
 //   (preventing both explicit heap allocations and implicit `OverflowException` raisers).
 // - All atomics operate directly on raw `CPointer<T>` slots inside `@C` value structs.

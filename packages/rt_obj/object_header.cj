@@ -1,6 +1,6 @@
 // Pure-Cangjie Object Header, StateWord, Array Header, GCTib & TypeInfo Prototype (`rt_obj`)
 //
-// Zero-Allocation Bootstrap Invariants (DESIGN.md I1, I2, I3):
+// Zero-Allocation Bootstrap Invariants:
 //   - Every function and struct method carries `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @OverflowWrapping`.
 //   - Zero `class` instances, zero `Array`/`ArrayList`, zero `String`, zero closures, zero interface
 //     dispatch, zero managed `throw` paths, and zero `std.sync.Atomic*` heap wrappers.

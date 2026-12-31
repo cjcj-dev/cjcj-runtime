@@ -1,6 +1,6 @@
 // Pure-Cangjie Zero-Allocation DWARF / Cangjie LSDA (`CJ_except_table`) Scanner (`rt_obj`)
 //
-// Zero-Allocation Bootstrap Invariants (DESIGN.md I1, I2):
+// Zero-Allocation Bootstrap Invariants:
 //   - Every function and struct method carries `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @OverflowWrapping`.
 //   - Fixes latent C++ 32-bit signed left-shift UB in `EHTable::ReadULEB128` (`EhTable.cpp:60`,
 //     where `(byte & 0x7F) << shift` promoted `uint8_t` to 32-bit `int` instead of `uint64_t`).

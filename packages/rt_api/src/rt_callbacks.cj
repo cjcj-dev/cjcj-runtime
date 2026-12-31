@@ -1,4 +1,4 @@
-// Layer 4 (`rt_api`) — Acyclic `ZRuntimeCallbacks` Boot Wiring (`DESIGN.md §3.1`)
+// Layer 4 (`rt_api`) — Acyclic `ZRuntimeCallbacks` Boot Wiring
 //
 // Breaks the conceptual L2 (`rt_zgc`) <-> L3 (`rt_sched`) dependency cycle:
 //   - `rt_zgc` never imports `rt_sched`.
@@ -6,12 +6,7 @@
 //     into a fixed `@C` vtable (`ZRuntimeCallbacks`).
 //   - Any attempt to invoke GC handshakes before boot registration fails closed.
 //
-// Compiler note (`COMPILER_PREREQS.md` PR-1, `#400`/`#401`):
-//   Under `cjc 0.0.6`, indirect `CFunc` calls emit `CJ_MCC_C2NStub`. Until PR-1
-//   adds bare `@FastNative CFunc` / `RuntimeFnPtr`, `ZRuntimeCallbacks` records
-//   both the target-ABI callback addresses (as `UInt64` tokens/pointers) AND a
-//   verified direct-dispatch mode so Stage-B execution has ZERO `C2NStub` transitions
-//   and ZERO hidden heap allocations.
+// Direct dispatch avoids native transition stubs when invoking scheduler callbacks.
 
 package rt_api
 

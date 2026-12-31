@@ -11,7 +11,7 @@ export CANGJIE_HOME=/path/to/cangjie-sdk
 bash scripts/build_standalone.sh --build-dir build --install-prefix dist
 ```
 
-Or directly via CMake:
+You can also build with CMake.
 
 ```bash
 cmake -G Ninja -S . -B build -DCANGJIE_HOME="$CANGJIE_HOME"
@@ -25,7 +25,7 @@ The standalone Linux runtime runs main and spawned tasks on a shared set of OS w
 
 Set `CJCJ_SCHED_MODE=carrier` before startup to use the pthread carrier path. Unset it or set it to `mn` to use the default. Android, OHOS, Darwin and Windows keep their existing startup paths.
 
-Run the [scheduler and GC checks](docs/linux_mn.md) against a standalone installation with the compiler SDK on the path.
+Run the [scheduler and GC checks](tests/standalone/run_mn.sh) against a standalone installation with the compiler SDK on the path.
 
 ```bash
 bash tests/standalone/run_mn.sh "dist/runtime/lib/linux_$(uname -m)_cjnative"
@@ -81,12 +81,13 @@ memory, pass the host's bound at link time.
 ## Verification on Linux x86-64
 
 ```bash
+bash tests/soundness/run.sh
 bash scripts/verify_all.sh --sdk "$CANGJIE_HOME"
 ```
 
-This installs the Linux runtime, checks exported symbols, force-loads all three archives together and compiles the other native targets. It builds both WASI modes and runs the freestanding tests when Wasmtime is available. Run `bash packages/rt_wasm/tests/run_wasm32_test.sh` to require execution of both modes.
+The [soundness suite](tests/soundness/run.sh) checks runtime layouts, loader metadata, scheduling, synchronization and GC. Formal models and their runner live in `cjcj-formal`.
 
-`bash tests/soundness/run.sh` runs the Linux regression suite and invokes [the local formal checks](formal/README.md) via `formal/verify_formal.py`. The models and runner in `formal/` keep this check self-contained.
+[Full verification](scripts/verify_all.sh) installs the Linux runtime, checks exported symbols, links the three archives together and cross-compiles the other native targets. It builds WASI and JavaScript runtimes with threads off and on. Install Node.js and use an SDK with `wasm32-js` modules to run both test suites, including the check for zero WASI imports in JavaScript programs.
 
 ## Package layout
 
@@ -107,23 +108,3 @@ packages/
 ├── rt_net/       # Network and socket operations
 └── rt_wasm/      # Wasm32:   Pure-Cangjie linear-memory allocator, shadow-stack roots, and mark-sweep GC
 ```
-
-Supporting standalone build assets:
-
-```text
-CMakeLists.txt             # Target and package selection
-cmake/                     # Native linking, aliases and symbol checks
-src/cjcj_abi_bridge.S      # ELF TLS preservation, versioned signal forwarding and exception transfer
-src/local_export.map       # ELF version script closing .dynsym to canonical Cangjie runtime ABI exports
-scripts/build_standalone.sh# Ergonomic build + ABI/hygiene verifier (CANGJIE_HOME-only)
-scripts/verify_all.sh      # Cross-compilation, archive checks and WASI tests
-```
-
-## Architecture & Design Documents
-
-| Document | Scope |
-|---|---|
-| [`docs/DESIGN.md`](./docs/DESIGN.md) | Runtime entrypoint inventory, shared ABI truth tables, layered package architecture (L0–L4), and pure-Cangjie lowering |
-| [`docs/L0_L1_SUBSTRATE.md`](./docs/L0_L1_SUBSTRATE.md) | Layer 0/1 bare-metal substrate (`rt_asm`, `rt_sys`, `rt_mem` raw pointers, atomics, spin/futex locks) |
-| [`docs/COMPILER_PREREQS.md`](./docs/COMPILER_PREREQS.md) | Audit of `cjcj` & `cjcj-llvm` freestanding compiler primitives (`@NoHeapAlloc`, `@NoStackGrow`, `@NoWriteBarrierRec`, `--freestanding`) |
-| [`docs/STDLIB_FFI_MAP.md`](./docs/STDLIB_FFI_MAP.md) | `std.*` runtime/FFI inventory and pure-Cangjie ABI migration map |

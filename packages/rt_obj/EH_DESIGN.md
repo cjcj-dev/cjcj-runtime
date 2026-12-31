@@ -190,13 +190,12 @@ public struct CalleeSavedContextAArch64 {
 
 In **Stage B**, `CJ_MCC_ThrowException` keeps its `CalleeSavedRegistersStub` wrapper (`CalleeSavedStub.S:301`), which establishes `lastRuntimeFrame.FA` on the stack with all callee-saved registers intact.
 
-In **Stage C**, once `@RuntimeFn` + `@LLVMIntrinsic("llvm.frameaddress")` / `@LLVMIntrinsic("llvm.returnaddress")` land (`COMPILER_PREREQS.md` PR list):
+In **Stage C**, once `@RuntimeFn` + `@LLVMIntrinsic("llvm.frameaddress")` / `@LLVMIntrinsic("llvm.returnaddress")` land:
 - `rtThrowException(exc: RawOop)` is compiled with `@RuntimeFn[noInline, export: "CJ_MCC_ThrowException", saveCalleeRegs]`: its own prologue saves `rbp` + callee-saved registers, reads its own `FrameAddress*` via `frameAddress(0)`, sets `*frameAddress(0).returnPC = &RestoreContextForEH`, and returns — **deleting `CalleeSavedStub` from the throw path as well!**
 
 ### 4.3 Summary of Compiler Hooks Flagged to `@rt-compiler-hooks`
 
-Cross-checked against [`COMPILER_PREREQS.md`](../../docs/COMPILER_PREREQS.md) and empirically verified with `v0.0.6` `cjc`:
-1. **`@RuntimeFn` bare export without `CJ_MCC_N2CStub`** (`COMPILER_PREREQS.md` Blocker 1 & 2) — required to export `CJ_MCC_ThrowException`, `CJ_MCC_GetExceptionWrapper`, `CJ_MCC_PostThrowException`, `CJ_MCC_GetExceptionTypeID`, `CJ_MCC_EndCatch`, `MRT_RestoreContext`, `MRT_GetTopManagedPC`, and `__cj_personality_v0$` directly from Cangjie without recursive `N2CStub` wrapping or unwanted safepoint polls inside `rtRestoreContext`.
-2. **Raw `CPointer<T>` Acquire/Release Atomics** (`COMPILER_PREREQS.md` Blocker 3) — currently bridged via `@FastNative foreign func __atomic_load_{2,4,8}` / `__atomic_store_{2,4,8}` / `__atomic_fetch_{or,and}_2` (`-latomic`) because `std.sync.Atomic*` are heap-allocated `class` types rejected by `@NoHeapAlloc`.
+1. **`@RuntimeFn` bare export without `CJ_MCC_N2CStub`** — required to export `CJ_MCC_ThrowException`, `CJ_MCC_GetExceptionWrapper`, `CJ_MCC_PostThrowException`, `CJ_MCC_GetExceptionTypeID`, `CJ_MCC_EndCatch`, `MRT_RestoreContext`, `MRT_GetTopManagedPC`, and `__cj_personality_v0$` directly from Cangjie without recursive `N2CStub` wrapping or unwanted safepoint polls inside `rtRestoreContext`.
+2. **Raw `CPointer<T>` Acquire/Release Atomics** — currently bridged via `@FastNative foreign func __atomic_load_{2,4,8}` / `__atomic_store_{2,4,8}` / `__atomic_fetch_{or,and}_2` (`-latomic`) because `std.sync.Atomic*` are heap-allocated `class` types rejected by `@NoHeapAlloc`.
 3. **Non-Throwing `VArray` Unchecked Indexing & Shift/Div Lowering under `@NoHeapAlloc`** — empirically verified in `v0.0.6` `cjc`: `VArray<T, $N>` dynamic indexing (`arr[i]`) emits an `IndexOutOfBoundsException` allocation (`llvm.cj.malloc.object`) that **fails `@NoHeapAlloc` static closure verification**! Runtime structs like `MutatorExceptionState.inlineTrace` (`VArray<UInt64, $128>`) need `getUnchecked`/`setUnchecked` (or `inout` pointer decay outside `foreign` calls: currently `(inout localVar)` is a parse error outside `foreign func` argument lists!).
 4. **Frame/Return Address & Wasm Throw Intrinsics** (`@LLVMIntrinsic("llvm.frameaddress")`, `@LLVMIntrinsic("llvm.returnaddress")`, `@LLVMIntrinsic("llvm.wasm.throw")`) — required in Stage A/C to read the throw boundary `FrameAddress*` and emit Wasm tag-0 throws directly in pure Cangjie.

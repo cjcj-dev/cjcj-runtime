@@ -1,6 +1,6 @@
 // Layer 1a (`rt_mem`) — Zero-Cost Raw Address, Typed `RawPtr<T>` & Bulk Memory Helpers
 //
-// Invariants (DESIGN.md I1, I2):
+// Invariants:
 //   - Every helper carries @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec.
 //   - Operates strictly on addrspace(0) `UInt64` / `CPointer<T>` (never managed `addrspace(1)`
 //     GC references), preventing recursive ZGC load/store barriers.

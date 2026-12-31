@@ -21,7 +21,7 @@
 package rt_sched
 
 // ---------------------------------------------------------------------------
-// 1. Compiler & Assembly ABI Constants (Verified Truth Table, `DESIGN.md` §2.3)
+// 1. Compiler & Assembly ABI Constants
 // ---------------------------------------------------------------------------
 
 // `ThreadLocalData` byte offsets (`ThreadLocal.h:30-99`, `%r15` on x86_64, `x28` on AArch64).
