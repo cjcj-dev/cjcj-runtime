@@ -41,14 +41,20 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
 @NoWriteBarrierRec
 @Frozen
 public func osAddrWakeOne32(uaddr: CPointer<UInt32>): Int32 {
-    let r = unsafe {
-        __ulock_wake(
-            DARWIN_UL_COMPARE_AND_WAIT | DARWIN_ULF_NO_ERRNO,
-            UInt64(uaddr.toUIntNative()),
-            0u64
-        )
+    // EINTR means the wake was not delivered. Callers do not retry, so do it here.
+    while (true) {
+        let r = unsafe {
+            __ulock_wake(
+                DARWIN_UL_COMPARE_AND_WAIT | DARWIN_ULF_NO_ERRNO,
+                UInt64(uaddr.toUIntNative()),
+                0u64
+            )
+        }
+        if (r != -SYS_EINTR) {
+            return if (r >= 0i32) { r } else { 0i32 }
+        }
     }
-    return if (r >= 0i32) { r } else { 0i32 }
+    return 0i32
 }
 
 @When[os == "macOS"]
@@ -58,14 +64,20 @@ public func osAddrWakeOne32(uaddr: CPointer<UInt32>): Int32 {
 @NoWriteBarrierRec
 @Frozen
 public func osAddrWakeAll32(uaddr: CPointer<UInt32>): Int32 {
-    let r = unsafe {
-        __ulock_wake(
-            DARWIN_UL_COMPARE_AND_WAIT | DARWIN_ULF_WAKE_ALL | DARWIN_ULF_NO_ERRNO,
-            UInt64(uaddr.toUIntNative()),
-            0u64
-        )
+    // EINTR means the wake was not delivered. Callers do not retry, so do it here.
+    while (true) {
+        let r = unsafe {
+            __ulock_wake(
+                DARWIN_UL_COMPARE_AND_WAIT | DARWIN_ULF_WAKE_ALL | DARWIN_ULF_NO_ERRNO,
+                UInt64(uaddr.toUIntNative()),
+                0u64
+            )
+        }
+        if (r != -SYS_EINTR) {
+            return if (r >= 0i32) { r } else { 0i32 }
+        }
     }
-    return if (r >= 0i32) { r } else { 0i32 }
+    return 0i32
 }
 
 // iOS App-Store-safe 64-bucket striped wait table (zero private `__ulock_*` symbols!).
