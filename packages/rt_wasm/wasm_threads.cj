@@ -1,5 +1,4 @@
 // Pure-Cangjie Wasm32 Threading, Execution Contexts, Safepoints, Mutex/Monitor/Future & Cooperative Scheduler
-// Direct 1:1 port of runtime/src/wasm/CjWasmThreads.c (0 .c/.cpp files).
 //
 // Works in BOTH single-threaded mode (`wasm32-wasi`, `wasm32-wasip2`, `wasm32-wasip3`, `wasm32-js`)
 // and multi-threaded shared-memory mode (`--wasm-threads`, real hardware Wasm atomics via

@@ -912,7 +912,7 @@ public func rtApiLiveGetTaskRetWithTimeout(handle: UInt64, retOutPtr: UInt64, ti
     let statePtr = liveU32Ptr(handle + TSOFF_STATE)
     let slotLock = liveMutexPtr(handle + TSOFF_LOCK)
 
-    // Fast check under slot lock (mirrors `CangjieRuntimeApi.cpp:702-711`).
+    // Resolve released or completed slots under the lock before entering the wait hooks.
     futexMutexLock(slotLock)
     let st0 = atomicLoadAcquireU32(statePtr)
     if (st0 == TASK_STATE_RELEASED) {

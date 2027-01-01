@@ -1,5 +1,4 @@
 // Pure-Cangjie Wasm32 TypeInfo, Generic Instantiation, Subtyping, Interface VMT & Tuple Queries
-// Direct 1:1 port of runtime/src/wasm/CjWasmRuntime.c:218-935 (0 .c/.cpp files).
 package rt_wasm
 
 // ---- Additional TypeKind & ABI Constants (CjWasmRuntime.c:236-265) ----------

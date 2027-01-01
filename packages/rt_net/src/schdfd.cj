@@ -1,8 +1,7 @@
 // Layer 3e (`rt_net`) — Pure-Cangjie `SchdfdManager` & Per-FD Readiness State Machine
 //
-// Replaces C++ `CJThread/src/aio/schdfd/src/schdfd.cpp` (1024 LOC) with a
-// zero-allocation, off-heap paged fd table wired directly onto `rt_sched`
-// (`schedLiveSchdpoll*` + `schedLiveTimer*`) and `net_pal` (`netPalWaitFdReady`).
+// The off-heap paged fd table connects `rt_sched`
+// (`schedLiveSchdpoll*` + `schedLiveTimer*`) to `net_pal` (`netPalWaitFdReady`).
 //
 // Every function is `@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`.
 

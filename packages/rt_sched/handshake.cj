@@ -220,8 +220,7 @@ public func targetIsGCDetached(m: CPointer<HandshakeTargetMutator>): Bool {
     return atomicLoadU32(targetDetachedPtr(m), MEMORY_ORDER_ACQUIRE) != 0u32
 }
 
-// Mirrors `Mutator::SetGCDetached` / `Mutator::ReattachToGC` (`Mutator.cpp:259-261`):
-// carrier recycling detaches under `lifecycleLock` and bumps `incarnation` on reuse.
+// Carrier recycling detaches under `lifecycleLock` and bumps `incarnation` before reattaching.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

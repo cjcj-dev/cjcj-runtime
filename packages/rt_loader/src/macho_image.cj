@@ -483,7 +483,7 @@ public func machoContainsRange(m: MachoMapping, addr: UInt64, size: UInt64): Boo
 }
 
 // Returns true when `addr` lies inside any mapped (`initprot != 0`, `vmsize != 0`)
-// `LC_SEGMENT_64` of `m` (slide-adjusted; mirrors `ElfUnloadQuiescence.cpp:1260-1265`).
+// `LC_SEGMENT_64` of `m` after applying the image slide.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

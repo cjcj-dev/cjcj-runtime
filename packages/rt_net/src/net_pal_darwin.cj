@@ -497,7 +497,7 @@ public func netPalGetPeerName(fd: Int32, addrPtr: UInt64, addrLenPtr: UInt64): S
     return if (r == 0i32) { SysResult.make(0i64) } else { darwinSockErrno() }
 }
 
-// Mirrors `CJThread/src/aio/tcpsock/src/macos/tcpsock.cpp`:
+// Darwin socket and TCP keepalive options:
 //   SO_KEEPALIVE (0x0008), TCP_KEEPALIVE (0x0010), TCP_KEEPINTVL (0x0101), TCP_KEEPCNT (0x0102).
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

@@ -1,8 +1,7 @@
 // Live Pure-Cangjie 4-Ary Min-Heap Timer Engine & TimerSleep (`rt_sched/timer_live.cj`).
 //
-// Replaces C++ `CJThread/src/runtime/timer/src/timer.cpp` and `basetime.cpp` with a
-// zero-heap-allocation, per-processor 4-ary min-heap timer wheel wired directly onto
-// `rt_sched`'s `schedMonotonicNanos` and `CJThreadPark`/`CJThreadReady`.
+// Each processor maintains a 4-ary min-heap of timers. Deadlines use
+// `schedMonotonicNanos`; `CJThreadPark` and `CJThreadReady` suspend and resume sleepers.
 
 package rt_sched
 

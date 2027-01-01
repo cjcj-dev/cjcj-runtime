@@ -1,6 +1,6 @@
 // Layer 1c (`rt_loader`) — Pure-Cangjie Reflection & Metadata Table Decoders.
 //
-// Byte-exact mirror of C++ `ObjectModel` & `CompilerCalls.cpp` metadata table leaf queries:
+// Native metadata layouts and the leaf queries that read them:
 //   - `Common/Dataref.h:36-50` (`DataRefOffset64`: 0 => null, else self-relative signed 64-bit)
 //   - `ObjectModel/Flags.h:15-145` (`TypeKind`, `FLAG_REFLECTION=0x40`, `MODIFIER_*`)
 //   - `ObjectModel/MClass.h:911-1084, 1331-1368` (`ReflectInfo` 40B, `EnumCtorInfo` 16B,

@@ -2,7 +2,6 @@
 // Managed Signal Dispatcher & `sigaction`/`signal`/`sigprocmask` Interposition
 // (`rt_sched/signal_live.cj`).
 //
-// Replaces C++ `runtime/src/Signal/SignalStack.cpp` (454 LOC).
 // - Pending signal counters + futex semaphore are 100% async-signal-safe (atomic
 //   CAS + Linux `SYS_futex(FUTEX_WAKE_PRIVATE)` — zero libc `sem_post`!).
 // - Synchronous faults (`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGABRT`/`SIGTRAP`)

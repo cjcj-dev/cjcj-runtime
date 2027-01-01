@@ -1,11 +1,8 @@
 // Live Pure-Cangjie Linux epoll Netpoll, Schdpoll & SchdfdManager (`rt_sched/netpoll_live.cj`).
 //
-// Replaces C++ `CJThread/src/runtime/netpoll/src/linux/netpoll.cpp`,
-// `netpoll_common.cpp`, `CJThread/src/runtime/schedule/src/schdpoll.cpp`, and
-// `CJThread/src/base/external/src/external.cpp` with direct Linux kernel
-// `epoll_create1` / `epoll_ctl` / `epoll_pwait` / `close` syscalls via `rt_sys`.
+// On Linux, `rt_sys` provides the `epoll_create1`, `epoll_ctl`, `epoll_pwait` and `close` syscalls.
 //
-// Preserves 100% binary compatibility with `libcangjie-std-net.so` (`schdfd.cpp`):
+// ABI used by `libcangjie-std-net.so`:
 // - `CJ_GScheduleManager.schdfdManager` @ +416 points to `SchdfdManager` (2088B, `initLock` @ +0)
 // - `SchdpollAdd` / `SchdpollDel` / `SchdpollWait` / `SchdpollReady` / `SchdpollAcquire`
 // - `NetPollNotifyAdd` / `NetPollNotifyDel` (`SchdpollNotifyAdd` / `SchdpollNotifyDel`)
