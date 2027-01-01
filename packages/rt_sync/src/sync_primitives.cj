@@ -26,6 +26,7 @@ import rt_sys.{
     sysClockMonotonicNanos,
     sysNanosleep,
     sysSchedYield,
+    sysWrite,
     SYS_EINTR, SYS_ETIMEDOUT
 }
 import rt_mem.{
@@ -224,11 +225,24 @@ public func syncSleepNanos(nanos: Int64): Unit {
     syncSleepNanosUnsigned(if (nanos <= 0) { 0u64 } else { UInt64(nanos) })
 }
 
+// The thread was not suspended, so the requested sleep did not happen.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func syncReportSleepFailure(): Unit {
+    // "sleep failed because the timer could not be created\n"
+    var msg: VArray<UInt8, $52> = [
+        115, 108, 101, 101, 112, 32, 102, 97, 105, 108, 101, 100, 32, 98, 101, 99, 97, 117,
+        115, 101, 32, 116, 104, 101, 32, 116, 105, 109, 101, 114, 32, 99, 111, 117, 108, 100,
+        32, 110, 111, 116, 32, 98, 101, 32, 99, 114, 101, 97, 116, 101, 100, 10
+    ]
+    let _ = unsafe { sysWrite(2i32, CPointer<UInt8>(inout msg), 52u64) }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncSleepNanosUnsigned(nanos: UInt64): Unit {
     if (schedOnWorker()) {
         let clamped = if (nanos > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFu64 } else { nanos }
-        let _ = schedLiveTimerSleep(Int64(clamped))
+        let err = schedLiveTimerSleep(Int64(clamped))
+        if (err != 0i32 && nanos != 0u64) { syncReportSleepFailure() }
         return
     }
     let srTok = syncEnterSaferegion()
