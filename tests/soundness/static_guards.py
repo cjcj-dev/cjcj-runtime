@@ -510,8 +510,13 @@ def cjcj_contract(cjcj, findings):
                             "alignment of 128 becomes negative, use CreateZExt")
 
 
+# cjcj-std keeps libs/ at the top level, the older stdlib repository under stdlib/.
+STDLIB_REFLECT = ("libs/std/reflect", "stdlib/libs/std/reflect")
+
+
 def stdlib_contract(stdlib, findings):
-    table = load(stdlib, "stdlib/libs/std/reflect/*.cj", findings)
+    reflect = next((d for d in STDLIB_REFLECT if (stdlib / d).is_dir()), STDLIB_REFLECT[0])
+    table = load(stdlib, reflect + "/*.cj", findings)
     off64, _ = layout(8)
     off32, _ = layout(4)
     checks = [("UUID_OFFSET", off64["uuid"], off32["uuid"]),
@@ -541,12 +546,12 @@ def stdlib_contract(stdlib, findings):
     expect(table, "TYPE_KIND_TEMP_ENUM", TEMP_ENUM, "stdlib", findings, lambda v: v & 0xFF)
 
 
-def sibling(root, repo, probe):
+def sibling(root, repo, probes):
     names = [repo]
     if re.search(r"_rt$", root.name):
         names.insert(0, re.sub(r"_rt$", "_" + repo, root.name))
     for name in names:
-        if (root.parent / name / probe).is_dir():
+        if any((root.parent / name / probe).is_dir() for probe in probes):
             return root.parent / name
     return None
 
@@ -600,10 +605,10 @@ def main():
     findings = []
     runtime_contract(root, findings)
     report.guard("guard4 abi:runtime", findings)
-    for repo, given, probe, check in (
-            ("cjcj", args.cjcj, "packages/codegen/src", cjcj_contract),
-            ("stdlib", args.stdlib, "stdlib/libs/std/reflect", stdlib_contract)):
-        where = given.resolve() if given else (None if args.no_siblings else sibling(root, repo, probe))
+    for repo, given, probes, check in (
+            ("cjcj", args.cjcj, ("packages/codegen/src",), cjcj_contract),
+            ("stdlib", args.stdlib, STDLIB_REFLECT, stdlib_contract)):
+        where = given.resolve() if given else (None if args.no_siblings else sibling(root, repo, probes))
         if where is None:
             report.guard(f"guard4 abi:{repo}", [], ["no sibling checkout; pass --" + repo], True)
             continue
