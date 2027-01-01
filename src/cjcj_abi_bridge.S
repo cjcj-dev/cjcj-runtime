@@ -74,33 +74,6 @@ PreserveTlsBridge cjcj_wrap_MCC_WriteStaticRef, _CN12rt_zgc_cycle18zMccWriteStat
 PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapField, _CN12rt_zgc_cycle27zMccStoreBarrierOnHeapFieldHm
 PreserveTlsBridge cjcj_wrap_MCC_StoreBarrierOnHeapFieldNoKeepAlive, _CN12rt_zgc_cycle38zMccStoreBarrierOnHeapFieldNoKeepAliveHm
 
-#if defined(__GLIBC__) || (!defined(__ANDROID__) && !defined(__OHOS__))
-// Hosted executables import these two functions at version CANGJIE.
-// Bind the platform versions explicitly to avoid interposing on ourselves.
-    .text
-#if defined(__x86_64__)
-    .p2align 4
-#define GLIBC_VERSION GLIBC_2.2.5
-#define BRANCH jmp
-#else
-    .p2align 2
-#define GLIBC_VERSION GLIBC_2.17
-#define BRANCH b
-#endif
-
-    .macro GlibcForward name
-    .globl \name
-    .type \name, %function
-    .symver cjcj_glibc_\name, \name@GLIBC_VERSION
-\name:
-    BRANCH cjcj_glibc_\name
-    .size \name, .-\name
-    .endm
-
-    GlibcForward signal
-    GlibcForward sigprocmask
-#endif
-
     .section .note.GNU-stack,"",%progbits
 
 // Capture the throw-site context before a managed prologue can reuse any
