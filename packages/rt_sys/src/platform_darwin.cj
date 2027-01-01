@@ -80,15 +80,6 @@ foreign {
     func write(fd: Int32, buf: CPointer<UInt8>, count: UIntNative): IntNative
     func cj_darwin_fcntl(fd: Int32, cmd: Int32, arg: Int32): Int32
 
-    // Mach VM primitives (public on macOS & iOS 64-bit)
-    func task_self_trap(): UInt32
-    func vm_allocate(targetTask: UInt32, address: CPointer<UInt64>, size: UInt64, flags: Int32): Int32
-    func vm_deallocate(targetTask: UInt32, address: UInt64, size: UInt64): Int32
-    func vm_protect(targetTask: UInt32, address: UInt64, size: UInt64, setMax: Int32, newProt: Int32): Int32
-    func vm_remap(targetTask: UInt32, targetAddress: CPointer<UInt64>, size: UInt64, mask: UInt64,
-        flags: Int32, srcTask: UInt32, srcAddress: UInt64, copy: Int32,
-        curProt: CPointer<Int32>, maxProt: CPointer<Int32>, inheritance: UInt32): Int32
-
     // Time, scheduling, process & thread IDs
     func nanosleep(req: CPointer<KernelTimespec>, rem: CPointer<KernelTimespec>): Int32
     func sched_yield(): Int32
@@ -152,19 +143,16 @@ foreign {
     func _dyld_register_func_for_remove_image(funcPtr: UInt64): Unit
 }
 
-// macOS-only fast ulock SPI & `mach_vm_remap` (excluded on iOS for App Store compliance)
+// macOS-only fast ulock SPI (excluded on iOS for App Store compliance)
 @When[os == "macOS"]
 foreign {
     func __ulock_wait2(operation: UInt32, address: UInt64, value: UInt64,
         timeoutNs: UInt64, value2: UInt64): Int32
     func __ulock_wake(operation: UInt32, address: UInt64, wakeValue: UInt64): Int32
-    func mach_vm_remap(targetTask: UInt32, targetAddress: CPointer<UInt64>, size: UInt64, mask: UInt64,
-        flags: Int32, srcTask: UInt32, srcAddress: UInt64, copy: Int32,
-        curProt: CPointer<Int32>, maxProt: CPointer<Int32>, inheritance: UInt32): Int32
 }
 
 // =============================================================================
-// Darwin Platform Constants (Mman, Mach VM, Clock, Errno, Signals, kqueue)
+// Darwin Platform Constants (Mman, Clock, Errno, Signals, kqueue)
 // =============================================================================
 
 @When[os == "macOS" || os == "iOS"]
@@ -209,18 +197,6 @@ public const DARWIN_MAP_FAILED: UInt64 = 0xFFFF_FFFF_FFFF_FFFFu64
 public const DARWIN_DEFAULT_PAGE_SIZE: UInt64 = 16384u64
 @When[(os == "macOS" || os == "iOS") && arch == "x86_64"]
 public const DARWIN_DEFAULT_PAGE_SIZE: UInt64 = 4096u64
-
-// Mach VM flags (`<mach/vm_statistics.h>`, `<mach/vm_inherit.h>`, `zPhysicalMemoryBacking_bsd.cpp:64`)
-@When[os == "macOS" || os == "iOS"]
-public const DARWIN_VM_FLAGS_FIXED: Int32 = 0x0000i32
-@When[os == "macOS" || os == "iOS"]
-public const DARWIN_VM_FLAGS_ANYWHERE: Int32 = 0x0001i32
-@When[os == "macOS" || os == "iOS"]
-public const DARWIN_VM_FLAGS_OVERWRITE: Int32 = 0x4000i32
-@When[os == "macOS" || os == "iOS"]
-public const DARWIN_VM_INHERIT_COPY: UInt32 = 1u32
-@When[os == "macOS" || os == "iOS"]
-public const DARWIN_KERN_SUCCESS: Int32 = 0i32
 
 // Darwin `<time.h>` clock IDs (distinct from Linux `CLOCK_MONOTONIC = 1`!)
 @When[os == "macOS" || os == "iOS"]

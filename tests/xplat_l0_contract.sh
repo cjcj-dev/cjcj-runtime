@@ -38,6 +38,11 @@ if grep -lE 'SYS_NR_|sysSyscall[0-6]' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/d
     fail 'Linux syscall number used in a non-Linux PAL file'
 fi
 
+# Dead Mach VM declarations must stay out of the Darwin PAL.
+if grep -lE '\b(mach_vm_remap|vm_remap|vm_allocate|vm_deallocate|vm_protect|task_self_trap|DARWIN_VM_FLAGS_[A-Z]+|DARWIN_VM_INHERIT_COPY|DARWIN_KERN_SUCCESS)\b' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/darwin_*.cj; then
+    fail 'dead Mach VM declaration used in a Darwin PAL file'
+fi
+
 # Blocking ABI/PAL regression guards.
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32, %rdx' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 context entry alignment reserve missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32, %rsp' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 trampoline shadow-space reserve missing'
