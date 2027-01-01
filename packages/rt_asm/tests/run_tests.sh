@@ -39,9 +39,8 @@ for arch in x86_64 aarch64; do
     platform="linux-$arch"
     if [[ $arch == x86_64 ]]; then platform=linux-x64; fi
     build="$TMP_DIR/$arch"
-    cmake -S "$ROOT_DIR" -B "$build" -DCJCJ_TARGET_PLATFORM="$platform" \
-        -DCJCJ_COMPILE_ONLY=ON -DCANGJIE_HOME="$SDK_DIR" >/dev/null
-    cmake --build "$build" --parallel --target cjcj-runtime-objects >/dev/null
+    CANGJIE_HOME="$SDK_DIR" OUT_DIR="$build" CJCJ_TARGET_PLATFORM="$platform" CJCJ_COMPILE_ONLY=ON \
+        bash "$ROOT_DIR/scripts/build_script.sh"
     cp "$build/target/$arch.o" "$TMP_DIR/"
     # The harness supplies the public throw stub's callee, while production
     # binds CJ_MCC_ThrowException directly to cjcj_throw during ld -r.

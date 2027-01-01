@@ -62,7 +62,7 @@ globalAsm(#"
 "#, options(att_syntax))
 
 // Object-format helpers for the shared AArch64 sources. `.L` names are assembler
-// temporaries; GlobalAsm.cmake spells them `L` for Mach-O. LTO merges the ELF
+// temporaries; build.cj spells them `L` for Mach-O. LTO merges the ELF
 // units into one module, so helper macros are defined once.
 @When[asm_arch == "aarch64" && asm_os != "darwin"]
 globalAsm(#"

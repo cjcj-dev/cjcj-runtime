@@ -1,4 +1,4 @@
-// Scheduler ABI layouts. GlobalAsm.cmake reads the marked constants for context switches.
+// Scheduler ABI layouts. build.cj reads the marked constants for context switches.
 
 package rt_sched
 

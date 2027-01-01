@@ -103,9 +103,8 @@ declare -a MATRIX=(
 for row in "${MATRIX[@]}"; do
     IFS='|' read -r name target asm <<< "$row"
     out="$(mktemp -d "/tmp/cjcj-xplat-l0.${name}.XXXXXX")"
-    cmake -DSOURCE="$ASM_DIR/asm/$asm" -DOUTPUT="$out/rt_asm.o" -DCLANG="$CLANG" \
-        -DLAYOUT=ON -DPACKAGE_IR=ON -DARCH="${target%%-*}" -DOS="${name%%-*}" -DTRIPLE="$target" \
-        -P "$ROOT_DIR/cmake/GlobalAsm.cmake"
+    CANGJIE_HOME="${CANGJIE_HOME:?}" bash "$ROOT_DIR/scripts/build_script.sh" global-asm SOURCE="$ASM_DIR/asm/$asm" OUTPUT="$out/rt_asm.o" CLANG="$CLANG" \
+        LAYOUT=ON PACKAGE_IR=ON ARCH="${target%%-*}" OS="${name%%-*}" TRIPLE="$target"
     "$NM" -gj --defined-only "$out/rt_asm.o" > "$out/symbols"
     prefix=""
     required=("${leaf_symbols[@]}")

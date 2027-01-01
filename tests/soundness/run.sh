@@ -6,7 +6,7 @@ sdk="${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 mkdir "$build/src"
-cp -R "$root"/{CMakeLists.txt,cmake,packages,scripts,src} "$build/src/"
+cp -R "$root"/{build.cj,cjpm.toml,packages,scripts,src} "$build/src/"
 cp "$root/tests/soundness/atomics_and_hooks.cj" "$build/src/packages/rt_asm/src/"
 cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
@@ -137,10 +137,8 @@ PY
 fg_pids=()
 for fg_plat in linux-x64 darwin-arm64 darwin-x64; do
     (
-        cmake -S "$root" -B "$build/fg_$fg_plat" \
-            -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM="$fg_plat" \
-            -DCJCJ_BUILD_NATIVE=ON -DCJCJ_BUILD_WASM=OFF -DCJCJ_COMPILE_ONLY=ON >/dev/null
-        cmake --build "$build/fg_$fg_plat" --target cjcj-runtime-objects --parallel >/dev/null
+        CANGJIE_HOME="$sdk" OUT_DIR="$build/fg_$fg_plat" CJCJ_TARGET_PLATFORM="$fg_plat" CJCJ_COMPILE_ONLY=ON \
+            bash "$root/scripts/build_script.sh"
     ) &
     fg_pids+=("$!")
 done
@@ -240,9 +238,8 @@ if errors:
     sys.exit("FAIL freestandingGlobalsGuard(binary):\n  " + "\n  ".join(errors))
 print("PASS freestandingGlobalsGuard (linux-x64, darwin-arm64, darwin-x64)")
 PY
-cmake -S "$build/src" -B "$build/out" -DCANGJIE_HOME="$sdk" -DCJCJ_TARGET_PLATFORM=linux-x64 \
-    -DCJCJ_LINK_OPTIONS="-Wl,--wrap=calloc,--wrap=free"
-cmake --build "$build/out" --target cjcj-runtime-merged cjcj-runtime-artifacts --parallel
+CANGJIE_HOME="$sdk" OUT_DIR="$build/out" CJCJ_TARGET_PLATFORM=linux-x64 \
+    CJCJ_LINK_OPTIONS="-Wl,--wrap=calloc,--wrap=free" bash "$build/src/scripts/build_script.sh"
 "$sdk/third_party/llvm/bin/llvm-dis" "$build/out/target/runtime.prelink.bc" -o - |
     python3 "$root/tests/soundness/aliases.py"
 # Give each case a fresh process and a fresh scheduler.
@@ -313,10 +310,10 @@ else
 fi
 # Live managed test: @C callback (CJ_MCC_N2CStub) growing >32 KiB on a 16 KiB M:N stack.
 "$sdk/bin/cjc" "$root/tests/soundness/n2c_stack_grow.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/n2c_stack_grow"
-if CJCJ_COSTACK_KB=16 LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+if CJCJ_COSTACK_KB=16 LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 10 "$build/n2c_stack_grow"; then
     echo "PASS n2cStackGrow"
 else
@@ -326,11 +323,11 @@ else
 fi
 # Live managed test: >10 ref args surviving prologue CJ_MCC_StackGrowStub under GC stress.
 "$sdk/bin/cjc" "$root/tests/soundness/stack_slot_args.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/stack_slot_args"
 if CJCJ_COSTACK_KB=16 CJCJ_GC_STRESS=1 CJCJ_POISON_SLAB=1 cjHeapSize=64MB \
-    LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 30 "$build/stack_slot_args"; then
     echo "PASS stackSlotArgs"
 else
@@ -340,11 +337,11 @@ else
 fi
 # Live managed test: >512B ref-bearing struct ctor & sret0 under GC stress + poison.
 "$sdk/bin/cjc" "$root/tests/soundness/reflected_big_sret_gc.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/reflected_big_sret_gc"
 if CJCJ_GC_STRESS=1 CJCJ_POISON_SLAB=1 cjHeapSize=64MB \
-    LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 30 "$build/reflected_big_sret_gc"; then
     echo "PASS reflectedBigSretGc"
 else
@@ -354,10 +351,10 @@ else
 fi
 # Live managed test: syncSleepNanosUnsigned clamps durations > Int64.Max on M:N workers.
 "$sdk/bin/cjc" "$root/tests/soundness/sleep_unsigned_clamp.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/sleep_unsigned_clamp"
-if LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+if LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 10 "$build/sleep_unsigned_clamp"; then
     echo "PASS sleepUnsignedClamp"
 else
@@ -367,10 +364,10 @@ else
 fi
 # Live managed test: FE-emitted non-generic and generic Enum TypeInfo reflection.
 "$sdk/bin/cjc" "$root/tests/soundness/enum_reflect.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/enum_reflect"
-if LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+if LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 10 "$build/enum_reflect"; then
     echo "PASS enumReflect"
 else
@@ -380,11 +377,11 @@ else
 fi
 # Live managed test: strict lockdep must not trap when the collector reuses or moves mutexes.
 "$sdk/bin/cjc" "$root/tests/soundness/lockdep_gc_reuse.cj" -O2 \
-    -L "$build/out/lib/linux_x86_64_cjnative" \
-    --link-options="-rpath=$build/out/lib/linux_x86_64_cjnative" \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
     -o "$build/lockdep_gc_reuse"
 if CJCJ_RT_LOCKDEP=strict \
-    LD_LIBRARY_PATH="$build/out/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
+    LD_LIBRARY_PATH="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}" \
     timeout 30 "$build/lockdep_gc_reuse"; then
     echo "PASS lockdepGcReuse"
 else

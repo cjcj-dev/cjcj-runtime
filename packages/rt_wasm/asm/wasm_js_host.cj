@@ -1,6 +1,6 @@
 package rt_wasm
 
-// JavaScript host imports for wasm32-js. CMake archives this unit for that target only.
+// JavaScript host imports for wasm32-js. build.cj archives this unit for that target only.
 // Each trampoline keeps the import attributes in one object. The linker drops unused ones.
 @When[asm_os == "js"]
 globalAsm(#"

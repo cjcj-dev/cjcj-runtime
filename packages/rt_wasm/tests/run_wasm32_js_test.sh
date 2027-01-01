@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Link real wasm32-js programs against a built runtime and run them on a plain "cj" host.
 # No module may import wasi_snapshot_preview1.
-# Usage: run_wasm32_js_test.sh <CMake build with CJW_THREADS=OFF> [build with CJW_THREADS=ON]
+# Usage: run_wasm32_js_test.sh <build with CJW_THREADS=OFF> [build with CJW_THREADS=ON]
 set -euo pipefail
 export CANGJIE_HOME="${CJC_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME or CJC_SDK_DIR}}"
 node_bin="${NODE_BIN:-${NODE:-node}}"

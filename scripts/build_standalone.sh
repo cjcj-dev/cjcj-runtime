@@ -76,24 +76,10 @@ else
     BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 fi
 
-GEN_ARGS=()
-command -v ninja >/dev/null 2>&1 && GEN_ARGS=(-G Ninja)
-CMAKE_ARGS=(
-    -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GEN_ARGS[@]}"
-    "-DCANGJIE_HOME=${SDK_DIR}"
-    "-DCJCJ_TARGET_PLATFORM=${PLATFORM}"
-    "-DCJCJ_BUILD_NATIVE=${BUILD_NATIVE}"
-    "-DCJCJ_BUILD_WASM=${BUILD_WASM}"
-    "-DCJCJ_COMPILE_ONLY=${COMPILE_ONLY}"
-    "-DCJW_THREADS=${THREADS}")
-[[ -n "${TRIPLE}" ]] && CMAKE_ARGS+=("-DCJCJ_TARGET_TRIPLE=${TRIPLE}")
-[[ -n "${INSTALL_PREFIX}" ]] && CMAKE_ARGS+=("-DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}")
-
-echo "[configure] platform=${PLATFORM} triple=${TRIPLE:-default} sdk=${SDK_DIR}"
-cmake "${CMAKE_ARGS[@]}"
-echo "[build] ${BUILD_DIR}"
-cmake --build "${BUILD_DIR}" --parallel
-[[ -n "${INSTALL_PREFIX}" ]] && cmake --install "${BUILD_DIR}"
+echo "[build] platform=${PLATFORM} triple=${TRIPLE:-default} sdk=${SDK_DIR} dir=${BUILD_DIR}"
+CANGJIE_HOME="${SDK_DIR}" OUT_DIR="${BUILD_DIR}" CJCJ_INSTALL_PREFIX="${INSTALL_PREFIX}" \
+    CJCJ_TARGET_PLATFORM="${PLATFORM}" CJCJ_TARGET_TRIPLE="${TRIPLE}" \
+    CJCJ_COMPILE_ONLY="${COMPILE_ONLY}" CJW_THREADS="${THREADS}" bash "${ROOT_DIR}/scripts/build_script.sh"
 
 if [[ "${DO_VERIFY}" == 1 && "${COMPILE_ONLY}" == OFF ]]; then
     echo "[verify] zero-C++ source and runtime artifact audit"

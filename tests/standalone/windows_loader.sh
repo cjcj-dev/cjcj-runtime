@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with a linked windows-x64 CMake build, MinGW clang/lld and Wine.
+# Run with a linked windows-x64 build, MinGW clang/lld and Wine.
 set -euo pipefail
 lib="$(cd "${1:?pass the windows-x64 build directory}/lib/windows_x86_64_cjnative" && pwd)"
 sdk="${CANGJIE_HOME:?set CANGJIE_HOME to the SDK with runtime/include/Cangjie.h}"

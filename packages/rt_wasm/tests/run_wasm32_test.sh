@@ -158,16 +158,16 @@ for mode in off on; do
     if [[ ! -f "$lib/libc.a" ]]; then lib="$sysroot/lib/wasm32-wasip1$suffix"; fi
     echo "wasm32-wasi threads=$mode"
     for unit in worker start; do
-        cmake -DARCH=wasm32 -DOS=wasi -DTRIPLE=wasm32-wasip1 "-DCFG=,cjw_threads=$mode" \
-            "-DFLAGS=$worker_flags" -DSOURCE="$root/asm/wasm_$unit.cj" \
-            -DOUTPUT="$unit.o" -P "$root/../../cmake/GlobalAsm.cmake"
+        bash "$root/../../scripts/build_script.sh" global-asm ARCH=wasm32 OS=wasi TRIPLE=wasm32-wasip1 "CFG=,cjw_threads=$mode" \
+            "FLAGS=$worker_flags" SOURCE="$root/asm/wasm_$unit.cj" \
+            OUTPUT="$unit.o"
     done
-    cmake -DARCH=wasm32 -DOS=wasi -DTRIPLE=wasm32-wasip1 "-DCFG=,cjw_threads=$mode" \
-        "-DFLAGS=$eh_flags" -DSOURCE="$root/asm/wasm_eh_jspi.cj" \
-        -DOUTPUT="eh_jspi_legacy.o" -P "$root/../../cmake/GlobalAsm.cmake"
-    cmake -DARCH=wasm32 -DOS=wasip3 -DTRIPLE=wasm32-wasip1 "-DCFG=,cjw_threads=$mode" \
-        "-DFLAGS=$eh_flags" -DSOURCE="$root/asm/wasm_eh_jspi.cj" \
-        -DOUTPUT="eh_jspi_std.o" -P "$root/../../cmake/GlobalAsm.cmake"
+    bash "$root/../../scripts/build_script.sh" global-asm ARCH=wasm32 OS=wasi TRIPLE=wasm32-wasip1 "CFG=,cjw_threads=$mode" \
+        "FLAGS=$eh_flags" SOURCE="$root/asm/wasm_eh_jspi.cj" \
+        OUTPUT="eh_jspi_legacy.o"
+    bash "$root/../../scripts/build_script.sh" global-asm ARCH=wasm32 OS=wasip3 TRIPLE=wasm32-wasip1 "CFG=,cjw_threads=$mode" \
+        "FLAGS=$eh_flags" SOURCE="$root/asm/wasm_eh_jspi.cj" \
+        OUTPUT="eh_jspi_std.o"
 
     "$CANGJIE_HOME/bin/cjc" "${args[@]}" "$root"/*.cj --output-type=staticlib -o tests.a
 
@@ -220,10 +220,8 @@ done
 #    linked against our newly built rt_wasm runtime (requires Node + wasm32_wasi_cjnative std modules).
 if [[ "$has_node" == 1 && -d "$CANGJIE_HOME/modules/wasm32_wasi_cjnative" ]]; then
     echo "wasm32-wasi end-to-end Cangjie try/throw/catch + rethrow"
-    cmake -S "$root/../.." -B "$work/rt_build" \
-        -DCANGJIE_HOME="$CANGJIE_HOME" -DCJCJ_TARGET_PLATFORM=wasm32-wasi \
-        -DCJCJ_BUILD_NATIVE=OFF -DCJCJ_BUILD_WASM=ON -DCJCJ_COMPILE_ONLY=ON -DCJW_THREADS=OFF >/dev/null
-    cmake --build "$work/rt_build" --target cjcj-runtime-wasm --parallel >/dev/null
+    OUT_DIR="$work/rt_build" CJCJ_TARGET_PLATFORM=wasm32-wasi CJCJ_COMPILE_ONLY=ON CJW_THREADS=OFF \
+        bash "$root/../../scripts/build_script.sh"
 
     mkdir -p "$work/sdk/runtime/lib/wasm32_wasi_cjnative" "$work/sdk/lib/wasm32_wasi_cjnative"
     for item in "$CANGJIE_HOME"/*; do

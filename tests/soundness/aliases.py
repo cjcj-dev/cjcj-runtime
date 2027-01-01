@@ -4,7 +4,7 @@ import re
 import sys
 
 root = Path(__file__).resolve().parents[2]
-bindings = dict(re.findall(r'"(\w+)=(\w+)"', (root / "CMakeLists.txt").read_text()))
+bindings = dict(re.findall(r"^(\w+)=(\w+)$", (root / "src/native_bindings.txt").read_text(), re.M))
 bridges = dict(re.findall(r"^PreserveTlsBridge (\w+), (\w+)",
                           (root / "src/cjcj_abi_bridge.S").read_text(), re.M))
 

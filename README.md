@@ -8,16 +8,18 @@ Use a Cangjie SDK with `cjc --freestanding`, a host `std.core`, `cjc-frontend` w
 
 ```bash
 export CANGJIE_HOME=/path/to/cangjie-sdk
+cjpm build
+```
+
+`cjpm build` runs [`build.cj`](build.cj), which compiles the packages in dependency order, lowers the assembly and links the runtime. cjpm releases that give build scripts an `OUT_DIR` collect the result there. Older releases leave it in `target/cjcj-runtime`. Linux targets optimize all packages together and need the LLVM tools and pass plugin of a cjcj SDK.
+
+The script also runs without cjpm.
+
+```bash
 bash scripts/build_standalone.sh --build-dir build --install-prefix dist
 ```
 
-You can also build with CMake.
-
-```bash
-cmake -G Ninja -S . -B build -DCANGJIE_HOME="$CANGJIE_HOME"
-cmake --build build --parallel
-cmake --install build --prefix dist
-```
+`CMakeLists.txt` only forwards to `build.cj` for callers that have not moved to cjpm yet.
 
 ### Linux scheduling
 
@@ -33,15 +35,15 @@ bash tests/standalone/run_mn.sh "dist/runtime/lib/linux_$(uname -m)_cjnative"
 
 ### Assembly and native IR
 
-The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `cmake/GlobalAsm.cmake` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It extracts only the LLVM `module asm` block to keep host package metadata and initialization out of target objects.
+The current freestanding frontend accepts `globalAsm` but omits it from its output. The assembly-only sources live in separate directories so the normal package build can keep using `--freestanding`. For each assembly unit, `build.cj` runs the hosted frontend with `asm_arch` and `asm_os` set to the requested target. It extracts only the LLVM `module asm` block to keep host package metadata and initialization out of target objects.
 
-[`atomics_and_hooks.ll`](packages/rt_asm/src/ir/atomics_and_hooks.ll) implements the native atomics, root slots and callback dispatch. CMake combines this IR with the platform assembly in one object. Clang compiles the combined IR at `-O2` for standalone objects. Linux LTO passes it to `llvm-link` with the freestanding packages before optimization. The Darwin syscall hooks are specific to Mach-O, and the ELF boundary markers ship separately in `cjNativeStartAndEnd.o`.
+[`atomics_and_hooks.ll`](packages/rt_asm/src/ir/atomics_and_hooks.ll) implements the native atomics, root slots and callback dispatch. `build.cj` combines this IR with the platform assembly in one object. Clang compiles the combined IR at `-O2` for standalone objects. Linux LTO passes it to `llvm-link` with the freestanding packages before optimization. The Darwin syscall hooks are specific to Mach-O, and the ELF boundary markers ship separately in `cjNativeStartAndEnd.o`.
 
 The `// asm:` markers in `packages/rt_sched/sched_layout.cj` bind scheduler offsets to the register layouts in `packages/rt_asm/src/asm/00_context.cj`. Run `bash packages/rt_asm/tests/run_tests.sh` to check stub symbols, layouts, and register preservation.
 
 ### Native outputs
 
-Select a platform with `-DCJCJ_TARGET_PLATFORM=linux-x64` or another target listed in `CMakeLists.txt`. Set `-DCJCJ_COMPILE_ONLY=ON` to build the packages and assembly without linking a shared library.
+Select a platform with `CJCJ_TARGET_PLATFORM=linux-x64` in the environment or another target listed in `build.cj`. Without it, the script follows the `TARGET` that cjpm passes. Set `CJCJ_COMPILE_ONLY=ON` to build the packages and assembly without linking a shared library.
 
 | Install directory | Contents |
 |---|---|
@@ -54,10 +56,10 @@ Link the runtime for thread and asynchronous I/O support. The thread and aio arc
 
 ### Wasm32
 
-Use `-DCJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `-DCJW_THREADS=ON` for shared memory. CMake pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes the object from `packages/rt_wasm/asm/wasm_worker.cj` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
+Use `CJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `CJW_THREADS=ON` for shared memory. `build.cj` pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes the object from `packages/rt_wasm/asm/wasm_worker.cj` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
 
 For hosted Wasm telemetry, build a matching SDK overlay from the SDK's
-`stdlib/libs/std/runtime` sources and one or more CMake build directories.
+`stdlib/libs/std/runtime` sources and one or more runtime build directories.
 Use a new output directory and keep the original SDK and builds in place.
 
 ```bash

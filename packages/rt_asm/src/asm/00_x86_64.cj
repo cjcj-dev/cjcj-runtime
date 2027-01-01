@@ -1,9 +1,9 @@
 // Shared x86_64 assembly vocabulary for ELF, Mach-O and COFF.
 //
-// GlobalAsm.cmake places this file before every x86_64 unit. It emits no bytes.
+// build.cj places this file before every x86_64 unit. It emits no bytes.
 // The first half selects the platform's symbol, section and directive syntax;
 // the second half holds the frame and register-save sequences. For Mach-O,
-// GlobalAsm.cmake also lowers `.Lfoo` to `Lfoo` and `foo@PLT` to `_foo`.
+// build.cj also lowers `.Lfoo` to `Lfoo` and `foo@PLT` to `_foo`.
 //
 // Mach-O pitfalls these helpers encode:
 //   - A non-private label starts a new atom, so labels inside a function must be

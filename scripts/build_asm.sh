@@ -13,5 +13,5 @@ fi
 if [[ "${src##*/}" == "$arch.cj" ]]; then
     set -- -DPACKAGE_IR=ON "$@"
 fi
-cmake -DARCH="$arch" -DOS=linux -DTRIPLE="$arch-unknown-linux-gnu" \
-    -DSOURCE="$src" -DOUTPUT="$out" -DFLAGS=-fPIC "$@" -P "$root/cmake/GlobalAsm.cmake"
+bash "$root/scripts/build_script.sh" global-asm ARCH="$arch" OS=linux TRIPLE="$arch-unknown-linux-gnu" \
+    SOURCE="$src" OUTPUT="$out" FLAGS=-fPIC "${@#-D}"

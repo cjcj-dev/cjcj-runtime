@@ -53,7 +53,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new SDK directory")
     parser.add_argument("source", type=Path, help="matching stdlib/libs/std/runtime directory")
-    parser.add_argument("builds", nargs="+", type=Path, help="Wasm CMake build directories")
+    parser.add_argument("builds", nargs="+", type=Path, help="Wasm build directories")
     args = parser.parse_args()
     sdk = Path(os.environ["CANGJIE_HOME"]).resolve()
     out = args.output.absolute()

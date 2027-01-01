@@ -70,30 +70,26 @@ LD_LLD="${SDK_DIR}/third_party/llvm/bin/ld.lld"
     --no-whole-archive -o "${BUILD_ROOT}/combined.o"
 echo "  PASS: install layout, modules=${module_count}, forbidden_symbols=0"
 
+compile_target() {
+    CANGJIE_HOME="${SDK_DIR}" OUT_DIR="$1" CJCJ_TARGET_PLATFORM="$2" CJW_THREADS="$3" CJCJ_COMPILE_ONLY=ON \
+        bash "${ROOT_DIR}/scripts/build_script.sh"
+}
+
 if [[ "${SKIP_CROSS}" == 0 ]]; then
     echo "[3/4] Cross configure and object compilation"
     for platform in linux-aarch64 darwin-arm64 darwin-x64 windows-x64 android-aarch64 \
         ohos-aarch64 ohos-x86_64 ios-aarch64 ios-simulator-aarch64 ios-simulator-x86_64; do
         build="${BUILD_ROOT}/${platform}"
-        cmake -S "${ROOT_DIR}" -B "${build}" \
-            -DCANGJIE_HOME="${SDK_DIR}" -DCJCJ_TARGET_PLATFORM="${platform}" \
-            -DCJCJ_BUILD_NATIVE=ON -DCJCJ_BUILD_WASM=OFF -DCJCJ_COMPILE_ONLY=ON
-        cmake --build "${build}" --target cjcj-runtime-objects --parallel
+        compile_target "${build}" "${platform}" OFF
         echo "  PASS: ${platform}"
     done
     echo "[4/4] Wasm32 WASI and JS configure and object compilation"
     for mode in OFF ON; do
         build="${BUILD_ROOT}/wasm32-wasi-${mode}"
-        cmake -S "${ROOT_DIR}" -B "${build}" \
-            -DCANGJIE_HOME="${SDK_DIR}" -DCJCJ_TARGET_PLATFORM=wasm32-wasi \
-            -DCJCJ_BUILD_NATIVE=OFF -DCJCJ_BUILD_WASM=ON -DCJCJ_COMPILE_ONLY=ON -DCJW_THREADS="${mode}"
-        cmake --build "${build}" --target cjcj-runtime-wasm --parallel
+        compile_target "${build}" wasm32-wasi "${mode}"
         echo "  PASS: wasm32-wasi threads=${mode}"
         build="${BUILD_ROOT}/wasm32-js-${mode}"
-        cmake -S "${ROOT_DIR}" -B "${build}" \
-            -DCANGJIE_HOME="${SDK_DIR}" -DCJCJ_TARGET_PLATFORM=wasm32-js \
-            -DCJCJ_BUILD_NATIVE=OFF -DCJCJ_BUILD_WASM=ON -DCJCJ_COMPILE_ONLY=ON -DCJW_THREADS="${mode}"
-        cmake --build "${build}" --target cjcj-runtime-wasm --parallel
+        compile_target "${build}" wasm32-js "${mode}"
         echo "  PASS: wasm32-js threads=${mode}"
         # The JavaScript host layer must never reach a WASI archive.
         if "${NM}" "${BUILD_ROOT}/wasm32-wasi-${mode}/runtime/lib/wasm32_wasi_cjnative/libcangjie-runtime.a" | grep -E 'cjw_js_| T __wasi_'; then
