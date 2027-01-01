@@ -18,7 +18,7 @@ import rt_sys.{sysEventfd2, EFD_CLOEXEC, EFD_NONBLOCK}
 @When[os != "macOS" && os != "iOS"]
 import rt_sys.{sysRead, sysWrite}
 import rt_mem.{atomicStoreReleaseU32, atomicStoreReleaseU64, atomicFetchOrU32, atomicFenceSeqCst}
-@When[os != "macOS" && os != "iOS"]
+@When[os != "macOS" && os != "iOS" && os != "Windows"]
 import rt_sys.{
     EPOLL_CLOEXEC,
     EPOLL_CTL_ADD,

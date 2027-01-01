@@ -1,4 +1,7 @@
-// Layer 0b (`rt_sys`) — Zero-Alloc I/O Multiplexing PAL (`epoll` / `kqueue` / IOCP)
+// Layer 0b (`rt_sys`) — Linux `epoll` / `ppoll` / `eventfd` PAL.
+//
+// Darwin drives `kevent` and Windows drives IOCP through their own platform files.
+// Neither target accepts epoll operations.
 //
 // Replaces `CJThread/src/runtime/netpoll/src/{linux,macos,windows}/netpoll.cpp`
 // (which currently uses `malloc`/`free`, `pthread_mutex_t`, and C function-pointer
@@ -189,6 +192,7 @@ public func sysEventfd2(initVal: UInt32, flags: Int32): SysResult {
 
 // Raw-address epoll helpers for architecture-neutral runtime callers (avoids CPointer<EpollEventX64>
 // vs CPointer<EpollEventA64> type mismatch across x86_64 and AArch64 targets).
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -197,6 +201,7 @@ public func sysEpollCtlRaw(epfd: Int32, op: Int32, fd: Int32, evAddr: UInt64): S
     return sysSyscall4(SYS_NR_EPOLL_CTL, Int64(epfd), Int64(op), Int64(fd), Int64(evAddr))
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

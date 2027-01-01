@@ -991,28 +991,6 @@ public func sysWsaPoll(fds: CPointer<WinPollFd>, count: UInt32, timeoutMs: Int32
     return SysResult.make(Int64(r))
 }
 
-// Cross-OS epoll compatibility shims so `rt_sched/netpoll_live.cj` compiles cleanly on Win64.
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysEpollCreate1(flags: Int32): SysResult {
-    let _ = flags
-    return sysPollCreate()
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysEventfd2(initVal: UInt32, flags: Int32): SysResult {
-    let _ = initVal
-    let _ = flags
-    return SysResult.make(-Int64(SYS_ENOSYS))
-}
-
 // =============================================================================
 // 10. Vectored Exception Handling (VEH) & Win64 CONTEXT Register Extraction
 // =============================================================================
@@ -1351,28 +1329,6 @@ public func sysSyscall6(
         winRawWriteU64(infoAddr + 40u64, ms.ullAvailPhys)
         winRawWriteU32(infoAddr + 104u64, 1u32)
         return SysResult.make(0i64)
-    }
-    if (nr == SYS_NR_EPOLL_CREATE1) {
-        return sysPollCreate()
-    }
-    if (nr == SYS_NR_EPOLL_CTL) {
-        let iocp = UInt64(a0)
-        let op = Int32(a1)
-        let handle = UInt64(a2)
-        if (op == EPOLL_CTL_ADD) {
-            return sysPollAddHandle(iocp, handle, 0u64)
-        }
-        if (op == EPOLL_CTL_DEL) {
-            return SysResult.make(0i64)
-        }
-        return SysResult.make(-Int64(SYS_ENOSYS))
-    }
-    if (nr == SYS_NR_EPOLL_PWAIT) {
-        let iocp = UInt64(a0)
-        let entries = CPointer<WinOverlappedEntry>(unsafe { CPointer<UInt8>() + a1 })
-        let maxEvents = UInt32(a2)
-        let timeoutMs = if (Int32(a3) < 0i32) { WIN_INFINITE } else { UInt32(a3) }
-        return sysPollWaitEx(iocp, entries, maxEvents, timeoutMs)
     }
     if (nr == SYS_NR_KILL || nr == SYS_NR_TGKILL) {
         // SIGKILL(9) / SIGTERM(15) terminate target process; signal 0 probes liveness.

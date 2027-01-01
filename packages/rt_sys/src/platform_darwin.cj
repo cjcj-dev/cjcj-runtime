@@ -1026,7 +1026,7 @@ public func osAddrWaitTimed32(uaddr: CPointer<UInt32>, expected: UInt32,
 }
 
 // =============================================================================
-// 8. kqueue / kevent I/O Poller + Epoll Compatibility Bridge for `rt_sched`
+// 8. kqueue / kevent I/O Poller
 // =============================================================================
 
 @When[os == "macOS" || os == "iOS"]
@@ -1052,61 +1052,8 @@ public func sysPollCreate(): SysResult {
 @NoWriteBarrierRec
 public func sysPollWait(kq: Int32, changes: CPointer<DarwinPollEvent>, changeCount: Int32,
     events: CPointer<DarwinPollEvent>, eventCount: Int32, timeout: CPointer<KernelTimespec>): SysResult {
-    let r = unsafe {
-        kevent(kq, changes, changeCount, events, eventCount, timeout)
-    }
+    let r = unsafe { kevent(kq, changes, changeCount, events, eventCount, timeout) }
     return if (r == -1i32) { sysDarwinErrno() } else { SysResult.make(Int64(r)) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysDarwinKqueueAdd(kq: Int32, fd: Int32, filter: Int16, flags: UInt16, udata: UInt64): SysResult {
-    var ev = DarwinKevent()
-    ev.ident = UInt64(Int64(fd))
-    ev.filter = filter
-    ev.flags = flags
-    ev.fflags = 0u32
-    ev.data = 0i64
-    ev.udata = udata
-    let nullEv = CPointer<DarwinKevent>()
-    let nullTs = CPointer<KernelTimespec>()
-    let r = unsafe { kevent(kq, CPointer<DarwinKevent>(inout ev), 1i32, nullEv, 0i32, nullTs) }
-    if (r == -1i32) { return sysDarwinErrno() }
-    return SysResult.make(0i64)
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysDarwinKqueueDel(kq: Int32, fd: Int32, filter: Int16): SysResult {
-    var ev = DarwinKevent()
-    ev.ident = UInt64(Int64(fd))
-    ev.filter = filter
-    ev.flags = DARWIN_EV_DELETE
-    ev.fflags = 0u32
-    ev.data = 0i64
-    ev.udata = 0u64
-    let nullEv = CPointer<DarwinKevent>()
-    let nullTs = CPointer<KernelTimespec>()
-    let r = unsafe { kevent(kq, CPointer<DarwinKevent>(inout ev), 1i32, nullEv, 0i32, nullTs) }
-    if (r == -1i32) { return sysDarwinErrno() }
-    return SysResult.make(0i64)
-}
-
-// `sysEpollCreate1` compatibility alias backed by `kqueue()` + `FD_CLOEXEC`.
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysEpollCreate1(flags: Int32): SysResult {
-    let _ = flags
-    return sysPollCreate()
 }
 
 // =============================================================================
@@ -1544,147 +1491,6 @@ public func sysDyldRegisterRemoveImage(callbackFn: UInt64): Unit {
 //     `poller.cj`, `elf_image.cj`, `rt_api/rt_base_os.cj`, `rt_sched/*`)
 // =============================================================================
 
-@When[(os == "macOS" || os == "iOS") && arch == "x86_64"]
-const DARWIN_EPOLL_EV_SIZE: UInt64 = 12u64
-
-@When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
-const DARWIN_EPOLL_EV_SIZE: UInt64 = 16u64
-
-@When[(os == "macOS" || os == "iOS") && arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinEpollReadUdata(evAddr: UInt64): UInt64 {
-    return UInt64(darwinReadU32(evAddr + 4u64)) | (UInt64(darwinReadU32(evAddr + 8u64)) << 32u64)
-}
-
-@When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinEpollReadUdata(evAddr: UInt64): UInt64 {
-    return darwinReadU64(evAddr + 8u64)
-}
-
-@When[(os == "macOS" || os == "iOS") && arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinEpollWriteEntry(dst: UInt64, evMask: UInt32, udata: UInt64): Unit {
-    darwinWriteU32(dst, evMask)
-    darwinWriteU32(dst + 4u64, UInt32(udata & 0xFFFF_FFFFu64))
-    darwinWriteU32(dst + 8u64, UInt32(udata >> 32u64))
-}
-
-@When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinEpollWriteEntry(dst: UInt64, evMask: UInt32, udata: UInt64): Unit {
-    darwinWriteU32(dst, evMask)
-    darwinWriteU32(dst + 4u64, 0u32)
-    darwinWriteU64(dst + 8u64, udata)
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func darwinEpollCtlCompat(kq: Int32, op: Int32, fd: Int32, evAddr: UInt64): SysResult {
-    if (op == EPOLL_CTL_DEL) {
-        let r1 = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_READ)
-        let r2 = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_WRITE)
-        return if (r1.isOk() || r2.isOk()) { SysResult.make(0i64) } else { r1 }
-    }
-    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD) {
-        return SysResult.make(-Int64(SYS_EINVAL))
-    }
-    if (evAddr == 0u64) { return SysResult.make(-Int64(SYS_EINVAL)) }
-    let events = darwinReadU32(evAddr)
-    let udata = darwinEpollReadUdata(evAddr)
-    var kflags = DARWIN_EV_ADD | DARWIN_EV_ENABLE
-    if ((events & EPOLLET) != 0u32) {
-        kflags = kflags | DARWIN_EV_CLEAR
-    }
-    if ((events & EPOLLONESHOT) != 0u32) {
-        kflags = kflags | DARWIN_EV_ONESHOT
-    }
-    let read = (events & (EPOLLIN | EPOLLRDHUP | EPOLLPRI)) != 0u32
-    let write = (events & EPOLLOUT) != 0u32
-    // kqueue keys each filter independently. Drop unrequested filters
-    // and their old cookies, allowing absent or expired one-shot filters.
-    if (op == EPOLL_CTL_MOD) {
-        if (!read) {
-            let del = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_READ)
-            if (del.isErr() && del.errno() != SYS_ENOENT) { return del }
-        }
-        if (!write) {
-            let del = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_WRITE)
-            if (del.isErr() && del.errno() != SYS_ENOENT) { return del }
-        }
-    }
-    var res = SysResult.make(0i64)
-    if (read) {
-        res = sysDarwinKqueueAdd(kq, fd, DARWIN_EVFILT_READ, kflags, udata)
-        if (res.isErr()) { return res }
-    }
-    if (write) {
-        res = sysDarwinKqueueAdd(kq, fd, DARWIN_EVFILT_WRITE, kflags, udata)
-        if (res.isErr() && read && op == EPOLL_CTL_ADD) {
-            let _ = sysDarwinKqueueDel(kq, fd, DARWIN_EVFILT_READ)
-        }
-    }
-    return res
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-func darwinEpollPwaitCompat(kq: Int32, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): SysResult {
-    if (eventsAddr == 0u64 || maxEvents <= 0i32) {
-        return SysResult.make(-Int64(SYS_EINVAL))
-    }
-    // Only explicit sysEpollPwaitRaw callers need packed output. The
-    // scheduler passes its native buffer straight to sysPollWait.
-    // Keep the `@NoStackGrow` scratch array bounded to 1 KiB (32 * 32B).
-    let cap = if (maxEvents > 32i32) { 32i32 } else { maxEvents }
-    var kevRaw = VArray<DarwinKevent, $32>(repeat: DarwinKevent())
-    let kevPtr = unsafe { CPointer<DarwinKevent>(inout kevRaw) }
-    var ts = KernelTimespec()
-    var tsPtr = CPointer<KernelTimespec>()
-    if (timeoutMs >= 0i32) {
-        ts.tvSec = Int64(timeoutMs / 1000i32)
-        ts.tvNsec = Int64(timeoutMs % 1000i32) * 1000000i64
-        tsPtr = unsafe { CPointer<KernelTimespec>(inout ts) }
-    }
-    let n = unsafe { kevent(kq, CPointer<DarwinKevent>(), 0i32, kevPtr, cap, tsPtr) }
-    if (n < 0i32) { return sysDarwinErrno() }
-    var i = 0i32
-    while (i < n) {
-        let kev = unsafe { (kevPtr + Int64(i)).read() }
-        var evMask = 0u32
-        if (kev.filter == DARWIN_EVFILT_READ) { evMask = evMask | EPOLLIN }
-        if (kev.filter == DARWIN_EVFILT_WRITE) { evMask = evMask | EPOLLOUT }
-        if ((kev.flags & DARWIN_EV_EOF) != 0u16) { evMask = evMask | EPOLLHUP | EPOLLRDHUP }
-        if ((kev.flags & DARWIN_EV_ERROR) != 0u16) { evMask = evMask | EPOLLERR }
-        let dst = eventsAddr + UInt64(i) * DARWIN_EPOLL_EV_SIZE
-        darwinEpollWriteEntry(dst, evMask, kev.udata)
-        i = i + 1i32
-    }
-    return SysResult.make(Int64(n))
-}
-
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
@@ -1803,13 +1609,6 @@ public func sysSyscall6(
         darwinWriteU64(infoAddr + 32u64, sysDarwinTotalMemoryBytes())
         darwinWriteU32(infoAddr + 104u64, 1u32)
         return SysResult.make(0i64)
-    }
-    if (nr == SYS_NR_EPOLL_CREATE1) { return sysPollCreate() }
-    if (nr == SYS_NR_EPOLL_CTL) {
-        return darwinEpollCtlCompat(Int32(a0), Int32(a1), Int32(a2), UInt64(a3))
-    }
-    if (nr == SYS_NR_EPOLL_PWAIT) {
-        return darwinEpollPwaitCompat(Int32(a0), UInt64(a1), Int32(a2), Int32(a3))
     }
     if (nr == SYS_NR_PRCTL) {
         // PR_SET_VMA / debug naming is a safe no-op on Darwin (VM tags are set at mmap time).
