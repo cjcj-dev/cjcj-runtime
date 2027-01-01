@@ -715,7 +715,8 @@ public func osAddrWait32(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: U
     let ok = unsafe { WaitOnAddress(UInt64(uaddr.toUIntNative()),
         UInt64(CPointer<UInt32>(inout expectedValue).toUIntNative()), UIntNative(4), timeoutMs) }
     if (ok != 0i32) { return 0i32 }
-    return if (unsafe { GetLastError() } == UInt32(WIN_ERROR_TIMEOUT)) { -SYS_ETIMEDOUT } else { 0i32 }
+    let err = sysWindowsError().valI32()
+    return if (err == -WIN_ERROR_TIMEOUT) { -SYS_ETIMEDOUT } else { err }
 }
 
 @When[os == "Windows"]

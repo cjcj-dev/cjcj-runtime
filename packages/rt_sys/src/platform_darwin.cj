@@ -117,9 +117,14 @@ foreign {
     func pthread_attr_setstacksize(attr: CPointer<UInt8>, stacksize: UIntNative): Int32
     func pthread_setname_np(name: CPointer<UInt8>): Int32
     func pthread_mutex_init(mutex: CPointer<UInt8>, attr: CPointer<UInt8>): Int32
+    func pthread_mutex_destroy(mutex: CPointer<UInt8>): Int32
+    func pthread_mutexattr_init(attr: CPointer<UInt8>): Int32
+    func pthread_mutexattr_settype(attr: CPointer<UInt8>, kind: Int32): Int32
+    func pthread_mutexattr_destroy(attr: CPointer<UInt8>): Int32
     func pthread_mutex_lock(mutex: CPointer<UInt8>): Int32
     func pthread_mutex_unlock(mutex: CPointer<UInt8>): Int32
     func pthread_cond_init(cond: CPointer<UInt8>, attr: CPointer<UInt8>): Int32
+    func pthread_cond_destroy(cond: CPointer<UInt8>): Int32
     func pthread_cond_wait(cond: CPointer<UInt8>, mutex: CPointer<UInt8>): Int32
     func pthread_cond_timedwait(cond: CPointer<UInt8>, mutex: CPointer<UInt8>,
         abstime: CPointer<KernelTimespec>): Int32
