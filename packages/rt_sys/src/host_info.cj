@@ -80,3 +80,22 @@ public func sysLoadAverage(out: CPointer<Float64>, count: Int32): Int32 {
 @When[os == "Windows"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func sysLoadAverage(_: CPointer<Float64>, _: Int32): Int32 { return 0i32 }
+
+@When[os == "Linux" || env == "ohos"]
+@FastNative
+foreign func getauxval(kind: UInt64): UInt64
+@When[os == "Linux" || env == "ohos"]
+const AT_PAGESZ: UInt64 = 6u64
+
+// Size of a virtual memory page, or 0 when the host cannot report it.
+@When[os == "Linux" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysHostPageSize(): UInt64 { return unsafe { getauxval(AT_PAGESZ) } }
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysHostPageSize(): UInt64 { return sysDarwinPageSize() }
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func sysHostPageSize(): UInt64 { return UInt64(sysWinPageSize()) }

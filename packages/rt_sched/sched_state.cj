@@ -9,6 +9,7 @@ import rt_asm.asmSchedHookCall
 import rt_asm.asmCallFn3
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.{sysThreadSelf, sysThreadJoin, DarwinSigaction, sysSigaction, sysSigprocmask}
+import rt_sys.sysHostPageSize
 import rt_mem.{
     rawWriteU64,
     rawMemSet,
@@ -108,6 +109,7 @@ public var g_schedManagerAbi: SchedManagerAbiBuf = SchedManagerAbiBuf()
 public var g_getTlsFunc: UInt64 = 0u64
 // Literal initializers keep every non-zero global in `.data` under `--freestanding`
 // (non-literal `const` refs or expressions are lowered to pruned package init funcs and zeroed in `.bss`).
+// These page sizes are fallbacks. ensureMgr replaces them with the host's before any stack is allocated.
 @When[(os == "macOS" || os == "iOS") && arch == "aarch64"]
 public var g_pageSize: UInt64 = 16384u64
 @When[(os != "macOS" && os != "iOS") || arch != "aarch64"]
@@ -228,6 +230,16 @@ public func schedLiveIsActive(): Bool {
     return g_schedLiveActive != 0u64
 }
 
+// Slabs are laid out on 64 KiB boundaries, so a larger page cannot be protected separately.
+const PAGE_SIZE_MIN: UInt64 = 4096u64
+const PAGE_SIZE_MAX: UInt64 = 65536u64
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func checkedPageSize(reported: UInt64, fallback: UInt64): UInt64 {
+    let supported = reported >= PAGE_SIZE_MIN && reported <= PAGE_SIZE_MAX && (reported & (reported - 1u64)) == 0u64
+    return if (supported) { reported } else { fallback }
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ensureMgr(): UInt64 {
     var mgr = g_schedMgrPtr
@@ -239,6 +251,7 @@ func ensureMgr(): UInt64 {
         return 0u64
     }
     mgr = aligned
+    g_pageSize = checkedPageSize(sysHostPageSize(), g_pageSize)
     rawWriteU64(mgr + MGR_OFF_ALLOC_BASE, base)
     dlInit(mgr + MGR_OFF_ALL_SCH_PREV)
     var i = 0u64

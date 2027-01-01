@@ -1293,3 +1293,31 @@ func exclusiveCreateFailure(): Int32 {
     if (tlsGetSchedule() != sch) { return 4i32 }
     return 0i32
 }
+
+@FastNative
+foreign func getauxval(kind: UInt64): UInt64
+
+// Start from a size that no test host uses, so only a query can correct it.
+@C
+func hostPageSize(): Int32 {
+    g_pageSize = 1024u64
+    if (testSchedule() == 0u64) { return 1i32 }
+    return if (g_pageSize == unsafe { getauxval(6u64) }) { 0i32 } else { 2i32 }
+}
+
+@C
+func pageSizeBounds(): Int32 {
+    if (checkedPageSize(4096u64, 1u64) != 4096u64 || checkedPageSize(16384u64, 1u64) != 16384u64 ||
+        checkedPageSize(65536u64, 1u64) != 65536u64) { return 1i32 }
+    if (checkedPageSize(0u64, 4096u64) != 4096u64 || checkedPageSize(2048u64, 4096u64) != 4096u64 ||
+        checkedPageSize(12288u64, 4096u64) != 4096u64 || checkedPageSize(131072u64, 4096u64) != 4096u64) { return 2i32 }
+    let sch = testSchedule()
+    if (sch == 0u64) { return 3i32 }
+    // Stacks allocated on a 64 KiB host must start and end on its page boundaries.
+    g_pageSize = 65536u64
+    let cjt = schedLiveTestStackCJThreadNew(sch)
+    if (cjt == 0u64) { return 4i32 }
+    let size = rawReadU64(cjt + CJT_OFF_STK_SIZE)
+    let offset = rawReadU64(cjt + CJT_OFF_STK_TOP) - rawReadU64(cjt + CJT_OFF_STK_RESV)
+    return if (size != 0u64 && size % 65536u64 == 0u64 && offset % 65536u64 == 0u64) { 0i32 } else { 5i32 }
+}
