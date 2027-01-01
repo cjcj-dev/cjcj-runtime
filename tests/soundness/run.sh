@@ -246,7 +246,7 @@ CANGJIE_HOME="$sdk" OUT_DIR="$build/out" CJCJ_TARGET_PLATFORM=linux-x64 \
 failed=0
 for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
-    burstBoundary burstRollback batchFairness freeSplice recvWindow zeroTimeoutReady spinnerWake \
+    burstBoundary burstRollback batchFairness globalSplice freeSplice recvWindow zeroTimeoutReady spinnerWake \
     threadStateAbi shutdownRace closeRace workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
     handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock \

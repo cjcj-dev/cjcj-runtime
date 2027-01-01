@@ -20,17 +20,35 @@ import rt_mem.{
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func schGlobalQueuePushList(sch: UInt64, listPtr: UInt64, num: UInt32): Int32 {
     if (sch == 0u64 || num == 0u32) { return 0i32 }
-    spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    // The caller owns these tasks, so chain them before taking the lock. The critical
+    // section then splices one segment whatever the batch size.
+    var first = 0u64
+    var last = 0u64
     var linked = 0u64
     var i: UInt32 = 0u32
     while (i < num) {
         let cjt = rawReadU64(listPtr + UInt64(i) * 8u64)
         if (cjt != 0u64) {
-            dlPushTail(sch + SCH_OFF_RUNQ_PREV, cjt + CJT_OFF_SCHD_PREV)
+            let node = cjt + CJT_OFF_SCHD_PREV
+            if (last == 0u64) {
+                first = node
+            } else {
+                rawWriteU64(last + 8u64, node)
+                rawWriteU64(node, last)
+            }
+            last = node
             linked++
         }
         i = i + 1u32
     }
+    if (linked == 0u64) { return 0i32 }
+    let head = sch + SCH_OFF_RUNQ_PREV
+    rawWriteU64(last + 8u64, head)
+    spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    let tail = rawReadU64(head)
+    rawWriteU64(first, tail)
+    rawWriteU64(tail + 8u64, first)
+    rawWriteU64(head, last)
     let cur = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
     memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), cur + linked, MEMORY_ORDER_RELEASE)
     spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
@@ -48,26 +66,46 @@ func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
     if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) == 0u64) {
         return 0u64
     }
+    // A batch needs a local queue to receive its tail.
+    return if (batch && proc != 0u64) { globalTakeBatch(sch, proc) } else { globalTakeOne(sch) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func globalTakeOne(sch: UInt64): UInt64 {
+    let head = sch + SCH_OFF_RUNQ_PREV
     spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
     let queued = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
-    if (queued == 0u64 || dlIsEmpty(sch + SCH_OFF_RUNQ_PREV)) {
+    if (queued == 0u64 || dlIsEmpty(head)) {
         spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
         return 0u64
     }
-    var readNum: UInt64 = 1u64
-    if (batch) {
-        let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
-        let div = if (pnum > 0u64) { pnum } else { 1u64 }
-        readNum = (queued + div - 1u64) / div
-        if (readNum > 64u64) { readNum = 64u64 }
-    }
+    let node = rawReadU64(head + 8u64)
+    dlRemove(node)
+    memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), queued - 1u64, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    return node - CJT_OFF_SCHD_PREV
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func globalTakeBatch(sch: UInt64, proc: UInt64): UInt64 {
+    // Clearing 512 bytes is cheap, but not while other processors spin on the lock.
+    var batchBuf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    let batchBase = UInt64(unsafe { CPointer<UInt8>(inout batchBuf).toUIntNative() })
+    let pnum = UInt64(rawReadU32(sch + SCH_OFF_PROC_NUM))
+    let div = if (pnum > 0u64) { pnum } else { 1u64 }
     let head = sch + SCH_OFF_RUNQ_PREV
+    spinLockAddr(sch + SCH_OFF_RUNQ_LOCK)
+    let queued = memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_RELAXED)
+    if (queued == 0u64 || dlIsEmpty(head)) {
+        spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
+        return 0u64
+    }
+    var readNum = (queued + div - 1u64) / div
+    if (readNum > 64u64) { readNum = 64u64 }
     let firstNode = rawReadU64(head + 8u64)
     dlRemove(firstNode)
     let firstCjt = firstNode - CJT_OFF_SCHD_PREV
     var taken: UInt64 = 1u64
-    var batchBuf: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
-    let batchBase = UInt64(unsafe { CPointer<UInt8>(inout batchBuf).toUIntNative() })
     var extra: UInt64 = 0u64
     while (taken < readNum && !dlIsEmpty(head)) {
         let nd = rawReadU64(head + 8u64)
@@ -78,7 +116,7 @@ func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
     }
     memStU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), queued - taken, MEMORY_ORDER_RELEASE)
     spinUnlockAddr(sch + SCH_OFF_RUNQ_LOCK)
-    if (extra > 0u64 && proc != 0u64) {
+    if (extra > 0u64) {
         let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
         let n = runqPutBatch(dq, u64ToU64Ptr(batchBase), extra)
         if (n < extra) { let _ = schGlobalQueuePushList(sch, batchBase + n * 8u64, UInt32(extra - n)) }

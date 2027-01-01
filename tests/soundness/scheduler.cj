@@ -377,6 +377,42 @@ func batchFairness(): Int32 {
     return if (scheduleHasAnyWork(sch)) { 5i32 } else { 0i32 }
 }
 
+@C
+func globalSplice(): Int32 {
+    let sch = testSchedule()
+    let p = curProcessor()
+    let tasks = testTasks(sch, 76u64)
+    let head = sch + SCH_OFF_RUNQ_PREV
+    // Holes at the start, in the middle and at the end never reach the list.
+    rawWriteU64(tasks, 0u64)
+    rawWriteU64(tasks + 32u64, 0u64)
+    rawWriteU64(tasks + 72u64, 0u64)
+    let _ = schGlobalQueuePushList(sch, tasks, 10u32)
+    let _ = schGlobalQueuePushList(sch, tasks, 1u32)
+    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 7u64 || !checkLinks(head, 7u32)) { return 1i32 }
+    let _ = schGlobalQueuePushList(sch, tasks + 80u64, 66u32)
+    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 73u64 || !checkLinks(head, 73u32)) { return 2i32 }
+    // One task is returned, 63 move to the local queue and 9 stay global, all in FIFO order.
+    if (procGlobalRead(sch, p, true) != rawReadU64(tasks + 8u64)) { return 3i32 }
+    if (rawReadU64(sch + SCH_OFF_RUNQ_NUM) != 9u64 || !checkLinks(head, 9u32)) { return 4i32 }
+    let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(p + PROC_OFF_DEQUE))
+    var item = 0u64
+    var i = 2u64
+    while (i < 76u64) {
+        let want = rawReadU64(tasks + i * 8u64)
+        if (want != 0u64) {
+            if (i >= 67u64) {
+                item = procGlobalRead(sch, p, false)
+            } else if (runqGrab(dq, unsafe { CPointer<UInt64>(inout item) }, 1u64) != 1u64) {
+                return 5i32
+            }
+            if (item != want) { return 6i32 }
+        }
+        i++
+    }
+    return if (scheduleHasAnyWork(sch) || !checkLinks(head, 0u32)) { 7i32 } else { 0i32 }
+}
+
 func checkLinks(head: UInt64, count: UInt32): Bool {
     var node = head
     var i = 0u32
