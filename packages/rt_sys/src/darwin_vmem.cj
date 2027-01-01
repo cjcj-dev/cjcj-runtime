@@ -6,7 +6,7 @@ package rt_sys
 import rt_asm.*
 
 // =============================================================================
-// Virtual Memory PAL (mmap / mprotect / madvise / Mach VM multi-mapping)
+// Virtual Memory PAL (mmap / mprotect / madvise)
 // =============================================================================
 
 // Packs Darwin `VM_MAKE_TAG(tag)` into the `fd` argument of anonymous `mmap(2)`
@@ -95,6 +95,32 @@ public func sysWrite(fd: Int32, buf: CPointer<UInt8>, count: UInt64): SysResult 
     return if (r >= 0i64) { SysResult.make(r) } else { sysDarwinErrno() }
 }
 
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func darwinAlignUpPage(sizeBytes: UInt64): UInt64 {
+    if (sizeBytes == 0u64) { return 0u64 }
+    let pgMask = DARWIN_DEFAULT_PAGE_SIZE - 1u64
+    let aligned = (sizeBytes + pgMask) & (!pgMask)
+    return if (aligned < sizeBytes) { 0u64 } else { aligned }
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+@Frozen
+func darwinAlignedRange(addr: UInt64, sizeBytes: UInt64): UInt64 {
+    if (addr == 0u64) { return 0u64 }
+    let alignedSize = darwinAlignUpPage(sizeBytes)
+    if (alignedSize == 0u64 || alignedSize > !0u64 - addr) { return 0u64 }
+    return alignedSize
+}
+
 // Reserves address space without committing physical backing (`PROT_NONE | MAP_NORESERVE`).
 // Aligns length up to Darwin's hardware page granularity (16 KiB on Apple Silicon, 4 KiB on x64).
 @When[os == "macOS" || os == "iOS"]
@@ -113,12 +139,11 @@ public func vmemReserve(addrHint: UInt64, sizeBytes: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemReserveTagged(addrHint: UInt64, sizeBytes: UInt64, vmTag: Int32): UInt64 {
-    if (sizeBytes == 0u64) { return 0u64 }
-    let pgMask = DARWIN_DEFAULT_PAGE_SIZE - 1u64
-    let alignedSize = (sizeBytes + pgMask) & (!pgMask)
+    let alignedSize = darwinAlignUpPage(sizeBytes)
+    if (alignedSize == 0u64) { return 0u64 }
+    if (addrHint != 0u64 && alignedSize > !0u64 - addrHint) { return 0u64 }
     let flags = VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE
-    let fd = if (vmTag > 0i32) { darwinVmMakeTag(vmTag) } else { -1i32 }
-    if (alignedSize < sizeBytes) { return 0u64 }
+    let fd = if (vmTag > 0i32 && vmTag <= 255i32) { darwinVmMakeTag(vmTag) } else { -1i32 }
     let r = sysMmap(addrHint, alignedSize, VMEM_PROT_NONE, flags, fd, 0u64)
     if (!r.isOk()) { return 0u64 }
     if (addrHint != 0u64 && r.valU64() != addrHint) {
@@ -134,10 +159,8 @@ public func vmemReserveTagged(addrHint: UInt64, sizeBytes: UInt64, vmTag: Int32)
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemCommitAnon(sizeBytes: UInt64): UInt64 {
-    if (sizeBytes == 0u64) { return 0u64 }
-    let pgMask = DARWIN_DEFAULT_PAGE_SIZE - 1u64
-    let alignedSize = (sizeBytes + pgMask) & (!pgMask)
-    if (alignedSize < sizeBytes) { return 0u64 }
+    let alignedSize = darwinAlignUpPage(sizeBytes)
+    if (alignedSize == 0u64) { return 0u64 }
     let r = sysMmap(0u64, alignedSize, VMEM_PROT_RW,
         VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     return if (r.isOk()) { r.valU64() } else { 0u64 }
@@ -149,17 +172,18 @@ public func vmemCommitAnon(sizeBytes: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemCommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
-    if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    // ZGC BSD pattern (`zPhysicalMemoryBacking_bsd.cpp:106`): commit in-place via
+    let alignedSize = darwinAlignedRange(addr, sizeBytes)
+    if (alignedSize == 0u64) { return false }
+    // ZGC BSD pattern (`zPhysicalMemoryBacking_bsd.cpp:94-112`): commit in-place via
     // `mmap(MAP_FIXED | MAP_ANON | MAP_PRIVATE, PROT_READ | PROT_WRITE)` or `mprotect`.
-    let r = sysMmap(addr, sizeBytes, VMEM_PROT_RW,
+    let r = sysMmap(addr, alignedSize, VMEM_PROT_RW,
         VMEM_MAP_FIXED | VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS,
         darwinVmMakeTag(DARWIN_VM_TAG_CANGJIE_HEAP), 0u64)
     if (r.isOk()) { return true }
-    return sysMprotect(addr, sizeBytes, VMEM_PROT_RW).isOk()
+    return sysMprotect(addr, alignedSize, VMEM_PROT_RW).isOk()
 }
 
-// Releases physical backing pages while keeping virtual reservation (`zPhysicalMemoryBacking_bsd.cpp:144`).
+// Releases physical backing pages while keeping virtual reservation.
 // Uses `MADV_FREE_REUSABLE` (reclaims dirty pages on Darwin), falling back to `MADV_FREE`.
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
@@ -167,23 +191,25 @@ public func vmemCommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemDiscardPages(addr: UInt64, sizeBytes: UInt64): Bool {
-    if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    if (sysMadvise(addr, sizeBytes, VMEM_MADV_FREE_REUSABLE).isOk()) {
+    let alignedSize = darwinAlignedRange(addr, sizeBytes)
+    if (alignedSize == 0u64) { return false }
+    if (sysMadvise(addr, alignedSize, VMEM_MADV_FREE_REUSABLE).isOk()) {
         return true
     }
-    return sysMadvise(addr, sizeBytes, VMEM_MADV_FREE).isOk()
+    return sysMadvise(addr, alignedSize, VMEM_MADV_FREE).isOk()
 }
 
-// Replaces a committed range with a fresh inaccessible reservation. Unlike discard plus guard,
-// one call drops the old VM object, so a later commit can never see its stale contents.
+// Replaces a committed range with a fresh inaccessible reservation (`zPhysicalMemoryBacking_bsd.cpp:137-152`).
+// Unlike discard plus guard, one call drops the old VM object, so a later commit can never see its stale contents.
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemUncommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
-    if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    return sysMmap(addr, sizeBytes, VMEM_PROT_NONE,
+    let alignedSize = darwinAlignedRange(addr, sizeBytes)
+    if (alignedSize == 0u64) { return false }
+    return sysMmap(addr, alignedSize, VMEM_PROT_NONE,
         VMEM_MAP_FIXED | VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE,
         darwinVmMakeTag(DARWIN_VM_TAG_CANGJIE_HEAP), 0u64).isOk()
 }
@@ -194,7 +220,9 @@ public func vmemUncommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemGuardPages(addr: UInt64, sizeBytes: UInt64): Bool {
-    return sysMprotect(addr, sizeBytes, VMEM_PROT_NONE).isOk()
+    let alignedSize = darwinAlignedRange(addr, sizeBytes)
+    if (alignedSize == 0u64) { return false }
+    return sysMprotect(addr, alignedSize, VMEM_PROT_NONE).isOk()
 }
 
 @When[os == "macOS" || os == "iOS"]
@@ -203,5 +231,7 @@ public func vmemGuardPages(addr: UInt64, sizeBytes: UInt64): Bool {
 @NoStackGrow
 @NoWriteBarrierRec
 public func vmemRelease(addr: UInt64, sizeBytes: UInt64): Bool {
-    return addr != 0u64 && sizeBytes != 0u64 && sysMunmap(addr, sizeBytes).isOk()
+    let alignedSize = darwinAlignedRange(addr, sizeBytes)
+    if (alignedSize == 0u64) { return false }
+    return sysMunmap(addr, alignedSize).isOk()
 }
