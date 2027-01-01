@@ -242,7 +242,10 @@ CANGJIE_HOME="$sdk" OUT_DIR="$build/out" CJCJ_TARGET_PLATFORM=linux-x64 \
     CJCJ_LINK_OPTIONS="-Wl,--wrap=calloc,--wrap=free" bash "$build/src/scripts/build_script.sh"
 "$sdk/third_party/llvm/bin/llvm-dis" "$build/out/target/runtime.prelink.bc" -o - |
     python3 "$root/tests/soundness/aliases.py"
+python3 "$root/tests/soundness/symbol_hygiene.py" --root "$root" --out "$build/out" \
+    --nm "$sdk/third_party/llvm/bin/llvm-nm"
 # Give each case a fresh process and a fresh scheduler.
+# The cases are internal symbols, so link the object that still has them global.
 failed=0
 for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
@@ -282,7 +285,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     exclusiveCreateFailure libraryNameAllocFailure futureNodeAllocFailure \
     monitorNodeAllocFailure hookNodeAllocFailure; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
-        -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
+        -Wl,--wrap=calloc,--wrap=free "$build/out/target/runtime.localized.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
         echo "PASS $name"
     else
@@ -299,7 +302,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
 done
 # Negative control: CJCJ_RT_LOCKDEP=strict must trap on AB-BA lock-order inversion.
 "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main=syncLockdepStrictTrap \
-    -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
+    -Wl,--wrap=calloc,--wrap=free "$build/out/target/runtime.localized.o" -lpthread -ldl -o "$build/checks"
 set +e
 timeout 10 "$build/checks" >/dev/null 2>&1
 strict_rc=$?
@@ -425,7 +428,35 @@ nativeThreadThrows 134 signal_handler native escape
 localRegionTasks 0 local_region
 localRegionNativeThreads 0 local_region native
 CASES
-# The same through a signal sent by another process.
+# libc signal functions and runtime handlers, with the runtime linked both ways.
+# A static program that defines a libc name calls itself forever.
+# The allocation wrappers of this build leave __real_* references in the archive.
+mkdir -p "$build/static"
+"$sdk/third_party/llvm/bin/llvm-objcopy" --redefine-sym=__real_calloc=calloc --redefine-sym=__real_free=free \
+    "$build/out/lib/linux_x86_64_cjnative/libcangjie-runtime.a" "$build/static/libcangjie-runtime.a"
+for mode in staticSignalLinkage staticExportedSignalLinkage sharedSignalLinkage; do
+    flags=(--static)
+    linked="$build/static/libcangjie-runtime.a"
+    case $mode in
+        staticExported*) flags+=(--link-options=--export-dynamic) ;;
+        shared*)
+            flags=()
+            linked="$build/out/runtime/lib/linux_x86_64_cjnative/libcangjie-runtime.so" ;;
+    esac
+    # --trace proves that the linker took this runtime, not the one of the SDK.
+    "$sdk/bin/cjc" "$root/tests/soundness/static_signal_linkage.cj" -O2 "${flags[@]}" -L "$(dirname "$linked")" \
+        --link-options=--trace --output-dir "$build" -o "$mode" >"$build/link.log" 2>&1 || true
+    rc=0
+    LD_LIBRARY_PATH="$live_path" timeout -k 1 20 "$build/$mode" >"$build/live.log" 2>&1 || rc=$?
+    if [[ $rc == 0 ]] && grep -qF "$linked" "$build/link.log" && grep -qx ok "$build/live.log"; then
+        echo "PASS $mode"
+    else
+        echo "FAIL $mode ($rc)"
+        cat "$build/link.log" "$build/live.log"
+        failed=1
+    fi
+done
+# A registered handler and a signal sent by another process.
 LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &
 waiter=$!
 for _ in $(seq 100); do

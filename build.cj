@@ -891,20 +891,51 @@ class RuntimeBuild {
         for ((name, implementation) in bindings where isPublicData(name)) {
             localize.add(all: ["--redefine-sym=${name}=${implementation}", "--redefine-sym=${implementation}=${name}"])
         }
-        let merged = "${out}/cjcj-runtime-merged.o"
+        let linked = "${out}/runtime.localized.o"
         localize.add(all: ["--wildcard", "--localize-symbol=__atomic_*", "--localize-symbol=*.ti",
-            "--localize-symbol=cjcj_wrap_*", raw, merged])
+            "--localize-symbol=cjcj_wrap_*", raw, linked])
         run(objcopy, localize)
-        archiveObjects(runtime, list([merged]))
 
         let link = linkCommand()
         link.add(all: ["-shared", "-Wl,-z,defs", "-Wl,--version-script=${root}/src/local_export.map",
-            "-Wl,-soname,libcangjie-runtime.so", merged, "-lc", "-ldl"])
+            "-Wl,-soname,libcangjie-runtime.so", linked, "-lc", "-ldl"])
         if (target.platform.startsWith("linux-")) {
             link.add("-lpthread")
         }
         link.add(all: ["-o", shared])
         clang(link.toArray())
+
+        // local_export.map has no effect on a static link. Give the archive the
+        // same globals as the shared library; a program could otherwise clash
+        // with, or interpose on, every internal name.
+        let merged = "${out}/cjcj-runtime-merged.o"
+        let abi = StringBuilder()
+        for (name in definedSymbols(shared, dynamic: true)) {
+            abi.append("${name}\n")
+        }
+        writeText("${out}/runtime-abi.txt", abi.toString())
+        run(objcopy, list(["--keep-global-symbols=${out}/runtime-abi.txt", linked, merged]))
+        archiveObjects(runtime, list([merged]))
+    }
+
+    prop nm: String {
+        get() {
+            tools.find(["llvm-nm", "nm"], overrides: ["CJCJ_NM", "NM"])
+        }
+    }
+
+    // Global definitions, without symbol versions or archive member headers.
+    func definedSymbols(artifact: String, dynamic!: Bool = false): HashSet<String> {
+        let args = list(["-gj", "--defined-only"])
+        if (dynamic) {
+            args.add("-D")
+        }
+        args.add(artifact)
+        let defined = HashSet<String>()
+        for (line in run(nm, args).split("\n") where !line.trimAscii().isEmpty()) {
+            defined.add(line.trimAscii().split("@")[0])
+        }
+        return defined
     }
 
     func linkCommand(): ArrayList<String> {
@@ -1097,7 +1128,6 @@ class RuntimeBuild {
 
     // The .def is the common ABI manifest. Two loader helpers are PE-only.
     func checkSymbols(artifacts: ArrayList<String>): Unit {
-        let nm = tools.find(["llvm-nm", "nm"], overrides: ["CJCJ_NM", "NM"])
         let exports = ArrayList<String>()
         for (line in readText("${root}/src/windows_x86_64_exports.def").split("\n") where line.startsWith(" ")) {
             let text = line.trimAscii()
@@ -1121,24 +1151,25 @@ class RuntimeBuild {
                     (name.endsWith(".ti") && !name.contains(" "))) {
                     fail("forbidden global in ${artifact}: ${symbol}")
                 }
+                // A static program resolves a versioned libc reference to its own
+                // definition of that name, so the object must not contain one.
+                if (target.kind == "elf" && artifact.endsWith(".a") && symbol.contains("@")) {
+                    fail("versioned reference in ${artifact}: ${symbol}")
+                }
             }
             // PE exports are checked by the SDK's COFF reader. A stripped DLL need
             // not contain an nm symbol table, so verify its import library here.
-            let args = list(["-gj", "--defined-only"])
             var prefix = ""
             if (artifact.endsWith(".dll.a")) {
                 prefix = "__imp_"
-            } else if (artifact.endsWith(".so")) {
-                args.add("-D")
             } else if (artifact.endsWith(".dylib") || (artifact.endsWith("runtime.a") && target.kind == "darwin")) {
                 prefix = "_"
-            } else if (!artifact.endsWith("runtime.a")) {
+            } else if (!artifact.endsWith(".so") && !artifact.endsWith("runtime.a")) {
                 continue
             }
-            args.add(artifact)
-            let defined = HashSet<String>()
-            for (line in run(nm, args).split("\n") where !line.trimAscii().isEmpty()) {
-                defined.add(line.trimAscii().split("@")[0])
+            let defined = definedSymbols(artifact, dynamic: artifact.endsWith(".so"))
+            for (name in ["signal", "sigprocmask"] where defined.contains(prefix + name)) {
+                fail("libc function defined in ${artifact}: ${prefix}${name}")
             }
             for (name in exports where !defined.contains(prefix + name)) {
                 fail("missing ${prefix}${name} in ${artifact}")
