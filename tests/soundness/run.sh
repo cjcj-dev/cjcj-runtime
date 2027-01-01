@@ -282,7 +282,8 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedStartCasBeforeMonitor zgcLocalWriteGenericFullSize darwinUnixPathTruncationCheck \
     lockdepAddressReuseTracking lockdepMovedMutexTracking lockdepRetireCleanup \
     iouringAcceptRearm iouringDrainSingleRecycle \
-    exclusiveCreateFailure libraryNameAllocFailure futureNodeAllocFailure \
+    exclusiveCreateFailure fdManagerCreateFailure recursiveLockCreate \
+    libraryNameAllocFailure futureNodeAllocFailure \
     monitorNodeAllocFailure hookNodeAllocFailure taskLocalPublishFailureRecycle; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/runtime.localized.o" -lpthread -ldl -o "$build/checks"

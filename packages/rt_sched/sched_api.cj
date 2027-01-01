@@ -3,6 +3,7 @@
 package rt_sched
 
 import rt_asm.{asmCallFn3, asmCpuTicks}
+import rt_sys.sysMutexInit
 import rt_mem.{
     rawWriteU8,
     rawReadU32,
@@ -462,7 +463,7 @@ public func schedLiveScheduleTraceEvent(ev: UInt32, skip: Int32, cjt: UInt64, ar
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleRecursiveLockCreate(mutexPtr: UInt64): Int32 {
     if (mutexPtr == 0u64) { return -1i32 }
-    return Int32(rtHook(SCHED_HOOK_PTHREAD_MUTEX_INIT, mutexPtr, 1u64, 0u64, 0u64))
+    return sysMutexInit(mutexPtr, true)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

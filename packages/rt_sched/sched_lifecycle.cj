@@ -72,6 +72,17 @@ func freeScheduleStorage(sch: UInt64): Unit {
     if (sch != 0u64) { schedFree(rawReadU64(sch + SCH_ALLOC_BASE)) }
 }
 
+// Free a schedule that schedLiveScheduleNew has not published yet.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func freeUnpublishedSchedule(sch: UInt64): Unit {
+    let bootstrap = rawReadU64(sch + SCH_OFF_THREAD0)
+    if (bootstrap != 0u64) {
+        cjthreadMemFree(rawReadU64(bootstrap + THR_OFF_CJTHREAD0))
+        schedFree(bootstrap)
+    }
+    freeScheduleStorage(sch)
+}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     let mgr = ensureMgr()
@@ -148,13 +159,19 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     // Init processor group
     let (pGroup, pGroupBase) = schedCallocAligned(UInt64(pnum) * PROC_TOTAL_SIZE, 128u64)
     if (pGroup == 0u64) {
-        let bootstrap = rawReadU64(sch + SCH_OFF_THREAD0)
-        if (bootstrap != 0u64) {
-            cjthreadMemFree(rawReadU64(bootstrap + THR_OFF_CJTHREAD0))
-            schedFree(bootstrap)
-        }
-        freeScheduleStorage(sch)
+        freeUnpublishedSchedule(sch)
         return 0u64
+    }
+    // Nothing below this can fail, so an error leaves no trace of the schedule.
+    if (schType == SCHD_TYPE_DEFAULT && rawReadU64(mgr + MGR_OFF_SCHDFD_MGR) == 0u64) {
+        let sfdMgr = schedLiveSchdfdManagerInit()
+        if (sfdMgr == 0u64) {
+            schedFree(pGroupBase)
+            freeUnpublishedSchedule(sch)
+            return 0u64
+        }
+        rawWriteU64(mgr + MGR_OFF_SCHDFD_MGR, sfdMgr)
+        g_schedManagerAbi.words[52] = sfdMgr
     }
     rawWriteU32(sch + SCH_OFF_UNBOUND_WORKERS, 1u32)
     rawWriteU32(sch + SCH_OFF_PROC_NUM, pnum)
@@ -199,14 +216,9 @@ public func schedLiveScheduleNew(schType: Int32, attr: UInt64): UInt64 {
     if (schType == SCHD_TYPE_DEFAULT) {
         rawWriteU64(mgr + MGR_OFF_DEFAULT_SCH, sch)
         rawWriteU32(mgr + MGR_OFF_INIT, 1u32)
-        // Mirror into ABI-exact CJ_GScheduleManager (defaultSchedule @ +8, schdfdManager @ +416)
+        // Mirror into ABI-exact CJ_GScheduleManager (defaultSchedule @ +8)
         g_schedManagerAbi.words[0] = 1u64
         g_schedManagerAbi.words[1] = sch
-        if (rawReadU64(mgr + MGR_OFF_SCHDFD_MGR) == 0u64) {
-            let sfdMgr = schedLiveSchdfdManagerInit()
-            rawWriteU64(mgr + MGR_OFF_SCHDFD_MGR, sfdMgr)
-            g_schedManagerAbi.words[52] = sfdMgr
-        }
     }
     tlsSetSchedule(sch)
 

@@ -19,7 +19,7 @@ import rt_obj.{
     TYPE_KIND_CLASS, TI64_TYPE_OFFSET, TI64_SUPER_OFFSET, calculateArrayByteSize,
     BitsCursor, StackMapTableView, StackSlotStream, STACKMAP_FORMAT_PURE
 }
-import rt_sched.{MN_DISPATCH, MN_RETURN}
+import rt_sched.{MN_DISPATCH, MN_RETURN, g_schedManagerAbi, schedLiveScheduleRecursiveLockCreate}
 import rt_zgc.{zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, g_cjStoreGoodMask, g_cjLoadBadMask}
 import rt_zgc_cycle.{zRuntimeHeapInit, zMccReadRefField, zSt, zMccInvokeGC, zMccNewObject,
     zRuntimeRegisterRootRange, zRuntimeUnregisterRootRange}
@@ -33,6 +33,7 @@ foreign func __real_calloc(count: UIntNative, size: UIntNative): CPointer<UInt8>
 foreign func __real_free(ptr: CPointer<UInt8>): Unit
 
 var failAllocation = 0i32
+var failSize = 0u64
 var trackSchedule = false
 var descriptor = 0u64
 var metadata = 0u64
@@ -44,6 +45,7 @@ func __wrap_calloc(count: UIntNative, size: UIntNative): CPointer<UInt8> {
         failAllocation--
         if (failAllocation == 0i32) { return CPointer<UInt8>() }
     }
+    if (failSize != 0u64 && UInt64(size) == failSize) { return CPointer<UInt8>() }
     let ptr = unsafe { __real_calloc(count, size) }
     if (trackSchedule) {
         if (descriptor == 0u64) { descriptor = UInt64(ptr.toUIntNative()) }
@@ -1188,4 +1190,35 @@ func taskLocalPublishFailureRecycle(): Int32 {
     let _ = rtApiTaskSlotComplete(slot, 0u64)
     if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 0u64) { return 10i32 }
     return 0i32
+}
+
+@FastNative
+foreign func pthread_mutex_trylock(mutex: UInt64): Int32
+@FastNative
+foreign func pthread_mutex_unlock(mutex: UInt64): Int32
+
+// Without the descriptor manager there is no usable default schedule, so nothing may be published.
+@C
+func fdManagerCreateFailure(): Int32 {
+    failSize = 2088u64
+    if (testSchedule() != 0u64) { return 1 }
+    if (g_schedManagerAbi.words[0] != 0u64 || g_schedManagerAbi.words[1] != 0u64 ||
+        g_schedManagerAbi.words[52] != 0u64) { return 2 }
+    failSize = 0u64
+    let sch = testSchedule()
+    if (sch == 0u64 || g_schedManagerAbi.words[1] != sch) { return 3 }
+    let manager = g_schedManagerAbi.words[52]
+    if (manager == 0u64) { return 4 }
+    if (unsafe { pthread_mutex_trylock(manager) } != 0i32 || unsafe { pthread_mutex_trylock(manager) } == 0i32) { return 5 }
+    return unsafe { pthread_mutex_unlock(manager) }
+}
+
+@C
+func recursiveLockCreate(): Int32 {
+    if (schedLiveScheduleRecursiveLockCreate(0u64) == 0i32) { return 1 }
+    var storage = VArray<UInt64, $16>(repeat: 0u64)
+    let mutex = UInt64(unsafe { CPointer<UInt64>(inout storage).toUIntNative() })
+    if (schedLiveScheduleRecursiveLockCreate(mutex) != 0i32) { return 2 }
+    if (unsafe { pthread_mutex_trylock(mutex) } != 0i32) { return 3 }
+    return unsafe { pthread_mutex_trylock(mutex) }
 }

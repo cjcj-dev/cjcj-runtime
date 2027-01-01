@@ -46,8 +46,6 @@ public const SCHED_HOOK_GET_TASK_RET: UInt64 = 23u64
 public const SCHED_HOOK_READ_ERRNO: UInt64 = 24u64
 public const SCHED_HOOK_WRITE_ERRNO: UInt64 = 25u64
 public const SCHED_HOOK_ABORT: UInt64 = 26u64
-public const SCHED_HOOK_PTHREAD_MUTEX_INIT: UInt64 = 27u64
-public const SCHED_HOOK_PTHREAD_MUTEX_DESTROY: UInt64 = 28u64
 public const SCHED_HOOK_SYSCALL_LIBC: UInt64 = 29u64
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen

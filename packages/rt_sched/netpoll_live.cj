@@ -10,6 +10,7 @@
 package rt_sched
 
 import rt_asm.{asmCallFn3, asmCpuPause}
+import rt_sys.{sysMutexInit, sysMutexDestroy}
 @When[os == "Linux"]
 import rt_sys.{sysEventfd2, EFD_CLOEXEC, EFD_NONBLOCK}
 @When[os != "macOS" && os != "iOS"]
@@ -655,8 +656,7 @@ const SCHDFD_MGR_SIZE: UInt64 = 2088u64
 public func schedLiveSchdfdManagerInit(): UInt64 {
     let mgr = schedCalloc(SCHDFD_MGR_SIZE)
     if (mgr == 0u64) { return 0u64 }
-    let err = rtHook(SCHED_HOOK_PTHREAD_MUTEX_INIT, mgr, 0u64, 0u64, 0u64)
-    if (err != 0u64) {
+    if (sysMutexInit(mgr, false) != 0i32) {
         schedFree(mgr)
         return 0u64
     }
@@ -670,10 +670,12 @@ public func schedLiveFreeSchdfdFd(schdFd: UInt64): UInt64 {
     return 0u64
 }
 
+// Returns 0 or an error number. A manager whose mutex is still held is not freed.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveFreeSchdfdManager(mgr: UInt64): UInt64 {
     if (mgr == 0u64) { return 0u64 }
-    let _ = rtHook(SCHED_HOOK_PTHREAD_MUTEX_DESTROY, mgr, 0u64, 0u64, 0u64)
+    let err = sysMutexDestroy(mgr)
+    if (err != 0i32) { return UInt64(-err) }
     schedFree(mgr)
     return 0u64
 }
