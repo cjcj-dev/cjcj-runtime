@@ -17,6 +17,7 @@ package rt_api
 
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_zgc_cycle.zRuntimeSetGCThreshold
+import rt_sched.{schedLiveSignalAddHandler, schedLiveSignalRemoveHandler}
 import rt_loader.{
     loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
 }
@@ -76,7 +77,6 @@ const API_HOOK_NETPOLL_DEL: UInt64 = 16u64          // (fd, pd, 0, 0) -> rc
 const API_HOOK_REG_STACK_CB: UInt64 = 18u64         // (uFunc, 0, 0, 0) -> 0
 const API_HOOK_REG_ARKVM: UInt64 = 19u64            // (vm, 0, 0, 0) -> 0
 const API_HOOK_TSD_OP: UInt64 = 20u64               // (subOp, a0, a1, 0) -> result
-const API_HOOK_SIGNAL_STACK_OP: UInt64 = 21u64      // (subOp, sig, ptr, 0) -> 0
 const API_HOOK_RELEASE_FREE_HEAP: UInt64 = 22u64    // (keepBytes, 0, 0, 0) -> size_t
 const API_HOOK_DEMANGLE: UInt64 = 23u64             // (funcName, 0, 0, 0) -> char*
 const API_HOOK_DUMP_HEAP: UInt64 = 24u64            // (fd, 0, 0, 0) -> 0
@@ -1270,7 +1270,7 @@ public func rtApiLiveCJThreadGetspecific(key: UInt32): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveAddHandlerToSignalStack(sig: Int32, saPtr: UInt64): UInt64 {
-    return apiHook(API_HOOK_SIGNAL_STACK_OP, 0u64, UInt64(Int64(sig)), saPtr, 0u64)
+    return schedLiveSignalAddHandler(sig, saPtr)
 }
 
 @OverflowWrapping
@@ -1278,7 +1278,7 @@ public func rtApiLiveAddHandlerToSignalStack(sig: Int32, saPtr: UInt64): UInt64 
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveRemoveHandlerFromSignalStack(sig: Int32, fnPtr: UInt64): UInt64 {
-    return apiHook(API_HOOK_SIGNAL_STACK_OP, 1u64, UInt64(Int64(sig)), fnPtr, 0u64)
+    return schedLiveSignalRemoveHandler(sig, fnPtr)
 }
 
 @OverflowWrapping
