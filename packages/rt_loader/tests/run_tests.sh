@@ -5,7 +5,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 sdk="${CJCJ_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME to the SDK under test}}"
 export CANGJIE_HOME="$sdk"
-export LD_LIBRARY_PATH="$sdk/runtime/lib/linux_x86_64_cjnative:$sdk/tools/lib:$sdk/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$sdk/runtime/lib/linux_x86_64_cjnative:$sdk/lib/linux_x86_64_cjnative:$sdk/tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 build="$(mktemp -d "${TMPDIR:-/tmp}/rt_loader.XXXXXX")"
 trap 'rm -rf "$build"' EXIT
 cd "$build"

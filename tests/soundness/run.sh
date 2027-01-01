@@ -238,6 +238,75 @@ if errors:
     sys.exit("FAIL freestandingGlobalsGuard(binary):\n  " + "\n  ".join(errors))
 print("PASS freestandingGlobalsGuard (linux-x64, darwin-arm64, darwin-x64)")
 PY
+# Verify build.cj and build_script.sh never leak SDK third_party/llvm/lib or
+# SDK loader paths into external cross-toolchains that link libLLVM via RUNPATH.
+llvm_soname="$(readelf -d "$sdk/third_party/llvm/lib/libLLVM.so" | sed -nE 's/.*\(SONAME\).*\[([^]]+)\].*/\1/p')"
+if [[ -z "$llvm_soname" ]]; then
+    echo "FAIL externalToolchainLoaderIsolation: missing SONAME on $sdk/third_party/llvm/lib/libLLVM.so" >&2
+    exit 1
+fi
+ext_tc="$build/ext_toolchain"
+mkdir -p "$ext_tc/bin" "$ext_tc/lib" "$ext_tc/custom_lib" "$ext_tc/out"
+cat > "$ext_tc/llvm_stub.c" <<'EOF'
+int cjcjExternalLlvmProbe(void) { return 42; }
+EOF
+cat > "$ext_tc/cross_clang.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern int cjcjExternalLlvmProbe(void);
+int main(int argc, char **argv) {
+    if (cjcjExternalLlvmProbe() != 42) return 99;
+    const char *ldp = getenv("LD_LIBRARY_PATH");
+    const char *expect = getenv("EXPECT_EXT_LD_LIBRARY_PATH");
+    if (expect) {
+        if (!ldp || strcmp(ldp, expect) != 0) {
+            fprintf(stderr, "unexpected LD_LIBRARY_PATH: got '%s', want '%s'\n", ldp ? ldp : "<unset>", expect);
+            return 96;
+        }
+    } else if (ldp != NULL) {
+        fprintf(stderr, "unexpected LD_LIBRARY_PATH: got '%s', want <unset>\n", ldp);
+        return 95;
+    }
+    const char *real = getenv("REAL_EXT_CLANG");
+    if (!real) return 98;
+    argv[0] = (char *)real;
+    execv(real, argv);
+    perror("execv");
+    return 97;
+}
+EOF
+"$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -shared -fPIC "-Wl,-soname,$llvm_soname" \
+    "$ext_tc/llvm_stub.c" -o "$ext_tc/lib/$llvm_soname"
+"$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--enable-new-dtags -Wl,-rpath,'$ORIGIN/../lib' \
+    -L"$ext_tc/lib" "$ext_tc/cross_clang.c" "-l:$llvm_soname" -o "$ext_tc/bin/cross-clang"
+# Positive control: SDK third_party/llvm/lib in LD_LIBRARY_PATH must override RUNPATH and fail with 127.
+set +e
+LD_LIBRARY_PATH="$sdk/third_party/llvm/lib" REAL_EXT_CLANG="$sdk/third_party/llvm/bin/clang" \
+    "$ext_tc/bin/cross-clang" --version >/dev/null 2>&1
+ext_ctrl_rc=$?
+set -e
+if [[ "$ext_ctrl_rc" -ne 127 ]]; then
+    echo "FAIL externalToolchainLoaderIsolation: positive control exited $ext_ctrl_rc (want 127)" >&2
+    exit 1
+fi
+env -u LD_LIBRARY_PATH CANGJIE_HOME="$sdk" REAL_EXT_CLANG="$sdk/third_party/llvm/bin/clang" \
+    bash "$build/src/scripts/build_script.sh" global-asm \
+    ARCH=x86_64 OS=windows TRIPLE=x86_64-w64-mingw32 \
+    SOURCE="$build/src/packages/rt_asm/src/asm/cjstart_x86_64_win.cj" \
+    OUTPUT="$ext_tc/out/clean.o" CLANG="$ext_tc/bin/cross-clang"
+test -s "$ext_tc/out/clean.o"
+env -u LD_LIBRARY_PATH \
+    LD_LIBRARY_PATH="$sdk/third_party/llvm/lib:$ext_tc/custom_lib:$sdk/runtime/lib/linux_x86_64_cjnative" \
+    CANGJIE_HOME="$sdk" REAL_EXT_CLANG="$sdk/third_party/llvm/bin/clang" \
+    EXPECT_EXT_LD_LIBRARY_PATH="$ext_tc/custom_lib" \
+    bash "$build/src/scripts/build_script.sh" global-asm \
+    ARCH=x86_64 OS=windows TRIPLE=x86_64-w64-mingw32 \
+    SOURCE="$build/src/packages/rt_asm/src/asm/cjstart_x86_64_win.cj" \
+    OUTPUT="$ext_tc/out/filtered.o" CLANG="$ext_tc/bin/cross-clang"
+test -s "$ext_tc/out/filtered.o"
+echo "PASS externalToolchainLoaderIsolation ($llvm_soname)"
 CANGJIE_HOME="$sdk" OUT_DIR="$build/out" CJCJ_TARGET_PLATFORM=linux-x64 \
     CJCJ_LINK_OPTIONS="-Wl,--wrap=calloc,--wrap=free" bash "$build/src/scripts/build_script.sh"
 "$sdk/third_party/llvm/bin/llvm-dis" "$build/out/target/runtime.prelink.bc" -o - |

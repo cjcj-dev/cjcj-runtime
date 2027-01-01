@@ -11,7 +11,7 @@ trap 'rm -rf "${B}"' EXIT
 
 # A bootstrap SDK may need the newly built runtime to host the test executable.
 runtime_dir="${CJCJ_TEST_RUNTIME_DIR:-${SDK_DIR}/runtime/lib/linux_x86_64_cjnative}"
-export LD_LIBRARY_PATH="${runtime_dir}:${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${SDK_DIR}/tools/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${runtime_dir}:${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/lib/linux_x86_64_cjnative:${SDK_DIR}/tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CJC="${SDK_DIR}/bin/cjc"
 OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
 [ -x "${OBJDUMP}" ] || OBJDUMP=objdump

@@ -7,7 +7,7 @@ SDK_DIR="${CANGJIE_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME}}"
 CJC="${CJC:-${SDK_DIR}/bin/cjc}"
 CLANG="${CLANG:-${SDK_DIR}/third_party/llvm/bin/clang}"
 export CANGJIE_HOME="${CANGJIE_HOME:-${SDK_DIR}}"
-export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/lib/linux_x86_64_cjnative:${SDK_DIR}/tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 fail() { printf 'XPLAT_L0_CONTRACT FAIL: %s\n' "$1" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "missing tool: $1"; }

@@ -13,7 +13,7 @@ ASM_DIR="${ROOT_DIR}/packages/rt_asm/src/asm"
 TEST_DIR="${ROOT_DIR}/packages/rt_asm/tests"
 
 export CANGJIE_HOME="${SDK_DIR}"
-export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/third_party/llvm/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative:${SDK_DIR}/lib/linux_x86_64_cjnative:${SDK_DIR}/tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rt_asm_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT

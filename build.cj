@@ -100,10 +100,12 @@ func list(items: Array<String>): ArrayList<String> {
 // Keep the number of concurrent tools within cjpm's job budget.
 let SLOTS = Semaphore(Int64.tryParse(env("NUM_JOBS")) ?? 8)
 
-func run(tool: String, args: Collection<String>, cwd!: String = "."): String {
+func runProcess(tool: String, args: Collection<String>, cwd!: String = ".",
+    environment!: ?Map<String, String> = None): String {
     SLOTS.acquire()
     try {
-        let (rc, out, err) = executeWithOutput(tool, args.toArray(), workingDirectory: Path(cwd))
+        let (rc, out, err) = executeWithOutput(tool, args.toArray(), workingDirectory: Path(cwd),
+            environment: environment)
         if (rc != 0) {
             fail("${tool} exited with ${rc}\n${String.join(args.toArray(), delimiter: " ")}\n${String.fromUtf8(out)}${String.fromUtf8(err)}")
         }
@@ -111,6 +113,69 @@ func run(tool: String, args: Collection<String>, cwd!: String = "."): String {
     } finally {
         SLOTS.release()
     }
+}
+
+func stripTrailingSeparators(path: String): String {
+    var text = path
+    while (text.size > 1 && (text.endsWith("/") || (HOST_OS == "windows" && text.endsWith("\\")))) {
+        text = text[0..text.size - 1]
+    }
+    return text
+}
+
+func canonicalPath(path: String): String {
+    try {
+        return stripTrailingSeparators(canonicalize(path).toString())
+    } catch (_: Exception) {
+        return ""
+    }
+}
+
+func isUnderDir(path: String, dir: String): Bool {
+    let base = stripTrailingSeparators(dir)
+    if (path == base || path.startsWith("${base}/") || (HOST_OS == "windows" && path.startsWith("${base}\\"))) {
+        return true
+    }
+    let realPath = canonicalPath(path)
+    let realBase = canonicalPath(base)
+    if (realPath.isEmpty() || realBase.isEmpty()) {
+        return false
+    }
+    return realPath == realBase || realPath.startsWith("${realBase}/") ||
+        (HOST_OS == "windows" && realPath.startsWith("${realBase}\\"))
+}
+
+func joinSearchPath(entries: Array<String>, existing: String, exclude!: Array<String> = []): String {
+    let seen = HashSet<String>()
+    let blocked = HashSet<String>()
+    for (path in exclude where !path.isEmpty()) {
+        let clean = stripTrailingSeparators(path)
+        blocked.add(clean)
+        let real = canonicalPath(clean)
+        if (!real.isEmpty()) {
+            blocked.add(real)
+        }
+    }
+    let result = ArrayList<String>()
+    let append = {raw: String =>
+        let item = stripTrailingSeparators(raw.trimAscii())
+        if (item.isEmpty() || blocked.contains(item) || seen.contains(item)) {
+            return
+        }
+        let real = canonicalPath(item)
+        if (!real.isEmpty() && blocked.contains(real)) {
+            return
+        }
+        seen.add(item)
+        result.add(item)
+    }
+    for (entry in entries) {
+        append(entry)
+    }
+    for (entry in existing.split(PATH_LIST_SEPARATOR)) {
+        append(entry)
+    }
+    return String.join(result.toArray(), delimiter: PATH_LIST_SEPARATOR)
 }
 
 func filesUnder(dir: String, recursive!: Bool = false): ArrayList<String> {
@@ -218,22 +283,87 @@ func selectTarget(): Target {
 class Tools {
     let sdk: String
     let llvm: String
+    let externalEnvironment: ?Map<String, String>
 
     init() {
+        let callerHome = stripTrailingSeparators(env("CANGJIE_HOME"))
         let root = env("CJPM_SDK_ROOT")
-        sdk = if (root.isEmpty()) { env("CANGJIE_HOME") } else { root }
+        sdk = stripTrailingSeparators(if (root.isEmpty()) { callerHome } else { root })
         if (sdk.isEmpty() || !exists("${sdk}/bin/cjc${EXE}")) {
             fail("no Cangjie SDK with bin/cjc at '${sdk}'; set CANGJIE_HOME")
         }
         llvm = "${sdk}/third_party/llvm"
         // The SDK that runs this script may differ from the SDK that compiles the runtime.
         setVariable("CANGJIE_HOME", sdk)
-        if (HOST_OS != "windows") {
-            let name = if (HOST_OS == "darwin") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }
-            let hostArch = if (HOST_OS == "darwin" && HOST_ARCH == "aarch64") { "arm64" } else { HOST_ARCH }
-            setVariable(name,
-                "${sdk}/runtime/lib/${HOST_OS}_${hostArch}_cjnative:${sdk}/tools/lib:${llvm}/lib:${env(name)}")
+        if (HOST_OS == "windows") {
+            externalEnvironment = None
+            return
         }
+        let loaderVar = if (HOST_OS == "darwin") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }
+        let hostArch = if (HOST_OS == "darwin" && HOST_ARCH == "aarch64") { "arm64" } else { HOST_ARCH }
+        let tuple = "${HOST_OS}_${hostArch}_cjnative"
+        let callerLoader = env(loaderVar)
+        let sdkLibDirs = list([
+            "${sdk}/runtime/lib/${tuple}",
+            "${sdk}/lib/${tuple}",
+            "${sdk}/tools/lib",
+            "${llvm}/lib"
+        ])
+        let excludedLlvmDirs = list(["${llvm}/lib"])
+        if (!callerHome.isEmpty() && callerHome != sdk) {
+            sdkLibDirs.add(all: [
+                "${callerHome}/runtime/lib/${tuple}",
+                "${callerHome}/lib/${tuple}",
+                "${callerHome}/tools/lib",
+                "${callerHome}/third_party/llvm/lib"
+            ])
+            excludedLlvmDirs.add("${callerHome}/third_party/llvm/lib")
+        }
+        // External cross-toolchains (such as llvm-mingw or host clang) embed
+        // their own $ORIGIN RUNPATH and must not inherit SDK loader directories.
+        let extEnv = HashMap<String, String>()
+        for ((key, value) in getVariables() where !key.isEmpty() && !key.contains("=")) {
+            extEnv[key] = value
+        }
+        let cleanExternalLoader = joinSearchPath([], callerLoader, exclude: sdkLibDirs.toArray())
+        if (cleanExternalLoader.isEmpty()) {
+            extEnv.remove(loaderVar)
+        } else {
+            extEnv[loaderVar] = cleanExternalLoader
+        }
+        externalEnvironment = Some(extEnv)
+
+        // On Linux, SDK cjc and third_party/llvm/bin/* already embed $ORIGIN
+        // RUNPATH for third_party/llvm/lib. Keep third_party/llvm/lib out of
+        // LD_LIBRARY_PATH so SDK libLLVM.so never overrides external ELF tools.
+        let sdkLoader = if (HOST_OS == "darwin") {
+            joinSearchPath([
+                "${sdk}/runtime/lib/${tuple}",
+                "${sdk}/lib/${tuple}",
+                "${sdk}/tools/lib",
+                "${llvm}/lib"
+            ], callerLoader)
+        } else {
+            joinSearchPath([
+                "${sdk}/runtime/lib/${tuple}",
+                "${sdk}/lib/${tuple}",
+                "${sdk}/tools/lib"
+            ], callerLoader, exclude: excludedLlvmDirs.toArray())
+        }
+        if (sdkLoader.isEmpty()) {
+            removeVariable(loaderVar)
+        } else {
+            setVariable(loaderVar, sdkLoader)
+        }
+    }
+
+    func isSdkTool(tool: String): Bool {
+        isUnderDir(tool, sdk) || isUnderDir(tool, llvm)
+    }
+
+    func run(tool: String, args: Collection<String>, cwd!: String = ".", sdkTool!: Bool = false): String {
+        let toolEnv: ?Map<String, String> = if (sdkTool || isSdkTool(tool)) { None } else { externalEnvironment }
+        return runProcess(tool, args, cwd: cwd, environment: toolEnv)
     }
 
     func find(names: Array<String>, overrides!: Array<String> = []): String {
@@ -317,7 +447,7 @@ class GlobalAsm {
         }
         args.add(all: [source, "-o", "input.bc"])
         removeIfExists("${work}/input.bc")
-        run(tools.frontend, args, cwd: work)
+        tools.run(tools.frontend, args, cwd: work, sdkTool: true)
         let body = rewrite(moduleAsm("${work}/input.bc", source, vocabulary))
 
         let text = StringBuilder()
@@ -351,13 +481,13 @@ class GlobalAsm {
             }
         }
         compile.add(all: ["-Wno-override-module", "-fno-addrsig", "-x", "ir", "-c", "${work}/asm.ll", "-o", output])
-        run(tools.clang, compile)
+        tools.run(tools.clang, compile)
     }
 
     // llvm-dis prints all assembly as one block of quoted lines. Preserve LLVM's
     // own escaping (including macro backslashes, quotes and literal dollar signs).
     func moduleAsm(bitcode: String, source: String, vocabulary: Bool): ArrayList<String> {
-        run(tools.find(["llvm-dis"]), list([bitcode, "-o", "${bitcode}.ll"]))
+        tools.run(tools.find(["llvm-dis"]), list([bitcode, "-o", "${bitcode}.ll"]))
         let ir = readText("${bitcode}.ll")
         let start = ir.indexOf("\nmodule asm\n") ?? fail("no module asm for ${source} (${arch}, ${os})")
         let end = ir.indexOf("\n\n", start) ?? fail("unterminated assembly block in ${source}")
@@ -471,7 +601,7 @@ class GlobalAsm {
     }
 
     func targetHeader(work: String): String {
-        run(tools.find(["llvm-dis"]), list([ltoModule, "-o", "${work}/package.ll"]))
+        tools.run(tools.find(["llvm-dis"]), list([ltoModule, "-o", "${work}/package.ll"]))
         let header = StringBuilder()
         var found = 0
         for (line in readText("${work}/package.ll").split("\n") where found < 2) {
@@ -650,7 +780,7 @@ class RuntimeBuild {
         }
         args.add(all: packageSources(name))
         args.add(all: ["--import-path", out, "--output-type=staticlib", "-o", archive(name)])
-        run(cjc, args, cwd: out)
+        tools.run(cjc, args, cwd: out, sdkTool: true)
         copy("${out}/${name}.cjo", to: "${moduleDir}/${name}.cjo", overwrite: true)
     }
 
@@ -658,7 +788,7 @@ class RuntimeBuild {
         let command = list(["--target=${target.triple}"])
         command.add(all: targetFlags)
         command.add(all: args)
-        run(tools.clang, command)
+        tools.run(tools.clang, command)
     }
 
     func globalAsm(source: String, output: String, flags!: Array<String> = [], cfg!: String = "", layout!: Bool = false,
@@ -679,7 +809,7 @@ class RuntimeBuild {
         removeIfExists(path)
         let args = list(["rcs", path])
         args.add(all: objects)
-        run(archiver, args)
+        tools.run(archiver, args)
     }
 
     prop archiver: String {
@@ -813,7 +943,7 @@ class RuntimeBuild {
         start {
             clang(["-Wno-override-module", "-fno-addrsig", "-O2", "-x", "ir", "-c", "${out}/bounds.ll", "-o",
                 "${out}/bounds.o"])
-            run(objcopy, list(["--set-section-flags=.cjnative.start=readonly",
+            tools.run(objcopy, list(["--set-section-flags=.cjnative.start=readonly",
                 "--set-section-flags=.cjnative.end=readonly", "${out}/bounds.o", "${libDir}/cjNativeStartAndEnd.o"]))
         }
         for (name in ["cjstart", "cjpgo"]) {
@@ -883,7 +1013,7 @@ class RuntimeBuild {
         merge.add(all: asmObjects)
         let raw = "${out}/runtime.unlocalized.o"
         merge.add(all: ["-o", raw])
-        run(tools.find(["ld.lld", "ld"], overrides: ["CJCJ_LD"]), merge)
+        tools.run(tools.find(["ld.lld", "ld"], overrides: ["CJCJ_LD"]), merge)
 
         // lld --defsym does not propagate st_size. Swap the two names
         // after resolution so the public data symbol has its real ABI size.
@@ -894,7 +1024,7 @@ class RuntimeBuild {
         let linked = "${out}/runtime.localized.o"
         localize.add(all: ["--wildcard", "--localize-symbol=__atomic_*", "--localize-symbol=*.ti",
             "--localize-symbol=cjcj_wrap_*", raw, linked])
-        run(objcopy, localize)
+        tools.run(objcopy, localize)
 
         let link = linkCommand()
         link.add(all: ["-shared", "-Wl,-z,defs", "-Wl,--version-script=${root}/src/local_export.map",
@@ -914,7 +1044,7 @@ class RuntimeBuild {
             abi.append("${name}\n")
         }
         writeText("${out}/runtime-abi.txt", abi.toString())
-        run(objcopy, list(["--keep-global-symbols=${out}/runtime-abi.txt", linked, merged]))
+        tools.run(objcopy, list(["--keep-global-symbols=${out}/runtime-abi.txt", linked, merged]))
         archiveObjects(runtime, list([merged]))
     }
 
@@ -932,7 +1062,7 @@ class RuntimeBuild {
         }
         args.add(artifact)
         let defined = HashSet<String>()
-        for (line in run(nm, args).split("\n") where !line.trimAscii().isEmpty()) {
+        for (line in tools.run(nm, args).split("\n") where !line.trimAscii().isEmpty()) {
             defined.add(line.trimAscii().split("@")[0])
         }
         return defined
@@ -956,19 +1086,19 @@ class RuntimeBuild {
         }
         whole.add(all: asmModules)
         whole.add(all: ["-o", "${out}/runtime.bc"])
-        run(tools.find(["llvm-link"]), whole)
+        tools.run(tools.find(["llvm-link"]), whole)
         // Run the cjc --lto=full prelink pass *after* llvm-link. Otherwise
         // CJFillMetadata treats imported rt_loader calls as read-only and
         // removes loaderSetRuntimeHook before its definition is visible.
         let opt = tools.find(["opt"])
-        run(opt, list(["-load-pass-plugin=${plugin}", "-passes=cangjie-lto-prelink", "--cj-disable-lto-reflection",
+        tools.run(opt, list(["-load-pass-plugin=${plugin}", "-passes=cangjie-lto-prelink", "--cj-disable-lto-reflection",
             "--cangjie-lto", "${out}/runtime.bc", "-o", "${out}/runtime.prelink.bc"]))
         // This freestanding frontend has no @NoInline annotation. Keep the
         // relocation frame out of the leaf even at the runtime's LTO threshold.
-        run(opt, list(["-O3", "-inline-threshold=450",
+        tools.run(opt, list(["-O3", "-inline-threshold=450",
             "-force-attribute=_CN12rt_zgc_cycle20zMccReadRefFieldSlowHmmmm:noinline", "${out}/runtime.prelink.bc", "-o",
             "${out}/runtime.opt.bc"]))
-        run(tools.find(["llc"]), list(["-O3", "-frame-pointer=all", "-relocation-model=pic", "-filetype=obj",
+        tools.run(tools.find(["llc"]), list(["-O3", "-frame-pointer=all", "-relocation-model=pic", "-filetype=obj",
             "${out}/runtime.opt.bc", "-o", "${out}/runtime.lto.o"]))
         return "${out}/runtime.lto.o"
     }
@@ -1074,9 +1204,9 @@ class RuntimeBuild {
             members.add(archive(name))
         }
         members.add(all: asmObjects)
-        run(archiver, members)
-        run(objcopy, list(["--redefine-syms=${out}/native-symbols.txt", raw, runtime]))
-        run(archiver, list(["s", runtime]))
+        tools.run(archiver, members)
+        tools.run(objcopy, list(["--redefine-syms=${out}/native-symbols.txt", raw, runtime]))
+        tools.run(archiver, list(["s", runtime]))
 
         let link = linkCommand()
         if (target.kind == "darwin") {
@@ -1086,7 +1216,7 @@ class RuntimeBuild {
             let query = list(["--target=${target.triple}"])
             query.add(all: targetFlags)
             query.add("--print-libgcc-file-name")
-            let builtins = run(tools.clang, query).trimAscii()
+            let builtins = tools.run(tools.clang, query).trimAscii()
             let importLibrary = "${sharedDir}/libcangjie-runtime.dll.a"
             artifacts.add(importLibrary)
             // No CRT constructors. The runtime is initialized explicitly by InitCJRuntime.
@@ -1122,7 +1252,7 @@ class RuntimeBuild {
         copy(archive("rt_wasm"), to: runtime, overwrite: true)
         let args = list(["rcs", runtime])
         args.add(all: objects)
-        run(archiver, args)
+        tools.run(archiver, args)
         copy(runtime, to: "${sharedDir}/libcangjie-runtime.a", overwrite: true)
     }
 
@@ -1142,7 +1272,7 @@ class RuntimeBuild {
             }
         }
         for (artifact in artifacts) {
-            for (line in run(nm, list(["-gj", artifact])).split("\n")) {
+            for (line in tools.run(nm, list(["-gj", artifact])).split("\n")) {
                 let symbol = line.trimAscii()
                 let name = if (symbol.startsWith("__imp_")) { symbol["__imp_".size..] } else { symbol }
                 let bare = if (name.startsWith("_")) { name[1..] } else { name }
@@ -1275,11 +1405,11 @@ func lowerOne(arguments: Array<String>): Unit {
     }
     let option = {name: String => options.get(name) ?? ""}
     let root = packageRoot()
-    let arch = option("ARCH")
-    let unit = GlobalAsm(root, Tools(), arch, option("OS"), option("TRIPLE"))
     if (!option("CLANG").isEmpty()) {
         setVariable("CJCJ_CLANG", option("CLANG"))
     }
+    let arch = option("ARCH")
+    let unit = GlobalAsm(root, Tools(), arch, option("OS"), option("TRIPLE"))
     unit.cfg = option("CFG")
     unit.layout = option("LAYOUT") == "ON"
     unit.flags.add(all: words(option("FLAGS")))
