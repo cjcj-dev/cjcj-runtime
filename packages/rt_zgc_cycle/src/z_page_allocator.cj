@@ -15,6 +15,8 @@
 package rt_zgc_cycle
 
 import rt_sys.{vmemCommitReserved, vmemDiscardPages, vmemGuardPages}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.vmemUncommitReserved
 import rt_mem.{
     rawMemSet, intrusiveListFirst, intrusiveListLast, intrusiveListNext, atomicLoadU64, atomicStoreU64, atomicFetchAddU64,
     atomicFetchSubU64, MEMORY_ORDER_ACQUIRE, MEMORY_ORDER_RELEASE
@@ -334,7 +336,16 @@ func zUncommitPages(addr: UInt64, sizeBytes: UInt64): Bool {
     return vmemDiscardPages(addr, sizeBytes)
 }
 
-@When[os != "Windows"]
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zUncommitPages(addr: UInt64, sizeBytes: UInt64): Bool {
+    return vmemUncommitReserved(addr, sizeBytes)
+}
+
+@When[os != "Windows" && os != "macOS" && os != "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

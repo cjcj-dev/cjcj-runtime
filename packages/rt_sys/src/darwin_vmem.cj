@@ -174,6 +174,20 @@ public func vmemDiscardPages(addr: UInt64, sizeBytes: UInt64): Bool {
     return sysMadvise(addr, sizeBytes, VMEM_MADV_FREE).isOk()
 }
 
+// Replaces a committed range with a fresh inaccessible reservation. Unlike discard plus guard,
+// one call drops the old VM object, so a later commit can never see its stale contents.
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func vmemUncommitReserved(addr: UInt64, sizeBytes: UInt64): Bool {
+    if (addr == 0u64 || sizeBytes == 0u64) { return false }
+    return sysMmap(addr, sizeBytes, VMEM_PROT_NONE,
+        VMEM_MAP_FIXED | VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE,
+        darwinVmMakeTag(DARWIN_VM_TAG_CANGJIE_HEAP), 0u64).isOk()
+}
+
 @When[os == "macOS" || os == "iOS"]
 @OverflowWrapping
 @NoHeapAlloc
