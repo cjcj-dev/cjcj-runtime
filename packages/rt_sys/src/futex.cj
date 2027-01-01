@@ -172,6 +172,7 @@ public func osAddrWakeAll32(uaddr: CPointer<UInt32>): Int32 {
 }
 
 // Raw-address futex wait/wake helpers for runtime schedulers and signal dispatchers.
+@When[os == "Linux" || env == "ohos"]
 @FastNative
 foreign func cj_sys_syscall6(
     nr: Int64,
@@ -183,6 +184,7 @@ foreign func cj_sys_syscall6(
     a5: Int64
 ): Int64
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -216,15 +218,33 @@ public func sysFutexWaitRelNanos(uaddr: UInt64, expected: UInt32, timeoutNs: UIn
     return -err
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
 public func sysFutexWakeAddr(uaddr: UInt64, maxWake: Int32): Int32 {
-    let raw = sysSyscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(FUTEX_WAKE_PRIVATE), Int64(maxWake), 0, 0, 0).raw
-    if (raw < 0 && raw >= -4095) {
-        return Int32(raw)
-    }
-    return Int32(raw)
+    return Int32(sysSyscall6(SYS_NR_FUTEX, Int64(uaddr), Int64(FUTEX_WAKE_PRIVATE), Int64(maxWake), 0, 0, 0).raw)
+}
+
+// A zero timeout waits without a deadline on every target.
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysFutexWaitRelNanos(uaddr: UInt64, expected: UInt32, timeoutNs: UInt64): Int32 {
+    return osAddrWait32(unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(uaddr)) }, expected, timeoutNs)
+}
+
+@When[os != "Linux" && env != "ohos"]
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func sysFutexWakeAddr(uaddr: UInt64, maxWake: Int32): Int32 {
+    if (maxWake <= 0i32) { return 0i32 }
+    let word = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(uaddr)) }
+    return if (maxWake == 1i32) { osAddrWakeOne32(word) } else { osAddrWakeAll32(word) }
 }

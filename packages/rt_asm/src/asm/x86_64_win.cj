@@ -154,25 +154,9 @@ globalAsm(#"
     .bss
     .p2align 3
 g_cj_safepoint_handler: .quad 0
-g_cj_win_syscall_hook:  .quad 0
 
     .text
     .p2align 4, 0x90
-
-// =============================================================================
-// 1. Syscall Shim (Win64 has no Linux syscall ABI, dispatch optional hook or -ENOSYS)
-// =============================================================================
-
-    FnOpU   cj_win_set_syscall_hook, movq %rcx, g_cj_win_syscall_hook(%rip)
-
-    FnU     cj_sys_syscall6
-    movq    g_cj_win_syscall_hook(%rip), %rax
-    testq   %rax, %rax
-    jz      .Lwin_nosys
-    jmpq    *%rax
-.Lwin_nosys:
-    movq    $-38, %rax
-    retq
 
 // =============================================================================
 // 2. Cooperative Context Init & Swap (`cj_ctx_init`, `cj_ctx_swap`)

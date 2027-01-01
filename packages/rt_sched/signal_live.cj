@@ -20,13 +20,12 @@ import rt_sys.{
     DARWIN_SA_RESTART as SA_RESTART, DARWIN_SA_NODEFER as SA_NODEFER, DARWIN_SA_RESETHAND as SA_RESETHAND
 }
 import rt_sys.{
-    SYS_NR_RT_SIGPROCMASK,
-    sysSyscall4,
     sysFutexWaitRelNanos,
     sysFutexWakeAddr,
     sysGetPid,
     sysGetTid,
-    sysTgkill
+    sysRaise,
+    sysUnblockSignal
 }
 import rt_mem.{
     rawReadU32,
@@ -304,7 +303,7 @@ func raiseDefaultAsSafe(sig: Int32): Unit {
     let dflAddr = UInt64(unsafe { CPointer<UInt8>(inout dfl).toUIntNative() })
     rawWriteU64(dflAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
     let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), dflAddr, 0u64, 0u64)
-    let _ = sysTgkill(sysGetPid(), sysGetTid(), sig)
+    let _ = sysRaise(sig)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -589,15 +588,11 @@ public func schedLiveSigprocmask(how: Int32, newSet: UInt64, oldSet: UInt64): In
 
 // Pure-Cangjie `CJ_MCC_AddSignalHandler` (`CompilerCalls.cpp:832-846`):
 // Unblocks `SIGPIPE` before installing a user handler on `SIGPIPE`, then pushes
-// `saPtr` onto the per-signal handler stack. Uses direct Linux `rt_sigprocmask`
-// so it works with zero C++ dependencies.
+// `saPtr` onto the per-signal handler stack.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveMccAddSignalHandler(sig: Int32, saPtr: UInt64): UInt64 {
     if (sig == SIG_PIPE) {
-        var mask: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
-        let maskAddr = UInt64(unsafe { CPointer<UInt8>(inout mask).toUIntNative() })
-        sigSetAddBit(maskAddr, SIG_PIPE)
-        let _ = sysSyscall4(SYS_NR_RT_SIGPROCMASK, Int64(SIG_UNBLOCK), Int64(maskAddr), 0, 8)
+        let _ = sysUnblockSignal(SIG_PIPE)
     }
     return schedLiveSignalAddHandler(sig, saPtr)
 }

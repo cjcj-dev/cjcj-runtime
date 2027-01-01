@@ -6,8 +6,6 @@ import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
 import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.sysThreadCreate
-@When[os == "Windows"]
-import rt_sys.winInstallSchedulerPal
 import rt_obj.stateWordBitsTypeInfoAddr
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSuspendSafe, syncReleaseCarrier}
 import rt_sched.{
@@ -191,8 +189,6 @@ func rtSelectMnCoStackKB(rawKB: UInt64, sizeKB: UInt64, apiKB: UInt64, imgStackG
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartMn(execute: UInt64): Int32 {
-    @When[os == "Windows"]
-    let _ = winInstallSchedulerPal()
     var key: VArray<UInt8, $15> = [99,106,80,114,111,99,101,115,115,111,114,78,117,109,0]
     let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
     var n = if (val == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(val) }

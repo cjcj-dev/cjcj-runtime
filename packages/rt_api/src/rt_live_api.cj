@@ -20,12 +20,12 @@ import rt_zgc_cycle.zRuntimeSetGCThreshold
 import rt_loader.{
     loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
 }
+@When[os != "Windows"]
+import rt_sys.{sysKill, sysRaise}
 import rt_sys.{
     SYS_ETIMEDOUT,
     sysGetPid,
     sysGetTid,
-    sysKill,
-    sysTgkill,
     osAddrWait32,
     osAddrWaitTimed32,
     osAddrWakeAll32,
@@ -1424,7 +1424,7 @@ func rtApiSignalKillPal(pid: Int32, sig: Int32): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func rtApiSignalRaisePal(sig: Int32): UInt64 {
-    let r = sysTgkill(sysGetPid(), sysGetTid(), sig)
+    let r = sysRaise(sig)
     return if (r.isOk()) { 0u64 } else { 1u64 }
 }
 

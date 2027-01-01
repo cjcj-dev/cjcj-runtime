@@ -130,6 +130,7 @@ public type CjSafepointFrame = CjSafepointFrameA64
 // 2. Foreign Declarations (assembly and LLVM IR entry points)
 // =============================================================================
 
+@When[os == "Linux" || env == "ohos"]
 @FastNative
 foreign func cj_sys_syscall6(
     nr: Int64,
@@ -253,6 +254,7 @@ foreign func cj_call_fn3_with_tls(fnAddr: UInt64, a0: UInt64, a1: UInt64, a2: UI
 // 3. Exported Zero-Allocation Pure-Cangjie L0a Wrappers
 // =============================================================================
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

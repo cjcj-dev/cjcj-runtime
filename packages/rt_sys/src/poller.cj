@@ -210,6 +210,7 @@ public func sysEpollPwaitRaw(epfd: Int32, eventsAddr: UInt64, maxEvents: Int32, 
     return sysSyscall6(SYS_NR_EPOLL_PWAIT, Int64(epfd), Int64(eventsAddr), Int64(maxEvents), Int64(timeoutMs), 0, 8)
 }
 
+@When[os == "Linux" || env == "ohos"]
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow

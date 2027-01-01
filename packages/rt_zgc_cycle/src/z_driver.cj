@@ -40,10 +40,10 @@ import rt_sched.{
 }
 
 @When[os == "Windows"]
-import rt_sys.{sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle, sysWinProcessorCount}
+import rt_sys.{sysOsThreadCreateCrt, sysOsThreadJoin, winCloseHandle}
 @When[os == "macOS" || os == "iOS"]
-import rt_sys.{sysDarwinCpuCount, sysThreadCreate}
-import rt_sys.{osAddrWait32, osAddrWakeOne32, osAddrWakeAll32, sysSchedGetAffinity}
+import rt_sys.{sysThreadCreate}
+import rt_sys.{osAddrWait32, osAddrWakeOne32, osAddrWakeAll32, sysCpuCount}
 import rt_mem.{atomicLoadAcquireU32, atomicStoreReleaseU32, atomicFetchAddU64, atomicCasValU64, futexMutexLock, futexMutexUnlock}
 import rt_zgc.{zMarkTlsCreate, zMarkTlsDestroy, zU64ToU64Ptr}
 
@@ -95,33 +95,6 @@ func zThreadJoin(id: UInt64): Unit {
 func zThreadJoin(id: UInt64): Unit {
     if (sysOsThreadJoin(id, 0xffffffffu32) != 0i32) { cjTrap() }
     let _ = winCloseHandle(id)
-}
-
-@When[os == "Windows"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zCpuCount(): UInt64 { return UInt64(sysWinProcessorCount()) }
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zCpuCount(): UInt64 { return UInt64(sysDarwinCpuCount()) }
-
-@When[os != "Windows" && os != "macOS" && os != "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zCpuCount(): UInt64 {
-    var mask = VArray<UInt8, $128>(repeat: 0u8)
-    let result = sysSchedGetAffinity(0i32, 128u64, unsafe { CPointer<UInt8>(inout mask) })
-    if (!result.isOk()) { return 0u64 }
-    var count = 0u64
-    var i = 0i64
-    while (i < 128i64) {
-        var bits = mask[i]
-        while (bits != 0u8) {
-            bits = bits & (bits - 1u8)
-            count += 1u64
-        }
-        i += 1
-    }
-    return count
 }
 
 // Heap-owned driver and up to seven helpers. The driver participates as worker zero.
@@ -268,7 +241,7 @@ func zStartDriver(h: UInt64): Unit {
     if (zLdAcq(h + ZH_DRIVER) != 0u64) { return }
     let driver = zThreadStart(zDriverMain, h)
     if (driver == 0u64) { return }
-    let n = zCpuCount() >> 2u64
+    let n = UInt64(sysCpuCount()) >> 2u64
     let total = if (n < 2u64) { 2u64 } else if (n > Z_STRIPES) { Z_STRIPES } else { n }
     var i = 1u64
     while (i < total) {

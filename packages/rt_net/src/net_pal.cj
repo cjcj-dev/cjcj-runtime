@@ -12,13 +12,10 @@ import rt_sys.{
     SysResult,
     SYS_EINTR,
     SYS_EINVAL,
-    sysClose,
-    sysSyscall2,
-    sysSyscall3,
-    sysSyscall4,
-    sysSyscall5,
-    sysSyscall6
+    sysClose
 }
+@When[os == "Linux" || env == "ohos"]
+import rt_sys.{sysSyscall2, sysSyscall3, sysSyscall4, sysSyscall5, sysSyscall6}
 @When[os == "Windows"]
 import rt_sys.{WinPollFd, sysWsaPoll, sysWsaError, sysWsaMessageCode, sysSchedYield, SYS_EAGAIN, SYS_ETIMEDOUT, SYS_EIO}
 @When[os == "Windows"]

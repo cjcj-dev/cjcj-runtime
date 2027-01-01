@@ -33,6 +33,11 @@ grep -Eq '^[[:space:]]+subq[[:space:]]+\$32' "$ASM_DIR/asm/x86_64_win.cj" || fai
 grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant R2G missing'
 grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
 
+# Linux syscall numbers must stay out of the Darwin and Windows PAL.
+if grep -lE 'SYS_NR_|sysSyscall[0-6]' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/platform_windows.cj; then
+    fail 'Linux syscall number used in a non-Linux PAL file'
+fi
+
 # Blocking ABI/PAL regression guards.
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32, %rdx' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 context entry alignment reserve missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32, %rsp' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 trampoline shadow-space reserve missing'
@@ -67,7 +72,7 @@ grep -Fq 'func testAsmSyncHookCallArgumentPassing' "$TEST_DIR/rt_sync_test.cj" |
 grep -Fq 'asmSyncHookCall(0u64, 0x1111u64, 0x2222u64, 0x3333u64)' "$TEST_DIR/rt_sync_test.cj" || fail 'sync hook exact-argument test call missing'
 
 leaf_symbols=(
-    'cj_sys_syscall6' 'cj_set_safepoint_handler' 'cj_read_sp' 'cj_read_fp'
+    'cj_set_safepoint_handler' 'cj_read_sp' 'cj_read_fp'
     'cj_tls_base' 'cj_get_managed_tls' 'cj_cpu_pause' 'cj_cpu_ticks'
     'cj_rt_root_slot' 'cj_atomic_load_u32' 'cj_atomic_store_u32'
     'cj_atomic_cas_u32' 'cj_atomic_xchg_u32' 'cj_atomic_fetch_add_u32'
@@ -106,7 +111,12 @@ for row in "${MATRIX[@]}"; do
     required=("${leaf_symbols[@]}")
     if [[ "$name" == darwin-* ]]; then
         prefix="_"
-        required+=(cj_darwin_set_syscall_handler cj_rt_root_slots_bss)
+        required+=(cj_rt_root_slots_bss)
+    fi
+    if [[ "$name" == linux-* ]]; then
+        required+=(cj_sys_syscall6)
+    elif grep -Eq '^_?cj_sys_syscall6$' "$out/symbols"; then
+        fail "$name must not define a Linux syscall entry"
     fi
     for leaf in "${required[@]}"; do
         [[ $(grep -Fxc "$prefix$leaf" "$out/symbols") == 1 ]] || fail "$name expected exactly one $prefix$leaf"

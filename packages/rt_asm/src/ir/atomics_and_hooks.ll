@@ -215,26 +215,6 @@ define i64 @cj_api_hook_call(i64 %index, i64 %a, i64 %b, i64 %c, i64 %d) #0 {
   ret i64 %r
 }
 
-;--- darwin
-; Mach-O uses a Cangjie fallback in place of a kernel syscall instruction.
-@g_cj_darwin_syscall_handler = internal global i64 0, align 8
-
-define void @cj_darwin_set_syscall_handler(i64 %addr) {
-  store atomic i64 %addr, ptr @g_cj_darwin_syscall_handler release, align 8
-  ret void
-}
-
-declare i64 @cjDarwinSyscall6(i64, i64, i64, i64, i64, i64, i64)
-
-define i64 @cj_sys_syscall6(i64 %nr, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) {
-  %addr = load atomic i64, ptr @g_cj_darwin_syscall_handler acquire, align 8
-  %handler = inttoptr i64 %addr to ptr
-  %empty = icmp eq i64 %addr, 0
-  %fn = select i1 %empty, ptr @cjDarwinSyscall6, ptr %handler
-  %r = musttail call i64 %fn(i64 %nr, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f)
-  ret i64 %r
-}
-
 ;--- bounds
 ; Only cjNativeStartAndEnd.o owns these empty, 16-byte aligned ELF sections.
 @start = private constant [0 x i8] zeroinitializer, section ".cjnative.start", align 16

@@ -1,8 +1,8 @@
 // Bare-metal zero-allocation atomic, monotonic clock, spin-yield, and TTAS spinlock
 // substrate for `cjcj-runtime` Layer 3 (`rt_sched`), wired directly onto:
-//   - Layer 0a `rt_asm` (`asmCpuPause`, `asmSyscall6`)
+//   - Layer 0a `rt_asm` (`asmCpuPause`)
 //   - Layer 0b `rt_sys` (`KernelTimespec`, `SysResult`, `SYS_CLOCK_MONOTONIC`,
-//     `SYS_NR_CLOCK_GETTIME`, `sysSchedYield`)
+//     `sysClockGettime`, `sysNanosleep`, `sysSchedYield`)
 //   - Layer 1a `rt_mem` (`RawAddr`, hardware lock-free atomics & fences)
 //
 // Zero `.c` shims, zero `std.sync.Atomic*` heap classes, and zero GC barriers.
@@ -16,14 +16,13 @@ package rt_sched
 
 import rt_asm.{
     asmCpuPause,
-    asmReadSp,
-    asmSyscall6
+    asmReadSp
 }
 import rt_sys.{
     KernelTimespec,
-    SysResult,
     SYS_CLOCK_MONOTONIC,
-    SYS_NR_CLOCK_GETTIME,
+    sysClockGettime,
+    sysNanosleep,
     sysSchedYield
 }
 import rt_mem.{
@@ -54,12 +53,6 @@ public const MEMORY_ORDER_ACQUIRE: Int32 = 2
 public const MEMORY_ORDER_RELEASE: Int32 = 3
 public const MEMORY_ORDER_ACQ_REL: Int32 = 4
 public const MEMORY_ORDER_SEQ_CST: Int32 = 5
-
-// Architecture-exact Linux `clock_nanosleep(2)` syscall numbers (`unistd_64.h:234`, `asm-generic/unistd.h:322`).
-@When[arch == "x86_64"]
-const SCHED_SYS_NR_CLOCK_NANOSLEEP: Int64 = 230
-@When[arch == "aarch64"]
-const SCHED_SYS_NR_CLOCK_NANOSLEEP: Int64 = 115
 
 // Direct `@FastNative` (`gc-leaf-function`) binding to Layer 0a `cj_stack_pivot_call`
 // (`packages/rt_asm/src/asm/{x86_64,aarch64}.cj`) so `handshakeOpExecuteOn` dispatches
@@ -319,25 +312,13 @@ public func schedMonotonicNanos(): Int64 {
             return ts.tvSec * 1000000000 + ts.tvNsec
         }
     }
-    let nullTs = CPointer<KernelTimespec>()
-    let raw = unsafe {
-        asmSyscall6(
-            SYS_NR_CLOCK_GETTIME,
-            Int64(SYS_CLOCK_MONOTONIC),
-            Int64(CPointer<KernelTimespec>(inout ts).toUIntNative()),
-            Int64(nullTs.toUIntNative()),
-            Int64(nullTs.toUIntNative()),
-            0,
-            0
-        )
-    }
-    if (SysResult.make(raw).isErr()) {
+    if (sysClockGettime(Int32(SYS_CLOCK_MONOTONIC), unsafe { CPointer<KernelTimespec>(inout ts) }).isErr()) {
         return 0
     }
     return ts.tvSec * 1000000000 + ts.tvNsec
 }
 
-// Direct kernel `clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &rem)` via inline `asmSyscall6`.
+// Relative monotonic sleep. A signal may end it early.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -347,20 +328,7 @@ public func schedSleepNanos(ns: Int64): Unit {
         return
     }
     var req = KernelTimespec.fromNanos(UInt64(ns))
-    var rem = KernelTimespec()
-    let flagsZero = CPointer<KernelTimespec>()
-    let raw = unsafe {
-        asmSyscall6(
-            SCHED_SYS_NR_CLOCK_NANOSLEEP,
-            Int64(SYS_CLOCK_MONOTONIC),
-            Int64(flagsZero.toUIntNative()),
-            Int64(CPointer<KernelTimespec>(inout req).toUIntNative()),
-            Int64(CPointer<KernelTimespec>(inout rem).toUIntNative()),
-            0,
-            0
-        )
-    }
-    let _ = SysResult.make(raw)
+    let _ = sysNanosleep(unsafe { CPointer<KernelTimespec>(inout req) }, CPointer<KernelTimespec>())
 }
 
 // ---------------------------------------------------------------------------
