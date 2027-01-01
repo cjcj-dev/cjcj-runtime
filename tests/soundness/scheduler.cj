@@ -1265,3 +1265,19 @@ func wave33StartCasBeforeMonitor(): Int32 {
     if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED || g_w33Creates != 2u32) { return 7i32 }
     return 0i32
 }
+
+// A failed exclusive thread creation must release the sub-schedule it made: nothing stays
+// on the manager list, and the calling thread keeps its own schedule.
+@C
+func exclusiveCreateFailure(): Int32 {
+    let sch = testSchedule()
+    if (sch == 0u64) { return 1i32 }
+    tlsSetSchedule(sch)
+    let head = g_schedMgrPtr + MGR_OFF_ALL_SCH_PREV
+    let last = rawReadU64(head)
+    // A null entry point makes the thread constructor fail after the schedule exists.
+    if (schedLiveExclusiveCJThreadNew(0u64, 0u64, 0u32, 0u64) != 0u64) { return 2i32 }
+    if (rawReadU64(head) != last || rawReadU64(last + 8u64) != head) { return 3i32 }
+    if (tlsGetSchedule() != sch) { return 4i32 }
+    return 0i32
+}

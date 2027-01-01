@@ -278,7 +278,8 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     wave33SymbolNameAllocFailure wave33PendingInitUnload wave33PrettyU64NoScratch wave33PosNumberRejectsZero \
     wave33StartCasBeforeMonitor wave33WriteGenericFullSize wave33DarwinUnixPathTruncation \
     wave35LockdepAddressReuse wave35LockdepMovedMutex wave35LockdepRetire \
-    wave35AcceptRearm wave35DrainSingleRecycle; do
+    wave35AcceptRearm wave35DrainSingleRecycle \
+    exclusiveCreateFailure; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/cjcj-runtime-merged.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then

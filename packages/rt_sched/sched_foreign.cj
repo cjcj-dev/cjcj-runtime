@@ -76,6 +76,7 @@ public func schedLiveUnbindOSThread(): Int32 {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveExclusiveCJThreadNew(fnPtr: UInt64, argStart: UInt64, argSize: UInt32, rootColor: UInt64): UInt64 {
+    let callerSch = tlsGetSchedule()
     var sch = rtHook(SCHED_HOOK_CREATE_SUB_SCHED, UInt64(SCHD_TYPE_EXCLUSIVE), 0u64, 0u64, 0u64)
     if (sch == 0u64) {
         var attr: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
@@ -85,7 +86,13 @@ public func schedLiveExclusiveCJThreadNew(fnPtr: UInt64, argStart: UInt64, argSi
     }
     if (sch == 0u64) { return 0u64 }
     memStU32(u64ToU32Ptr(sch + SCH_OFF_STATE), SCHD_STATE_RUNNING, MEMORY_ORDER_RELEASE)
-    return schedLiveCJThreadNewCore(sch, 0u64, fnPtr, argStart, argSize, rootColor, 0u64, 0u64, 0u64, 0u64)
+    let cjt = schedLiveCJThreadNewCore(sch, 0u64, fnPtr, argStart, argSize, rootColor, 0u64, 0u64, 0u64, 0u64)
+    if (cjt == 0u64) {
+        // Creating the schedule bound it to this thread; unbind it before the release.
+        tlsSetSchedule(callerSch)
+        let _ = schedLiveScheduleNonDefaultFree(sch)
+    }
+    return cjt
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
