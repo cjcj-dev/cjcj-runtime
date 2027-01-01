@@ -423,6 +423,7 @@ signalHandlerDeclined 143 signal_handler default
 signalHandlerThrows 134 signal_handler throws signalHandler
 nativeThreadThrows 134 signal_handler native escape
 localRegionTasks 0 local_region
+localRegionNativeThreads 0 local_region native
 CASES
 # The same through a signal sent by another process.
 LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &

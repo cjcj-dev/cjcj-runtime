@@ -252,12 +252,14 @@ func zLocalOwnerData(s: UInt64, tid: UInt64, create: Bool): UInt64 {
     return 0u64
 }
 
+// An attached native thread owns its regions through its own task handle. A
+// worker is back on its scheduler handle here, which owns none.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
 func zLocalDetach(): Unit {
-    zLocalDetachOwner(UInt64(Int64(sysCarrierTid())))
+    zLocalDetachOwner(zLocalOwner())
 }
 
 // An exception can leave a task with open regions. The caller is a running
