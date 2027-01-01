@@ -17,7 +17,10 @@ package rt_api
 
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion}
 import rt_zgc_cycle.zRuntimeSetGCThreshold
-import rt_sched.{schedLiveSignalAddHandler, schedLiveSignalRemoveHandler}
+import rt_sched.{
+    schedLiveSignalAddHandler, schedLiveSignalRemoveHandler,
+    schedLiveKeyCreate, schedLiveSetSpecific, schedLiveGetSpecific
+}
 import rt_loader.{
     loaderLoadCJLibrary, loaderInitCJLibrary, loaderLoadCJLibraryWithInit, loaderFindCJSymbol, loaderUnloadCJLibrary
 }
@@ -76,7 +79,6 @@ const API_HOOK_NETPOLL_ADD: UInt64 = 15u64          // (fd, events, func, arg) -
 const API_HOOK_NETPOLL_DEL: UInt64 = 16u64          // (fd, pd, 0, 0) -> rc
 const API_HOOK_REG_STACK_CB: UInt64 = 18u64         // (uFunc, 0, 0, 0) -> 0
 const API_HOOK_REG_ARKVM: UInt64 = 19u64            // (vm, 0, 0, 0) -> 0
-const API_HOOK_TSD_OP: UInt64 = 20u64               // (subOp, a0, a1, 0) -> result
 const API_HOOK_RELEASE_FREE_HEAP: UInt64 = 22u64    // (keepBytes, 0, 0, 0) -> size_t
 const API_HOOK_DEMANGLE: UInt64 = 23u64             // (funcName, 0, 0, 0) -> char*
 const API_HOOK_DUMP_HEAP: UInt64 = 24u64            // (fd, 0, 0, 0) -> 0
@@ -1246,7 +1248,12 @@ public func rtApiLiveRegisterArkVMInRuntime(vm: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveCJThreadKeyCreate(keyPtr: UInt64, dtorPtr: UInt64): Int32 {
-    return Int32(apiHook(API_HOOK_TSD_OP, 0u64, keyPtr, dtorPtr, 0u64))
+    if (!rtRetainRuntime()) {
+        return RT_E_STATE
+    }
+    let rc = schedLiveKeyCreate(keyPtr, dtorPtr)
+    rtReleaseRuntime()
+    return rc
 }
 
 @OverflowWrapping
@@ -1254,7 +1261,12 @@ public func rtApiLiveCJThreadKeyCreate(keyPtr: UInt64, dtorPtr: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveCJThreadSetspecific(key: UInt32, value: UInt64): Int32 {
-    return Int32(apiHook(API_HOOK_TSD_OP, 1u64, UInt64(key), value, 0u64))
+    if (!rtRetainRuntime()) {
+        return RT_E_STATE
+    }
+    let rc = schedLiveSetSpecific(key, value)
+    rtReleaseRuntime()
+    return rc
 }
 
 @OverflowWrapping
@@ -1262,7 +1274,12 @@ public func rtApiLiveCJThreadSetspecific(key: UInt32, value: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func rtApiLiveCJThreadGetspecific(key: UInt32): UInt64 {
-    return apiHook(API_HOOK_TSD_OP, 2u64, UInt64(key), 0u64, 0u64)
+    if (!rtRetainRuntime()) {
+        return 0u64
+    }
+    let val = schedLiveGetSpecific(key)
+    rtReleaseRuntime()
+    return val
 }
 
 @OverflowWrapping

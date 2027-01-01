@@ -73,6 +73,7 @@ import rt_sched.{
     schedLiveSetActive,
     schedLiveScheduleStopOutside,
     schedLiveScheduleExitMode,
+    schedLiveKeysReset,
     g_schedManagerAbi,
     TLS_DISARMED_POLL_WORD,
     HANDSHAKE_DEFAULT_QUEUE_CAPACITY,
@@ -616,6 +617,7 @@ public func rtApiStateShutdown(): Bool {
         schedInstallWorkers(0u64, 0u64)
     }
     rtStopFinalizerCarrier()
+    schedLiveKeysReset()
     futexMutexLock(rtApiLockPtr())
     atomicStoreU64(rtApiCounterPtr(CNT_INITIALIZED), 0u64, MEMORY_ORDER_RELEASE)
     zRuntimeCallbacksReset(rtApiCallbacksPtr())

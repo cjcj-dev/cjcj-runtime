@@ -113,23 +113,27 @@ func procAt(sch: UInt64, idx: UInt64): UInt64 {
 
 // CJThreadKey (Thread-Local Storage Keys on CJThread)
 
+const CJTHREAD_DESTRUCTOR_ITERATIONS: UInt32 = 4u32
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveKeyCreate(keyOut: UInt64, destructor: UInt64): Int32 {
     if (keyOut == 0u64) { return ERRNO_SCHD_CJTHREAD_KEY_INVALID }
-    let countPtr = unsafe { CPointer<UInt32>(inout g_cjthreadKeysAbi) }
-    while (true) {
-        let idx = memLdU32(countPtr, MEMORY_ORDER_ACQUIRE)
-        if (idx >= CJTHREAD_KEYS_MAX) {
-            return ERRNO_SCHD_CJTHREAD_KEY_FULL
-        }
-        if (memCasU32(countPtr, idx, idx + 1u32) == idx) {
-            let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
-            rawWriteU64(keysBase + (UInt64(idx) + 1u64) * 8u64, destructor)
-            rawWriteU32(keyOut, idx)
-            return 0i32
-        }
+    let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysLock).toUIntNative() })
+    let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
+    let countPtr = u64ToU32Ptr(keysBase)
+    spinLockAddr(lockAddr)
+    let idx = memLdU32(countPtr, MEMORY_ORDER_ACQUIRE)
+    if (idx >= CJTHREAD_KEYS_MAX) {
+        spinUnlockAddr(lockAddr)
+        return ERRNO_SCHD_CJTHREAD_KEY_FULL
     }
-    return ERRNO_SCHD_CJTHREAD_KEY_FULL
+    // Publish destructor before advancing key count so acquire readers never
+    // observe a live key with an uninitialized destructor slot.
+    memStU64(u64ToU64Ptr(keysBase + (UInt64(idx) + 1u64) * 8u64), destructor, MEMORY_ORDER_RELEASE)
+    memStU32(countPtr, idx + 1u32, MEMORY_ORDER_RELEASE)
+    spinUnlockAddr(lockAddr)
+    rawWriteU32(keyOut, idx)
+    return 0i32
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -154,20 +158,45 @@ public func schedLiveGetSpecific(key: UInt32): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func cleanCJThreadKeys(cjt: UInt64): Unit {
     let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
-    let cnt = memLdU32(u64ToU32Ptr(keysBase), MEMORY_ORDER_ACQUIRE)
-    var i: UInt32 = 0u32
-    while (i < cnt && i < CJTHREAD_KEYS_MAX) {
-        let slot = cjt + CJT_OFF_LOCAL_DATA + UInt64(i) * 8u64
-        let v = rawReadU64(slot)
-        if (v != 0u64) {
-            let dtor = rawReadU64(keysBase + (UInt64(i) + 1u64) * 8u64)
-            if (dtor != 0u64) {
-                let _ = asmCallFn3(dtor, v, 0u64, 0u64)
+    var iter: UInt32 = 0u32
+    while (iter < CJTHREAD_DESTRUCTOR_ITERATIONS) {
+        let cnt = memLdU32(u64ToU32Ptr(keysBase), MEMORY_ORDER_ACQUIRE)
+        var anyNonNull = false
+        var i: UInt32 = 0u32
+        while (i < cnt && i < CJTHREAD_KEYS_MAX) {
+            let slot = cjt + CJT_OFF_LOCAL_DATA + UInt64(i) * 8u64
+            let v = rawReadU64(slot)
+            if (v != 0u64) {
+                anyNonNull = true
+                // Clear the slot before invoking the destructor.
+                rawWriteU64(slot, 0u64)
+                let dtor = memLdU64(u64ToU64Ptr(keysBase + (UInt64(i) + 1u64) * 8u64), MEMORY_ORDER_ACQUIRE)
+                if (dtor != 0u64) {
+                    let _ = asmCallFn3(dtor, v, 0u64, 0u64)
+                }
             }
-            rawWriteU64(slot, 0u64)
+            i = i + 1u32
         }
-        i = i + 1u32
+        if (!anyNonNull) { break }
+        iter = iter + 1u32
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveCleanCurrentKeys(): Unit {
+    let cjt = tlsGetCJThread()
+    if (cjt != 0u64) {
+        cleanCJThreadKeys(cjt)
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveKeysReset(): Unit {
+    let lockAddr = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysLock).toUIntNative() })
+    let keysBase = UInt64(unsafe { CPointer<UInt8>(inout g_cjthreadKeysAbi).toUIntNative() })
+    spinLockAddr(lockAddr)
+    rawMemZero(keysBase, 80u64)
+    spinUnlockAddr(lockAddr)
 }
 
 // Exact 14-word (112-byte) LP64 `ThreadLocalData` layout (`Mutator/ThreadLocal.cpp:320-369`).

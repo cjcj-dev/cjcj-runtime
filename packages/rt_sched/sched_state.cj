@@ -117,6 +117,7 @@ public var g_pageSize: UInt64 = 4096u64
 public var g_cjthreadStackReservedSize: UInt64 = 4096u64
 public var g_cjthreadStackReservedState: UInt64 = 8192u64
 public var g_cjthreadKeysAbi: CJThreadKeysAbiBuf = CJThreadKeysAbiBuf()
+var g_cjthreadKeysLock: UInt32 = 0u32
 public var g_logFunc: UInt64 = 0u64
 public var g_logEnable: UInt64 = 0u64
 public var g_logLevel: UInt64 = 3u64

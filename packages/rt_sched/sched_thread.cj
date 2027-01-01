@@ -274,6 +274,7 @@ func schedTrampEntry(cjt: UInt64): UInt64 {
     if (fnPtr != 0u64) {
         let _ = asmCallFn3(fnPtr, arg, argSz, 0u64)
     }
+    cleanCJThreadKeys(cjt)
     let mexitFn: CFunc<(UInt64) -> UInt64> = schedTrampMexit
     unsafe {
         CJThreadMcallNosave(CPointer<Unit>(mexitFn), CPointer<CPointer<Unit>>(u64ToU8Ptr(tlsCJThreadSlotAddr())))
@@ -297,6 +298,7 @@ func schedTrampEntryInitMutator(cjt: UInt64): UInt64 {
     if (fnPtr != 0u64) {
         let _ = asmCallFn3(fnPtr, arg, argSz, 0u64)
     }
+    cleanCJThreadKeys(cjt)
     if (mgr != 0u64) {
         let destroyMut = rawReadU64(mgr + MGR_OFF_HOOK_BASE + UInt64(SCHD_HOOK_DESTROY_MUTATOR) * 8u64)
         if (destroyMut != 0u64) {
