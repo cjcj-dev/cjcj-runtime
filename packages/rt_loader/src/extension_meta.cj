@@ -180,8 +180,10 @@ public func extGenericArgs(ti: UInt64, outArgs: UInt64): UInt32 {
     return UInt32(rawReadU8(ti + TI_OFF_TYPE_ARGS_NUM))
 }
 
-// Whether two type names share a root package: equal up to a `.` or `:` separator, where `.` and `:`
-// also match each other. Equal names without a separator do not count.
+// Whether two type names, each `<full package name>:<type name>`, belong to the same full package: equal up to
+// and including `:`. Different subpackages of one root package do not match, because the extension data found by
+// one of them need not be in the other's own mTable. Names without `:` do not match.
+// The function name is part of the link contract with the C++ runtime (MClass.cpp), so it keeps its old wording.
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -191,15 +193,11 @@ public func extSameRootPackage(lhs: UInt64, rhs: UInt64): UInt32 {
     var pos = 0u64
     var ch = rawReadU8(lhs)
     while (ch != 0u8 && ch == rawReadU8(rhs + pos)) {
-        if (ch == XM_CH_DOT || ch == XM_CH_COLON) {
+        if (ch == XM_CH_COLON) {
             return 1u32
         }
         pos += 1u64
         ch = rawReadU8(lhs + pos)
-        let other = rawReadU8(rhs + pos)
-        if ((ch == XM_CH_COLON && other == XM_CH_DOT) || (ch == XM_CH_DOT && other == XM_CH_COLON)) {
-            return 1u32
-        }
     }
     return 0u32
 }
