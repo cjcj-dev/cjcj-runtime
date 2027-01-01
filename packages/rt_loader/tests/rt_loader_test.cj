@@ -850,10 +850,11 @@ func testExtensionMeta(): Unit {
     // Package name relations
     let a = p + 0x700u64
     let b = p + 0x740u64
-    let roots = [("std.a:X", "std.b:Y", true), ("std:X", "std.b:Y", true), ("std.b:Y", "std:X", true),
+    let samePackages = [("std.a:X", "std.a:Y", true), ("std:X", "std:Y", true), ("std.a:X", "std.b:Y", false),
+        ("std:X", "std.b:Y", false), ("std.b:Y", "std:X", false), ("std.a:X", "std.a.b:Y", false),
         ("stda:X", "std:X", false), ("std", "std", false), ("", "std:X", false), ("a:X", "b:X", false)]
-    for ((lhs, rhs, expected) in roots) {
-        check("same root ${lhs} ${rhs}", (extSameRootPackage(putCStr(a, lhs), putCStr(b, rhs)) != 0u32) == expected)
+    for ((lhs, rhs, expected) in samePackages) {
+        check("same package ${lhs} ${rhs}", (extSameRootPackage(putCStr(a, lhs), putCStr(b, rhs)) != 0u32) == expected)
     }
     let subs = [("std", "std.a", true), ("std", "std", false), ("std", "stda", false), ("std.a", "std", false)]
     for ((parent, child, expected) in subs) {
