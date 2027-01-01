@@ -1,8 +1,8 @@
 package rt_sync
 
 import rt_asm.asmSetSyncHookTable
-import rt_mem.{rawReadU32, rawReadU64, atomicLoadU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32, MEMORY_ORDER_ACQUIRE}
-import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, osAddrWakeAll32, SYS_ETIMEDOUT, KernelTimespec, sysNanosleep}
+import rt_mem.{rawReadU32, rawReadU64, rawWriteU64, atomicLoadU32, atomicStoreReleaseU32, atomicFetchAddU32, atomicFetchSubU32, MEMORY_ORDER_ACQUIRE}
+import rt_sys.{sysGetTid, sysSchedYield, sysFutexWaitRelNanos, sysFutexWakeAddr, osAddrWait32, osAddrWakeAll32, SYS_ETIMEDOUT, KernelTimespec, sysNanosleep, sysSyscall4, vmemCommitAnon}
 
 @FastNative
 foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
@@ -504,4 +504,47 @@ func wave35LockdepRetire(): Int32 {
     let st = g_lockdepState
     if (syncLockdepViolationCount() != 0u64) { return 2i32 }
     return if (rawReadU64(st + LD_OFF_OVERFLOWS) == 0u64 && rawReadU32(st + LD_OFF_NODE_COUNT) == 2u32) { 0i32 } else { 3i32 }
+}
+
+@C
+func completeFutureLate(future: UInt64): UInt64 {
+    syncSleepNanos(50_000_000)
+    syncFutureNotifyAll(future)
+    return 0u64
+}
+
+// A future wait that cannot allocate its wait node must still wait. `Future.get()` reads the
+// result as soon as the wait returns, so an early return hands out an unwritten value.
+@C
+func futureNodeAllocFailure(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let timed = page + 512u64
+    syncFutureInit(page)
+    syncFutureInit(timed)
+    rawWriteU64(page + 1024u64, timed)
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, completeFutureLate, page) } != 0i32) { return 2i32 }
+    // Forbid new mappings (prlimit64 = 302, RLIMIT_AS = 9); the node pool is still empty.
+    let old = page + 2048u64
+    let none = page + 2064u64
+    if (sysSyscall4(302i64, 0i64, 9i64, 0i64, Int64(old)).isErr()) { return 3i32 }
+    rawWriteU64(none, 4096u64)
+    rawWriteU64(none + 8u64, rawReadU64(old + 8u64))
+    if (sysSyscall4(302i64, 0i64, 9i64, Int64(none), 0i64).isErr()) { return 3i32 }
+    let node = syncGetOrAllocNode(page + 1536u64)
+    syncFutureWait(page, 0x7FFF_FFFF_FFFF_FFFFi64)
+    let complete = syncFutureIsComplete(page)
+    let start = syncMonotonicNanos()
+    syncFutureWait(timed, 20_000_000)
+    let middle = syncMonotonicNanos()
+    syncFutureWaitSafe(page + 1024u64, 20_000_000)
+    let end = syncMonotonicNanos()
+    let _ = sysSyscall4(302i64, 0i64, 9i64, Int64(old), 0i64)
+    let _ = unsafe { pthread_join(tid, CPointer<UInt64>()) }
+    if (node != 0u64) { return 4i32 }
+    if (!complete) { return 5i32 }
+    if (middle - start < 20_000_000u64 || middle - start > 2_000_000_000u64) { return 6i32 }
+    if (end - middle < 20_000_000u64 || end - middle > 2_000_000_000u64) { return 7i32 }
+    return 0i32
 }

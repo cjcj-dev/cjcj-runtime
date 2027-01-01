@@ -573,13 +573,29 @@ public func syncFutureIsComplete(futureAddr: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+func futureDeadline(timeoutNs: Int64): UInt64 {
+    if (timeoutNs <= 0) { return !0u64 }
+    let now = syncMonotonicNanos()
+    let req = UInt64(timeoutNs)
+    return if (req >= !0u64 - now) { !0u64 } else { now + req }
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
 public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     if (futureAddr == 0u64 || syncFutureIsComplete(futureAddr)) {
         return
     }
-    let node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
-    if (node == 0u64) {
-        return
+    let deadline = futureDeadline(timeoutNs)
+    var node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
+    while (node == 0u64) {
+        // Out of memory: poll, because the caller reads the result as soon as this returns.
+        if (syncMonotonicNanos() >= deadline) { return }
+        syncSleepNanos(0)
+        if (syncFutureIsComplete(futureAddr)) { return }
+        node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
     }
     // Dekker StoreLoad protocol: SeqCst store + fence on WQ_INIT before re-checking COMPLETE
     // pairs with SeqCst store + fence on COMPLETE before reading WQ_INIT in `syncFutureNotifyAll`.
@@ -588,7 +604,6 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
-    var deadline = 0u64
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     while (!syncFutureIsComplete(futureAddr)) {
         let seq = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
@@ -598,10 +613,6 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
         var rem = timeoutNs
         if (timeoutNs > 0) {
             let now = syncMonotonicNanos()
-            let req = UInt64(timeoutNs)
-            if (deadline == 0u64) {
-                deadline = if (req >= !0u64 - now) { !0u64 } else { now + req }
-            }
             if (now >= deadline) { break }
             let remU64 = deadline - now
             rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
@@ -987,16 +998,20 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
         return
     }
     // Copy/allocate off-heap waitNode pointer BEFORE entering saferegion.
-    let node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
-    if (node == 0u64) {
-        return
+    let deadline = futureDeadline(timeoutNs)
+    var node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
+    while (node == 0u64) {
+        if (syncMonotonicNanos() >= deadline) { return }
+        syncSleepNanos(0)
+        futureAddr = syncResolveObjHandle(futureHandleSlot)
+        if (futureAddr == 0u64 || syncFutureIsComplete(futureAddr)) { return }
+        node = syncGetOrAllocNode(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE)
     }
     atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32, MEMORY_ORDER_SEQ_CST)
     atomicFenceSeqCst()
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
-    var deadline = 0u64
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     while (true) {
         // Re-resolve live `CJFuture` address after every saferegion transition.
@@ -1011,10 +1026,6 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
         var rem = timeoutNs
         if (timeoutNs > 0) {
             let now = syncMonotonicNanos()
-            let req = UInt64(timeoutNs)
-            if (deadline == 0u64) {
-                deadline = if (req >= !0u64 - now) { !0u64 } else { now + req }
-            }
             if (now >= deadline) { break }
             let remU64 = deadline - now
             rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
