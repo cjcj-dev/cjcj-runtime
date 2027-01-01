@@ -57,9 +57,11 @@ public func sysThreadCreate(outThread: CPointer<UInt64>, stackSize: UInt64,
     var rc = unsafe { pthread_attr_init(attrPtr) }
     if (rc != 0i32) { return SysResult.make(-Int64(darwinNormalizeErrno(rc))) }
     if (stackSize > 0u64) {
-        let _ = unsafe { pthread_attr_setstacksize(attrPtr, UIntNative(stackSize)) }
+        rc = unsafe { pthread_attr_setstacksize(attrPtr, UIntNative(stackSize)) }
     }
-    rc = unsafe { pthread_create(outThread, attrPtr, startRoutine, arg) }
+    if (rc == 0i32) {
+        rc = unsafe { pthread_create(outThread, attrPtr, startRoutine, arg) }
+    }
     let _ = unsafe { pthread_attr_destroy(attrPtr) }
     return if (rc == 0i32) { SysResult.make(0i64) } else { SysResult.make(-Int64(darwinNormalizeErrno(rc))) }
 }
