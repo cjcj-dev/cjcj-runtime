@@ -50,6 +50,19 @@ func testBoundedTraceDecodingAndDumpRecovery(): Unit {
     rawWriteU64(lite + 8u64, page + 2048u64 + 48u64 + 8u64)
     check("liteFrameInfos ignores a trailing partial triple", ehLiteVectorEnd(lite) == page + 2048u64 + 48u64)
 
+    // The exception wrapper owns the vector at offset 80. Dumping it must
+    // leave the fold marker visible to the next reporter.
+    let wrapper = page + 512u64
+    let frames = page + 2048u64
+    rawWriteU64(wrapper + 80u64, frames)
+    rawWriteU64(wrapper + 88u64, frames + 32u64)
+    rawWriteU64(frames + 24u64, 1u64)
+    for (_ in 0..2) {
+        ehDumpTrace(0u64, wrapper, 0u64)
+        check("dump preserves folded trace", rawReadU64(wrapper + 88u64) == frames + 32u64 &&
+            rawReadU64(frames + 24u64) == 1u64)
+    }
+
     // A short and an unaligned StackTraceElement vector must not walk to equality.
     rawWriteU64(trace, page + 2304u64)
     rawWriteU64(trace + 8u64, page + 2312u64)

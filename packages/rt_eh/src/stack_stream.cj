@@ -623,7 +623,6 @@ public func ehDumpTrace(tbl: UInt64, wrapper: UInt64, trace: UInt64): Unit {
         let rest = liteLimit - end
         if (rest == 8u64) {
             folded = rawReadU64(end)
-            rawWriteU64(lite + 8u64, end)
         }
     }
     if (folded == SOF_TOP_FOLDED) {

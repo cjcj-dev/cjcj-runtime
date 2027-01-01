@@ -137,7 +137,8 @@ public func tiTypeSize(ti: UInt64): UInt64 {
     if (kind <= TL_KIND_UNIT) {
         return 0u64
     }
-    if (kind <= XM_KIND_CFUNC) {
+    // VArray's field count is truncated to 16 bits; its byte size is not.
+    if (kind <= XM_KIND_CFUNC || kind == XM_KIND_VARRAY) {
         return UInt64(rawReadU32(ti + TI_OFF_INSTANCE_SIZE))
     }
     if (kind >= TL_KIND_REF && kind <= TL_KIND_FINALREF_CLASS) {
@@ -149,22 +150,6 @@ public func tiTypeSize(ti: UInt64): UInt64 {
     let count = tlFieldNum(ti)
     var total = 0u64
     var idx = 0u32
-    if (kind == XM_KIND_VARRAY) {
-        let component = rawReadU64(ti + XM_TI_OFF_COMPONENT)
-        let align = UInt32(rawReadU8(component + TI_OFF_ALIGN))
-        if (count != 0u32) {
-            let size = tiTypeSize(component)
-            if (size >= TL_ERR) {
-                return size
-            }
-            while (idx < count) {
-                total = tlCheckedEnd(UInt32(total), align, size)
-                if (total >= TL_ERR) { return total }
-                idx = idx + 1u32
-            }
-        }
-        return tlCheckedEnd(UInt32(total), align, 0u64)
-    }
     // An enum without fields records its size directly.
     if (kind == TL_KIND_ENUM && count == 0u32) {
         return UInt64(rawReadU32(ti + TI_OFF_INSTANCE_SIZE))
@@ -270,23 +255,23 @@ public func tiGcTibSlots(ti: UInt64): UInt32 {
 @NoWriteBarrierRec
 @Frozen
 func tlMarkValue(ti: UInt64, bits: UInt64, slots: UInt32, base: UInt32, offset: UInt32): UInt64 {
-    if (rawReadU8(ti + TI_OFF_TYPE) == XM_KIND_VARRAY) {
-        let component = rawReadU64(ti + XM_TI_OFF_COMPONENT)
-        let count = tlFieldNum(ti)
-        var end = UInt64(offset)
-        var idx = 0u32
-        while (idx < count) {
-            end = tlMarkValue(component, bits, slots, base, UInt32(end))
-            if (end >= TL_ERR) {
-                return end
-            }
-            idx = idx + 1u32
-        }
-        return end
-    }
     let size = tiTypeSize(ti)
     let end = tlCheckedEnd(offset, tlFieldAlign(ti), size)
     if (end >= TL_ERR) { return end }
+    if (rawReadU8(ti + TI_OFF_TYPE) == XM_KIND_VARRAY) {
+        if (size == 0u64 || !tlHasRefField(ti)) { return end }
+        let component = rawReadU64(ti + XM_TI_OFF_COMPONENT)
+        let stride = tiTypeSize(component)
+        if (stride == 0u64 || stride >= TL_ERR || size % stride != 0u64) { return TL_ERR_RANGE }
+        var pos = end - size
+        while (pos < end) {
+            let next = tlMarkValue(component, bits, slots, base, UInt32(pos))
+            if (next >= TL_ERR) { return next }
+            if (next != pos + stride) { return TL_ERR_RANGE }
+            pos = next
+        }
+        return end
+    }
     let slot = base + (UInt32(end - size) >> 3)
     if (tlIsRef(ti)) {
         if (slot >= slots) {
