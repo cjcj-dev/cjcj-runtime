@@ -439,18 +439,23 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
             }
             k = k + 1u64
         }
-        if (idx == DYN_MAX_LIBS && cnt < DYN_MAX_LIBS) {
-            idx = cnt
-            rawWriteU64(cat + DYN_HDR_LIB_COUNT, cnt + 1u64)
-        }
+        if (idx == DYN_MAX_LIBS) { idx = cnt }
         if (idx >= DYN_MAX_LIBS) { // BOUNDED_CACHE_OK: fail-closed; callers check 0u64 return and fail library load
             futexMutexUnlock(lock)
             return 0u64
         }
+        // A NULL base name marks a free slot, so own both names before touching the table.
+        let baseCopy = dynDupCStr(bn)
+        let pathCopy = dynDupCStr(libName)
+        if (baseCopy == 0u64 || pathCopy == 0u64) {
+            futexMutexUnlock(lock)
+            return 0u64
+        }
+        if (idx == cnt) { rawWriteU64(cat + DYN_HDR_LIB_COUNT, cnt + 1u64) }
         entry = libs + idx * DYN_LIB_BYTES
         rawMemZero(entry, DYN_LIB_BYTES)
-        rawWriteU64(entry + DYN_L_BASE_NAME, dynDupCStr(bn))
-        rawWriteU64(entry + DYN_L_FULL_PATH, dynDupCStr(libName))
+        rawWriteU64(entry + DYN_L_BASE_NAME, baseCopy)
+        rawWriteU64(entry + DYN_L_FULL_PATH, pathCopy)
     }
     // F3 (`BindDropsDuplicate`): when a concurrent first-load already installed
     // a handle on `entry`, keep the winner's handle and close our duplicate

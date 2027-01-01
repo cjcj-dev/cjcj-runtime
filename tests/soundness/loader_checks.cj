@@ -2023,3 +2023,38 @@ func wave33PendingInitUnload(): Int32 {
     let _ = vmemRelease(page, 8192u64)
     return 0i32
 }
+
+// A failed name copy must fail the library binding and leave the table untouched. An entry
+// with a NULL name owns the handle but looks like a free slot to the next binding.
+@C
+func libraryNameAllocFailure(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    rawWriteU64(page, 0x6F732E61u64) // "a.so"
+    let handle = 0x7777_0002u64
+    let cat = dynCatalog()
+    let reg = loaderRegistry()
+    if (cat == 0u64 || reg == 0u64) { return 2i32 }
+    let count = rawReadU64(cat + DYN_HDR_LIB_COUNT)
+    // Use up the arena chunk, then forbid new mappings (prlimit64 = 302, RLIMIT_AS = 9).
+    let pos = rawReadU64(reg + REG_OFF_ARENA_POS)
+    rawWriteU64(reg + REG_OFF_ARENA_POS, rawReadU64(reg + REG_OFF_ARENA_END))
+    let old = page + 256u64
+    let none = page + 512u64
+    if (sysSyscall4(302i64, 0i64, 9i64, 0i64, Int64(old)).isErr()) { return 3i32 }
+    rawWriteU64(none, 4096u64)
+    rawWriteU64(none + 8u64, rawReadU64(old + 8u64))
+    if (sysSyscall4(302i64, 0i64, 9i64, Int64(none), 0i64).isErr()) { return 4i32 }
+    let failed = loaderBindLibraryImage(page, handle, 0u64)
+    let _ = sysSyscall4(302i64, 0i64, 9i64, Int64(old), 0i64)
+    if (failed != 0u64) { return 5i32 }
+    if (rawReadU64(cat + DYN_HDR_LIB_COUNT) != count) { return 6i32 }
+    rawWriteU64(reg + REG_OFF_ARENA_POS, pos)
+    // The table still works once memory is available.
+    let entry = loaderBindLibraryImage(page, handle, 0u64)
+    if (entry == 0u64 || rawReadU64(cat + DYN_HDR_LIB_COUNT) != count + 1u64 ||
+        rawReadU64(entry + DYN_L_HANDLE) != handle ||
+        !omCStrEquals(rawReadU64(entry + DYN_L_BASE_NAME), page)) { return 7i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}
