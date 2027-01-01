@@ -13,6 +13,7 @@ package rt_zgc_cycle
 
 import rt_asm.cjTrap
 import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
+import rt_sched.schedLiveCJThreadGetHandle
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
     atomicFetchSubU64, atomicCasValU64, rawMemCopy, rawMemMove
@@ -26,7 +27,9 @@ import rt_zgc.{zU64ToU64Ptr, zU64ToBytePtr, zGlobalsIsHeapAddress}
 
 const ZLOC_DEFAULT_BUDGET: UInt64 = 256u64 * 1024u64 * 1024u64 // 256 MiB
 const ZLOC_DEFAULT_CHUNK_SIZE: UInt64 = 4096u64
-const ZLOC_MAX_THREADS: UInt64 = 8192u64
+const ZLOC_MAX_THREADS: UInt64 = 65536u64
+// Owner of an entry whose task closed its last region. The pools stay mapped.
+const ZLOC_IDLE_OWNER: UInt64 = 0xffff_ffff_ffff_fffeu64
 const ZLOC_INIT_FRAMES_PER_THREAD: UInt64 = 128u64
 const ZLOC_INIT_FIN_NODES: UInt64 = 4096u64
 const ZLOC_MAX_ROOT_NODES: UInt64 = 8192u64
@@ -40,7 +43,7 @@ const ZLS_ALLOC_BYTES: UInt64 = 80u64   // exact allocated bytes across active l
 const ZLS_THREAD_TABLE: UInt64 = 128u64 // ZLOC_MAX_THREADS x ZLT_SIZE
 
 // Per-thread LocalMutatorData (64 bytes):
-//   +0  tid (UInt64)
+//   +0  owner (UInt64): task handle, or OS thread ID outside any task
 //   +8  headChunk (UInt64)
 //   +16 currentChunk (UInt64)
 //   +24 framePool (UInt64) -> points to { cap @+0, overflowDepth @+8, frames[cap] @+16 }
@@ -156,12 +159,17 @@ func zLocalUnlock(s: UInt64): Unit {
     spinLockRelease(CPointer<SpinLock>(zU64ToBytePtr(s + ZLS_LOCK)))
 }
 
-// Keyed by OS carrier TID (`sysCarrierTid()`): `zLocalDetach()` is invoked only
-// from `zRuntimeDetach()` on OS carrier teardown, and `ZLS_THREAD_TABLE` is a
-// fixed 8192-slot table (~200 KiB committed per active entry) with no per-CJThread
-// exit hook in `rt_sched`. Keying by logical CJThread without a CJThread-exit
-// detach hook would leak slots/vmem on short-lived tasks and miss cleanup in
-// `zRuntimeDetach`. Keep OS carrier keying until a CJThread-exit hook is wired.
+// A task can park inside a region and resume on another carrier, so its regions
+// belong to the task. Only a thread that runs no task uses its OS thread ID.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zLocalOwner(): UInt64 {
+    let task = schedLiveCJThreadGetHandle()
+    return if (task != 0u64) { task } else { UInt64(Int64(sysCarrierTid())) }
+}
+
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
@@ -171,7 +179,14 @@ func zLocalThreadData(create: Bool): UInt64 {
     if (s == 0u64) {
         return 0u64
     }
-    let tid = UInt64(Int64(sysCarrierTid()))
+    return zLocalOwnerData(s, zLocalOwner(), create)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zLocalOwnerData(s: UInt64, tid: UInt64, create: Bool): UInt64 {
     var i: UInt64 = 0u64
     while (i < ZLOC_MAX_THREADS) {
         let td = s + ZLS_THREAD_TABLE + i * ZLT_SIZE
@@ -193,6 +208,11 @@ func zLocalThreadData(create: Bool): UInt64 {
         let td = s + ZLS_THREAD_TABLE + i * ZLT_SIZE
         let t = zLd(td + ZLT_TID)
         if (t == tid) {
+            zLocalUnlock(s)
+            return td
+        }
+        if (t == ZLOC_IDLE_OWNER) {
+            zStRel(td + ZLT_TID, tid)
             zLocalUnlock(s)
             return td
         }
@@ -237,9 +257,27 @@ func zLocalThreadData(create: Bool): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func zLocalDetach(): Unit {
+    zLocalDetachOwner(UInt64(Int64(sysCarrierTid())))
+}
+
+// An exception can leave a task with open regions. The caller is a running
+// mutator, so no pause is visiting its roots.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func zLocalTaskExit(task: UInt64): Unit {
+    zLocalDetachOwner(task)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func zLocalDetachOwner(owner: UInt64): Unit {
     let s = zLocalPeek()
     if (s == 0u64) { return }
-    let td = zLocalThreadData(false)
+    let td = zLocalOwnerData(s, owner, false)
     if (td == 0u64) { return }
     // The registry excludes root visitors, the local lock excludes classifiers.
     zLocalLock(s)
@@ -286,9 +324,8 @@ func zLocalAllocatorShutdown(): Unit {
     var i: UInt64 = 0u64
     while (i < ZLOC_MAX_THREADS) {
         let td = s + ZLS_THREAD_TABLE + i * ZLT_SIZE
-        if (zLd(td + ZLT_TID) != 0u64) {
-            zLocalShutdownThread(s, td)
-        }
+        if (zLd(td + ZLT_TID) == 0u64) { break }
+        zLocalShutdownThread(s, td)
         i = i + 1u64
     }
     g_zLocalState = 0u64
@@ -765,6 +802,12 @@ public func zMccEndLocalRegion(ownerFA: UInt64): UInt64 {
 
         // 3. Reclaim chunks allocated after snapshot and rewind bump pointer.
         zLocalReclaimChunks(s, td, snapChunk, snapTop)
+    }
+    // Hand an empty entry to the next task instead of holding it until exit.
+    if (zLd(td + ZLT_FRAME_DEPTH) == 0u64 && zLd(td + ZLT_HEAD_CHUNK) == 0u64 &&
+        zLd(td + ZLT_FIN_COUNT) == 0u64 && schedLiveCJThreadGetHandle() != 0u64) {
+        zStRel(zLd(td + ZLT_ROOT_POOL), 0u64)
+        zStRel(td + ZLT_TID, ZLOC_IDLE_OWNER)
     }
     return 0u64
 }

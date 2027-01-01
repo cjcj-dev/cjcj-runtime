@@ -247,6 +247,7 @@ func cjthreadInitFields(cjt: UInt64, argStart: UInt64, argSize: UInt32, rootColo
 func schedTrampMexit(delCjt: UInt64): UInt64 {
     @When[os == "Windows"]
     let _ = winEnterScheduler(delCjt)
+    let _ = workerCall(MN_TASK_EXIT, delCjt, 0u64)
     returnFromTask(delCjt)
     let sch = rawReadU64(delCjt + CJT_OFF_SCHEDULE)
     spinLockAddr(delCjt + CJT_OFF_ROOT_LOCK)

@@ -17,6 +17,7 @@ public const MN_JOIN = 9u64
 public const MN_SELF = 10u64
 public const MN_RETAIN = 11u64
 public const MN_RELEASE = 12u64
+public const MN_TASK_EXIT = 13u64
 var g_workerHook = 0u64
 var g_createWorker = 0u64
 

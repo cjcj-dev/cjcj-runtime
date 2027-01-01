@@ -9,7 +9,7 @@ import rt_sys.sysThreadCreate
 import rt_obj.stateWordBitsTypeInfoAddr
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSuspendSafe, syncReleaseCarrier}
 import rt_sched.{
-    MN_DISPATCH, MN_RETURN, MN_ENTER_SAFE, MN_LEAVE_SAFE, MN_SUSPEND_SAFE,
+    MN_DISPATCH, MN_RETURN, MN_TASK_EXIT, MN_ENTER_SAFE, MN_LEAVE_SAFE, MN_SUSPEND_SAFE,
     MN_RESTORE_SAFE, MN_RUN_TASK, MN_POLL, MN_JOIN, MN_SELF, MN_RETAIN, MN_RELEASE, LWT_DATA_OFF_FN, LWT_DATA_OFF_OBJ,
     LWT_DATA_OFF_FUTURE_TI, LWT_DATA_BYTES, schedInstallWorkers, schedIsMonitor, schedDetachCarrier, schedLiveStackReversedSet,
     schedLiveSetActive, schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew,
@@ -17,7 +17,7 @@ import rt_sched.{
     SCHD_TYPE_DEFAULT, TLS_DISARMED_POLL_WORD
 }
 import rt_loader.{loaderBeginProcessExit, loaderFindFunc, loaderImageForPC, funcDescStackMap, cjHeaderGcFlags, loaderRunPendingInitializersAbi}
-import rt_zgc_cycle.{zInstallFrameLookup, zSwitchStack, zRuntimeDetach, zMutatorPoll}
+import rt_zgc_cycle.{zInstallFrameLookup, zSwitchStack, zRuntimeDetach, zMutatorPoll, zLocalTaskExit}
 
 const TASK_WORKER = 112u64
 
@@ -113,6 +113,7 @@ func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
         zSwitchStack(rawReadU64(tls + 8u64), base, arg + 48u64)
         if (!rtSetCarrier(arg)) { cjTrap() }
     }
+    if (op == MN_TASK_EXIT) { zLocalTaskExit(arg) }
     if (op == MN_RETURN) {
         let worker = rawReadU64(tls + TASK_WORKER)
         zSwitchStack(rawReadU64(tls + 8u64), 0u64, worker + 48u64)

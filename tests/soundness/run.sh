@@ -394,8 +394,11 @@ fi
 # Live managed tests: reflected throws reach the caller, and OS signals reach
 # registered handlers. Each case is "name expected_status binary [argument]".
 live_path="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}"
-for name in reflect_throw signal_handler; do
-    "$sdk/bin/cjc" "$root/tests/soundness/$name.cj" -O2 \
+for name in reflect_throw signal_handler local_region; do
+    flags=(-O2)
+    # Optimized code puts these objects on the stack instead of in a region.
+    [[ $name != local_region ]] || flags=(-O0 --experimental --enable-local-mode)
+    "$sdk/bin/cjc" "$root/tests/soundness/$name.cj" "${flags[@]}" \
         -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
         --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
         --output-dir "$build" -o "$name"
@@ -419,6 +422,7 @@ signalHandlerRuns 0 signal_handler
 signalHandlerDeclined 143 signal_handler default
 signalHandlerThrows 134 signal_handler throws signalHandler
 nativeThreadThrows 134 signal_handler native escape
+localRegionTasks 0 local_region
 CASES
 # The same through a signal sent by another process.
 LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &
