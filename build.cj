@@ -3,7 +3,7 @@
  *
  * It compiles the freestanding rt_* packages in dependency order, lowers the
  * assembly-only sources, links the runtime and stages an SDK-shaped tree:
- *   lib/<tuple>, runtime/lib/<tuple>, modules/<tuple>; intermediates in target/.
+ *   lib/<tuple>, runtime/lib/<tuple>, runtime/include, modules/<tuple>; intermediates in target/.
  *
  * cjpm passes its inputs through the environment (OUT_DIR, TARGET, CJPM_*).
  * Releases that predate that protocol run the script with a phase argument.
@@ -1161,6 +1161,12 @@ func copyTree(from: String, to: String): Unit {
     }
 }
 
+func installHeader(root: String, prefix: String): Unit {
+    let dir = "${prefix}/runtime/include"
+    ensureDir(dir)
+    copy("${root}/include/Cangjie.h", to: "${dir}/Cangjie.h", overwrite: true)
+}
+
 func inputFiles(root: String): ArrayList<String> {
     let inputs = list(["${root}/build.cj", "${root}/cjpm.toml"])
     inputs.add(all: filesUnder("${root}/src", recursive: true))
@@ -1172,6 +1178,7 @@ func inputFiles(root: String): ArrayList<String> {
         path.contains("/tests/") || !(path.endsWith(".cj") || path.endsWith(".ll") || path.endsWith(".S") ||
             path.endsWith(".def") || path.endsWith(".map") || path.endsWith(".txt") || path.endsWith(".toml"))
     }
+    inputs.add("${root}/include/Cangjie.h")
     return inputs
 }
 
@@ -1206,6 +1213,7 @@ func buildRuntime(): Unit {
     let build = RuntimeBuild(root, stage)
     println("cjpm::rerun-if-changed=${build.tools.frontend}")
     build.build()
+    installHeader(root, stage)
 
     var prefix = stage
     if (!env("CJCJ_INSTALL_PREFIX").isEmpty()) {
@@ -1213,6 +1221,7 @@ func buildRuntime(): Unit {
         prefix = canonicalize(env("CJCJ_INSTALL_PREFIX")).toString()
     }
     if (prefix != stage) {
+        installHeader(root, prefix)
         for (dir in [build.libDir, build.sharedDir, build.moduleDir]) {
             copyTree(dir, prefix + dir[stage.size..])
         }

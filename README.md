@@ -50,6 +50,7 @@ Select a platform with `CJCJ_TARGET_PLATFORM=linux-x64` in the environment or an
 | `lib/<tuple>` | `libcangjie-runtime.a`, `libcangjie-thread.a`, `libcangjie-aio.a` |
 | `lib/<tuple>` on ELF | `cjstart.o`, `cjpgo.o`, `cjNativeStartAndEnd.o` for final images |
 | `runtime/lib/<tuple>` | Runtime shared library and, on Windows, `libcangjie-runtime.dll.a` |
+| `runtime/include` | `Cangjie.h` for C and C++ embedding |
 | `modules/<tuple>` | Package metadata in `.cjo` files |
 
 Link the runtime for thread and asynchronous I/O support. The thread and aio archives retain the SDK library names and contain distinct version markers. The runtime owns all code and shared state.

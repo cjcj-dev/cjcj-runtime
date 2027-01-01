@@ -6,7 +6,7 @@ sdk="${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 mkdir "$build/src"
-cp -R "$root"/{build.cj,cjpm.toml,packages,scripts,src} "$build/src/"
+cp -R "$root"/{build.cj,cjpm.toml,include,packages,scripts,src} "$build/src/"
 cp "$root/tests/soundness/atomics_and_hooks.cj" "$build/src/packages/rt_asm/src/"
 cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
