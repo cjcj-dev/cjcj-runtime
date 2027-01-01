@@ -1009,6 +1009,19 @@ func testTypeLayout(): Unit {
     rawWriteU64(varr + 64u64, st)
     checkEqU64("VArray size", tiTypeSize(varr), 72u64)
 
+    // The 16-bit field count wraps to one, but the following reference
+    // must still be marked after all 65537 bytes and alignment padding.
+    let large = newType(13u64, 20u8, 65537u32, 1u8)
+    rawWriteU8(large + 10u64, 1u8)
+    rawWriteU64(large + 64u64, u8t)
+    let outer = newType(14u64, 22u8, 0u32, 1u8)
+    checkEqU64("large VArray size", tiTypeSize(large), 65537u64)
+    checkEqU64("large VArray layout", layout(outer, [large, cls]), 0u64)
+    checkEqU64("reference after large VArray", offsetOf(outer, 1u64), 65544u64)
+    let bitmap = p + 0x800u64
+    checkEqU64("large VArray bitmap", tiGcTibBuild(outer, bitmap), 0u64)
+    check("only trailing reference marked", rawReadU8(bitmap) == 0u8 && rawReadU8(bitmap + 1024u64) == 2u8)
+
     // class { UInt8; VArray<struct, 3>; class; struct }: references in slots 2, 5, 8, 10 and 12
     let obj = newType(9u64, 128u8, 0u32, 0u8)
     checkEqU64("class layout", layout(obj, [u8t, varr, cls, st]), 0u64)
