@@ -81,29 +81,6 @@ public func sysFutexWakePrivate(uaddr: CPointer<UInt32>, maxWake: Int32): SysRes
     )
 }
 
-// Raw Linux `SYS_futex(uaddr, FUTEX_REQUEUE_PRIVATE, maxWake, maxRequeue, uaddr2, 0)`
-@When[os == "Linux" || env == "ohos"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysFutexRequeuePrivate(
-    uaddr: CPointer<UInt32>,
-    maxWake: Int32,
-    maxRequeue: Int32,
-    uaddr2: CPointer<UInt32>
-): SysResult {
-    return sysSyscall6(
-        SYS_NR_FUTEX,
-        Int64(uaddr.toUIntNative()),
-        Int64(FUTEX_REQUEUE_PRIVATE),
-        Int64(maxWake),
-        Int64(maxRequeue),
-        Int64(uaddr2.toUIntNative()),
-        0
-    )
-}
-
 // Unified Cross-OS Address-Wait PAL (`timeoutNs == 0` => wait indefinitely).
 // Returns 0 on wakeup or value mismatch (`EAGAIN`), or negative `-ETIMEDOUT` on timeout.
 @When[os == "Linux" || env == "ohos"]

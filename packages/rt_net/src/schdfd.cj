@@ -330,16 +330,6 @@ func netWakeSchdfdEntry(record: CPointer<Unit>): Unit {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netSchdfdWakeAll(fd: Int32): UInt64 {
-    let entry = getSchdfdEntry(fd, false)
-    if (schdfdPin(entry) == 0i32) {
-        closeEntry(entry)
-        schdfdDropRef(entry)
-    }
-    return 0u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func closeEntry(entry: UInt64): Unit {
     // Mark closing so any waiter wakes with `ERRNO_SCHDFD_FD_CLOSING`
     let refPtr = netU64Ptr(entry + FD_OFF_REF)

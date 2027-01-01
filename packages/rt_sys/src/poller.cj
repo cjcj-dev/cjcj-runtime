@@ -209,12 +209,3 @@ public func sysEpollCtlRaw(epfd: Int32, op: Int32, fd: Int32, evAddr: UInt64): S
 public func sysEpollPwaitRaw(epfd: Int32, eventsAddr: UInt64, maxEvents: Int32, timeoutMs: Int32): SysResult {
     return sysSyscall6(SYS_NR_EPOLL_PWAIT, Int64(epfd), Int64(eventsAddr), Int64(maxEvents), Int64(timeoutMs), 0, 8)
 }
-
-@When[os == "Linux" || env == "ohos"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysPrctl(option: Int32, a2: UInt64, a3: UInt64, a4: UInt64, a5: UInt64): SysResult {
-    return sysSyscall5(SYS_NR_PRCTL, Int64(option), Int64(a2), Int64(a3), Int64(a4), Int64(a5))
-}

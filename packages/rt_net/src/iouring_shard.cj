@@ -185,20 +185,6 @@ public func ioUringShardRing(shard: UInt64): UInt64 {
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringShardListenFd(shard: UInt64): Int32 {
-    if (shard == 0u64) { return -1i32 }
-    return Int32(rawReadU32(shard + SHD_OFF_LISTEN_FD))
-}
-
-@When[os == "Linux" && env != "android" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringShardRingFlags(shard: UInt64): UInt32 {
-    if (shard == 0u64) { return 0u32 }
-    return atomicLoadAcquireU32(netU32Ptr(shard + SHD_OFF_PUB_FLAGS))
-}
-
-@When[os == "Linux" && env != "android" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringShardHasFixedBufs(shard: UInt64): Bool {
     if (shard == 0u64) { return false }
     return rawReadU32(shard + SHD_OFF_FIXED_EN) != 0u32
@@ -223,13 +209,6 @@ public func ioUringShardAcceptedTotal(shard: UInt64): UInt64 {
 public func ioUringShardReqsTotal(shard: UInt64): UInt64 {
     if (shard == 0u64) { return 0u64 }
     return atomicLoadAcquireU64(netU64Ptr(shard + SHD_OFF_PUB_REQS))
-}
-
-@When[os == "Linux" && env != "android" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringShardActiveConns(shard: UInt64): UInt32 {
-    if (shard == 0u64) { return 0u32 }
-    return rawReadU32(shard + SHD_OFF_ACTIVE_CONNS)
 }
 
 @When[os == "Linux" && env != "android" && env != "ohos"]

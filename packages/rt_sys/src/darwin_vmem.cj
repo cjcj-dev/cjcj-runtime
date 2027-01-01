@@ -9,16 +9,6 @@ import rt_asm.*
 // Virtual Memory PAL (mmap / mprotect / madvise / Mach VM multi-mapping)
 // =============================================================================
 
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func sysDarwinTaskSelf(): UInt32 {
-    return unsafe { task_self_trap() }
-}
-
 // Packs Darwin `VM_MAKE_TAG(tag)` into the `fd` argument of anonymous `mmap(2)`
 // (`Base/SysCall.h:49-62`: `VM_MAKE_TAG(246)` tags Cangjie heap regions in `vmmap`/`xctrace`).
 @When[os == "macOS" || os == "iOS"]
@@ -182,81 +172,6 @@ public func vmemDiscardPages(addr: UInt64, sizeBytes: UInt64): Bool {
         return true
     }
     return sysMadvise(addr, sizeBytes, VMEM_MADV_FREE).isOk()
-}
-
-// Unmaps backing memory while preserving the virtual address reservation (`zPhysicalMemoryBacking_bsd.cpp:173`).
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func vmemUnmapKeepReserved(addr: UInt64, sizeBytes: UInt64): Bool {
-    if (addr == 0u64 || sizeBytes == 0u64) { return false }
-    let r = sysMmap(addr, sizeBytes, VMEM_PROT_NONE,
-        VMEM_MAP_FIXED | VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS | VMEM_MAP_NORESERVE,
-        -1i32, 0u64)
-    return r.isOk()
-}
-
-// ZGC colored-pointer multi-mapping alias (`zPhysicalMemoryBacking_bsd.cpp:54-71`):
-// Maps physical backing at `[fromAddr, fromAddr + sizeBytes)` onto `[toAddr, toAddr + sizeBytes)`
-// with shared physical pages (`copy = FALSE`, `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`).
-@When[os == "macOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func vmemDarwinRemap(fromAddr: UInt64, toAddr: UInt64, sizeBytes: UInt64): Bool {
-    if (fromAddr == 0u64 || toAddr == 0u64 || sizeBytes == 0u64) { return false }
-    var targetAddr = toAddr
-    var curProt = 0i32
-    var maxProt = 0i32
-    let task = sysDarwinTaskSelf()
-    let kr = unsafe {
-        mach_vm_remap(
-            task,
-            CPointer<UInt64>(inout targetAddr),
-            sizeBytes,
-            0u64,
-            DARWIN_VM_FLAGS_FIXED | DARWIN_VM_FLAGS_OVERWRITE,
-            task,
-            fromAddr,
-            0i32,
-            CPointer<Int32>(inout curProt),
-            CPointer<Int32>(inout maxProt),
-            DARWIN_VM_INHERIT_COPY
-        )
-    }
-    return kr == DARWIN_KERN_SUCCESS
-}
-
-@When[os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func vmemDarwinRemap(fromAddr: UInt64, toAddr: UInt64, sizeBytes: UInt64): Bool {
-    if (fromAddr == 0u64 || toAddr == 0u64 || sizeBytes == 0u64) { return false }
-    var targetAddr = toAddr
-    var curProt = 0i32
-    var maxProt = 0i32
-    let task = sysDarwinTaskSelf()
-    let kr = unsafe {
-        vm_remap(
-            task,
-            CPointer<UInt64>(inout targetAddr),
-            sizeBytes,
-            0u64,
-            DARWIN_VM_FLAGS_FIXED | DARWIN_VM_FLAGS_OVERWRITE,
-            task,
-            fromAddr,
-            0i32,
-            CPointer<Int32>(inout curProt),
-            CPointer<Int32>(inout maxProt),
-            DARWIN_VM_INHERIT_COPY
-        )
-    }
-    return kr == DARWIN_KERN_SUCCESS
 }
 
 @When[os == "macOS" || os == "iOS"]

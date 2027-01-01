@@ -410,23 +410,9 @@ public func ioUringCreate(entries: UInt32, useDeferTaskrun: Bool): UInt64 {
 
 @When[os == "Linux" && env != "android" && env != "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringCreateWithFlags(entries: UInt32, preferredFlags: UInt32): UInt64 {
-    if (!ioUringIsSupported()) { return 0u64 }
-    return ringSetupWithFallback(entries, preferredFlags)
-}
-
-@When[os == "Linux" && env != "android" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func ioUringRingFlags(ring: UInt64): UInt32 {
     if (ring == 0u64) { return 0u32 }
     return unsafe { ringPtr(ring).read().setupFlags }
-}
-
-@When[os == "Linux" && env != "android" && env != "ohos"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func ioUringRingFd(ring: UInt64): Int32 {
-    if (ring == 0u64) { return -1i32 }
-    return unsafe { ringPtr(ring).read().fd }
 }
 
 // Quiesce the owner and cancel/drain outstanding I/O before freeing payloads.

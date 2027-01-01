@@ -312,13 +312,6 @@ func darwinSockErrno(): SysResult {
     return SysResult.make(-Int64(netDarwinNormalizeSockErrno(raw)))
 }
 
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netPalFcntl(fd: Int32, cmd: Int32, arg: Int32): SysResult {
-    let r = unsafe { cj_darwin_fcntl(fd, cmd, arg) }
-    return if (r < 0i32) { darwinSockErrno() } else { SysResult.make(Int64(r)) }
-}
-
 // Applies Darwin's non-atomic equivalents of Linux `SOCK_CLOEXEC | SOCK_NONBLOCK`
 // plus `SO_NOSIGPIPE` (since Darwin has no `MSG_NOSIGNAL`).
 @When[os == "macOS" || os == "iOS"]

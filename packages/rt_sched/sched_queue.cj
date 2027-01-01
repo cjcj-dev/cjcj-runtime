@@ -99,7 +99,7 @@ func procEnqueue(proc: UInt64, cjt: UInt64, isResched: Bool): Int32 {
     var task = cjt
     var displaced = false
     if (!isResched) {
-        task = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), cjt)
+        task = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), cjt)
         if (task == 0u64) { return 0i32 }
         displaced = true
     }
@@ -156,14 +156,14 @@ func procStealFrom(localProc: UInt64, victimProc: UInt64, lastPass: Bool, bufBas
     let n = runqGrab(vdq, u64ToU64Ptr(bufBase), PROC_RUNQ_CAP / 2u64)
     if (n == 0u64) {
         if (!lastPass) { return 0u64 }
-        let cand = memLdU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_ACQUIRE)
+        let cand = memLdU64(u64ToU64Ptr(victimProc + PROC_OFF_RUNNEXT), MEMORY_ORDER_ACQUIRE)
         if (cand == 0u64) { return 0u64 }
         if (memLdU32(u64ToU32Ptr(victimProc + PROC_OFF_STATE), MEMORY_ORDER_ACQUIRE) == PROC_STATE_RUNNING) {
             // Give the owner a short head start without sleeping per victim.
             var spins = 0u32
             while (spins < 16u32) { asmCpuPause(); spins += 1u32 }
         }
-        if (memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_CJT_NEXT), cand, 0u64) == cand) {
+        if (memCasU64(u64ToU64Ptr(victimProc + PROC_OFF_RUNNEXT), cand, 0u64) == cand) {
             return cand
         }
         return 0u64

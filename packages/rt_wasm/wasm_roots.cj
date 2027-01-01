@@ -300,14 +300,6 @@ public func cjw_handles_dispose(): Unit {
     if (WASM_THREADS) { unsafe { cjw_heap_unlock() } }
 }
 
-// Kept as an ABI-compatible callback hook for C runtime code compiled in
-// selfhost mode. markAllRoots walks the table directly to avoid a C callback.
-@C
-@NoHeapAlloc
-@NoStackGrow
-@OverflowWrapping
-public func cjw_trace_handles(_: CFunc<(UInt32, UInt32) -> Unit>): Unit {}
-
 // ---- Static Root Table Registration (CjWasmHeap.c:640-661) --------------------
 @C
 @NoHeapAlloc

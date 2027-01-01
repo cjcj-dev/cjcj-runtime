@@ -275,7 +275,7 @@ func threadAlloc(sch: UInt64): UInt64 {
 // Publish that work before the idle mask hides it from thieves.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func publishLocalWork(sch: UInt64, proc: UInt64): Unit {
-    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
+    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), 0u64)
     if (next != 0u64) { let _ = schGlobalQueuePushOne(sch, next) }
     let dq = CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE))
     var buf = VArray<UInt64, $32>(repeat: 0u64)

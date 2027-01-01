@@ -79,26 +79,6 @@ public func sysThreadJoin(thread: UInt64, outRet: CPointer<UInt64>): SysResult {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysThreadDetach(thread: UInt64): SysResult {
-    let rc = unsafe { pthread_detach(thread) }
-    return if (rc == 0i32) { SysResult.make(0i64) } else { SysResult.make(-Int64(darwinNormalizeErrno(rc))) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysThreadSetName(namePtr: CPointer<UInt8>): SysResult {
-    let rc = unsafe { pthread_setname_np(namePtr) }
-    return if (rc == 0i32) { SysResult.make(0i64) } else { SysResult.make(-Int64(darwinNormalizeErrno(rc))) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
 public func sysSigaction(sig: Int32, act: CPointer<DarwinSigaction>, oldAct: CPointer<DarwinSigaction>): SysResult {
     let r = unsafe { sigaction(sig, act, oldAct) }
     return if (r == 0i32) { SysResult.make(0i64) } else { sysDarwinErrno() }

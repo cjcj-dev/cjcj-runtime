@@ -351,28 +351,6 @@ func winRawReadU64(addr: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func winRawWriteU8(addr: UInt64, val: UInt8): Unit {
-    let p = unsafe { CPointer<UInt8>() + Int64(addr) }
-    unsafe { p.write(val) }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func winRawWriteU32(addr: UInt64, val: UInt32): Unit {
-    let p = CPointer<UInt32>(unsafe { CPointer<UInt8>() + Int64(addr) })
-    unsafe { p.write(val) }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
 func winRawWriteU64(addr: UInt64, val: UInt64): Unit {
     let p = CPointer<UInt64>(unsafe { CPointer<UInt8>() + Int64(addr) })
     unsafe { p.write(val) }
@@ -589,41 +567,6 @@ public func vmemRelease(addr: UInt64, sizeBytes: UInt64): Bool {
     return addr != 0u64 && sizeBytes != 0u64 && sysMunmap(addr, sizeBytes).isOk()
 }
 
-// ZGC multi-mapping / paging-file section backing helpers (`CreateFileMappingW` / `MapViewOfFileEx`).
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func winCreatePagingFileMapping(sizeBytes: UInt64, reserveOnly: Bool): UInt64 {
-    let hi = UInt32(sizeBytes >> 32u64)
-    let lo = UInt32(sizeBytes & 0xFFFF_FFFFu64)
-    let prot = if (reserveOnly) { WIN_PAGE_READWRITE | WIN_SEC_RESERVE } else { WIN_PAGE_READWRITE | WIN_SEC_COMMIT }
-    return unsafe { CreateFileMappingW(WIN_INVALID_HANDLE_VALUE, 0u64, prot, hi, lo, 0u64) }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func winMapViewOfFileAt(mappingHandle: UInt64, fileOffset: UInt64, sizeBytes: UInt64, baseAddr: UInt64): UInt64 {
-    let offHi = UInt32(fileOffset >> 32u64)
-    let offLo = UInt32(fileOffset & 0xFFFF_FFFFu64)
-    return unsafe { MapViewOfFileEx(mappingHandle, WIN_FILE_MAP_READ | WIN_FILE_MAP_WRITE,
-        offHi, offLo, UIntNative(sizeBytes), baseAddr) }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func winUnmapViewOfFile(baseAddr: UInt64): Bool {
-    if (baseAddr == 0u64) { return false }
-    return unsafe { UnmapViewOfFile(baseAddr) }
-}
-
 @When[os == "Windows"]
 @OverflowWrapping
 @NoHeapAlloc
@@ -750,14 +693,6 @@ public func sysGetPid(): Int32 { return Int32(unsafe { GetCurrentProcessId() }) 
 @Frozen
 public func sysGetTid(): Int32 { return Int32(unsafe { GetCurrentThreadId() }) }
 
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func sysGetTidU64(): UInt64 { return UInt64(unsafe { GetCurrentThreadId() }) }
-
 // =============================================================================
 // 7. Address-Based Futex (`WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`)
 // =============================================================================
@@ -862,16 +797,6 @@ public func sysTlsGet(key: UInt32): UInt64 { return unsafe { TlsGetValue(key) } 
 @NoStackGrow
 @NoWriteBarrierRec
 public func sysTlsSet(key: UInt32, value: UInt64): Bool { return unsafe { TlsSetValue(key, value) } != 0i32 }
-
-// Spawns a native Windows OS thread via `CreateThread`. Returns HANDLE (0 on failure).
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysOsThreadCreate(entryFn: UInt64, arg: UInt64, stackSize: UInt64, outTid: CPointer<UInt32>): UInt64 {
-    return unsafe { CreateThread(0u64, UIntNative(stackSize), entryFn, arg, 0u32, outTid) }
-}
 
 // Spawns a CRT-initialized Windows OS thread via `_beginthreadex`. Returns HANDLE (0 on failure).
 @When[os == "Windows"]
@@ -1088,17 +1013,6 @@ public func sysWinPageSize(): UInt32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysWinAllocationGranularity(): UInt32 {
-    var si = WinSystemInfo()
-    unsafe { GetSystemInfo(CPointer<WinSystemInfo>(inout si)) }
-    return if (si.dwAllocationGranularity > 0u32) { si.dwAllocationGranularity } else { 65536u32 }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
 public func sysWinTotalPhysMemBytes(): UInt64 {
     var ms = WinMemoryStatusEx()
     ms.dwLength = 64u32
@@ -1106,20 +1020,6 @@ public func sysWinTotalPhysMemBytes(): UInt64 {
         return 0u64
     }
     return ms.ullTotalPhys
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysWinAvailPhysMemBytes(): UInt64 {
-    var ms = WinMemoryStatusEx()
-    ms.dwLength = 64u32
-    if (!unsafe { GlobalMemoryStatusEx(CPointer<WinMemoryStatusEx>(inout ms)) }) {
-        return 0u64
-    }
-    return ms.ullAvailPhys
 }
 
 // =============================================================================
@@ -1163,15 +1063,6 @@ public func sysDlClose(moduleHandle: UInt64): Bool {
 @NoWriteBarrierRec
 public func sysWinGetModuleHandle(nameCStr: CPointer<UInt8>): UInt64 {
     return unsafe { GetModuleHandleA(nameCStr) }
-}
-
-@When[os == "Windows"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysWinGetModuleFileName(moduleHandle: UInt64, outBuf: CPointer<UInt8>, bufCap: UInt32): UInt32 {
-    return unsafe { GetModuleFileNameA(moduleHandle, outBuf, bufCap) }
 }
 
 // Enumerates loaded PE module handles in the current process. Returns number of handles written.

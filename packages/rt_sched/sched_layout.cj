@@ -118,7 +118,6 @@ const PROC_OFF_INDEX: UInt64 = 4u64               // schedule-relative, unlike g
 const PROC_OFF_SCHEDULE: UInt64 = 8u64
 
 const PROC_OFF_RUNNEXT: UInt64 = 128u64           // UInt64 atomic (line 1: own 128B line)
-const PROC_OFF_CJT_NEXT: UInt64 = PROC_OFF_RUNNEXT // legacy source alias
 
 const PROC_OFF_STATE: UInt64 = 256u64             // UInt32 atomic (line 2: own 128B line)
 const PROC_OFF_THREAD: UInt64 = 264u64

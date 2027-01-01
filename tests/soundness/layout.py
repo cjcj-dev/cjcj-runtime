@@ -187,7 +187,7 @@ with (packages / "rt_sched/layout.cj").open("a") as sched:
         MGR_OFF_CJT_ID_GEN != 128u64 || MGR_SHARDS_BASE != 384u64 ||
         MGR_SHARD_STRIDE != 128u64 ||
         TH_OFF_DDL0 != 128u64 || TH_SIZE != 256u64 ||
-        PROC_OFF_CJT_NEXT != PROC_OFF_RUNNEXT || THR_OFF_PROCESSOR != 56u64 ||
+        THR_OFF_PROCESSOR != 56u64 ||
         PROC_TOTAL_SIZE != 5248u64 || PROC_TOTAL_SIZE % 128u64 != 0u64 ||
         PROC_RUNQ_CAP != 512u64 ||
         UInt64(sizeOf<WorkStealDeque>()) != 384u64 || DEQUE_TOP_BYTE_OFFSET != 128 ||

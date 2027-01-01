@@ -12,7 +12,7 @@
 package rt_api
 
 import rt_asm.{RT_ROOT_SLOT_CORE_API, asmRtRootSlot}
-import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSleepNanosUnsigned, syncMonotonicNanos}
+import rt_sync.{syncSleepNanosUnsigned, syncMonotonicNanos}
 import rt_sys.{
     KernelTimespec,
     sysGetPid,
@@ -20,8 +20,6 @@ import rt_sys.{
     sysPhysicalMemoryBytes,
     sysLoadAverage,
     sysGetTid,
-    osAddrWait32,
-    osAddrWakeAll32,
     sysWrite,
     vmemCommitAnon,
     vmemRelease
@@ -300,30 +298,6 @@ public func rtApiOsGetPid(): Int32 {
 @NoWriteBarrierRec
 public func rtApiOsGetTid(): Int32 {
     return sysGetTid()
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func rtApiOsFutex(uaddr: UInt64, op: Int32, val: Int32): Int32 {
-    if (uaddr == 0u64) {
-        return -1i32
-    }
-    // Keep the legacy two-operation surface while routing the implementation through
-    // the PAL's address-wait abstraction.  The low seven bits carry the operation;
-    // private/shared flags are intentionally ignored here.
-    let baseOp = op & 0x7Fi32
-    if (baseOp == 0i32) {
-        let tok = syncEnterSaferegion()
-        let rc = osAddrWait32(liveU32Ptr(uaddr), UInt32(val), 0u64)
-        syncLeaveSaferegion(tok)
-        return rc
-    }
-    if (baseOp == 1i32) {
-        return osAddrWakeAll32(liveU32Ptr(uaddr))
-    }
-    return -1i32
 }
 
 @OverflowWrapping

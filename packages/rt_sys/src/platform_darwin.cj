@@ -325,26 +325,6 @@ func darwinBytePtr(addr: UInt64): CPointer<UInt8> {
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func darwinReadU32(addr: UInt64): UInt32 {
-    return unsafe { CPointer<UInt32>(darwinBytePtr(addr)).read() }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinWriteU32(addr: UInt64, val: UInt32): Unit {
-    unsafe { CPointer<UInt32>(darwinBytePtr(addr)).write(val) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
 func darwinReadU64(addr: UInt64): UInt64 {
     return unsafe { CPointer<UInt64>(darwinBytePtr(addr)).read() }
 }
@@ -357,16 +337,6 @@ func darwinReadU64(addr: UInt64): UInt64 {
 @Frozen
 func darwinWriteU64(addr: UInt64, val: UInt64): Unit {
     unsafe { CPointer<UInt64>(darwinBytePtr(addr)).write(val) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func darwinWriteU8(addr: UInt64, val: UInt8): Unit {
-    unsafe { darwinBytePtr(addr).write(val) }
 }
 
 // Normalizes Darwin errno to the canonical `SYS_*` errno domain used by upper layers.

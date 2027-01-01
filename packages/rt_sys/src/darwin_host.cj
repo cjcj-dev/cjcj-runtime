@@ -123,15 +123,6 @@ public func sysDlClose(handle: UInt64): Int32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func sysDlAddr(addr: UInt64, info: CPointer<DarwinDlInfo>): Bool {
-    return unsafe { dladdr(addr, info) } != 0i32
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
 @Frozen
 public func sysDyldImageCount(): UInt32 { return unsafe { _dyld_image_count() } }
 
@@ -150,29 +141,3 @@ public func sysDyldImageHeader(index: UInt32): UInt64 { return unsafe { _dyld_ge
 @NoWriteBarrierRec
 @Frozen
 public func sysDyldImageSlide(index: UInt32): Int64 { return unsafe { _dyld_get_image_vmaddr_slide(index) } }
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func sysDyldImageName(index: UInt32): CPointer<UInt8> { return unsafe { _dyld_get_image_name(index) } }
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysDyldRegisterAddImage(callbackFn: UInt64): Unit {
-    unsafe { _dyld_register_func_for_add_image(callbackFn) }
-}
-
-@When[os == "macOS" || os == "iOS"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-public func sysDyldRegisterRemoveImage(callbackFn: UInt64): Unit {
-    unsafe { _dyld_register_func_for_remove_image(callbackFn) }
-}

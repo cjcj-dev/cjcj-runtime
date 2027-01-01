@@ -132,7 +132,7 @@ public func schedLiveProcClaimNextForTail(donorCjt: UInt64, outProcPtr: UInt64):
     if (thr == 0u64) { return 0u64 }
     let proc = rawReadU64(thr + THR_OFF_PROCESSOR)
     if (proc == 0u64) { return 0u64 }
-    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64)
+    let next = memXchgU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), 0u64)
     if (next == 0u64) { return 0u64 }
     if (outProcPtr != 0u64) { rawWriteU64(outProcPtr, proc) }
     return next
@@ -148,7 +148,7 @@ public func schedLiveCJThreadAwaitingFirst(cjt: UInt64): Bool {
 public func schedLiveProcRestoreNextAfterTail(proc: UInt64, nextCjt: UInt64): UInt64 {
     if (proc == 0u64 || nextCjt == 0u64) { return 0u64 }
     let sch = rawReadU64(nextCjt + CJT_OFF_SCHEDULE)
-    if (proc != ownedProcessor(sch) || memCasU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), 0u64, nextCjt) != 0u64) {
+    if (proc != ownedProcessor(sch) || memCasU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), 0u64, nextCjt) != 0u64) {
         let _ = schGlobalQueuePushOne(sch, nextCjt)
     }
     wakeAfterEnqueue(sch)
@@ -233,7 +233,7 @@ public func schedLiveCanSpin(): Bool {
     if (UInt64(pnum - 1u32) <= freeNum + searchingNum) { return false }
     let proc = curProcessor()
     if (proc == 0u64) { return false }
-    if (memLdU64(u64ToU64Ptr(proc + PROC_OFF_CJT_NEXT), MEMORY_ORDER_RELAXED) != 0u64) { return false }
+    if (memLdU64(u64ToU64Ptr(proc + PROC_OFF_RUNNEXT), MEMORY_ORDER_RELAXED) != 0u64) { return false }
     return dequeIsEmpty(CPointer<WorkStealDeque>(u64ToU8Ptr(proc + PROC_OFF_DEQUE)))
 }
 

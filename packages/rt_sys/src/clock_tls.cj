@@ -111,16 +111,6 @@ public func sysGetTid(): Int32 {
     return sysSyscall0(SYS_NR_GETTID).valI32()
 }
 
-@When[os == "Linux" || env == "ohos"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func sysGetTidU64(): UInt64 {
-    return UInt64(Int64(sysGetTid()))
-}
-
 // Standalone users can register a getter without linking rt_api.
 var g_carrierTlsGetter = 0u64
 
@@ -194,16 +184,6 @@ public func sysTlsReadSlotU64(byteOffset: Int64): UInt64 {
     let zero = CPointer<UInt8>()
     let slotPtr = CPointer<UInt64>(unsafe { zero + Int64(addr) })
     return unsafe { slotPtr.read() }
-}
-
-// Fast-path managed `ThreadLocalData*` register (`%r15` on x86_64, `x28` on AArch64).
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-public func sysManagedThreadLocalPtr(): UInt64 {
-    return asmManagedTls()
 }
 
 @OverflowWrapping
