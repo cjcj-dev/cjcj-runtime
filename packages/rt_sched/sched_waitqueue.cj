@@ -187,7 +187,8 @@ public func schedLiveWaitqueuePark(wq: UInt64, ns: Int64, cbFn: UInt64, arg: UIn
         let _ = memSubU32(u64ToU32Ptr(wq + WQ_OFF_TIMER_NWAIT), 1u32)
         schedFree(node)
         spinUnlockAddr(wq + WQ_OFF_LOCK)
-        return ERRNO_WQ_MALLOC_FAILED
+        // The thread never parked, so nobody woke it. Callers treat every code except a timeout as a wakeup.
+        return WAIT_QUEUE_TIMEOUT_ERR
     }
     rawWriteU64(node + WQN_OFF_TIMER, t)
     let parkErr = schedLiveCJThreadPark(unlockAddr, 0u32, wq)

@@ -1124,6 +1124,33 @@ func testProcessorCarrierCacheAndRunQueue(): Unit {
     println("[PASS] testProcessorCarrierCacheAndRunQueue")
 }
 
+var g_fakeTls: UInt64 = 0u64
+
+@C
+func fakeGetTls(): UInt64 {
+    return g_fakeTls
+}
+
+// Without a processor or a default schedule no timer can be created. The timed wait must then roll back and report
+// a timeout, because callers take every other result as a wakeup (cangjie_runtime !2654).
+func testWaitqueueTimerFailure(wqAddr: UInt64): Unit {
+    var tls: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    var cjt: VArray<UInt64, $64> = VArray<UInt64, $64>(repeat: 0u64)
+    let tlsAddr = UInt64(unsafe { CPointer<UInt8>(inout tls).toUIntNative() })
+    rawWriteU64(tlsAddr + UInt64(TLD_CJTHREAD_OFFSET), UInt64(unsafe { CPointer<UInt8>(inout cjt).toUIntNative() }))
+    let savedTlsFunc = g_getTlsFunc
+    let savedSchedule = g_schedManagerAbi.words[1]
+    let getTls: CFunc<() -> UInt64> = fakeGetTls
+    g_fakeTls = tlsAddr
+    g_schedManagerAbi.words[1] = 0u64
+    g_getTlsFunc = UInt64(CPointer<Unit>(getTls).toUIntNative())
+    let result = schedLiveWaitqueuePark(wqAddr, 1000000, 0u64, 0u64, false)
+    g_getTlsFunc = savedTlsFunc
+    g_schedManagerAbi.words[1] = savedSchedule
+    expectEqI32("wq.timerFailure.timeout", result, WAIT_QUEUE_TIMEOUT_ERR)
+    expectEqU64("wq.timerFailure.waitnum0", UInt64(schedLiveWaitqueueGetWaitNum(wqAddr)), 0u64)
+}
+
 func testLiveEngineNetpollSemaWaitqueueAndClock(): Unit {
     // 1. Live Linux epoll netpoll create / 0ms wait / exit
     let npfd = schedLiveNetpollCreate()
@@ -1139,6 +1166,7 @@ func testLiveEngineNetpollSemaWaitqueueAndClock(): Unit {
     let wqAddr = UInt64(unsafe { CPointer<UInt8>(inout wqBuf).toUIntNative() })
     expectEqI32("wq.new", schedLiveWaitqueueNew(wqAddr), 0i32)
     expectEqU64("wq.waitnum0", UInt64(schedLiveWaitqueueGetWaitNum(wqAddr)), 0u64)
+    testWaitqueueTimerFailure(wqAddr)
     expectEqI32("wq.del", schedLiveWaitqueueDelete(wqAddr), 0i32)
 
     // 3. Live Sema non-blocking acquire/release/getValue
