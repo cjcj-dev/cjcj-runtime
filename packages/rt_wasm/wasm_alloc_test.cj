@@ -469,6 +469,14 @@ func jspiRunThrowImportEntry(data: CPointer<Unit>): Unit {
     unsafe { cjw_jspi_entry(jspiThrowViaImportBody, data) }
 }
 
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func throwingFinalizer(obj: UInt32, _: UInt32): Unit {
+    unsafe { CJ_MCC_ThrowException(obj) }
+}
+
 @NoHeapAlloc
 @NoStackGrow
 @OverflowWrapping
@@ -575,6 +583,20 @@ func testJspiFiberPivotAndUnwind(): Unit {
         check(cjw_inflight_exception() == 0u32 && wasmReadU32(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF) == excObj, 99u32)
         cjw_fiber_destroy(deeperFiber, deeperFiber)
         check(cjw_inflight_exception() == excObj, 100u32)
+        CJ_MCC_EndCatch()
+
+        // 8. The same rejection after a finalizer threw on the host. The runtime
+        //    swallowed that exception, so nothing is unwinding.
+        let quietFiber = cjw_fiber_create(deeperSavedSp)
+        let _ = cjw_fiber_suspend(quietFiber, quietFiber)
+        wasmWriteU32(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF, excObj)
+        let _ = CJ_MCC_BeginCatch(hostCtx + CJW_CTX_IN_FLIGHT_EXC_OFF)
+        let finalizer: CFunc<(UInt32, UInt32) -> Unit> = throwingFinalizer
+        cjw_selfhost_invoke_finalizer(excObj, UInt32(CPointer<Unit>(finalizer).toUIntNative()))
+        cjw_fiber_resume_unwind(quietFiber, deeperCurSp, deeperSavedSp)
+        check(wasmReadU32(quietFiber + 0u32) == deeperCurSp && cjw_inflight_exception() == 0u32, 109u32)
+        cjw_fiber_destroy(quietFiber, quietFiber)
+        check(cjw_inflight_exception() == excObj, 110u32)
         CJ_MCC_EndCatch()
     }
 }

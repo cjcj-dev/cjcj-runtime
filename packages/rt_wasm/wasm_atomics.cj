@@ -613,7 +613,10 @@ public func cjw_selfhost_invoke_finalizer(obj: UInt32, method: UInt32): Unit {
     var call = CjwFinalizeCall()
     call.obj = obj
     call.method = method
+    // An exception that ends here must not look like one still unwinding.
+    let unwindExc = workerGet(WORKER_UNWIND_EXC)
     let _ = unsafe { cjw_call_catching(invokeFinalizeThunk, CPointer<Unit>(inout call)) }
+    workerSet(WORKER_UNWIND_EXC, unwindExc)
     unsafe { cjw_set_root_top(rootFrame.prev) }
     if (ctxAddr != 0u32) {
         wasmWriteU32(ctxAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, rootFrame.savedExc)
