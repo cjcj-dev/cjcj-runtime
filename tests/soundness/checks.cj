@@ -1148,3 +1148,43 @@ func wave33PosNumberRejectsZero(): Int32 {
     if (rtApiIsPosNumber(p, 3u64)) { return 6i32 }
     return 0i32
 }
+
+// Verify RunCJTaskWithLocal validates arguments before reserving a slot and
+// recycles the task slot and runtime ref when CJThread creation fails.
+@C
+func taskLocalPublishFailureRecycle(): Int32 {
+    let sch = testSchedule()
+    g_runtimeUsers = 1u32
+    g_ctrlSlabAddr = vmemCommitAnon(RT_CTRL_SLAB_BYTES)
+    if (g_ctrlSlabAddr == 0u64) { return 1i32 }
+    unsafe { rtApiCounterPtr(CNT_INITIALIZED).write(1u64) }
+    let slab = apiLiveSlab()
+
+    var key = 0xDEADBEEFu32
+    let keyAddr = UInt64(unsafe { CPointer<UInt32>(inout key).toUIntNative() })
+    if (rtApiLiveCJThreadKeyCreate(keyAddr, 0u64) != 0i32 || key != 0u32) { return 2i32 }
+
+    var entry = VArray<UInt64, $2>(repeat: 0u64)
+    let entryAddr = UInt64(unsafe { CPointer<UInt64>(inout entry).toUIntNative() })
+    if (rtApiRunTaskWithLocalPure(1u64, 0u64, sch, true, entryAddr, -1i32) != 0u64) { return 3i32 }
+    if (rtApiRunTaskWithLocalPure(1u64, 0u64, sch, true, 0u64, 1i32) != 0u64) { return 4i32 }
+    rawWriteU32(entryAddr, 1u32)
+    rawWriteU64(entryAddr + 8u64, 0x1234u64)
+    if (rtApiRunTaskWithLocalPure(1u64, 0u64, sch, true, entryAddr, 1i32) != 0u64) { return 5i32 }
+    if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 0u64 || g_runtimeUsers != 1u32) { return 6i32 }
+
+    rawWriteU32(entryAddr, key)
+    rawWriteU64(entryAddr + 8u64, 0xABCDu64)
+    failAllocation = 1i32
+    if (rtApiRunTaskWithLocalPure(1u64, 0u64, sch, true, entryAddr, 1i32) != 0u64 || failAllocation != 0i32) {
+        return 7i32
+    }
+    if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 0u64 || g_runtimeUsers != 1u32) { return 8i32 }
+
+    let slot = rtApiRunTaskWithLocalPure(1u64, 0u64, sch, true, entryAddr, 1i32)
+    if (slot == 0u64 || g_runtimeUsers != 2u32) { return 9i32 }
+    let _ = rtApiLiveReleaseHandle(slot)
+    let _ = rtApiTaskSlotComplete(slot, 0u64)
+    if (rawReadU64(slab + LOFF_TASK_ACTIVE) != 0u64) { return 10i32 }
+    return 0i32
+}

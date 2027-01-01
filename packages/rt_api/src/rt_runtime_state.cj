@@ -69,6 +69,7 @@ import rt_zgc_cycle.zRuntimeConfigureHeap
 import rt_sync.{syncUseNativeCarriers, syncEnterSaferegion, syncLeaveSaferegion}
 import rt_sched.{
     schedAttachCarrier,
+    schedDetachCarrier,
     schedInstallWorkers,
     schedLiveSetActive,
     schedLiveScheduleStopOutside,
@@ -609,13 +610,21 @@ public func rtApiStateShutdown(): Bool {
     // and mutator hooks are still valid, without holding locks workers may take.
     let defSch = g_schedManagerAbi.words[1]
     if (defSch != 0u64) {
+        let wasEmbedder = rtHasEmbedderSchedule()
         let token = syncEnterSaferegion()
         let _ = schedLiveScheduleStopOutside(defSch)
         let _ = schedLiveScheduleExitMode(defSch)
+        rtResetEmbedderScheduleAfterExit()
         syncLeaveSaferegion(token)
         let _ = schedLiveSetActive(0u64)
+        // Embedder schedules run on a dedicated carrier thread, leaving the
+        // bootstrap carrier attached; detach it before clearing its TLS words.
+        if (wasEmbedder) {
+            schedDetachCarrier()
+        }
         schedInstallWorkers(0u64, 0u64)
     }
+    rtSetApiProcNum(0u32)
     rtStopFinalizerCarrier()
     schedLiveKeysReset()
     futexMutexLock(rtApiLockPtr())

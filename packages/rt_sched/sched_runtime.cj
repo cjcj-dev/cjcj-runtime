@@ -272,14 +272,18 @@ public func schedLiveRunCJTask(fnPtr: UInt64, argPtr: UInt64): UInt64 {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveRunCJTaskWithLocal(fnPtr: UInt64, argPtr: UInt64, dataPtr: UInt64, num: Int32): UInt64 {
     if (fnPtr == 0u64 || !schedLiveIsRuntimeInited()) { return 0u64 }
+    if (num < 0i32 || UInt32(num) > CJTHREAD_KEYS_MAX) { return 0u64 }
+    if (num > 0i32 && dataPtr == 0u64) { return 0u64 }
     let targetSch = g_schedManagerAbi.words[1]
     if (targetSch == 0u64) { return 0u64 }
     var attr: VArray<UInt64, $16> = VArray<UInt64, $16>(repeat: 0u64)
     let attrAddr = UInt64(unsafe { CPointer<UInt8>(inout attr).toUIntNative() })
     let _ = schedLiveCJThreadAttrInit(attrAddr)
     let _ = schedLiveCJThreadAttrCjFromCSet(attrAddr, true)
-    if (dataPtr != 0u64 && num > 0i32) {
-        let _ = schedLiveCJThreadAttrSpecificSet(attrAddr, UInt32(num), dataPtr)
+    if (num > 0i32) {
+        if (schedLiveCJThreadAttrSpecificSet(attrAddr, UInt32(num), dataPtr) != 0i32) {
+            return 0u64
+        }
     }
     return schedLiveCJThreadNew(targetSch, attrAddr, fnPtr, argPtr, 0u32, 0u32, 0u64)
 }

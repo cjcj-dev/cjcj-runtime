@@ -85,6 +85,10 @@ import rt_sched.{
     prunqDequePtr,
     stealTop,
     g_schedManagerAbi,
+    CJTHREAD_KEYS_MAX,
+    schedLiveCJThreadAttrInit,
+    schedLiveCJThreadAttrSpecificSet,
+    schedLiveCleanCurrentKeys,
     schedLiveCJThreadNew,
     schedLiveSetPoisonSlab
 }
@@ -901,7 +905,9 @@ func rtApiInitWithConfig(paramPtr: UInt64): Int32 {
     let kb = rawReadU64(paramPtr + RP_OFF_HEAP_SIZE)
     if (kb == 0u64 && rawReadU8(paramPtr + RP_OFF_HEAP_SIZE_SET) != 0u8) { return RT_E_ARGS }
     let coStackKB = rawReadU64(paramPtr + RP_OFF_CO_STACK_SIZE)
+    let procNum = rawReadU32(paramPtr + RP_OFF_PROCESSOR_NUM)
     rtSetApiCoStackKB(coStackKB)
+    rtSetApiProcNum(procNum)
     return rtInitConfigured(0u64, 0u64, kb)
 }
 
@@ -926,8 +932,9 @@ func rtRunTaskEntry(argPtr: UInt64, _: UInt64, _: UInt64): UInt64 {
     let arg = rtApiTaskSlotGetArg(slot)
     let tls = unsafe { rtCarrierTls() }
     let result = asmCallFn3WithTls(fn, arg, 0u64, 0u64, tls)
-    let _ = rtApiTaskSlotComplete(slot, result)
+    schedLiveCleanCurrentKeys()
     rtReleaseRuntime()
+    let _ = rtApiTaskSlotComplete(slot, result)
     return 0u64
 }
 
@@ -936,22 +943,59 @@ func rtRunTaskEntry(argPtr: UInt64, _: UInt64, _: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 func rtApiRunTaskPure(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, requireSchedule: Bool): UInt64 {
+    return rtApiRunTaskWithLocalPure(funcPtr, argsPtr, schedulePtr, requireSchedule, 0u64, 0i32)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func rtApiRunTaskWithLocalPure(
+    funcPtr: UInt64,
+    argsPtr: UInt64,
+    schedulePtr: UInt64,
+    requireSchedule: Bool,
+    dataPtr: UInt64,
+    num: Int32
+): UInt64 {
     if (!rtRetainRuntime()) { return 0u64 }
-    let slot = rtSubmitTask(funcPtr, argsPtr, schedulePtr, requireSchedule)
+    let slot = rtSubmitTaskWithLocal(funcPtr, argsPtr, schedulePtr, requireSchedule, dataPtr, num)
     // On success rtRunTaskEntry owns the reference, even after ReleaseHandle.
     if (slot == 0u64) { rtReleaseRuntime() }
     return slot
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func rtSubmitTask(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, requireSchedule: Bool): UInt64 {
+func rtSubmitTaskWithLocal(
+    funcPtr: UInt64,
+    argsPtr: UInt64,
+    schedulePtr: UInt64,
+    requireSchedule: Bool,
+    dataPtr: UInt64,
+    num: Int32
+): UInt64 {
     if (funcPtr == 0u64) {
         return 0u64
     }
     if (requireSchedule && schedulePtr == 0u64) {
         return 0u64
     }
-    let targetSch = if (schedulePtr != 0u64) { schedulePtr } else { g_schedManagerAbi.words[1] }
+    if (num < 0i32 || UInt32(num) > CJTHREAD_KEYS_MAX) {
+        return 0u64
+    }
+    if (num > 0i32 && dataPtr == 0u64) {
+        return 0u64
+    }
+    var attrBuf = VArray<UInt64, $16>(repeat: 0u64)
+    var attrAddr = 0u64
+    if (num > 0i32) {
+        attrAddr = UInt64(unsafe { CPointer<UInt64>(inout attrBuf).toUIntNative() })
+        let _ = schedLiveCJThreadAttrInit(attrAddr)
+        if (schedLiveCJThreadAttrSpecificSet(attrAddr, UInt32(num), dataPtr) != 0i32) {
+            return 0u64
+        }
+    }
+    let targetSch = if (schedulePtr != 0u64) { schedulePtr } else { rtEnsureEmbedderSchedule() }
     if (targetSch == 0u64) {
         return 0u64
     }
@@ -963,7 +1007,7 @@ func rtSubmitTask(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: UInt64, require
     argBuf[0] = slot
     let argAddr = UInt64(unsafe { CPointer<UInt64>(inout argBuf).toUIntNative() })
     let entry: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtRunTaskEntry
-    if (schedLiveCJThreadNew(targetSch, 0u64, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, UInt32(LWT_DATA_BYTES), 0u32, 0u64) == 0u64) {
+    if (schedLiveCJThreadNew(targetSch, attrAddr, UInt64(CPointer<Unit>(entry).toUIntNative()), argAddr, UInt32(LWT_DATA_BYTES), 0u32, 0u64) == 0u64) {
         // No task was published, so no completion can recycle a released handle.
         taskSlotRecycle(apiLiveSlab(), slot)
         return 0u64
@@ -996,6 +1040,7 @@ public func FiniCJRuntime(): Int32 {
 @NoWriteBarrierRec
 public func CJ_MRT_CjRuntimeInit(): Int32 {
     rtSetApiCoStackKB(0u64)
+    rtSetApiProcNum(0u32)
     return rtInitConfigured(0u64, 0u64, 0u64)
 }
 
@@ -1012,6 +1057,7 @@ public func CJ_MRT_CjRuntimeInitWithConfigV1(entriesPtr: UInt64, count: UInt64):
         return RT_E_ARGS
     }
     rtSetApiCoStackKB(0u64)
+    rtSetApiProcNum(0u32)
     return rtInitConfigured(entriesPtr, count, 0u64)
 }
 
@@ -1096,9 +1142,7 @@ public func RunCJTaskToSchedule(funcPtr: UInt64, argsPtr: UInt64, schedulePtr: U
 @NoStackGrow
 @NoWriteBarrierRec
 public func RunCJTaskWithLocal(funcPtr: UInt64, argsPtr: UInt64, dataPtr: UInt64, num: Int32): UInt64 {
-    let _ = dataPtr
-    let _ = num
-    return rtApiRunTaskPure(funcPtr, argsPtr, 0u64, false)
+    return rtApiRunTaskWithLocalPure(funcPtr, argsPtr, 0u64, false, dataPtr, num)
 }
 
 @C

@@ -2,8 +2,8 @@ package rt_api
 
 import rt_asm.{cjTrap, asmCallFn3, asmCallFn3WithTls}
 import rt_eh.ehReArmStackGuard
-import rt_mem.{rawReadU64, rawWriteU64, RawAddr}
-import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid}
+import rt_mem.{rawReadU64, rawWriteU64, RawAddr, atomicLoadAcquireU32, atomicStoreReleaseU32, atomicCasValU32}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid, osAddrWait32, osAddrWakeAll32}
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.sysThreadCreate
 import rt_obj.stateWordBitsTypeInfoAddr
@@ -13,7 +13,8 @@ import rt_sched.{
     MN_RESTORE_SAFE, MN_RUN_TASK, MN_POLL, MN_JOIN, MN_SELF, MN_RETAIN, MN_RELEASE, LWT_DATA_OFF_FN, LWT_DATA_OFF_OBJ,
     LWT_DATA_OFF_FUTURE_TI, LWT_DATA_BYTES, schedInstallWorkers, schedIsMonitor, schedDetachCarrier, schedLiveStackReversedSet,
     schedLiveSetActive, schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew,
-    schedLiveCJThreadNew, schedLiveScheduleStart, schedLiveSchdpollInit,
+    schedLiveCJThreadNew, schedLiveScheduleStart, schedLiveScheduleStartWithNotify,
+    schedLiveScheduleExitMode, schedLiveSchdpollInit, g_schedManagerAbi,
     SCHD_TYPE_DEFAULT, TLS_DISARMED_POLL_WORD
 }
 import rt_loader.{loaderBeginProcessExit, loaderFindFunc, loaderImageForPC, funcDescStackMap, cjHeaderGcFlags, loaderRunPendingInitializersAbi}
@@ -163,10 +164,212 @@ const RT_DEFAULT_STACK_GROW: Bool = false
 const RT_DEFAULT_STACK_GROW: Bool = true
 
 var g_rtApiCoStackKB: UInt64 = 0u64
+var g_rtApiProcNum: UInt32 = 0u32
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtSetApiCoStackKB(kb: UInt64): Unit {
     g_rtApiCoStackKB = kb
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSetApiProcNum(n: UInt32): Unit {
+    g_rtApiProcNum = n
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtResolveMnProcNum(): UInt64 {
+    var key: VArray<UInt8, $15> = [99,106,80,114,111,99,101,115,115,111,114,78,117,109,0]
+    let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
+    var n = if (val == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(val) }
+    if (n == 0u64 && g_rtApiProcNum != 0u32) { n = UInt64(g_rtApiProcNum) }
+    if (n == 0u64) { n = UInt64(rtApiOsInitProcessorCount()) }
+    if (n > 256u64) { n = 256u64 }
+    return n
+}
+
+const EMBEDDER_SCHED_OFF: UInt32 = 0u32
+const EMBEDDER_SCHED_STARTING: UInt32 = 1u32
+const EMBEDDER_SCHED_READY: UInt32 = 2u32
+
+var g_embedderSchedState: UInt32 = 0u32
+var g_embedderSchedThread: UInt64 = 0u64
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtEmbedderSchedNotify(readyAddr: UInt64, _: UInt64, _: UInt64): UInt64 {
+    if (readyAddr != 0u64) {
+        let ready = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(readyAddr)) }
+        rtSignalStart(ready, CARRIER_STARTED)
+    }
+    return 0u64
+}
+
+@C
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtEmbedderSchedMain(tls: UInt64): UInt64 {
+    let readyAddr = rawReadU64(tls + CARRIER_READY)
+    let ready = unsafe { CPointer<UInt32>(CPointer<UInt8>() + Int64(readyAddr)) }
+    rawWriteU64(tls + 48u64, TLS_DISARMED_POLL_WORD)
+    rawWriteU64(tls + 56u64, UInt64(sysGetTid()))
+    if (!rtSetCarrier(tls) || !rtBindMutator(tls)) {
+        let _ = rtSetCarrier(0u64)
+        let _ = vmemRelease(tls, CARRIER_BYTES)
+        rtSignalStart(ready, CARRIER_FAILED)
+        return 0u64
+    }
+    let m = rawReadU64(tls + 8u64)
+    if (m != 0u64) { zSwitchStack(m, 0u64, tls + 48u64) }
+    let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtLookupFrame
+    zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))
+    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtWorkerHook
+    let create: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtCreateWorker
+    schedInstallWorkers(UInt64(CPointer<Unit>(hook).toUIntNative()), UInt64(CPointer<Unit>(create).toUIntNative()))
+
+    let n = rtResolveMnProcNum()
+    var costackKey: VArray<UInt8, $16> = [67,74,67,74,95,67,79,83,84,65,67,75,95,75,66,0]
+    var cjStackKey: VArray<UInt8, $12> = [99,106,83,116,97,99,107,83,105,122,101,0]
+    var guardKey: VArray<UInt8, $17> = [67,74,67,74,95,83,84,65,67,75,95,71,85,65,82,68,0]
+    let sizeVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout costackKey).toUIntNative())) }
+    let cjStackVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout cjStackKey).toUIntNative())) }
+    let guardVal = unsafe { getenv(UInt64(CPointer<UInt8>(inout guardKey).toUIntNative())) }
+    let protect = guardVal != 0u64 && rtApiParsePosNumFromEnv(guardVal) == 1u64
+    let rawKB = if (sizeVal != 0u64) { rtApiParsePosNumFromEnv(sizeVal) } else { 0u64 }
+    let sizeKB = if (sizeVal == 0u64 && cjStackVal != 0u64) { rtApiParseSizeFromEnv(cjStackVal) } else { 0u64 }
+    let kb = rtSelectMnCoStackKB(rawKB, sizeKB, g_rtApiCoStackKB, RT_DEFAULT_STACK_GROW, protect)
+    if (protect) {
+        let _ = schedLiveStackReversedSet(64u64 * 1024u64)
+    }
+    var attr = VArray<UInt64, $3>(repeat: 0u64)
+    let ap = UInt64(unsafe { CPointer<UInt64>(inout attr).toUIntNative() })
+    let _ = schedLiveScheduleAttrInitWithParams(ap, 1024u64, kb, UInt32(n), protect, RT_DEFAULT_STACK_GROW)
+    let sch = schedLiveScheduleNew(SCHD_TYPE_DEFAULT, ap)
+    if (sch == 0u64) {
+        schedInstallWorkers(0u64, 0u64)
+        syncReleaseCarrier()
+        if (m != 0u64) { zRuntimeDetach(m) }
+        let _ = rtSetCarrier(0u64)
+        let _ = vmemRelease(tls, CARRIER_BYTES)
+        rtSignalStart(ready, CARRIER_FAILED)
+        return 0u64
+    }
+    let _ = schedLiveSchdpollInit()
+    let _ = schedLiveSetActive(1u64)
+    let notify: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtEmbedderSchedNotify
+    let rc = schedLiveScheduleStartWithNotify(UInt64(CPointer<Unit>(notify).toUIntNative()), readyAddr)
+    if (rc != 0i32) {
+        let _ = schedLiveScheduleExitMode(sch)
+        let _ = schedLiveSetActive(0u64)
+        schedInstallWorkers(0u64, 0u64)
+        rtSignalStart(ready, CARRIER_FAILED)
+    }
+    syncReleaseCarrier()
+    if (m != 0u64) { zRuntimeDetach(m) }
+    let _ = rtSetCarrier(0u64)
+    let _ = vmemRelease(tls, CARRIER_BYTES)
+    return 0u64
+}
+
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnEmbedderSchedThread(idPtr: CPointer<UInt64>, tls: UInt64): Int32 {
+    let r = sysThreadCreate(
+        idPtr,
+        DARWIN_WORKER_STACK_BYTES,
+        UInt64(CPointer<Unit>(rtEmbedderSchedMain).toUIntNative()),
+        tls
+    )
+    return if (r.isOk()) { 0i32 } else { r.errno() }
+}
+
+@When[os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtSpawnEmbedderSchedThread(idPtr: CPointer<UInt64>, tls: UInt64): Int32 {
+    return unsafe { pthread_create(idPtr, 0u64, rtEmbedderSchedMain, tls) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtHasEmbedderSchedule(): Bool {
+    return atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_embedderSchedState) }) == EMBEDDER_SCHED_READY
+}
+
+@When[os == "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtJoinEmbedderThreadIfNeeded(id: UInt64): Unit {
+    if (id != 0u64) {
+        let _ = pthread_join(id, 0u64)
+    }
+}
+
+@When[os != "Windows"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtJoinEmbedderThreadIfNeeded(_: UInt64): Unit {}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtResetEmbedderScheduleAfterExit(): Unit {
+    rtJoinEmbedderThreadIfNeeded(g_embedderSchedThread)
+    g_embedderSchedThread = 0u64
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_embedderSchedState) }, EMBEDDER_SCHED_OFF)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtEnsureEmbedderSchedule(): UInt64 {
+    let statePtr = unsafe { CPointer<UInt32>(inout g_embedderSchedState) }
+    let existing = g_schedManagerAbi.words[1]
+    if (existing != 0u64 && atomicLoadAcquireU32(statePtr) != EMBEDDER_SCHED_STARTING) {
+        return existing
+    }
+    while (true) {
+        let st = atomicLoadAcquireU32(statePtr)
+        if (st == EMBEDDER_SCHED_READY) {
+            return g_schedManagerAbi.words[1]
+        }
+        if (st == EMBEDDER_SCHED_OFF) {
+            if (atomicCasValU32(statePtr, EMBEDDER_SCHED_OFF, EMBEDDER_SCHED_STARTING) == EMBEDDER_SCHED_OFF) {
+                break
+            }
+        } else {
+            let token = syncEnterSaferegion()
+            let _ = osAddrWait32(statePtr, EMBEDDER_SCHED_STARTING, 0u64)
+            syncLeaveSaferegion(token)
+        }
+    }
+    let already = g_schedManagerAbi.words[1]
+    if (already != 0u64) {
+        atomicStoreReleaseU32(statePtr, EMBEDDER_SCHED_OFF)
+        let _ = osAddrWakeAll32(statePtr)
+        return already
+    }
+    let tls = vmemCommitAnon(CARRIER_BYTES)
+    if (tls == 0u64) {
+        atomicStoreReleaseU32(statePtr, EMBEDDER_SCHED_OFF)
+        let _ = osAddrWakeAll32(statePtr)
+        return 0u64
+    }
+    var started = 0u32
+    let ready = unsafe { CPointer<UInt32>(inout started) }
+    rawWriteU64(tls + CARRIER_READY, UInt64(ready.toUIntNative()))
+    var id = 0u64
+    if (rtSpawnEmbedderSchedThread(unsafe { CPointer<UInt64>(inout id) }, tls) != 0i32) {
+        let _ = vmemRelease(tls, CARRIER_BYTES)
+        atomicStoreReleaseU32(statePtr, EMBEDDER_SCHED_OFF)
+        let _ = osAddrWakeAll32(statePtr)
+        return 0u64
+    }
+    let token = syncEnterSaferegion()
+    let status = rtAwaitSignal(ready)
+    syncLeaveSaferegion(token)
+    if (status == CARRIER_STARTED) {
+        g_embedderSchedThread = id
+        atomicStoreReleaseU32(statePtr, EMBEDDER_SCHED_READY)
+        let _ = osAddrWakeAll32(statePtr)
+        return g_schedManagerAbi.words[1]
+    }
+    let joinTok = syncEnterSaferegion()
+    let _ = unsafe { pthread_join(id, 0u64) }
+    syncLeaveSaferegion(joinTok)
+    atomicStoreReleaseU32(statePtr, EMBEDDER_SCHED_OFF)
+    let _ = osAddrWakeAll32(statePtr)
+    return 0u64
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -192,11 +395,7 @@ func rtSelectMnCoStackKB(rawKB: UInt64, sizeKB: UInt64, apiKB: UInt64, imgStackG
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtStartMn(execute: UInt64): Int32 {
-    var key: VArray<UInt8, $15> = [99,106,80,114,111,99,101,115,115,111,114,78,117,109,0]
-    let val = unsafe { getenv(UInt64(CPointer<UInt8>(inout key).toUIntNative())) }
-    var n = if (val == 0u64) { 0u64 } else { rtApiParsePosNumFromEnv(val) }
-    if (n == 0u64) { n = UInt64(rtApiOsInitProcessorCount()) }
-    if (n > 256u64) { n = 256u64 }
+    let n = rtResolveMnProcNum()
     let tls = g_rtBootstrapTlsAddr
     let lookup: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = rtLookupFrame
     zInstallFrameLookup(UInt64(CPointer<Unit>(lookup).toUIntNative()))

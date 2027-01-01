@@ -546,15 +546,19 @@ public func schedLiveCJThreadAttrSpecificSet(attr: UInt64, num: UInt32, dataPtr:
     if (num > CJTHREAD_KEYS_MAX) { return ERRNO_SCHD_CJTHREAD_ARG_INVALID }
     if (num == 0u32) { return 0i32 }
     if (attr == 0u64 || dataPtr == 0u64) { return ERRNO_SCHD_CJTHREAD_ARG_INVALID }
+    let cnt = memLdU32(unsafe { CPointer<UInt32>(inout g_cjthreadKeysAbi) }, MEMORY_ORDER_ACQUIRE)
     rawMemZero(attr + ATTR_OFF_SPEC_DATA, UInt64(CJTHREAD_KEYS_MAX) * 8u64)
     // Each CJThreadSpecificDataInner is { key: u32 (0), pad (4), value: void* (8) } = 16 bytes
     var i: UInt32 = 0u32
     while (i < num) {
         let key = rawReadU32(dataPtr + UInt64(i) * 16u64)
         let val = rawReadU64(dataPtr + UInt64(i) * 16u64 + 8u64)
-        if (key < CJTHREAD_KEYS_MAX) {
-            rawWriteU64(attr + ATTR_OFF_SPEC_DATA + UInt64(key) * 8u64, val)
+        if (key >= CJTHREAD_KEYS_MAX || key >= cnt) {
+            rawMemZero(attr + ATTR_OFF_SPEC_DATA, UInt64(CJTHREAD_KEYS_MAX) * 8u64)
+            rawWriteU8(attr + ATTR_OFF_HAS_SPEC, 0u8)
+            return ERRNO_SCHD_CJTHREAD_KEY_INVALID
         }
+        rawWriteU64(attr + ATTR_OFF_SPEC_DATA + UInt64(key) * 8u64, val)
         i = i + 1u32
     }
     rawWriteU8(attr + ATTR_OFF_HAS_SPEC, 1u8)

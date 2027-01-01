@@ -229,6 +229,11 @@ func probeStartup(sch: UInt64): Unit {
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveScheduleStart(): Int32 {
+    return schedLiveScheduleStartWithNotify(0u64, 0u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveScheduleStartWithNotify(onReady: UInt64, arg: UInt64): Int32 {
     let sch = tlsGetSchedule()
     if (sch == 0u64) { return ERRNO_SCHD_UNINITED }
     if (memLdU32(u64ToU32Ptr(sch + SCH_OFF_STATE), MEMORY_ORDER_ACQUIRE) != SCHD_STATE_INIT) {
@@ -269,6 +274,11 @@ public func schedLiveScheduleStart(): Int32 {
             procRelease(rawReadU64(thr0 + THR_OFF_PROCESSOR))
         }
         return 0i32
+    }
+    // Fire the readiness notification only after thr0's exit context is saved,
+    // so an immediate external stop can unwind cleanly through CJThreadContextSet.
+    if (onReady != 0u64) {
+        let _ = asmCallFn3(onReady, arg, 0u64, 0u64)
     }
     processorScheduleLoop()
     return 0i32

@@ -283,7 +283,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     wave35LockdepAddressReuse wave35LockdepMovedMutex wave35LockdepRetire \
     wave35AcceptRearm wave35DrainSingleRecycle \
     exclusiveCreateFailure libraryNameAllocFailure futureNodeAllocFailure \
-    monitorNodeAllocFailure hookNodeAllocFailure; do
+    monitorNodeAllocFailure hookNodeAllocFailure taskLocalPublishFailureRecycle; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \
         -Wl,--wrap=calloc,--wrap=free "$build/out/target/runtime.localized.o" -lpthread -ldl -o "$build/checks"
     if timeout 10 "$build/checks"; then
@@ -456,6 +456,42 @@ for mode in staticSignalLinkage staticExportedSignalLinkage sharedSignalLinkage;
         failed=1
     fi
 done
+# Installed-header C consumer for CJThreadKey* and RunCJTaskWithLocal (shared & static).
+for mode in taskLocalCApiShared taskLocalCApiStatic; do
+    if [[ "$mode" == taskLocalCApiShared ]]; then
+        linked="$build/out/runtime/lib/linux_x86_64_cjnative/libcangjie-runtime.so"
+        link_args=("$linked" "-Wl,-rpath=$(dirname "$linked")")
+    else
+        linked="$build/static/libcangjie-runtime.a"
+        link_args=("$linked")
+    fi
+    "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wall -Wextra -I"$root/include" \
+        "$root/tests/soundness/task_local_c_api.c" "${link_args[@]}" \
+        -Wl,--trace -lpthread -ldl -lm -o "$build/$mode" >"$build/link.log" 2>&1 || true
+    rc=0
+    LD_LIBRARY_PATH="$live_path" timeout -k 1 20 "$build/$mode" >"$build/live.log" 2>&1 || rc=$?
+    if [[ $rc == 0 ]] && grep -qF "$linked" "$build/link.log" && grep -qx ok "$build/live.log"; then
+        echo "PASS $mode"
+    else
+        echo "FAIL $mode ($rc)"
+        cat "$build/link.log" "$build/live.log"
+        failed=1
+    fi
+done
+# Live managed Cangjie test for CJThreadKey* and RunCJTaskWithLocal.
+"$sdk/bin/cjc" "$root/tests/soundness/task_local_live.cj" -O2 \
+    -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+    --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
+    -o "$build/task_local_live"
+rc=0
+LD_LIBRARY_PATH="$live_path" timeout -k 1 20 "$build/task_local_live" >"$build/live.log" 2>&1 || rc=$?
+if [[ $rc == 0 ]] && grep -qx ok "$build/live.log"; then
+    echo "PASS taskLocalLive"
+else
+    echo "FAIL taskLocalLive ($rc)"
+    cat "$build/live.log"
+    failed=1
+fi
 # A registered handler and a signal sent by another process.
 LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &
 waiter=$!
