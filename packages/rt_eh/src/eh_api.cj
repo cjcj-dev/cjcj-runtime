@@ -691,7 +691,7 @@ func ehUnwindC2RStubFrame(stubFp: UInt64, context: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
+func ehFindTransfer(ex: UInt64, context: UInt64): UInt64 {
     let wrapper = ehGetThreadWrapper()
     if (wrapper == 0u64 || ex == 0u64) { return 0u64 }
     let skipPrologue0 = rawReadU64(wrapper + EH_SLOT_OFF_SOF_PENDING) != 0u64
@@ -779,6 +779,18 @@ public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
         n += 1u64
     }
     return 0u64
+}
+
+// The address to resume `ex` at. The transfer stubs trap on 0, so an exception that no frame
+// can take, such as one escaping a callback on a native thread, is reported here.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+public func ehPrepareTransfer(ex: UInt64, context: UInt64): UInt64 {
+    let target = ehFindTransfer(ex, context)
+    if (target == 0u64) { ehAbortUncaught(ex) }
+    return target
 }
 
 // RestoreContextForEH uses a register block followed by FP and SP on x64.

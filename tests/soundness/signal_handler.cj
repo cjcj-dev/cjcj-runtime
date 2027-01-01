@@ -25,6 +25,15 @@ func decline(_: Int32): Bool {
     false
 }
 
+// Nothing above these two can catch: a native thread calls them.
+func explode(_: Int32): Bool { throw Exception("handler boom") }
+
+@C
+func escape(_: CPointer<Unit>): CPointer<Unit> { throw Exception("native boom") }
+
+foreign func pthread_create(id: CPointer<UInt64>, attr: CPointer<Unit>, fn: CFunc<(CPointer<Unit>) -> CPointer<Unit>>,
+    arg: CPointer<Unit>): Int32
+
 func send(sig: Signal): Unit {
     if (unsafe { kill(getpid(), sig.value) } != 0) { throw Exception("kill ${sig.value}") }
 }
@@ -43,6 +52,18 @@ main(args: Array<String>): Int64 {
         // Every handler declines: the default action must terminate the process.
         registerSignalHandler(Signal.SIGTERM, decline)
         send(Signal.SIGTERM)
+        sleep(5 * Duration.second)
+        return 9
+    }
+    if (args.size > 0 && args[0] == "throws") {
+        registerSignalHandler(Signal.SIGTERM, explode)
+        send(Signal.SIGTERM)
+        sleep(5 * Duration.second)
+        return 9
+    }
+    if (args.size > 0 && args[0] == "native") {
+        var id = 0u64
+        if (unsafe { pthread_create(inout id, CPointer<Unit>(), escape, CPointer<Unit>()) } != 0) { return 8 }
         sleep(5 * Duration.second)
         return 9
     }

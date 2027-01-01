@@ -400,11 +400,12 @@ for name in reflect_throw signal_handler; do
         --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
         --output-dir "$build" -o "$name"
 done
-while read -r name want binary arg; do
+while read -r name want binary arg needle; do
     rc=0
     LD_LIBRARY_PATH="$live_path" timeout 60 "$build/$binary" $arg >"$build/live.log" 2>&1 || rc=$?
-    # An uncaught reflected throw must name the method that raised it.
-    if [[ $rc == "$want" ]] && { [[ $name != reflectThrowUncaught ]] || grep -q "Target::word" "$build/live.log"; }; then
+    # A fatal throw must name the method that raised it.
+    if [[ $rc == "$want" ]] && { [[ -z $needle ]] || {
+        grep -q "An exception has occurred:" "$build/live.log" && grep -q "at .*$needle" "$build/live.log"; }; }; then
         echo "PASS $name"
     else
         echo "FAIL $name ($rc, want $want)"
@@ -413,9 +414,11 @@ while read -r name want binary arg; do
     fi
 done <<'CASES'
 reflectThrowCaught 0 reflect_throw
-reflectThrowUncaught 1 reflect_throw uncaught
+reflectThrowUncaught 1 reflect_throw uncaught Target::word
 signalHandlerRuns 0 signal_handler
 signalHandlerDeclined 143 signal_handler default
+signalHandlerThrows 134 signal_handler throws signalHandler
+nativeThreadThrows 134 signal_handler native escape
 CASES
 # The same through a signal sent by another process.
 LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &
