@@ -121,6 +121,7 @@ const LIVE_SPIN_TRIES: Int64 = 4
 const LIVE_SPIN_PAUSES: Int64 = 16
 const LIVE_QUEUE_LOCKED: UInt32 = 0xFFFFFFFFu32
 const LIVE_FUTURE_TRIES: Int64 = 33
+const LIVE_FUTURE_POLL_NANOS: Int64 = 1_000_000
 
 @OverflowWrapping
 @NoHeapAlloc
@@ -654,9 +655,11 @@ public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
         syncFutureWait(future, timeoutNs)
         return 0u64
     }
+    let deadline = futureDeadline(timeoutNs)
+    var remaining = timeoutNs
     var node = 0u64
     var tries: Int64 = 0
-    while (node == 0u64 && tries < LIVE_FUTURE_TRIES) {
+    while (node == 0u64) {
         if (syncLiveFutureIsComplete(future)) {
             return 0u64
         }
@@ -673,13 +676,19 @@ public func syncLiveFutureWait(future: UInt64, timeoutNs: Int64): UInt64 {
         atomicStoreU32(syncAddrToU32Ptr(future + LF_QUEUE_STATE), if (node != 0u64) { 1u32 } else { 0u32 },
             MEMORY_ORDER_SEQ_CST)
         atomicFenceSeqCst()
-        tries = tries + 1
+        if (node == 0u64) {
+            // Future.get() reads the result after this returns, so keep polling.
+            tries = tries + 1
+            if (tries == LIVE_FUTURE_TRIES) {
+                let _ = liveHook(HOOK_REPORT, REPORT_FUTURE_QUEUE, 0u64, 0u64)
+            }
+            let now = syncMonotonicNanos()
+            if (now >= deadline) { return 0u64 }
+            if (timeoutNs > 0) { remaining = Int64(deadline - now) }
+            let _ = syncLiveSleep(if (tries < LIVE_FUTURE_TRIES) { 0 } else { LIVE_FUTURE_POLL_NANOS })
+        }
     }
-    if (node == 0u64) {
-        let _ = liveHook(HOOK_REPORT, REPORT_FUTURE_QUEUE, 0u64, 0u64)
-        return 0u64
-    }
-    liveFuturePark(node, timeoutNs)
+    liveFuturePark(node, remaining)
     liveFutureQueueRelease(node)
     return 0u64
 }
@@ -752,12 +761,21 @@ public func syncLiveMonitorPark(mutex: UInt64, node: UInt64, timeoutNs: Int64): 
     if (g_nativeCarriers) {
         return condWaitOnNode(mutex, node, timeoutNs)
     }
-    if (mutex == 0u64 || node == 0u64 || timeoutNs <= 0) {
+    if (mutex == 0u64 || timeoutNs <= 0 || (node == 0u64 && rawReadU64(mutex + LM_COUNT) == 0u64)) {
         return false
     }
     let pin = livePinMutex(mutex)
     let owner = liveLoad64(mutex + LM_OWNER)
     let depth = rawReadU64(mutex + LM_COUNT)
+    if (node == 0u64) {
+        let nanos = condNoNodeNanos(timeoutNs)
+        let _ = syncLiveMutexFullyUnlock(mutex)
+        let _ = syncLiveSleep(nanos)
+        let _ = liveMutexLock(livePinnedMutex(pin), depth, owner)
+        liveUnpinMutex(pin)
+        // A spurious wakeup, unless the whole timeout has passed.
+        return nanos < timeoutNs
+    }
     let _ = liveNodeBusyAdd(node, 1u64)
     let notified = liveMonitorPark(node, timeoutNs, mutex)
     let _ = liveMutexLock(livePinnedMutex(pin), depth, owner)
@@ -783,7 +801,7 @@ public func syncLiveMonitorWait(monitor: UInt64, timeoutNs: Int64): Bool {
         node = if (borrowed) { liveNodeBorrow(monitor) } else { liveNodeAlloc(monitor) }
         if (node == 0u64) {
             let _ = liveHook(HOOK_REPORT, REPORT_MONITOR_QUEUE, 0u64, 0u64)
-            return false
+            return syncLiveMonitorPark(liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64), 0u64, timeoutNs)
         }
         liveStore64(monitor + LN_WAIT_NATIVE, node)
     }
@@ -845,9 +863,6 @@ public func syncLiveMultiMonitorWait(monitor: UInt64, queue: UInt64, timeoutNs: 
         return false
     }
     let node = rawReadU64(queue + LQ_WAIT_NATIVE)
-    if (node == 0u64) {
-        return false
-    }
     let mutex = liveHook(HOOK_LOAD_REF, monitor + LN_MUTEX, 0u64, 0u64)
     return syncLiveMonitorPark(mutex, node, timeoutNs)
 }

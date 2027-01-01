@@ -688,6 +688,20 @@ public func syncWaitQueueInit(wqAddr: UInt64): Int32 {
     return 0i32
 }
 
+// How long a monitor wait gives up the mutex for when it has no node to sleep on.
+const COND_NO_NODE_NANOS: Int64 = 1_000_000
+
+// A monitor wait without a wait node: nobody can notify it, so it must not sleep for long.
+// Returning with the mutex still held would let a caller that loops on its condition
+// starve every thread that could change that condition.
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
+func condNoNodeNanos(timeoutNs: Int64): Int64 {
+    return if (timeoutNs < COND_NO_NODE_NANOS) { timeoutNs } else { COND_NO_NODE_NANOS }
+}
+
 // Shared condvar wait: releases `mutexAddr` completely, waits on `waitNode`'s generation counter
 // up to `timeoutNs` (`<= 0` => returns `false` immediately, matching `Sync.cpp:858`), then
 // re-acquires `mutexAddr` with the exact saved `ownCount`.
@@ -697,12 +711,20 @@ public func syncWaitQueueInit(wqAddr: UInt64): Int32 {
 @NoStackGrow
 @NoWriteBarrierRec
 func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool {
-    if (mutexAddr == 0u64 || waitNode == 0u64 || timeoutNs <= 0) {
+    if (mutexAddr == 0u64 || timeoutNs <= 0) {
         return false
     }
     let savedCount = rawReadU64(mutexAddr + CJ_MUTEX_OFF_OWN_COUNT)
     if (savedCount == 0u64) {
         return false
+    }
+    if (waitNode == 0u64) {
+        let nanos = condNoNodeNanos(timeoutNs)
+        syncMutexUnlockCount(mutexAddr, savedCount)
+        syncSleepNanos(nanos)
+        syncMutexLockCount(mutexAddr, savedCount)
+        // A spurious wakeup, unless the whole timeout has passed.
+        return nanos < timeoutNs
     }
     let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
     let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)

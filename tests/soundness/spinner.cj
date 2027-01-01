@@ -548,3 +548,99 @@ func futureNodeAllocFailure(): Int32 {
     if (end - middle < 20_000_000u64 || end - middle > 2_000_000_000u64) { return 7i32 }
     return 0i32
 }
+
+var noNodeTicks = 0u64
+var noNodeFuture = 0u64
+var noNodeReleased = 0u64
+
+@C
+func noNodeZero(_: UInt64, _: UInt64, _: UInt64): UInt64 { return 0u64 }
+
+// Stands in for yielding and sleeping: the future completes long after the 33rd attempt.
+@C
+func noNodeTick(_: UInt64, _: UInt64, _: UInt64): UInt64 {
+    noNodeTicks += 1u64
+    if (noNodeTicks == 100u64 && noNodeFuture != 0u64) { let _ = syncLiveFutureNotifyAll(noNodeFuture) }
+    if (testMutex != 0u64 && liveLoad64(testMutex + LM_STATE) == 0u64) { noNodeReleased += 1u64 }
+    return 0u64
+}
+
+@C
+func noNodeMutex(_: UInt64, _: UInt64, _: UInt64): UInt64 { return testMutex }
+
+@C
+func noNodePin(m: UInt64, _: UInt64, _: UInt64): UInt64 { return m }
+
+@C
+func noNodeLocker(m: UInt64): UInt64 {
+    syncMutexLockCount(m, 1u64)
+    atomicStoreReleaseU32(syncAddrToU32Ptr(m + 256u64), 1u32)
+    syncMutexUnlockCount(m, 1u64)
+    return 0u64
+}
+
+// A monitor wait that gets no wait node must still let other threads take the mutex.
+@C
+func monitorNodeAllocFailure(): Int32 {
+    let m = vmemCommitAnon(4096u64)
+    if (m == 0u64) { return 1i32 }
+    let _ = syncMutexInit(m)
+    syncMutexLockCount(m, 2u64)
+    var tid = 0u64
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, noNodeLocker, m) } != 0i32) { return 2i32 }
+    let flag = syncAddrToU32Ptr(m + 256u64)
+    let limit = syncMonotonicNanos() + 2_000_000_000u64
+    while (atomicLoadU32(flag, MEMORY_ORDER_ACQUIRE) == 0u32 && syncMonotonicNanos() < limit) {
+        let _ = condWaitOnNode(m, 0u64, 10_000_000)
+    }
+    if (atomicLoadU32(flag, MEMORY_ORDER_ACQUIRE) == 0u32) { return 3i32 }
+    if (rawReadU64(m + CJ_MUTEX_OFF_OWN_COUNT) != 2u64) { return 4i32 }
+    if (!condWaitOnNode(m, 0u64, 0x7FFF_FFFF_FFFF_FFFFi64)) { return 5i32 }
+    if (condWaitOnNode(m, 0u64, 100_000)) { return 6i32 }
+    syncMutexUnlockCount(m, 2u64)
+    let _ = unsafe { pthread_join(tid, CPointer<UInt64>()) }
+    return 0i32
+}
+
+// The same for waits that go through the scheduler hooks.
+@C
+func hookNodeAllocFailure(): Int32 {
+    var hooks = VArray<UInt64, $23>(repeat: 0u64)
+    let table = unsafe { CPointer<CFunc<(UInt64, UInt64, UInt64) -> UInt64>>(inout hooks) }
+    unsafe {
+        var i = 0
+        while (i < 23) {
+            table.write(i, noNodeZero)
+            i += 1
+        }
+        table.write(Int64(HOOK_THREAD_ID), spinTid)
+        table.write(Int64(HOOK_LOAD_REF), noNodeMutex)
+        table.write(Int64(HOOK_PIN_MUTEX), noNodePin)
+        table.write(Int64(HOOK_PINNED_MUTEX), noNodePin)
+        table.write(Int64(HOOK_SLEEP), noNodeTick)
+        table.write(Int64(HOOK_RESCHED), noNodeTick)
+    }
+    asmSetSyncHookTable(UInt64(table.toUIntNative()))
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let _ = syncLiveFutureInit(page)
+    noNodeFuture = page
+    let _ = syncLiveFutureWait(page, 0x7FFF_FFFF_FFFF_FFFFi64)
+    if (!syncLiveFutureIsComplete(page)) { return 2i32 }
+    noNodeFuture = 0u64
+    let _ = syncLiveFutureInit(page)
+    let start = syncMonotonicNanos()
+    let _ = syncLiveFutureWait(page, 20_000_000)
+    let took = syncMonotonicNanos() - start
+    if (took < 20_000_000u64 || took > 2_000_000_000u64) { return 3i32 }
+
+    let m = page + 1024u64
+    let _ = syncLiveMutexInit(m)
+    if (!liveMutexLock(m, 2u64, LIVE_NO_OWNER)) { return 4i32 }
+    testMutex = m
+    let woken = syncLiveMonitorWait(page + 2048u64, 10_000_000)
+    if (!woken || noNodeReleased != 1u64) { return 5i32 }
+    if (!syncLiveMultiMonitorWait(page + 2048u64, page + 3072u64, 10_000_000) || noNodeReleased != 2u64) { return 6i32 }
+    if (syncLiveMonitorPark(m, 0u64, 100_000) || noNodeReleased != 3u64) { return 7i32 }
+    return if (rawReadU64(m + LM_COUNT) == 2u64 && syncLiveMutexCheckStatus(m)) { 0i32 } else { 8i32 }
+}
