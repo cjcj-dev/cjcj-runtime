@@ -5,7 +5,7 @@
 // - Le, Pop, Cohen & Nardelli, PPoPP 2013: "Correct and Efficient Work-Stealing
 //   for Weak Memory Models" (canonical C11/AArch64/x86_64 memory orderings,
 //   including atomic `CircularArray` descriptor pointer publication on resize).
-// - Replaces `wt_007_rt_int/runtime/src/CJThread/src/runtime/util/queue/include/queue.h:73-258`
+// - Replaces `runtime/src/CJThread/src/runtime/util/queue/include/queue.h:73-258`
 //   and `processor.cpp:166-227` (`Processor::runq`, `PROCESSOR_QUEUE_CAPACITY = 128`,
 //   `PROCESSOR_STEAL_RATIO = 2`):
 //   * Preserves strict 128-byte cache-line isolation (`3 x 128 B = 384 B`):

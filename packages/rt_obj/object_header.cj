@@ -7,16 +7,16 @@
 //   - All atomic accesses operate directly on raw `CPointer<T>` slots via `@FastNative` leaf intrinsics.
 //
 // Verified Ground-Truth Source Anchors:
-//   - `wt_007_rt_int/runtime/src/Common/BaseObject.h:102-125` (`sizeof(BaseObject) == 8`)
-//   - `wt_007_rt_int/runtime/src/Common/StateWord.h:17-137` (`sizeof(StateWord) == 8`, 48b TypeInfo* + 16b ObjectState;
+//   - `runtime/src/Common/BaseObject.h:102-125` (`sizeof(BaseObject) == 8`)
+//   - `runtime/src/Common/StateWord.h:17-137` (`sizeof(StateWord) == 8`, 48b TypeInfo* + 16b ObjectState;
 //     header forwarding/lock `stateCode` removed in commit `b3e2e096bf`, `zRelocate.cpp:369`)
-//   - `wt_007_rt_int/runtime/src/ObjectModel/MArray.inline.h:25-31, 125-137` (`sizeof(MArray) == 16`, `length @ +8`)
-//   - `wt_007_rt_int/runtime/src/ObjectModel/Flags.h:15-145` (`TypeKind`, `FLAG_*`, `MODIFIER_*`)
-//   - `wt_007_rt_int/runtime/src/ObjectModel/MClass.h:716-909, 1149-1152, 1215-1239, 1316-1354` (`GCTib`, `TypeInfo`, L14 `IsSuperReady`)
-//   - `wt_007_rt_int/runtime/src/ObjectModel/MClass.cpp:1612-1658, 2264-2309` (`IsSubType`, `TypeInfoLayoutCheck`, 96 B, align 8)
-//   - `wt_007_rt_int/runtime/src/TypeInfoManager.cpp:1296-1316` (L14 `PublishSuperTypeInfo`, commit `1f43b3a0c2`)
-//   - `wt_007_llvm_linkorder/llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:14-59`
-//   - `wt_007_rt_int/runtime/src/wasm/{CjWasmRuntime.h:10-16, 52-57; CjWasmObjectModel.h:9-60; CjWasmRuntime.c:227-254}`
+//   - `runtime/src/ObjectModel/MArray.inline.h:25-31, 125-137` (`sizeof(MArray) == 16`, `length @ +8`)
+//   - `runtime/src/ObjectModel/Flags.h:15-145` (`TypeKind`, `FLAG_*`, `MODIFIER_*`)
+//   - `runtime/src/ObjectModel/MClass.h:716-909, 1149-1152, 1215-1239, 1316-1354` (`GCTib`, `TypeInfo`, L14 `IsSuperReady`)
+//   - `runtime/src/ObjectModel/MClass.cpp:1612-1658, 2264-2309` (`IsSubType`, `TypeInfoLayoutCheck`, 96 B, align 8)
+//   - `runtime/src/TypeInfoManager.cpp:1296-1316` (L14 `PublishSuperTypeInfo`, commit `1f43b3a0c2`)
+//   - `llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:14-59`
+//   - `runtime/src/wasm/{CjWasmRuntime.h:10-16, 52-57; CjWasmObjectModel.h:9-60; CjWasmRuntime.c:227-254}`
 //     (Wasm32: 8-byte object header, 16-byte array header, 56-byte `CjwTI` TypeInfo, 4-byte GCTib slot stride)
 
 package rt_obj

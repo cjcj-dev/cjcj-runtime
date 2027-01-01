@@ -8,15 +8,15 @@
 //     matching L7 commit `cd27e6a662` and HotSpot `OopMapStream` (`oopMap.cpp:78-92, 695-710`).
 //
 // Verified Ground-Truth Source Anchors:
-//   - `wt_007_rt_int/runtime/src/Loader/BinaryFile/CjFile/CjFileMeta.h:62-66` (`CompactFuncMapEntryV3`)
-//   - `wt_007_rt_int/runtime/src/Loader/ElfUnloadQuiescence.cpp:595-749, 1197-1211` (`cjmeta_funcmap3` PC lookup)
-//   - `wt_007_rt_int/runtime/src/ObjectModel/{MFuncdesc.h:15-48, MFuncdesc.inline.h:16-48}` (`MFuncDesc`)
-//   - `wt_007_rt_int/runtime/src/Common/Dataref.h:20-34` (`DataRefOffset32`)
-//   - `wt_007_rt_int/runtime/src/StackMap/StackMapTypeDef.h:24-62` (`STACKMAP_COMPRESSED_BIT`, `STACKMAP_OOP_SLOT_BIT`)
-//   - `wt_007_rt_int/runtime/src/StackMap/StackMapTable.h:22-762` (`BitsManager`, `VarInt`, L7 single-pass `FindRow`)
-//   - `wt_007_rt_int/runtime/src/StackMap/DerivedPtr.h:20-77` (L7 in-place `StackPtrSlotRow` plain + WAH walk)
-//   - `wt_007_rt_int/runtime/src/StackMap/AArch64FrameLayout.h:21-36` (`AArch64CalleeSavedByteOffset`)
-//   - `wt_007_rt_int/runtime/src/StackMap/StackMapX86.h:94-144` (x86_64 GPR + RIP bit 16 skip + XMM double-slot count)
+//   - `runtime/src/Loader/BinaryFile/CjFile/CjFileMeta.h:62-66` (`CompactFuncMapEntryV3`)
+//   - `runtime/src/Loader/ElfUnloadQuiescence.cpp:595-749, 1197-1211` (`cjmeta_funcmap3` PC lookup)
+//   - `runtime/src/ObjectModel/{MFuncdesc.h:15-48, MFuncdesc.inline.h:16-48}` (`MFuncDesc`)
+//   - `runtime/src/Common/Dataref.h:20-34` (`DataRefOffset32`)
+//   - `runtime/src/StackMap/StackMapTypeDef.h:24-62` (`STACKMAP_COMPRESSED_BIT`, `STACKMAP_OOP_SLOT_BIT`)
+//   - `runtime/src/StackMap/StackMapTable.h:22-762` (`BitsManager`, `VarInt`, L7 single-pass `FindRow`)
+//   - `runtime/src/StackMap/DerivedPtr.h:20-77` (L7 in-place `StackPtrSlotRow` plain + WAH walk)
+//   - `runtime/src/StackMap/AArch64FrameLayout.h:21-36` (`AArch64CalleeSavedByteOffset`)
+//   - `runtime/src/StackMap/StackMapX86.h:94-144` (x86_64 GPR + RIP bit 16 skip + XMM double-slot count)
 
 package rt_obj
 

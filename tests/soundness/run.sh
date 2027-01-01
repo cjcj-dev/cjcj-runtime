@@ -265,23 +265,23 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
     waitqueueParkNoCjthread signalHandlerCapError signalActionRejected \
     localRegionFormalFixes loaderFormalDlopenUnloadFixes \
-    zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock zgcWave16FormalFixes \
+    zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock zgcPageAllocAndTlabBounds \
     zgcPreloadedStaleNullSelfHeal zgcWeakLoadBarrierMarkGoodHeal zgcMakeLoadGoodAarch64Routing \
-    syncStarvingHandoffNoSteal syncWave15FormalFixes timerPeriodicStopAndResetMoving \
+    syncStarvingHandoffNoSteal syncMutexMonitorAndSaferegionGuards timerPeriodicStopAndResetMoving \
     standalonePreemptAndGuardConstruct ehWalkMonotoneAndGuardConstruct \
     slabDestroyFullPages spawnTaskOverflowNoDrop shutdownDrainsMnWorkers \
-    binaryParserBoundsAndOverflow stackMapBoundsAndOverflow wave1718FormalFixes \
+    binaryParserBoundsAndOverflow stackMapBoundsAndOverflow safepointRflagsAndLifecycleGuards \
     widthControllerAndDisarm iouringUserDataAndDrain \
     syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs \
     enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap \
-    wave31DemanglerAndTimeout wave31CmdArgsRetire wave31NetSockStrToNetType \
-    wave31LoaderIsTupleTypeOf wave31ZgcDynamicTenuring \
-    wave32ConfigKeysAndDecimal wave32PrettyOrderPrefix wave32DarwinBroadcastOpt \
-    wave32DemangleFileNumberAfterCount \
-    wave33SymbolNameAllocFailure wave33PendingInitUnload wave33PrettyU64NoScratch wave33PosNumberRejectsZero \
-    wave33StartCasBeforeMonitor wave33WriteGenericFullSize wave33DarwinUnixPathTruncation \
-    wave35LockdepAddressReuse wave35LockdepMovedMutex wave35LockdepRetire \
-    wave35AcceptRearm wave35DrainSingleRecycle \
+    demanglePrefixNestedAndTimeoutSaturation cmdArgsRetainRetiredBuffers netSockStrToNetTypeNulBounds \
+    loaderIsTupleTypeOfNullGuards zgcDynamicTenuringNoOverflow \
+    schedConfigKeysAndDecimalOverflow prettyOrderPrefixBufferBounds darwinBroadcastSocketOption \
+    demangleFileNumberAfterCount \
+    loaderSymbolNameAllocFailure loaderPendingInitUnloadSafety prettyU64ExhaustedScratch parsePosNumberRejectsZero \
+    schedStartCasBeforeMonitor zgcLocalWriteGenericFullSize darwinUnixPathTruncationCheck \
+    lockdepAddressReuseTracking lockdepMovedMutexTracking lockdepRetireCleanup \
+    iouringAcceptRearm iouringDrainSingleRecycle \
     exclusiveCreateFailure libraryNameAllocFailure futureNodeAllocFailure \
     monitorNodeAllocFailure hookNodeAllocFailure taskLocalPublishFailureRecycle; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \

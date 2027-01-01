@@ -1,8 +1,8 @@
 // rt_zgc_cycle - Pure-Cangjie Heap Allocation Entrypoints (`MCC_New*` / `CJ_MCC_New*`)
 //
 // Cangjie Runtime & HotSpot ZGC anchors:
-//   - wt_008_int_rt/runtime/src/CompilerCalls.cpp:125-260, 1975-2013, 3032-3114
-//   - wt_008_int_rt/runtime/src/ObjectManager.inline.h:22-69
+//   - runtime/src/CompilerCalls.cpp:125-260, 1975-2013, 3032-3114
+//   - runtime/src/ObjectManager.inline.h:22-69
 //   - reference/jdk/src/hotspot/share/gc/z/zObjectAllocator.cpp
 //
 // Zero division/remainder instructions, zero managed heap allocations, 100% `--freestanding`.

@@ -477,7 +477,7 @@ func ringEnvMode(): UInt8 {
     return 0u8
 }
 
-// Probe on the first startup call. Phase 3B can use caps.forced to
+// Probe on the first startup call. Callers can use caps.forced to
 // override its automatic selection policy when CJCJ_IO_URING=1.
 // Publish the feature word and policy bits in one atomic operation.
 @When[os == "Linux" && env != "android" && env != "ohos"]
@@ -1195,7 +1195,7 @@ public func ioUringDrainCqes(ring: UInt64, outUserData: UInt64, outRes: UInt64,
     return n
 }
 
-// Phase 3B installs these once before starting workers. No dependency on
+// Installed once before starting workers. No dependency on
 // Processor layout. The consumer dispatches after drain, outside saferegion.
 public type IoUringLookup = CFunc<(UInt64) -> UInt64>
 public type IoUringCompletion = CFunc<(UInt64, Int32, UInt32) -> Unit>

@@ -2842,14 +2842,14 @@ func testRelocSelectAndTenuring(): Unit {
     let mDyn = zMutatorCreate(hDyn, 8u64)
     let dDyn = ZDriver(hDyn)
     zMutatorResume(mDyn)
-    // Wave 0 stays alive for 4 minor cycles while each cycle allocates fresh short-lived
-    // and decaying objects; under hardcoded tenuring=2 wave 0 would be prematurely promoted
+    // Batch 0 stays alive for 4 minor cycles while each cycle allocates fresh short-lived
+    // and decaying objects; under hardcoded tenuring=2 batch 0 would be prematurely promoted
     // on cycle 3, whereas dynamic tenuring keeps it in young gen until it dies!
-    let wave0 = newNode(mDyn, t, 555u64)
-    zRootSet(mDyn, 0u64, wave0)
+    let batch0 = newNode(mDyn, t, 555u64)
+    zRootSet(mDyn, 0u64, batch0)
     var cyc = 0u64
     while (cyc < 4u64) {
-        // Allocate short-lived garbage + 1 decaying wave per cycle
+        // Allocate short-lived garbage + 1 decaying batch per cycle
         var g2 = 0u64
         while (g2 < 2000u64) {
             let _ = newNode(mDyn, t, g2)
@@ -2861,8 +2861,8 @@ func testRelocSelectAndTenuring(): Unit {
     }
     check(zLd(hDyn + ZH_TENURING) > 2u64, "dynamic tenuring climbed above hardcoded 2")
     check(zLd(hDyn + ZH_TENURING) <= zCycleTenuringLimit(hDyn), "dynamic tenuring respects zCycleTenuringLimit")
-    let wave0After = zRootGet(mDyn, 0u64)
-    check(ageOf(hDyn, wave0After) < 15u64, "medium-lived wave stayed in young without premature promotion")
+    let batch0After = zRootGet(mDyn, 0u64)
+    check(ageOf(hDyn, batch0After) < 15u64, "medium-lived batch stayed in young without premature promotion")
     eq(dDyn.stat(ZH_STAT_PROMOTED), 0u64, "zero premature promotions during 4-cycle generational run")
     finish(hDyn, mDyn)
 

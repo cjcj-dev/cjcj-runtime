@@ -477,7 +477,7 @@ public func cjDarwinNetPalTest(): Int32 {
         g_pollLastTimeout <= 0i32 || g_pollLastTimeout > 60_000i32 || g_pollLastEvents != (DARWIN_POLLIN | DARWIN_POLLERR | DARWIN_POLLHUP)) {
         return 37i32
     }
-    // Wave 33 F2: a 30-day timeout exceeds poll's 2^31-1 ms limit, so the first expiry must poll again.
+    // A 30-day timeout exceeds poll's 2^31-1 ms limit, so the first expiry must poll again.
     g_pollCalls = 0i32
     g_pollExpireOnce = true
     if (netPalPoll(40i32, false, 2_592_000_000_000_000u64) != 1i32 || g_pollCalls != 2i32 ||

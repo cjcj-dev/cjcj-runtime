@@ -2,12 +2,12 @@
 
 > **Owner**: `rt-sched-design` (`packages/rt_sched/cjthread.cj` ↔ `packages/rt_asm/cjthread_context.S`)  
 > **Ground-Truth Baselines**:
-> - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/cjthread.h:138-202`
-> - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/gas/offset_macro.h:11-34`
-> - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/src/gas/x86/x86_64/cjthread_context.S:23-441`
-> - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/src/gas/arm/arm64/cjthread_context.S:24-302`
-> - `wt_007_rt_int/runtime/src/Mutator/ThreadLocal.h:30-99`
-> - `wt_007_llvm_linkorder/llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:7-9`
+> - `runtime/src/CJThread/src/runtime/schedule/include/inner/cjthread.h:138-202`
+> - `runtime/src/CJThread/src/runtime/schedule/include/inner/gas/offset_macro.h:11-34`
+> - `runtime/src/CJThread/src/runtime/schedule/src/gas/x86/x86_64/cjthread_context.S:23-441`
+> - `runtime/src/CJThread/src/runtime/schedule/src/gas/arm/arm64/cjthread_context.S:24-302`
+> - `runtime/src/Mutator/ThreadLocal.h:30-99`
+> - `llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:7-9`
 
 ---
 

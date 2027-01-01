@@ -3,8 +3,8 @@
 // Direct pure-Cangjie port of OpenJDK ZGC `ZList<T>` & `ZListNode<T>`:
 //   - HotSpot ZGC: `reference/jdk/src/hotspot/share/gc/z/zList.hpp:35-125`,
 //                  `reference/jdk/src/hotspot/share/gc/z/zList.inline.hpp:24-230`
-//   - Cangjie C++: `wt_007_rt_int/runtime/src/Heap/z/zList.hpp:16-109`,
-//                  `wt_007_rt_int/runtime/src/Heap/z/zList.inline.hpp:15-230`
+//   - Cangjie C++: `runtime/src/Heap/z/zList.hpp:16-109`,
+//                  `runtime/src/Heap/z/zList.inline.hpp:15-230`
 //
 // Eliminates `std::list` / `ManagedList` (`Common/PageAllocator.h:333-336`) and C++
 // template bloat across `ZPageCache`, `MutatorManager`, `Waitqueue`, and `MmapSlabAllocator`.

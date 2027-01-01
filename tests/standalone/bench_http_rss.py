@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alternate fresh 8 GiB servers using the supplied server_v008_8g and loadgen.
+"""Alternate fresh 8 GiB HTTP benchmark servers using a configured server binary and loadgen.
 
 The defaults reproduce the 128-client stdx_opt workload. Set STDX=stock for
 the release HTTP library. SERVER_CPUS and CLIENT_CPUS accept taskset lists.
@@ -15,8 +15,9 @@ import subprocess as sp
 import time
 
 bench = Path(os.getenv("HTTP_BENCH", "/tmp/http_bench"))
-release = Path(os.getenv("CJ_RELEASE", "/tmp/cjcj_v008_rel"))
-sdk = release / "sdk/cangjie"
+sdk = Path(os.environ["CANGJIE_HOME"])
+release = Path(os.getenv("CJ_RELEASE", str(sdk.parent.parent)))
+server_bin = Path(os.getenv("SERVER_BIN", str(bench / "server_8g")))
 target = "linux_x86_64_cjnative"
 libs = [release / "stdx" / target / "dynamic/stdx", sdk / "runtime/lib" / target,
         sdk / "lib" / target, sdk / "third_party/llvm/lib"]
@@ -43,7 +44,7 @@ def sample(lib, group=None):
         port = sock.getsockname()[1]
     env = dict(os.environ, cjHeapSize="8GB", BENCH_PORT=str(port),
                LD_LIBRARY_PATH=":".join(map(str, [lib, *libs])))
-    server = sp.Popen([*affinity("SERVER_CPUS", group), bench / "server_v008_8g"], env=env, stdout=sp.DEVNULL)
+    server = sp.Popen([*affinity("SERVER_CPUS", group), server_bin], env=env, stdout=sp.DEVNULL)
     proc = Path(f"/proc/{server.pid}")
     try:
         for _ in range(100):

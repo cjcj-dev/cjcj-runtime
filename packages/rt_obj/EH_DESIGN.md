@@ -1,7 +1,7 @@
 # Pure-Cangjie Exception Unwinding & Personality Blueprint (`rt_obj` / `rt_eh`)
 
 > **Owner**: `@rt-obj-eh` (`cjcj-runtime` ObjectModel, StackMap & EH Prototyper)  
-> **Audited Sources**: `wt_007_rt_int/runtime/src/{Exception,UnwindStack,StackMap,ObjectModel,Loader,arch,wasm}` (`e44ffc818f`) & `wt_007_llvm_linkorder/llvm/lib/{IR/EHPersonalities.cpp,CodeGen/CJMetadata.cpp}` (`3c365f026d`)  
+> **Reference Sources**: `runtime/src/{Exception,UnwindStack,StackMap,ObjectModel,Loader,arch,wasm}` & `llvm/lib/{IR/EHPersonalities.cpp,CodeGen/CJMetadata.cpp}`
 > **Executable Zero-Alloc Companion Modules**: [`object_header.cj`](./object_header.cj), [`stackmap.cj`](./stackmap.cj), [`eh_lsda.cj`](./eh_lsda.cj)
 
 ---

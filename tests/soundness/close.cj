@@ -99,7 +99,7 @@ func zeroTimeoutReady(): Int32 {
     return netSockClose(netSockHandleMake(UInt32(fd), NET_TYPE_TCP, SOCK_HANDLE_CONNECTION))
 }
 
-// Regression test for Wave-2B1 Bug #6: double netSocketBufferClose while an active
+// Double netSocketBufferClose while an active
 // I/O operation holds a reference must NOT double-decrement count / unmap the slab.
 @C
 func sockBufDoubleClose(): Int32 {
@@ -852,11 +852,11 @@ func iouringPerPShardsAndFixedBufs(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 31 F5: netSockStrToNetType must not read past the NUL
+// netSockStrToNetType must not read past the NUL
 // terminator on short strings (verified via an adjacent PROT_NONE guard page) and
 // must reject valid prefixes followed by non-NUL trailing bytes.
 @C
-func wave31NetSockStrToNetType(): Int32 {
+func netSockStrToNetTypeNulBounds(): Int32 {
     let region = vmemCommitAnon(8192u64)
     if (region == 0u64) { return 1i32 }
     if (!vmemGuardPages(region + 4096u64, 4096u64)) {
@@ -931,9 +931,9 @@ func wave31NetSockStrToNetType(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 32 F4: Linux SO_BROADCAST (6) is 0x20 on Darwin.
+// Linux SO_BROADCAST (6) is 0x20 on Darwin.
 @C
-func wave32DarwinBroadcastOpt(): Int32 {
+func darwinBroadcastSocketOption(): Int32 {
     let (level, opt) = netDarwinSockOptFromLinux(1i32, 6i32)
     if (level != 0xFFFFi32 || opt != 0x20i32) { return 1i32 }
     // Option 6 at IPPROTO_TCP is TCP_KEEPCNT and must keep its own mapping.
@@ -944,10 +944,10 @@ func wave32DarwinBroadcastOpt(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 33 F7: only padding, or bytes after the terminator, may be
+// Only padding, or bytes after the terminator, may be
 // dropped when a 108-byte Linux sun_path is narrowed to Darwin's 104 bytes.
 @C
-func wave33DarwinUnixPathTruncation(): Int32 {
+func darwinUnixPathTruncationCheck(): Int32 {
     let page = vmemCommitAnon(4096u64)
     if (page == 0u64) { return 1i32 }
     let dst = page + 256u64
@@ -977,7 +977,7 @@ foreign func setrlimit(resource: Int32, limit: CPointer<UInt64>): Int32
 // available again, the shard must accept the connection that is still in the backlog.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave35AcceptRearm(): Int32 {
+func iouringAcceptRearm(): Int32 {
     if (!ioUringIsSupported()) { return 1i32 }
     let group = ioUringShardGroupCreate(1u32, 8u32, 0u32, 0u32)
     let shd = ioUringShardPtr(group, 0u32)
@@ -1068,7 +1068,7 @@ func wave35AcceptRearm(): Int32 {
 // A recycled slot is not live, so closing it again must not make it recyclable.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave35DrainSingleRecycle(): Int32 {
+func iouringDrainSingleRecycle(): Int32 {
     var d = ioUringDrainInit(3u64, 5u64)
     let p = unsafe { CPointer<IoUringSlotDrain>(inout d) }
     let _ = ioUringDrainBeginClose(p)

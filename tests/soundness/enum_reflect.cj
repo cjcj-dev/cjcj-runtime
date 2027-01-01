@@ -1,4 +1,4 @@
-// Regression test for Wave-3 Bug #1: FE-emitted non-generic and generic Enum
+// Regression test for FE-emitted non-generic and generic Enum
 // TypeInfos must run ParseEnumCtor so EnumTypeInfo.constructors and
 // EnumConstructorInfo.parameters resolve cleanly without reading Fn code as TI.
 import std.reflect.*

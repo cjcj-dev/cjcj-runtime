@@ -123,7 +123,7 @@ func semTryDec(semPtr: CPointer<UInt32>): Bool {
 // A waiter that loses a permit to a racing waiter stays safe across retries and EINTR.
 // When `SYNC_NODE_OFF_FLAGS` tracks pending starved waiters (> 0), non-starved callers
 // (`allowStarved == false`) defer taking permits so a new arrival's fast path cannot
-// steal a STARVING handoff permit and clear STARVING (SYNC-1).
+// steal a STARVING handoff permit and clear STARVING.
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func semAcquireImpl(node: UInt64, tid: UInt64, allowStarved: Bool): Unit {
     let semPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)

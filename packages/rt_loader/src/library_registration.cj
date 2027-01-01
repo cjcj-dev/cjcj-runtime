@@ -405,7 +405,7 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
     futexMutexLock(lock)
     var entry = dynFindLibByBaseNameLocked(cat, bn)
     while (true) {
-        // F1 (`BindWaitsForClosing`): never bind onto a CLOSING entry; drop the
+        // BindWaitsForClosing: never bind onto a CLOSING entry; drop the
         // catalog lock, yield in a GC-safe region, and re-lookup until cleared.
         if (entry != 0u64 && (rawReadU64(entry + DYN_L_FLAGS) & DYN_LIB_FLAG_CLOSING) != 0u64) {
             futexMutexUnlock(lock)
@@ -457,7 +457,7 @@ public func loaderBindLibraryImage(libName: UInt64, handle: UInt64, hdr: UInt64)
         rawWriteU64(entry + DYN_L_BASE_NAME, baseCopy)
         rawWriteU64(entry + DYN_L_FULL_PATH, pathCopy)
     }
-    // F3 (`BindDropsDuplicate`): when a concurrent first-load already installed
+    // BindDropsDuplicate: when a concurrent first-load already installed
     // a handle on `entry`, keep the winner's handle and close our duplicate
     // `handle` via `LOADER_HOOK_DLCLOSE` after releasing the catalog lock.
     var dupHandle = 0u64

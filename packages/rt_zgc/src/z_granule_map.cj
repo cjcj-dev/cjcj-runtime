@@ -6,9 +6,9 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zGranuleMap.inline.hpp:38-119
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zGlobals.hpp:26-55
-//   - wt_007_rt_int/runtime/src/Heap/z/zGranuleMap.hpp:28-91
-//   - wt_007_rt_int/runtime/src/Heap/z/zGranuleMap.inline.hpp:10-107
+//   - runtime/src/Heap/z/zGlobals.hpp:26-55
+//   - runtime/src/Heap/z/zGranuleMap.hpp:28-91
+//   - runtime/src/Heap/z/zGranuleMap.inline.hpp:10-107
 //
 // STAGE-B INTEGRATION:
 //   All Stage-0 single-threaded atomic shims have been retired. Every atomic load,

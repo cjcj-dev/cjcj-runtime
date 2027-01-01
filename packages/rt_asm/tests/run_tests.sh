@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SDK_DIR="${CANGJIE_HOME:-/root/cj_build/stage2_cjcj_consolidated}"
+SDK_DIR="${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}"
 CJC="${SDK_DIR}/bin/cjc"
 CLANG="${SDK_DIR}/third_party/llvm/bin/clang"
 LLVM_NM="${SDK_DIR}/third_party/llvm/bin/llvm-nm"
@@ -19,7 +19,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rt_asm_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "==========================================================================="
-echo "  Track A1 (rt_asm) Linux x86_64 & AArch64 Stub Verification"
+echo "  rt_asm Linux x86_64 & AArch64 Stub Verification"
 echo "==========================================================================="
 
 # 1. Zero C/C++/header guard & N2CStub MRT_SetNativeStackPin guard
@@ -28,7 +28,7 @@ if [[ "${bad_c_files}" -ne 0 ]]; then
     echo "FAIL: found ${bad_c_files} .c/.cpp/.h/.hpp files under packages/rt_asm/" >&2
     exit 1
 fi
-if /usr/bin/grep -rn "MRT_SetStackGrow" "${ASM_DIR}"/*.cj; then
+if grep -rn "MRT_SetStackGrow" "${ASM_DIR}"/*.cj; then
     echo "FAIL: forbidden MRT_SetStackGrow reference in packages/rt_asm/src/asm/*.cj (must use MRT_SetNativeStackPin)" >&2
     exit 1
 fi
@@ -93,18 +93,18 @@ REQUIRED_COMMON=(
     CJ_CJThreadMcall CJ_CJThreadMcallNosave CJ_CJThreadExecute CJ_CJThreadContextInit CJ_CJThreadContextGet CJ_CJThreadContextSet
 )
 
-"${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_x86_64.o" "${TMP_DIR}/x86_64.o" | /usr/bin/grep -v '^$' | /usr/bin/grep -v '\.o:$' | sort -u > "${TMP_DIR}/x64_all.syms"
-"${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64.o" "${TMP_DIR}/aarch64.o" | /usr/bin/grep -v '^$' | /usr/bin/grep -v '\.o:$' | sort -u > "${TMP_DIR}/a64_all.syms"
+"${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_x86_64.o" "${TMP_DIR}/x86_64.o" | grep -v '^$' | grep -v '\.o:$' | sort -u > "${TMP_DIR}/x64_all.syms"
+"${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64.o" "${TMP_DIR}/aarch64.o" | grep -v '^$' | grep -v '\.o:$' | sort -u > "${TMP_DIR}/a64_all.syms"
 
 for sym in "${REQUIRED_COMMON[@]}"; do
-    /usr/bin/grep -qx "${sym}" "${TMP_DIR}/x64_all.syms" || { echo "FAIL: missing x86_64 symbol ${sym}" >&2; exit 1; }
-    /usr/bin/grep -qx "${sym}" "${TMP_DIR}/a64_all.syms" || { echo "FAIL: missing aarch64 symbol ${sym}" >&2; exit 1; }
+    grep -qx "${sym}" "${TMP_DIR}/x64_all.syms" || { echo "FAIL: missing x86_64 symbol ${sym}" >&2; exit 1; }
+    grep -qx "${sym}" "${TMP_DIR}/a64_all.syms" || { echo "FAIL: missing aarch64 symbol ${sym}" >&2; exit 1; }
 done
-/usr/bin/grep -qx "CJ_MCC_C2NStubNoFP" "${TMP_DIR}/x64_all.syms" || { echo "FAIL: missing x86_64 CJ_MCC_C2NStubNoFP" >&2; exit 1; }
-/usr/bin/grep -qx "CJ_SchedulePreemptCheckStub" "${TMP_DIR}/a64_all.syms" || { echo "FAIL: missing aarch64 CJ_SchedulePreemptCheckStub" >&2; exit 1; }
+grep -qx "CJ_MCC_C2NStubNoFP" "${TMP_DIR}/x64_all.syms" || { echo "FAIL: missing x86_64 CJ_MCC_C2NStubNoFP" >&2; exit 1; }
+grep -qx "CJ_SchedulePreemptCheckStub" "${TMP_DIR}/a64_all.syms" || { echo "FAIL: missing aarch64 CJ_SchedulePreemptCheckStub" >&2; exit 1; }
 
-x64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_x86_64.o" | /usr/bin/grep -c '.')
-a64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64.o" | /usr/bin/grep -c '.')
+x64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_x86_64.o" | grep -c '.')
+a64_stub_cnt=$("${LLVM_NM}" --defined-only -g --format=just-symbols "${TMP_DIR}/rt_stubs_aarch64.o" | grep -c '.')
 echo "[3/6] Symbol parity check: PASS (rt_stubs_x86_64.o=${x64_stub_cnt}, rt_stubs_aarch64.o=${a64_stub_cnt}, common_checked=${#REQUIRED_COMMON[@]})"
 
 # 4. Verify every direct Cangjie target against the actual package definitions.
@@ -144,19 +144,19 @@ if [[ "${live_rc}" -ne 0 ]]; then
 fi
 echo "[5/6] Live freestanding x86_64 execution (11/11 stub suites): PASS (rc=0)"
 
-# 6. Surgical Red-to-Green (R2G) verification
-# 6a. Assembly-time layout guard R2G: corrupt rbx offset -16 -> -24
+# 6. Negative-control mutation verification
+# 6a. Assembly-time layout guard: corrupt rbx offset -16 -> -24
 sed 's/StubPush rbx, -16/StubPush rbx, -24/' "${ASM_DIR}/rt_stubs_x86_64.cj" > "${TMP_DIR}/bad_layout.cj"
 if bash "$ROOT_DIR/scripts/build_asm.sh" x86_64 "$TMP_DIR/bad_layout.cj" "$TMP_DIR/bad_layout.o" \
     -DLAYOUT=ON -DBINDINGS="$TMP_DIR/x86_64/mock.ll" 2>"${TMP_DIR}/bad_layout.err"; then
-    echo "FAIL: R2G layout guard did NOT fail RED on corrupted GPR offset!" >&2
+    echo "FAIL: layout guard did not reject corrupted GPR offset!" >&2
     exit 1
 fi
-/usr/bin/grep -Fq "stub GPR offset mismatch" "${TMP_DIR}/bad_layout.err" || {
-    echo "FAIL: R2G layout guard failed with unexpected message" >&2; cat "${TMP_DIR}/bad_layout.err" >&2; exit 1;
+grep -Fq "stub GPR offset mismatch" "${TMP_DIR}/bad_layout.err" || {
+    echo "FAIL: layout guard failed with unexpected message" >&2; cat "${TMP_DIR}/bad_layout.err" >&2; exit 1;
 }
 
-# 6b. Live execution R2G: corrupt CalleeSavedRegistersStub %rbx restore (read -32 instead of -40)
+# 6b. Live execution mutation: corrupt CalleeSavedRegistersStub %rbx restore (read -32 instead of -40)
 python3 - "${ASM_DIR}/rt_stubs_x86_64.cj" "${TMP_DIR}/bad_callee.cj" <<'PYEOF'
 import sys
 src = open(sys.argv[1]).read()
@@ -174,19 +174,19 @@ bash "$ROOT_DIR/scripts/build_asm.sh" x86_64 "$TMP_DIR/bad_callee.cj" "$TMP_DIR/
     "${TMP_DIR}/librt_stubs_test.a" \
     "${TMP_DIR}/bad_callee.o" \
     "${TMP_DIR}/x86_64.o" \
-    -o "${TMP_DIR}/rt_stubs_r2g_red"
+    -o "${TMP_DIR}/rt_stubs_mutated"
 set +e
-"${TMP_DIR}/rt_stubs_r2g_red"
-r2g_rc=$?
+"${TMP_DIR}/rt_stubs_mutated"
+mut_rc=$?
 set -e
 # Expect exit code (1000 + 2) mod 256 = 234 (probe 1, bit 1 = %rbx mismatch)!
-expected_r2g_rc=$(( (1000 + 2) % 256 ))
-if [[ "${r2g_rc}" -ne "${expected_r2g_rc}" ]]; then
-    echo "FAIL: R2G live mutation expected rc=${expected_r2g_rc} (suite 1 %rbx mismatch), got rc=${r2g_rc}" >&2
+expected_mut_rc=$(( (1000 + 2) % 256 ))
+if [[ "${mut_rc}" -ne "${expected_mut_rc}" ]]; then
+    echo "FAIL: live mutation expected rc=${expected_mut_rc} (suite 1 %rbx mismatch), got rc=${mut_rc}" >&2
     exit 1
 fi
-echo "[6/6] Surgical Red-to-Green checks: PASS (layout_guard=RED, callee_rbx_mutation=RED[rc=${r2g_rc}], real=GREEN[rc=0])"
+echo "[6/6] Negative-control checks: PASS (layout_guard=rejected, callee_rbx_mutation=caught[rc=${mut_rc}], real=PASS[rc=0])"
 
 echo "==========================================================================="
-echo "  Track A1 (rt_asm) Verification: ALL PASS"
+echo "  rt_asm Verification: ALL PASS"
 echo "==========================================================================="

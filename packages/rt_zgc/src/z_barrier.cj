@@ -7,8 +7,8 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zStoreBarrierBuffer.hpp:35-80
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zBarrier.inline.hpp:59-124, 201-432
-//   - wt_007_rt_int/runtime/src/Heap/z/zStoreBarrierBuffer.hpp:21-108
+//   - runtime/src/Heap/z/zBarrier.inline.hpp:59-124, 201-432
+//   - runtime/src/Heap/z/zStoreBarrierBuffer.hpp:21-108
 //
 // ZERO-RECURSION / ZERO-ALLOCATION INVARIANT:
 //   Every function in this file carries `@NoHeapAlloc @NoStackGrow @NoWriteBarrierRec`

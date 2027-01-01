@@ -333,7 +333,7 @@ public func schedSleepNanos(ns: Int64): Unit {
 
 // ---------------------------------------------------------------------------
 // HotSpot SpinYield (`hotspot/share/utilities/spinYield.hpp:35-70`,
-// `wt_007_rt_int/runtime/src/Mutator/FilterQueue.h:11-66`):
+// `runtime/src/Mutator/FilterQueue.h:11-66`):
 // Bounded CPU pause, then OS yield, then short sleep for contended CAS/locks.
 // ---------------------------------------------------------------------------
 

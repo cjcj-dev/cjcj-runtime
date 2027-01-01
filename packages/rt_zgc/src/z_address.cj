@@ -7,10 +7,10 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zAddress_aarch64.inline.hpp:33-35 (fixed 16-bit shift)
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zAddress.hpp:31-365 (g_cj* masks, fixed 16-bit shift, kCjHeapRangeCap=100)
-//   - wt_007_rt_int/runtime/src/Heap/z/zAddress.cpp:21-196 (set_good_masks, initialize, phase flips)
-//   - wt_007_rt_int/runtime/src/Heap/z/zAddress.inline.hpp:27-707 (uncolor/color/is_valid)
-//   - wt_007_rt_int/runtime/src/Heap/z/zThreadLocalData.hpp:20-88 (ThreadGCData ABI offsets)
+//   - runtime/src/Heap/z/zAddress.hpp:31-365 (g_cj* masks, fixed 16-bit shift, kCjHeapRangeCap=100)
+//   - runtime/src/Heap/z/zAddress.cpp:21-196 (set_good_masks, initialize, phase flips)
+//   - runtime/src/Heap/z/zAddress.inline.hpp:27-707 (uncolor/color/is_valid)
+//   - runtime/src/Heap/z/zThreadLocalData.hpp:20-88 (ThreadGCData ABI offsets)
 
 package rt_zgc
 

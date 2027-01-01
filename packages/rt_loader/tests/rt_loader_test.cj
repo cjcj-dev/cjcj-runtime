@@ -1224,7 +1224,7 @@ func testFieldInfo(): Unit {
 }
 
 // ============================================================================
-// Pure-Cangjie Test Hooks & Callbacks for Track A3 Full Loader / Reflection Suite
+// Pure-Cangjie Test Hooks & Callbacks for Loader / Reflection Suite
 // ============================================================================
 
 var g_testBumpBase: UInt64 = 0u64

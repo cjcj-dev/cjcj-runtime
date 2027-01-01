@@ -203,7 +203,7 @@ func sretRootRange(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave-2B1 Bug #1: RT_ROOT_SLOT_EH_TABLE slots for non-M:N
+// Regression test: RT_ROOT_SLOT_EH_TABLE slots for non-M:N
 // carriers must be scanned during ZGC mark and repinned during relocate start.
 @C
 @OverflowWrapping
@@ -349,7 +349,7 @@ func localFormalGrowAndRegCb(obj: UInt64, _: UInt64, _: UInt64): UInt64 {
     }
     g_lfFinRanPrimary = g_lfFinRanPrimary + 1u64
     // Open >128 nested local regions to force ZLT_FRAMES reallocation & release
-    // of the old frame buffer while outer zMccEndLocalRegion is still executing (F2).
+    // of the old frame buffer while outer zMccEndLocalRegion is still executing.
     var k: UInt64 = 1u64
     while (k <= 200u64) {
         let _ = zMccStartLocalRegion(0x30000u64 + k * 16u64)
@@ -360,7 +360,7 @@ func localFormalGrowAndRegCb(obj: UInt64, _: UInt64, _: UInt64): UInt64 {
         let _ = zMccEndLocalRegion(0x30000u64 + k * 16u64)
         k = k - 1u64
     }
-    // Register a late finalizer during finalization (F3).
+    // Register a late finalizer during finalization.
     if (g_lfLateObj != 0u64) {
         let _ = zMccAddLocalFinalizer(g_lfLateObj)
     }
@@ -385,14 +385,14 @@ func allocHeapAndMaybeLocalWrite(ti: UInt64, owner: UInt64, slot: UInt64): UInt6
     return obj ^ ROOT_RANGE_MASK
 }
 
-// Regression test for formal findings F1..F4 in z_mcc_local.cj:
-//  - F1: callee stores heap ref into caller's local object -> root survives callee
-//        End (keeping heap object alive across GC) and is dropped on caller End.
-//  - F2 + F3: finalizer opens >128 nested regions (growing/freeing old ZLT_FRAMES)
-//        and registers a late finalizer -> late finalizer runs and outer End
-//        completes without dereferencing stale ZLT_FRAMES.
-//  - F4: skipped inner Ends (exception unwind) -> outer End(outerFA) cleanly
-//        unwinds inner + outer frames in LIFO order while foreign End stays no-op.
+// Regression test for local region invariants in z_mcc_local.cj:
+//  - Callee stores heap ref into caller's local object -> root survives callee
+//    End (keeping heap object alive across GC) and is dropped on caller End.
+//  - Finalizer opens >128 nested regions (growing/freeing old ZLT_FRAMES)
+//    and registers a late finalizer -> late finalizer runs and outer End
+//    completes without dereferencing stale ZLT_FRAMES.
+//  - Skipped inner Ends (exception unwind) -> outer End(outerFA) cleanly
+//    unwinds inner + outer frames in LIFO order while foreign End stays no-op.
 @C
 @OverflowWrapping
 func localRegionFormalFixes(): Int32 {
@@ -418,7 +418,7 @@ func localRegionFormalFixes(): Int32 {
     let unwindCb: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = localFormalUnwindFinCb
     zSt(tiUnwind + UInt64(TI64_SOURCE_GENERIC_OFFSET), UInt64(CPointer<Unit>(unwindCb).toUIntNative()))
 
-    // --- F1: callee stores heap ref into caller's local object ---
+    // --- Case 1: callee stores heap ref into caller's local object ---
     let _ = zMccStartLocalRegion(0x20010u64)
     let outerObj = zMccNewLocalObject(ti, 32u32)
     if (outerObj == 0u64 || !zIsLocalAddress(outerObj)) { return 3i32 }
@@ -457,7 +457,7 @@ func localRegionFormalFixes(): Int32 {
     if (zLd(zLd(td + ZLT_ROOT_POOL)) != 0u64) { return 12i32 }
     if (zMccGetAllocatedLocalObjectSize() != 0u64) { return 13i32 }
 
-    // --- F2 + F3: finalizer grows ZLT_FRAMES AND registers a late finalizer ---
+    // --- Case 2: finalizer grows ZLT_FRAMES AND registers a late finalizer ---
     g_lfFinRanPrimary = 0u64
     g_lfFinRanLate = 0u64
     g_lfLateObj = 0u64
@@ -477,7 +477,7 @@ func localRegionFormalFixes(): Int32 {
     if (zLd(td + ZLT_FRAME_DEPTH) != 0u64 || zLd(td + ZLT_FIN_COUNT) != 0u64) { return 17i32 }
     if (zMccGetAllocatedLocalObjectSize() != 0u64) { return 18i32 }
 
-    // --- F4: skipped inner Ends (exception unwind) -> outer End unwinds all ---
+    // --- Case 3: skipped inner Ends (exception unwind) -> outer End unwinds all ---
     g_lfUnwindFinOrder = 0u64
     g_lfUnwindFinCount = 0u64
 
@@ -722,7 +722,7 @@ func fallbackTlsZgcRoot(): Int32 {
     return rc
 }
 
-// Regression test for Wave-2 ZGC remset 3-cycle epoch-aliasing bug:
+// Regression test for ZGC remset 3-cycle epoch-aliasing bug:
 // zRememberPromotedFields must recolor non-young fields (setting both remembered
 // bits) and raw nulls so a pre-RelocateStart one-epoch color cannot alias as
 // store-good two young cycles later and bypass zPreStore.
@@ -821,7 +821,7 @@ func dumpAllocChurnWorker(_: UInt64): UInt64 {
     return 0u64
 }
 
-// Regression test for Wave-2 heap dump descriptor race (NoStaleDescriptorRead):
+// Regression test for heap dump descriptor race (NoStaleDescriptorRead):
 // zMccDumpCJHeapData holds ZH_ALLOC_LOCK while walking zPageStartingAt so concurrent
 // zAllocPage/zFreePage cannot recycle descriptors mid-walk.
 @C
@@ -888,22 +888,22 @@ func zgcHeapDumpAllocLock(): Int32 {
     return Int32(atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_dumpTestErr) }))
 }
 
-// Regression test for Wave 16 formal findings (Opus 55 rt_zgc_mem_page_alloc):
-//  - F4: zPageSizeFor(LARGE, near-UINT64_MAX) returns 0 instead of wrapping to 0 via zAlign
-//  - F5: zMutatorAlloc rejects RawArray count * unit overflow
-//  - F6: zTlabLiveExtendedEnd guards hardEnd - top < sizeBytes underflow & step + step/2 wrap
-//  - F8: zReserveNewLocked guards cap+size overflow and joins tail free VMEM extent at VIRTUAL_TOP
+// Regression test for ZGC page allocation and TLAB overflow guards:
+//  - zPageSizeFor(LARGE, near-UINT64_MAX) returns 0 instead of wrapping via zAlign
+//  - zMutatorAlloc rejects RawArray count * unit overflow
+//  - zTlabLiveExtendedEnd guards hardEnd - top < sizeBytes underflow & step + step/2 wrap
+//  - zReserveNewLocked guards cap+size overflow and joins tail free VMEM extent at VIRTUAL_TOP
 @C
 @OverflowWrapping
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func zgcWave16FormalFixes(): Int32 {
-    // F4: LARGE wrap returns 0
+func zgcPageAllocAndTlabBounds(): Int32 {
+    // LARGE wrap returns 0
     if (zPageSizeFor(Z_PAGE_TYPE_LARGE, !0u64) != 0u64) { return 1i32 }
     if (zPageSizeFor(Z_PAGE_TYPE_LARGE, !0u64 - Z_GRANULE_SIZE + 2u64) != 0u64) { return 2i32 }
 
-    // F6: zTlabLiveExtendedEnd underflow & step overflow
+    // zTlabLiveExtendedEnd underflow & step overflow
     let tlab = vmemCommitAnon(4096u64)
     if (tlab == 0u64) { return 3i32 }
     zSt(tlab + ZNT_TOP, 0x2000u64)
@@ -921,7 +921,7 @@ func zgcWave16FormalFixes(): Int32 {
     }
     let _ = vmemRelease(tlab, 4096u64)
 
-    // F5: zMutatorAlloc RawArray count * unit overflow returns 0
+    // zMutatorAlloc RawArray count * unit overflow returns 0
     let h = zRuntimeHeapInit(32u64 << 20u64, 64u64 << 20u64, 1u64)
     if (h == 0u64) { return 6i32 }
     let m = zRuntimeCurrentMutator(h)
@@ -935,7 +935,7 @@ func zgcWave16FormalFixes(): Int32 {
     }
     let _ = vmemRelease(arrTi, 256u64)
 
-    // F8: zReserveNewLocked overflow guards and tail VMEM + bump coalescing at VIRTUAL_TOP
+    // zReserveNewLocked overflow guards and tail VMEM + bump coalescing at VIRTUAL_TOP
     let u = Z_GRANULE_SIZE // 2 MiB
     let h2 = zCreateWithGranules(7u64 * u, 10u64 * u, 1u64, 21u64)
     if (h2 == 0u64) { return 9i32 }
@@ -959,7 +959,7 @@ func zgcWave16FormalFixes(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 21 ZGC barrier formal finding #1:
+// Regression test for ZGC preloaded stale colored null self-healing:
 // zMccLoadBarrierOnOopFieldPreloaded & zMccLoadBarrierOnWeakOopFieldPreloaded
 // must self-heal stale colored nulls to cfg.colorNull() before returning 0u64,
 // while leaving raw 0u64 and concurrent store-good writes untouched.
@@ -1033,7 +1033,7 @@ func zgcPreloadedStaleNullSelfHeal(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 21 ZGC barrier formal finding #2:
+// Regression test for ZGC weak load barrier mark-good self-healing:
 // zMccLoadBarrierOnWeakOopFieldPreloaded must check markBadMask (not only loadBadMask)
 // and heal via zBarrierSelfHealMarkGood so load-good/mark-bad weak slots and racing
 // load-good-only upgrades both reach mark-good without clobbering concurrent stores.
@@ -1107,7 +1107,7 @@ func zgcWeakLoadBarrierMarkGoodHeal(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 21 ZGC barrier formal finding #3:
+// Regression test for ZGC AArch64 complement-mode forwarding routing:
 // zMakeLoadGood must use cfg.isOldLoadGood(ptr) (applying cfg.remapBits) so
 // AArch64 complement mode (aarch64Complement == true) routes old-bad and
 // double-bad lookups to ZH_OLD_FWD and young-bad/old-good lookups to ZH_YOUNG_FWD.
@@ -1547,11 +1547,11 @@ func zgcCopySmallFastOverlap(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 31 F10: zUpdateDynamicTenuring must not overflow on
+// Regression test: zUpdateDynamicTenuring must not overflow on
 // shift comparisons when currSum >= 2^62 and must sample age-15 bucket (a <= 15).
 @C
 @OverflowWrapping
-func wave31ZgcDynamicTenuring(): Int32 {
+func zgcDynamicTenuringNoOverflow(): Int32 {
     let h = zRuntimeHeapInit(256u64 << 20u64, 512u64 << 20u64, 2u64)
     if (h == 0u64) { return 1i32 }
     zSetDynamicTenuring(h, true)
@@ -1587,12 +1587,12 @@ func wave31ZgcDynamicTenuring(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 33 F8: a local generic write of 4 GiB + 16 bytes must copy
+// Regression test: a local generic write of 4 GiB + 16 bytes must copy
 // all of it, not size mod 2^32. The destination maps one 64 MiB memfd repeatedly and
 // the source stays unwritten, so the copy needs little physical memory.
 @C
 @OverflowWrapping
-func wave33WriteGenericFullSize(): Int32 {
+func zgcLocalWriteGenericFullSize(): Int32 {
     if (zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64) == 0u64) { return 1i32 }
     let meta = vmemCommitAnon(4096u64)
     let s = zLocalState()
@@ -1605,7 +1605,7 @@ func wave33WriteGenericFullSize(): Int32 {
     if (srcMap.isErr() || dstMap.isErr()) { return 3i32 }
     let src = srcMap.valU64()
     let dst = dstMap.valU64()
-    zSt(meta + 1024u64, 0x333377u64) // "w33"
+    zSt(meta + 1024u64, 0x7a6763u64) // "zgc"
     let fd = sysMemfdCreate(zU64ToBytePtr(meta + 1024u64), 0u32)
     // ftruncate = 77
     if (fd.isErr() || sysSyscall2(77i64, Int64(fd.valI32()), Int64(window)).isErr()) { return 4i32 }

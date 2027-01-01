@@ -105,7 +105,7 @@ func buildPackageSnapshot(source: UInt64, depth: UInt32): UInt64 {
         let tmpBytes = subCnt * 8u64
         let tmpSubs = anonMap(tmpBytes)
         if (tmpSubs != 0u64) {
-            // F2 (`PinSnapshotChildren`): collect child `PackageInfo*` pointers
+            // PinSnapshotChildren: collect child `PackageInfo*` pointers
             // and pin every distinct owning library (`DYN_L_SYM_READERS += 1`)
             // under a single `dynLockPtr(cat)` acquisition, skipping CLOSING libs.
             var pinnedStack = VArray<UInt64, $32>(repeat: 0u64)

@@ -3,20 +3,20 @@
 // (`cjcj-runtime/packages/rt_sched/cjthread.cj`).
 //
 // Source & ABI Anchors:
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/cjthread.h:72-202`
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/gas/offset_macro.h:11-34`
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/gas/x86/x86_64/cjthread_context.h:19-77`
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/gas/arm/arm64/cjthread_context.h:11-73`
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/src/cjthread.cpp:121-153, 642-833, 2298-2441`
+// - `runtime/src/CJThread/src/runtime/schedule/include/inner/cjthread.h:72-202`
+// - `runtime/src/CJThread/src/runtime/schedule/include/inner/gas/offset_macro.h:11-34`
+// - `runtime/src/CJThread/src/runtime/schedule/include/inner/gas/x86/x86_64/cjthread_context.h:19-77`
+// - `runtime/src/CJThread/src/runtime/schedule/include/inner/gas/arm/arm64/cjthread_context.h:11-73`
+// - `runtime/src/CJThread/src/runtime/schedule/src/cjthread.cpp:121-153, 642-833, 2298-2441`
 //   (L17 256 KiB `StableStack` retain cache + HotSpot `stackOverflow.cpp:150-246`
 //   `stackGuardExpand`/`stackGuardRecover` state machine + frozen reserved-size latch).
-// - `wt_007_rt_int/runtime/src/CJThread/src/runtime/schedule/include/inner/processor.h:66-135`
+// - `runtime/src/CJThread/src/runtime/schedule/include/inner/processor.h:66-135`
 //   & `processor.cpp:166-182, 805-831` (`recent` + `spare[3]` lock-free carrier
 //   recycle + `cjthreadNext` priority LIFO handoff slot).
-// - `wt_007_llvm_linkorder/llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:7-9`
+// - `llvm/include/llvm/CodeGen/CangjieRuntimeLayout.h:7-9`
 //   (`ThreadIdX86Offset = 336 = 0x150`, `ThreadIdAArch64Offset = 456 = 0x1c8`,
 //   `ThreadIdWindowsX86Offset = 536 = 0x218`).
-// - `wt_007_rt_int/runtime/src/Mutator/ThreadLocal.h:30-99` (`ThreadLocalData` ABI).
+// - `runtime/src/Mutator/ThreadLocal.h:30-99` (`ThreadLocalData` ABI).
 
 package rt_sched
 

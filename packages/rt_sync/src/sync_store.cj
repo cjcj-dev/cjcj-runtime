@@ -1,10 +1,11 @@
 // Native wait nodes behind `CJMutex`, `CJFuture`, `CJMonitor` and `CJWaitQueue`:
 // allocation, the pool of borrowed wait sets, the lists the collector retires
 // from, and mutex pins. Active when `rt_sched` is the live scheduler. Otherwise
-// every entry here forwards to the hook table that `Sync.cpp` installs.
+// every entry here forwards to the installed sync hook table.
 //
-// The owner of a node is held in a weak slot of the runtime's `OopStorage`. Slot
-// access needs GC barriers, so it goes through the hooks of `SyncGcGlue.cpp`.
+// The owner of a node is held in a weak slot of the collector's weak-reference
+// storage. Slot access needs GC barriers, so it goes through the GC hook slots
+// installed during runtime initialization (`rt_zgc_cycle` / `rt_api`).
 //
 // Node layout (128 bytes, zeroed on allocation):
 //   +0    Waitqueue or Sema, owned by rt_sched (at most 88 bytes)
@@ -42,7 +43,7 @@ import rt_sched.{
     schedLiveSemaDelete
 }
 
-// Hooks provided only by `SyncGcGlue.cpp`, after the ones in `sync_live.cj`.
+// GC weak-slot and safepoint-transition hooks installed alongside the core hooks in `sync_live.cj`.
 const HOOK_WEAK_NEW: UInt64 = 23u64
 const HOOK_WEAK_STORE: UInt64 = 24u64
 const HOOK_WEAK_LOAD: UInt64 = 25u64

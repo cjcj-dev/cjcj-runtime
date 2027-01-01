@@ -3,9 +3,9 @@
 // `CJ_MCC_MaybeLocalWrite*`, `CJ_MCC_AssignLocalGeneric`, `CJ_MCC_GetAllocatedLocalObjectSize`).
 //
 // Cangjie Runtime anchors:
-//   - wt_008_int_rt/runtime/src/Heap/Allocator/LocalObjectAllocator.h
-//   - wt_008_int_rt/runtime/src/Heap/Allocator/LocalObjectAllocator.cpp
-//   - wt_008_int_rt/runtime/src/CompilerCalls.cpp:2741-2835, 3247-3383
+//   - runtime/src/Heap/Allocator/LocalObjectAllocator.h
+//   - runtime/src/Heap/Allocator/LocalObjectAllocator.cpp
+//   - runtime/src/CompilerCalls.cpp:2741-2835, 3247-3383
 //
 // Zero libc malloc, zero C++ STL (`std::vector`, `std::mutex`), zero managed heap allocs.
 

@@ -9,9 +9,9 @@
 //     `StackOverflowError` throws where heap allocation is strictly forbidden.
 //
 // Verified Ground-Truth Source Anchors:
-//   - `wt_007_rt_int/runtime/src/Exception/{EhTable.h:14-97, EhTable.cpp:15-226}`
-//   - `wt_007_rt_int/runtime/src/Exception/{EhFrameInfo.h:48-179, Exception.cpp:26-248}`
-//   - `wt_007_llvm_linkorder/llvm/lib/CodeGen/CJMetadata.cpp:559-576` (`CJ_except_table` in `MFuncDesc.ehTable`)
+//   - `runtime/src/Exception/{EhTable.h:14-97, EhTable.cpp:15-226}`
+//   - `runtime/src/Exception/{EhFrameInfo.h:48-179, Exception.cpp:26-248}`
+//   - `llvm/lib/CodeGen/CJMetadata.cpp:559-576` (`CJ_except_table` in `MFuncDesc.ehTable`)
 
 package rt_obj
 

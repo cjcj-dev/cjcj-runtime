@@ -3,7 +3,7 @@
 # Usage: dev_build.sh <build-dir> [pkg...]   (pkgs: asm sys mem obj zgc sched api loader eh sync)
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}}"
 CJC="${SDK_DIR}/bin/cjc"
 B="$1"; shift
 mkdir -p "$B"

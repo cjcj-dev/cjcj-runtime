@@ -10,12 +10,12 @@
 //   - reference/jdk/src/hotspot/share/gc/shared/memAllocator.cpp:257-313
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zPageType.hpp:15-19
-//   - wt_007_rt_int/runtime/src/Heap/z/zPageAge.hpp:15-36
-//   - wt_007_rt_int/runtime/src/Heap/z/zPage.hpp:57-348
-//   - wt_007_rt_int/runtime/src/Heap/z/zPage.inline.hpp:36-258
-//   - wt_007_rt_int/runtime/src/Heap/z/zThreadLocalAllocBuffer.hpp:130-207
-//   - wt_007_rt_int/runtime/src/Heap/z/zThreadLocalAllocBuffer.cpp:123-310
+//   - runtime/src/Heap/z/zPageType.hpp:15-19
+//   - runtime/src/Heap/z/zPageAge.hpp:15-36
+//   - runtime/src/Heap/z/zPage.hpp:57-348
+//   - runtime/src/Heap/z/zPage.inline.hpp:36-258
+//   - runtime/src/Heap/z/zThreadLocalAllocBuffer.hpp:130-207
+//   - runtime/src/Heap/z/zThreadLocalAllocBuffer.cpp:123-310
 
 package rt_zgc
 

@@ -25,4 +25,4 @@ status=$?
 set -e
 test "$status" -eq 1
 test "$output" = 'cjcj: CPU feature check failed; missing: AVX512F'
-printf 'CPU_GATE_R2G PASS: simulated AVX512F rejection is status 1 with exact diagnostic\n'
+printf 'CPU_GATE PASS: simulated AVX512F rejection is status 1 with exact diagnostic\n'

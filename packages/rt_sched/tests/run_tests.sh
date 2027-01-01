@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Reproducible zero-C build & test harness for `cjcj-runtime` Layer 3 (`rt_sched`)
-# wired directly onto L0a `rt_asm`, L0b `rt_sys`, and L1a `rt_mem` using the
-# local read-only `cjc` 0.0.6 SDK.
+# wired directly onto L0a `rt_asm`, L0b `rt_sys`, and L1a `rt_mem`.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}}"
 CJC="${SDK_DIR}/bin/cjc"
 RT_LIB_DIR="${SDK_DIR}/runtime/lib/linux_x86_64_cjnative"
 

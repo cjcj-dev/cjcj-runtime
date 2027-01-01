@@ -4,9 +4,9 @@
 // HotSpot ZGC & Cangjie Runtime anchors:
 //   - reference/jdk/src/hotspot/share/gc/z/zBarrier.inline.hpp:319-727
 //   - reference/jdk/src/hotspot/share/gc/z/zBarrierSetRuntime.cpp:29-60
-//   - wt_008_int_rt/runtime/src/CompilerCalls.cpp:76-95, 265-720, 2219-2315, 2518-2990, 3116-3195
-//   - wt_008_int_rt/runtime/src/Heap/z/zBarrier.cpp:62-90
-//   - wt_008_int_rt/runtime/src/Heap/z/zBarrierSet.cpp:140-160
+//   - runtime/src/CompilerCalls.cpp:76-95, 265-720, 2219-2315, 2518-2990, 3116-3195
+//   - runtime/src/Heap/z/zBarrier.cpp:62-90
+//   - runtime/src/Heap/z/zBarrierSet.cpp:140-160
 //
 // ABI rule: every pure-Cangjie entry bound to a C `void` symbol returns `UInt64`
 // (0u64) so there is no hidden Unit sret pointer shifting C arguments.

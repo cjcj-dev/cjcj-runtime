@@ -8,11 +8,11 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zForwardingTable.inline.hpp:35-65
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zHash.inline.hpp:15-36
-//   - wt_007_rt_int/runtime/src/Heap/z/zForwardingEntry.hpp:15-53
-//   - wt_007_rt_int/runtime/src/Heap/z/zForwarding.hpp:48-174
-//   - wt_007_rt_int/runtime/src/Heap/z/zForwarding.inline.hpp:54-193
-//   - wt_007_rt_int/runtime/src/Heap/z/zForwardingTable.inline.hpp
+//   - runtime/src/Heap/z/zHash.inline.hpp:15-36
+//   - runtime/src/Heap/z/zForwardingEntry.hpp:15-53
+//   - runtime/src/Heap/z/zForwarding.hpp:48-174
+//   - runtime/src/Heap/z/zForwarding.inline.hpp:54-193
+//   - runtime/src/Heap/z/zForwardingTable.inline.hpp
 
 package rt_zgc
 

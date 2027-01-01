@@ -3,7 +3,7 @@
 # the suite, audits the disassembly, and proves that two intentional breaks are caught.
 set -euo pipefail
 
-SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:-/tmp/v006_reg_sdk/sdk/cangjie}}"
+SDK_DIR="${CJCJ_SDK_DIR:-${CANGJIE_HOME:?Set CANGJIE_HOME to the compiler SDK}}"
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(dirname "${PKG_DIR}")"
 B="$(mktemp -d "${TMPDIR:-/tmp}/rt_zgc_cycle.XXXXXX")"

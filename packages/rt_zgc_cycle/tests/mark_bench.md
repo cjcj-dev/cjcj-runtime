@@ -3,7 +3,7 @@
 Run from the repository root with the compiler SDK selected.
 
 ```bash
-source /tmp/cjcj_v008_rel/sdk/cangjie/envsetup.sh
+source "$CANGJIE_HOME/envsetup.sh"
 bash packages/rt_zgc_cycle/tests/run_mark_bench.sh 4a1f865784 7
 bash packages/rt_zgc_cycle/tests/run_mark_bench.sh 4a1f865784 10
 ```

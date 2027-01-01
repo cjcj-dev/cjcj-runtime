@@ -3,27 +3,27 @@
 //
 // Source & Reference Anchors:
 // - HotSpot OpenJDK Handshake & Spin-Yield:
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/handshake.cpp:109-187`
+//   * `hotspot/share/runtime/handshake.cpp:109-187`
 //     (`HandshakeSpinYield`: 5 us per free CPU capped at 100 us, 0 ns on UP;
 //     resets spin budget on state change; sleeps 10 us during first 1 ms, 1 ms after).
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/handshake.cpp:245-314`
+//   * `hotspot/share/runtime/handshake.cpp:245-314`
 //     (`VM_HandshakeAllThreads`: enqueue -> full fence -> arm -> `add_target_count`
 //     -> `HandshakeSpinYield` wait loop -> post-completion acquire fence).
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/handshake.cpp:316-330`
+//   * `hotspot/share/runtime/handshake.cpp:316-330`
 //     (`HandshakeOperation::prepare`: starts `StackWatermark` processing on both
 //     target and requester before executing the closure).
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/handshake.cpp:394-446`
+//   * `hotspot/share/runtime/handshake.cpp:394-446`
 //     (`VM_HandshakeOneThread`).
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/handshake.cpp:507-715`
+//   * `hotspot/share/runtime/handshake.cpp:507-715`
 //     (`HandshakeState`: lock-free `FilterQueue` push, `process_by_self`,
 //     `claim_handshake`, `possibly_can_process` double-checked under `lock_`).
-//   * `/root/cj_build/reference/jdk/src/hotspot/share/runtime/safepointMechanism.cpp:81-164`
+//   * `hotspot/share/runtime/safepointMechanism.cpp:81-164`
 //     (3-state unified `pollingWord`: `PollBit = 1`, `Disarmed = ~1`, or stack watermark).
 // - Current `cangjie-runtime` L7 C++ Baseline:
-//   * `/root/cj_build/wt_007_rt_int/runtime/src/Mutator/Handshake.h:25-130`
-//   * `/root/cj_build/wt_007_rt_int/runtime/src/Mutator/Handshake.cpp:28-384`
-//   * `/root/cj_build/wt_007_rt_int/runtime/src/Mutator/FilterQueue.h:68-225`
-//   * `/root/cj_build/wt_007_rt_int/runtime/src/Mutator/ThreadLocal.h:30-90`
+//   * `runtime/src/Mutator/Handshake.h:25-130`
+//   * `runtime/src/Mutator/Handshake.cpp:28-384`
+//   * `runtime/src/Mutator/FilterQueue.h:68-225`
+//   * `runtime/src/Mutator/ThreadLocal.h:30-90`
 //
 // Zero-Allocation Improvement over C++ `FilterQueue.h:109, 184, 197`:
 //   The C++ `FilterQueue` calls `new Node(data)` on every `push()` and `delete`
@@ -1188,7 +1188,7 @@ public func handshakeTryProcess(
 // ---------------------------------------------------------------------------
 // `HandshakeSpinYield` & `waitForCompletion`
 // Citing HotSpot `handshake.cpp:109-187, 284-309, 426-445` and
-// `wt_007_rt_int/runtime/src/Mutator/Handshake.cpp:195-257`.
+// `runtime/src/Mutator/Handshake.cpp:195-257`.
 // ---------------------------------------------------------------------------
 
 @C

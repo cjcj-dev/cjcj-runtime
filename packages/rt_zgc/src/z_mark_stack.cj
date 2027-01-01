@@ -7,12 +7,12 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zGlobals.hpp:73-84
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zMarkStackEntry.hpp:18-153
+//   - runtime/src/Heap/z/zMarkStackEntry.hpp:18-153
 //     (Note Cangjie extension: bits 30..31 encode ArrayLayout for pair-word slice arrays,
 //      leaving bits 2..29 as 28-bit partial array length vs HotSpot's 30-bit length.)
-//   - wt_007_rt_int/runtime/src/Heap/z/zMarkStack.hpp:32-191
-//   - wt_007_rt_int/runtime/src/Heap/z/zMarkStack.inline.hpp:12-167
-//   - wt_007_rt_int/runtime/src/Heap/z/zMarkStack.cpp:27-120
+//   - runtime/src/Heap/z/zMarkStack.hpp:32-191
+//   - runtime/src/Heap/z/zMarkStack.inline.hpp:12-167
+//   - runtime/src/Heap/z/zMarkStack.cpp:27-120
 
 package rt_zgc
 
@@ -503,7 +503,7 @@ public struct ZMarkStripeStackList {
         return true
     }
 
-    // zMarkStack.cpp:84-115 (SMR hazard handshake integrates when rt_mem atomics land)
+    // zMarkStack.cpp:84-115 (caller holds the owning list spinlock during node reclamation)
     @OverflowWrapping
     @NoHeapAlloc
     @NoStackGrow

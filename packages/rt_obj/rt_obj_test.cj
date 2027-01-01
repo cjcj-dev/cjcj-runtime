@@ -1,11 +1,11 @@
 // Comprehensive Executable Unit Test Suite for `cjcj-runtime/packages/rt_obj/`
 //
-// Compile & run (READ-ONLY SDK `/tmp/v006_reg_sdk/sdk/cangjie` in isolated `/tmp/build_rt_obj`):
-//   source /tmp/v006_reg_sdk/sdk/cangjie/envsetup.sh
-//   cjc -O2 /root/cj_build/cjcj-runtime/packages/rt_obj/object_header.cj \
-//           /root/cj_build/cjcj-runtime/packages/rt_obj/stackmap.cj \
-//           /root/cj_build/cjcj-runtime/packages/rt_obj/eh_lsda.cj \
-//           /root/cj_build/cjcj-runtime/packages/rt_obj/rt_obj_test.cj \
+// Compile & run (with CANGJIE_HOME set to the compiler SDK):
+//   source "$CANGJIE_HOME/envsetup.sh"
+//   cjc -O2 packages/rt_obj/object_header.cj \
+//           packages/rt_obj/stackmap.cj \
+//           packages/rt_obj/eh_lsda.cj \
+//           packages/rt_obj/rt_obj_test.cj \
 //       -latomic -o /tmp/build_rt_obj/rt_obj_test && /tmp/build_rt_obj/rt_obj_test
 
 package rt_obj

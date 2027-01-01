@@ -6,8 +6,8 @@
 //   - reference/jdk/src/hotspot/share/gc/z/zPageTable.cpp:36-70
 //
 // Cangjie C++ ZGC runtime anchors:
-//   - wt_007_rt_int/runtime/src/Heap/z/zPageTable.hpp:18-63
-//   - wt_007_rt_int/runtime/src/Heap/z/zPageTable.inline.hpp:15-80
+//   - runtime/src/Heap/z/zPageTable.hpp:18-63
+//   - runtime/src/Heap/z/zPageTable.inline.hpp:15-80
 
 package rt_zgc
 

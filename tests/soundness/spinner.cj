@@ -91,7 +91,7 @@ func spinnerWake(): Int32 {
     return if (liveLoad64(m + LM_STATE) == 0u64) { 0i32 } else { 7i32 }
 }
 
-// Regression test for Wave-2B1 Bug #8: Linux osAddrWait32 with non-zero timeoutNs
+// Regression test: Linux osAddrWait32 with non-zero timeoutNs
 // must pass &timespec to futex and return -SYS_ETIMEDOUT instead of blocking forever.
 @C
 func osAddrWaitTimeout(): Int32 {
@@ -100,7 +100,7 @@ func osAddrWaitTimeout(): Int32 {
     return if (rc == -SYS_ETIMEDOUT) { 0i32 } else { 1i32 }
 }
 
-// Regression test for Wave-2B1 Bug #20: semAcquire must not livelock when
+// Regression test: semAcquire must not livelock when
 // semRelease has raised the permit count to >= 2.
 @C
 func semMultiPermit(): Int32 {
@@ -127,7 +127,7 @@ func sync1NewArrival(_: UInt64): UInt64 {
     return 0u64
 }
 
-// Regression test for SYNC-1: while a starved waiter is active (SYNC_NODE_OFF_FLAGS > 0),
+// Regression test: while a starved waiter is active (SYNC_NODE_OFF_FLAGS > 0),
 // a new arrival's semAcquire fast path must NOT steal the STARVING handoff permit.
 @C
 func syncStarvingHandoffNoSteal(): Int32 {
@@ -182,80 +182,80 @@ func syncStarvingHandoffNoSteal(): Int32 {
     return if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) { 0i32 } else { 7i32 }
 }
 
-var g_w15LeaveHookCalls: UInt32 = 0u32
-var g_w15LeaveInStw: UInt32 = 0u32
-var g_w15WorkerParked: UInt32 = 0u32
-var g_w15WorkerDone: UInt32 = 0u32
+var g_stwLeaveHookCalls: UInt32 = 0u32
+var g_stwLeaveInStw: UInt32 = 0u32
+var g_stwWorkerParked: UInt32 = 0u32
+var g_stwWorkerDone: UInt32 = 0u32
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func w15EnterHook(tid: UInt64, _: UInt64): UInt64 { return tid }
+func stwEnterHook(tid: UInt64, _: UInt64): UInt64 { return tid }
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func w15LeaveHook(_: UInt64, _: UInt64): UInt64 {
+func stwLeaveHook(_: UInt64, _: UInt64): UInt64 {
     let ctrl = syncSaferegionCtrlPeek()
     if (ctrl != 0u64 && atomicLoadU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_GC_PAUSE), MEMORY_ORDER_ACQUIRE) != 0u32) {
-        atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15LeaveInStw) }, 1u32)
+        atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwLeaveInStw) }, 1u32)
     }
-    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, 1u32)
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, 1u32)
     return 0u64
 }
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func w15StwLeaveWorker(_: UInt64): UInt64 {
+func stwLeaveWorker(_: UInt64): UInt64 {
     let tok = syncEnterSaferegion()
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15WorkerParked) }, 1u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwWorkerParked) }, 1u32)
     // Wait until main thread starts STW pause before attempting to leave.
     let ctrl = syncSaferegionCtrlPeek()
     while (atomicLoadU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_GC_PAUSE), MEMORY_ORDER_ACQUIRE) == 0u32) {
         sysSchedYield()
     }
     syncLeaveSaferegion(tok)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15WorkerDone) }, 1u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwWorkerDone) }, 1u32)
     return 0u64
 }
 
-// Regression test for Wave 15 rt_sync FIND-4, FIND-5, FIND-6, FIND-7.
+// Regression test for mutex init, null monitor wait, and saferegion STW leave guards.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func syncWave15FormalFixes(): Int32 {
-    // FIND-7: syncLiveMutexInitImpl null check + zeroing stale LM_STATE.
+func syncMutexMonitorAndSaferegionGuards(): Int32 {
+    // syncLiveMutexInitImpl null check + zeroing stale LM_STATE.
     if (syncLiveMutexInitImpl(0u64) != -1i32) { return 1i32 }
     var mBuf = VArray<UInt64, $8>(repeat: 0u64)
     let m = UInt64(unsafe { CPointer<UInt64>(inout mBuf).toUIntNative() })
     liveStore64(m + LM_STATE, 0xDEAD_BEEFu64)
     if (syncLiveMutexInitImpl(m) != 0i32 || liveLoad64(m + LM_STATE) != 0u64) { return 2i32 }
 
-    // FIND-6: null node in syncLiveMonitorPark / syncLiveMultiMonitorWait must return false cleanly.
+    // null node in syncLiveMonitorPark / syncLiveMultiMonitorWait must return false cleanly.
     var qBuf = VArray<UInt64, $8>(repeat: 0u64)
     let q = UInt64(unsafe { CPointer<UInt64>(inout qBuf).toUIntNative() })
     if (syncLiveMonitorPark(m, 0u64, 1_000_000) || syncLiveMultiMonitorWait(m, q, 1_000_000)) { return 3i32 }
     if (syncLiveMultiMonitorNotify(m, q) != 0u64 || syncLiveMultiMonitorNotifyAll(m, q) != 0u64) { return 4i32 }
 
-    // FIND-5: duplicate outer syncLeaveSaferegion must not invoke leaveHook twice.
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15LeaveInStw) }, 0u32)
-    if (!syncSetSaferegionHooks(w15EnterHook, w15LeaveHook, 0u64)) { return 5i32 }
+    // duplicate outer syncLeaveSaferegion must not invoke leaveHook twice.
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwLeaveInStw) }, 0u32)
+    if (!syncSetSaferegionHooks(stwEnterHook, stwLeaveHook, 0u64)) { return 5i32 }
     let tok = syncEnterSaferegion()
     syncLeaveSaferegion(tok)
     syncLeaveSaferegion(tok)
-    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, MEMORY_ORDER_ACQUIRE) != 1u32) {
+    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, MEMORY_ORDER_ACQUIRE) != 1u32) {
         syncClearSaferegionHooks()
         return 6i32
     }
 
-    // FIND-4: leaveHook must NOT execute while gcPauseActive != 0.
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15WorkerParked) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w15WorkerDone) }, 0u32)
+    // leaveHook must NOT execute while gcPauseActive != 0.
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwWorkerParked) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_stwWorkerDone) }, 0u32)
     var tid = 0u64
-    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, w15StwLeaveWorker, 0u64) } != 0i32) {
+    if (unsafe { pthread_create(CPointer<UInt64>(inout tid), 0u64, stwLeaveWorker, 0u64) } != 0i32) {
         syncClearSaferegionHooks()
         return 7i32
     }
-    while (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_w15WorkerParked) }, MEMORY_ORDER_ACQUIRE) == 0u32) {
+    while (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_stwWorkerParked) }, MEMORY_ORDER_ACQUIRE) == 0u32) {
         sysSchedYield()
     }
     let ctrl = syncSaferegionCtrlPeek()
@@ -263,15 +263,15 @@ func syncWave15FormalFixes(): Int32 {
     var ts = KernelTimespec.fromNanos(15_000_000u64)
     var rem = KernelTimespec()
     let _ = unsafe { sysNanosleep(CPointer<KernelTimespec>(inout ts), CPointer<KernelTimespec>(inout rem)) }
-    let callsDuringStw = atomicLoadU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, MEMORY_ORDER_ACQUIRE)
-    let inStw = atomicLoadU32(unsafe { CPointer<UInt32>(inout g_w15LeaveInStw) }, MEMORY_ORDER_ACQUIRE)
+    let callsDuringStw = atomicLoadU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, MEMORY_ORDER_ACQUIRE)
+    let inStw = atomicLoadU32(unsafe { CPointer<UInt32>(inout g_stwLeaveInStw) }, MEMORY_ORDER_ACQUIRE)
     atomicStoreReleaseU32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_GC_PAUSE), 0u32)
     let _ = osAddrWakeAll32(syncAddrToU32Ptr(ctrl + SR_CTRL_OFF_GC_PAUSE))
     var res = 0u64
     let _ = unsafe { pthread_join(tid, CPointer<UInt64>(inout res)) }
     syncClearSaferegionHooks()
     if (callsDuringStw != 0u32 || inStw != 0u32) { return 8i32 }
-    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_w15LeaveHookCalls) }, MEMORY_ORDER_ACQUIRE) != 1u32) {
+    if (atomicLoadU32(unsafe { CPointer<UInt32>(inout g_stwLeaveHookCalls) }, MEMORY_ORDER_ACQUIRE) != 1u32) {
         return 9i32
     }
     return 0i32
@@ -429,7 +429,7 @@ func syncLockdepStrictTrap(): Int32 {
 // A new mutex at a dead mutex's address must not inherit its lock order.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave35LockdepAddressReuse(): Int32 {
+func lockdepAddressReuseTracking(): Int32 {
     var aBuf = VArray<UInt64, $8>(repeat: 0u64)
     var bBuf = VArray<UInt64, $8>(repeat: 0u64)
     let a = UInt64(unsafe { CPointer<UInt64>(inout aBuf).toUIntNative() })
@@ -460,7 +460,7 @@ func wave35LockdepAddressReuse(): Int32 {
 // Releasing a mutex that moved while held must pop its held entry.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave35LockdepMovedMutex(): Int32 {
+func lockdepMovedMutexTracking(): Int32 {
     var fromBuf = VArray<UInt64, $8>(repeat: 0u64)
     var toBuf = VArray<UInt64, $8>(repeat: 0u64)
     let from = UInt64(unsafe { CPointer<UInt64>(inout fromBuf).toUIntNative() })
@@ -482,7 +482,7 @@ func wave35LockdepMovedMutex(): Int32 {
 // Retired locks release their table entry, edges and stale held entries.
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave35LockdepRetire(): Int32 {
+func lockdepRetireCleanup(): Int32 {
     syncLockdepSetMode(LOCKDEP_MODE_STRICT)
     let keep = 0x10000u64
     var i = 0u64

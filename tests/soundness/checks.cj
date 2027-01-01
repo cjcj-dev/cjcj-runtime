@@ -253,7 +253,7 @@ func readRefRanges(): Int32 {
     return 0
 }
 
-// Regression test for Wave-2B1 Bug #3: LSDA action chains must preserve cleanup
+// LSDA action chains must preserve cleanup
 // (typeIdx == 0) after non-matching catches, decode 0x1B/0x1C PC-relative ttype
 // encodings, and fail closed (never catch-all) on unrecognized ttype encodings.
 @C
@@ -365,7 +365,7 @@ func lsdaCleanupAndEncoding(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave-2B1 Bug #2: MN_DISPATCH must not overwrite a saved
+// MN_DISPATCH must not overwrite a saved
 // CARRIER_STACK_GUARD with 0 when a task parks with its guard temporarily disarmed.
 @C
 func stackGuardPreemptPreserve(): Int32 {
@@ -389,7 +389,7 @@ func stackGuardPreemptPreserve(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave-3 Bug #3: ehEndCatch and rtSafepoint must re-arm
+// ehEndCatch and rtSafepoint must re-arm
 // TLD+40 from CARRIER_STACK_GUARD once SP has unwound safely above savedGuard.
 @C
 func stackGuardDeepRearm(): Int32 {
@@ -440,7 +440,7 @@ func rtApplyRegisterFromChildFrame(ti: UInt64, outNode: UInt64, outBlock: UInt64
     return obj ^ 0x5A5A_5A5A_5A5A_5A5Au64
 }
 
-// Regression test for Wave-3 Bug #5: rtAllocRootRangeBuf embeds the ZRS_ROOT_RANGES
+// rtAllocRootRangeBuf embeds the ZRS_ROOT_RANGES
 // node off-heap inside the vmem block so returning/unwinding past rtApply's stack
 // frame never leaves a dangling stack node in ZRS_ROOT_RANGES.
 @C
@@ -477,9 +477,9 @@ func rtApplyOffHeapRootNode(): Int32 {
     return 0i32
 }
 
-// Regression test for EH/Signal F2 (ehReArmStackGuard stays disarmed during
-// StackOverflowError construction when EH_SLOT_OFF_INIT_RETURN != 0) and F3
-// (ehWalk rejects non-monotone / cyclic frame pointer chains and terminates).
+// EH/Signal guard invariants: ehReArmStackGuard stays disarmed during
+// StackOverflowError construction when EH_SLOT_OFF_INIT_RETURN != 0, and
+// ehWalk rejects non-monotone / cyclic frame pointer chains and terminates.
 @C
 func ehWalkMonotoneAndGuardConstruct(): Int32 {
     let tls = vmemCommitAnon(CARRIER_BYTES)
@@ -493,7 +493,7 @@ func ehWalkMonotoneAndGuardConstruct(): Int32 {
     rawWriteU64(tls + 40u64, 0u64)
     rawWriteU64(tls + 80u64, wrapper) // TLD_OFFSET_EH_WRAPPER
 
-    // F2: EH_SLOT_OFF_INIT_RETURN (+80) non-zero -> ehReArmStackGuard & rtSafepoint must NOT re-arm.
+    // Guard stays disarmed when EH_SLOT_OFF_INIT_RETURN (+80) is non-zero.
     rawWriteU64(wrapper + 80u64, 0xDEAD_BEEFu64)
     ehReArmStackGuard(tls)
     let _ = unsafe { rtSafepoint(tls) }
@@ -504,7 +504,7 @@ func ehWalkMonotoneAndGuardConstruct(): Int32 {
     ehReArmStackGuard(tls)
     if (rawReadU64(tls + 40u64) != lowGuard) { return 4i32 }
 
-    // F3: Corrupt cyclic frame chain (frame0.caller == frame0) must terminate ehWalk.
+    // Corrupt cyclic frame chain (frame0.caller == frame0) must terminate ehWalk.
     let scratch = vmemCommitAnon(4096u64)
     if (scratch == 0u64) { return 5i32 }
     let tbl = scratch
@@ -535,7 +535,7 @@ func ehWalkMonotoneAndGuardConstruct(): Int32 {
     return 0i32
 }
 
-// Regression test for rt_mem F2: mmapSlabDestroy must release BOTH fullPages and nonFullPages.
+// mmapSlabDestroy must release BOTH fullPages and nonFullPages.
 @C
 func slabDestroyFullPages(): Int32 {
     let page = vmemCommitAnon(4096u64)
@@ -571,7 +571,7 @@ func slabDestroyFullPages(): Int32 {
     return 0i32
 }
 
-// Regression test for rt_api F1: rtApiSpawnTask overflowing the 256-slot local deque
+// rtApiSpawnTask overflowing the 256-slot local deque
 // spills the displaced runnext task instead of dropping it.
 @C
 func spawnTaskOverflowNoDrop(): Int32 {
@@ -611,7 +611,7 @@ func spawnTaskOverflowNoDrop(): Int32 {
     return 0i32
 }
 
-// Regression test for lane21 CBMC stackmap findings:
+// Regression test for stackmap bounds and bit-cursor reads:
 // 1. BitsCursor.getBits loads only needed bytes (1-byte record flush against PROT_NONE).
 // 2. StackMapTableView.decode computes rowBits * recordNum in UInt64 and caps rowBits.
 // 3. getDerivedPtrRows rejects totalDerivedRows == 0xFFFFFFFF without wrap.
@@ -681,54 +681,55 @@ func stackMapBoundsAndOverflow(): Int32 {
 
 globalAsm(#"
     .text
-    .globl w18_call_safepoint_with_zf_cf
-    .type w18_call_safepoint_with_zf_cf, @function
-w18_call_safepoint_with_zf_cf:
+    .globl test_call_safepoint_with_zf_cf
+    .type test_call_safepoint_with_zf_cf, @function
+test_call_safepoint_with_zf_cf:
     xor eax, eax
     stc
     call cj_safepoint_poll_trampoline
     pushfq
     pop rax
     ret
-    .size w18_call_safepoint_with_zf_cf, .-w18_call_safepoint_with_zf_cf
+    .size test_call_safepoint_with_zf_cf, .-test_call_safepoint_with_zf_cf
 "#)
 
 @FastNative
-foreign func w18_call_safepoint_with_zf_cf(): UInt64
+foreign func test_call_safepoint_with_zf_cf(): UInt64
 
-var g_w18CapturedRflags: UInt64 = 0u64
-var g_w18RaceReady: UInt32 = 0u32
-var g_w18RaceGo: UInt32 = 0u32
-var g_w18InitWins: UInt32 = 0u32
-var g_w18FiniWins: UInt32 = 0u32
+var g_spCapturedRflags: UInt64 = 0u64
+var g_flagRaceReady: UInt32 = 0u32
+var g_flagRaceGo: UInt32 = 0u32
+var g_flagInitWins: UInt32 = 0u32
+var g_flagFiniWins: UInt32 = 0u32
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func w18SafepointRflagsHandler(framePtr: CPointer<CjSafepointFrame>, _: UInt64): Unit {
+func spRflagsHandler(framePtr: CPointer<CjSafepointFrame>, _: UInt64): Unit {
     let f = unsafe { framePtr.read() }
-    g_w18CapturedRflags = f.rflags
+    g_spCapturedRflags = f.rflags
 }
 
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func w18InitRaceWorker(mode: UInt64): UInt64 {
-    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 1u32)
-    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }) == 0u32) {
+func flagRaceWorker(mode: UInt64): UInt64 {
+    let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_flagRaceReady) }, 1u32)
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_flagRaceGo) }) == 0u32) {
         cpuPause()
     }
     if (mode == 0u64) {
         if (rtApiLiveSetRuntimeInitFlag() == RT_E_OK) {
-            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }, 1u32)
+            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_flagInitWins) }, 1u32)
         }
     } else {
         if (rtApiLiveSetRuntimeFiniFlag() == RT_E_OK) {
-            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }, 1u32)
+            let _ = atomicFetchAddU32(unsafe { CPointer<UInt32>(inout g_flagFiniWins) }, 1u32)
         }
     }
     return 0u64
 }
 
-// Regression test for Wave 17-18 formal fixes:
+// Safepoint RFLAGS preservation, ABI struct sizes, time/stack overflow guards,
+// and concurrent CAS exclusion on init/fini lifecycle flags:
 //  - x86-64 safepoint RFLAGS preservation (entry ZF=1/CF=1 captured and restored)
 //  - CjContext/CjSafepointFrame cross-target struct sizes
 //  - rtApiParseTimeFromEnv nanosecond saturation, rtC2nTryGrowStack wrap guard
@@ -737,7 +738,7 @@ func w18InitRaceWorker(mode: UInt64): UInt64 {
 //  - Concurrent CAS exclusion on rtApiLiveSetRuntimeInitFlag / FiniFlag
 @C
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wave1718FormalFixes(): Int32 {
+func safepointRflagsAndLifecycleGuards(): Int32 {
     // 1. ABI struct sizes
     if (UInt64(sizeOf<CjContextX64>()) != 80u64) { return 1i32 }
     if (UInt64(sizeOf<CjContextA64>()) != 192u64) { return 2i32 }
@@ -746,10 +747,10 @@ func wave1718FormalFixes(): Int32 {
     if (UInt64(sizeOf<CjSafepointFrameA64>()) != 784u64) { return 5i32 }
 
     // 2. Live x86-64 safepoint RFLAGS preservation (ZF=bit6=0x40, CF=bit0=0x01)
-    g_w18CapturedRflags = 0u64
-    asmSetSafepointHandler(w18SafepointRflagsHandler)
-    let afterRflags = unsafe { w18_call_safepoint_with_zf_cf() }
-    if ((g_w18CapturedRflags & 0x41u64) != 0x41u64) { return 6i32 }
+    g_spCapturedRflags = 0u64
+    asmSetSafepointHandler(spRflagsHandler)
+    let afterRflags = unsafe { test_call_safepoint_with_zf_cf() }
+    if ((g_spCapturedRflags & 0x41u64) != 0x41u64) { return 6i32 }
     if ((afterRflags & 0x41u64) != 0x41u64) { return 7i32 }
 
     // 3. Nanosecond overflow saturation in rtApiParseTimeFromEnv
@@ -779,44 +780,44 @@ func wave1718FormalFixes(): Int32 {
     if (calculateArrayByteSize(0, 0u32, 8u64) != 8u64) { return 16i32 }
 
     // 7. Concurrent CAS race on rtApiLiveSetRuntimeInitFlag & rtApiLiveSetRuntimeFiniFlag
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceReady) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceGo) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagInitWins) }, 0u32)
     var tids = VArray<UInt64, $4>(repeat: 0u64)
     var i = 0i64
     while (i < 4) {
-        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, w18InitRaceWorker, 0u64) } != 0i32) {
+        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, flagRaceWorker, 0u64) } != 0i32) {
             return 17i32
         }
         i += 1
     }
-    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }) < 4u32) { cpuPause() }
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 1u32)
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_flagRaceReady) }) < 4u32) { cpuPause() }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceGo) }, 1u32)
     i = 0i64
     while (i < 4) {
         let _ = unsafe { pthread_join(tids[i], 0u64) }
         i += 1
     }
-    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18InitWins) }) != 1u32) { return 18i32 }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_flagInitWins) }) != 1u32) { return 18i32 }
 
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 0u32)
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceReady) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceGo) }, 0u32)
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagFiniWins) }, 0u32)
     i = 0i64
     while (i < 4) {
-        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, w18InitRaceWorker, 1u64) } != 0i32) {
+        if (unsafe { pthread_create(CPointer<UInt64>(inout tids) + i, 0u64, flagRaceWorker, 1u64) } != 0i32) {
             return 19i32
         }
         i += 1
     }
-    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18RaceReady) }) < 4u32) { cpuPause() }
-    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_w18RaceGo) }, 1u32)
+    while (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_flagRaceReady) }) < 4u32) { cpuPause() }
+    atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_flagRaceGo) }, 1u32)
     i = 0i64
     while (i < 4) {
         let _ = unsafe { pthread_join(tids[i], 0u64) }
         i += 1
     }
-    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_w18FiniWins) }) != 1u32) { return 20i32 }
+    if (atomicLoadAcquireU32(unsafe { CPointer<UInt32>(inout g_flagFiniWins) }) != 1u32) { return 20i32 }
     return 0i32
 }
 
@@ -877,7 +878,7 @@ func pendingSignalRace(): Int32 {
 }
 
 @OverflowWrapping
-func w31BufContains(hay: UInt64, hayLen: UInt64, needle: UInt64, needleLen: UInt64): Bool {
+func bufContains(hay: UInt64, hayLen: UInt64, needle: UInt64, needleLen: UInt64): Bool {
     if (needleLen == 0u64) { return true }
     if (hayLen < needleLen) { return false }
     var i = 0u64
@@ -898,12 +899,12 @@ func w31BufContains(hay: UInt64, hayLen: UInt64, needle: UInt64, needleLen: UInt
     return false
 }
 
-// Regression test for Wave 31 F1 (dmByPrefix operator vs primitive),
-// F2 (dmNested 16-slot ring buffer flush on 'L' and 'X'), and
-// F3 (rtApiLiveGetTaskRetWithTimeout saturating deadline + TASK_STATE_RELEASED).
+// Verify dmByPrefix operator-vs-primitive disambiguation, dmNested 16-slot ring
+// buffer flushing on 'L' and 'X', and rtApiLiveGetTaskRetWithTimeout deadline
+// saturation and released-handle handling.
 @C
 @OverflowWrapping
-func wave31DemanglerAndTimeout(): Int32 {
+func demanglePrefixNestedAndTimeoutSaturation(): Int32 {
     let page = vmemCommitAnon(16384u64)
     if (page == 0u64) { return 1i32 }
     let scratch = page
@@ -911,7 +912,7 @@ func wave31DemanglerAndTimeout(): Int32 {
     let inBuf = page + 8448u64
     let patBuf = page + 8704u64
 
-    // F1: "_CN3pkg3fooIPixHvE" exercises dmByPrefix on "ix" ('i' is also Int32 primitive)
+    // "_CN3pkg3fooIPixHvE" exercises dmByPrefix on "ix" ('i' is also Int32 primitive)
     // followed by 'H'. Must demangle "ix" as "[]" inside CPointer<[]>, not Int32 + reject.
     var f1a: VArray<UInt8, $18> = [
         95u8, 67u8, 78u8, 51u8, 112u8, 107u8, 103u8, 51u8, 102u8, 111u8, 111u8,
@@ -935,7 +936,7 @@ func wave31DemanglerAndTimeout(): Int32 {
         rawWriteU8(patBuf + k, pat1[Int64(k)])
         k += 1u64
     }
-    if (!w31BufContains(outPtr1, outLen1, patBuf, 12u64)) {
+    if (!bufContains(outPtr1, outLen1, patBuf, 12u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 3i32
     }
@@ -948,7 +949,7 @@ func wave31DemanglerAndTimeout(): Int32 {
     }
     rawWriteU8(patBuf + 9u64, 40u8)
     rawWriteU8(patBuf + 10u64, 41u8)
-    if (!w31BufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
+    if (!bufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 5i32
     }
@@ -960,12 +961,12 @@ func wave31DemanglerAndTimeout(): Int32 {
     }
     rawWriteU8(patBuf + 9u64, 33u8)
     rawWriteU8(patBuf + 10u64, 61u8)
-    if (!w31BufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
+    if (!bufContains(rawReadU64(out), rawReadU64(out + 8u64), patBuf, 12u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 7i32
     }
 
-    // F2: 16 nested components ('a'..'p') followed by 17th component 'L0' (lambda) or 'Xl' (extend).
+    // 16 nested components ('a'..'p') followed by 17th component 'L0' (lambda) or 'Xl' (extend).
     // Must flush slots[0..15] instead of silently dropping components 0..15.
     // Prefix: "_CN3pkg" (7 bytes) + 16 * ("1" + ('a'+i)) (32 bytes) + "L0E" (3 bytes) = 42 bytes.
     var pfx: VArray<UInt8, $7> = [95u8, 67u8, 78u8, 51u8, 112u8, 107u8, 103u8]
@@ -994,13 +995,13 @@ func wave31DemanglerAndTimeout(): Int32 {
     var patLam: VArray<UInt8, $8> = [108u8, 97u8, 109u8, 98u8, 100u8, 97u8, 46u8, 48u8]
     k = 0u64
     while (k < 6u64) { rawWriteU8(patBuf + k, patAB[Int64(k)]); k += 1u64 }
-    if (!w31BufContains(outL, lenL, patBuf, 6u64)) {
+    if (!bufContains(outL, lenL, patBuf, 6u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 9i32
     }
     k = 0u64
     while (k < 8u64) { rawWriteU8(patBuf + k, patLam[Int64(k)]); k += 1u64 }
-    if (!w31BufContains(outL, lenL, patBuf, 8u64)) {
+    if (!bufContains(outL, lenL, patBuf, 8u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 10i32
     }
@@ -1017,19 +1018,19 @@ func wave31DemanglerAndTimeout(): Int32 {
     let lenX = rawReadU64(out + 8u64)
     k = 0u64
     while (k < 6u64) { rawWriteU8(patBuf + k, patAB[Int64(k)]); k += 1u64 }
-    if (!w31BufContains(outX, lenX, patBuf, 6u64)) {
+    if (!bufContains(outX, lenX, patBuf, 6u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 12i32
     }
     var patI64: VArray<UInt8, $5> = [73u8, 110u8, 116u8, 54u8, 52u8]
     k = 0u64
     while (k < 5u64) { rawWriteU8(patBuf + k, patI64[Int64(k)]); k += 1u64 }
-    if (!w31BufContains(outX, lenX, patBuf, 5u64)) {
+    if (!bufContains(outX, lenX, patBuf, 5u64)) {
         let _ = vmemRelease(page, 16384u64)
         return 13i32
     }
 
-    // F3: rtApiSaturatingDeadline must saturate to !0u64 instead of wrapping under @OverflowWrapping.
+    // rtApiSaturatingDeadline must saturate to !0u64 instead of wrapping under @OverflowWrapping.
     if (rtApiSaturatingDeadline(0x8000_0000_0000_0001u64, 0x7FFF_FFFF_FFFF_FFFFi64) != !0u64) {
         let _ = vmemRelease(page, 16384u64)
         return 14i32
@@ -1074,10 +1075,10 @@ func wave31DemanglerAndTimeout(): Int32 {
     return 0i32
 }
 
-// Regression test for Wave 32 F3: a buffer too small for the "Ki"/"Mi" prefix must not
+// A buffer too small for the "Ki"/"Mi" prefix must not
 // receive the bare unit, which would read as 500B instead of 500KiB.
 @C
-func wave32PrettyOrderPrefix(): Int32 {
+func prettyOrderPrefixBufferBounds(): Int32 {
     let page = vmemCommitAnon(4096u64)
     if (page == 0u64) { return 1i32 }
     let unit = page
@@ -1102,9 +1103,9 @@ func wave32PrettyOrderPrefix(): Int32 {
     return rc
 }
 
-// Regression test for Wave 33 F3: exhausted scratch slots must not turn a number into "0".
+// Exhausted scratch slots must not turn a number into "0".
 @C
-func wave33PrettyU64NoScratch(): Int32 {
+func prettyU64ExhaustedScratch(): Int32 {
     let page = vmemCommitAnon(4096u64)
     let slab = apiLiveSlab()
     if (page == 0u64 || slab == 0u64) { return 1i32 }
@@ -1129,9 +1130,9 @@ func wave33PrettyU64NoScratch(): Int32 {
     return if (kept) { 0i32 } else { 5i32 }
 }
 
-// Regression test for Wave 33 F6: a positive number needs at least one non-zero digit.
+// A positive number needs at least one non-zero digit.
 @C
-func wave33PosNumberRejectsZero(): Int32 {
+func parsePosNumberRejectsZero(): Int32 {
     var word = 0u64
     let p = UInt64(unsafe { CPointer<UInt64>(inout word).toUIntNative() })
     rawWriteU64(p, 0x302Bu64) // "+0"

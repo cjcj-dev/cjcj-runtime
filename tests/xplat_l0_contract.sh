@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wave 13 Track D: cross-platform L0 substrate contract and compile gate.
+# Cross-platform L0 substrate contract and compile gate.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,7 +17,7 @@ need "$CLANG"
 ASM_DIR="$ROOT_DIR/packages/rt_asm/src"
 SYS_DIR="$ROOT_DIR/packages/rt_sys/src"
 
-# Surgical R2G guards: these intentionally fail when an ABI constant, section,
+# Contract regression guards: fail when an ABI constant, section,
 # register convention, or symbol-prefix invariant is changed.
 grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/syscall_linux.cj" || fail 'Linux syscall gate missing'
 grep -Fq '@When[os == "Linux" || env == "ohos"]' "$SYS_DIR/futex.cj" || fail 'Linux futex gate missing'
@@ -30,8 +30,8 @@ grep -Fq '_\name:' "$ASM_DIR/asm/00_x86_64.cj" || fail 'Darwin x86 underscore pr
 grep -Fq 'A64Func cj_ctx_swap' "$ASM_DIR/asm/aarch64.cj" && grep -Fxq '_\name:' "$ASM_DIR/asm/00_context.cj" || fail 'Darwin arm64 underscore prefix missing'
 grep -Fq '%gs:0x30, %rax' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 TEB TLS base inline-asm invariant missing'
 grep -Eq '^[[:space:]]+subq[[:space:]]+\$32' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 shadow-space invariant missing'
-grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant R2G missing'
-grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
+grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || fail 'Win64 timeout constant invariant missing'
+grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant invariant missing'
 
 # Linux syscall numbers must stay out of the Darwin and Windows PAL.
 if grep -lE 'SYS_NR_|sysSyscall[0-6]' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/darwin_*.cj "$SYS_DIR"/platform_windows.cj; then
@@ -147,4 +147,4 @@ for row in "${MATRIX[@]}"; do
     printf 'XPLAT_L0 target=%s assembly=PASS rt_asm=PASS rt_sys=PASS rt_mem=PASS rt_obj=PASS\n' "$name"
 done
 
-printf 'XPLAT_L0_CONTRACT PASS targets=5 r2g=PASS\n'
+printf 'XPLAT_L0_CONTRACT PASS targets=5 guards=PASS\n'

@@ -566,7 +566,7 @@ func expiredDeadline(): Int32 {
     return 0
 }
 
-// Regression test for Wave-3 Bug #8: cjthreadInitFields slab poisoning must
+// Regression test: cjthreadInitFields slab poisoning must
 // restrict to [120..352) and keep CARRIER_CONTEXT..CARRIER_STACK_GUARD [352..472) zero.
 @C
 func poisonPreservesCarrierContext(): Int32 {
@@ -686,8 +686,8 @@ func finishMovingWorker(_: UInt64): UInt64 {
     return 0u64
 }
 
-// Regression test for TIMER-1 (stop during periodic callback) and TIMER-2
-// (timerResetAt waits out transient TIMER_MOVING state).
+// Regression test for periodic timer self-stop during callback and
+// timerResetAt waiting out transient TIMER_MOVING state.
 var g_holOtherFired: UInt64 = 0u64
 var g_holProc: UInt64 = 0u64
 var g_holClock: UInt64 = 0u64
@@ -714,7 +714,7 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     if (sch == 0u64) { return 1i32 }
     let proc = curProcessor()
 
-    // TIMER-1: periodic timer stopped from inside its running callback must return 0
+    // Periodic timer stopped from inside its running callback must return 0
     // and transition to TIMER_STOPPED so subsequent ticks never fire it again.
     g_perTimerCalls = 0u64
     g_perTimerStopRc = -99i32
@@ -727,9 +727,8 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     var now = UInt64(schedMonotonicNanos()) + 10_000_000u64
     let clock = UInt64(unsafe { CPointer<UInt64>(inout now).toUIntNative() })
     timerTriggerProc(proc, clock)
-    // Without the TIMER-1 fix, the 1ms periodic timer would fire 10 times during this
-    // +10ms trigger window and schedLiveTimerStop would return -1. With the fix, it
-    // fires once, stops cleanly (rc == 0), and topAdjust immediately pops it to REMOVED.
+    // The 1ms periodic timer must fire once, stop cleanly (rc == 0), and topAdjust
+    // immediately pops it to REMOVED rather than firing repeatedly across the +10ms window.
     if (g_perTimerCalls != 1u64 || g_perTimerStopRc != 0i32) { return 3i32 }
     if (atomicLoadAcquireU32(u64ToU32Ptr(h + TN_OFF_STATUS)) != TIMER_REMOVED) { return 4i32 }
     // Second stop must fail (already removed).
@@ -742,7 +741,7 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     if (rawReadU64(rawReadU64(h + TN_OFF_HEAP) + TH_OFF_STOPPED) != 0u64) { return 7i32 }
     let _ = schedLiveTimerRelease(h)
 
-    // TIMER-2: schedLiveTimerReset meeting transient TIMER_MOVING must wait it out and succeed.
+    // schedLiveTimerReset meeting transient TIMER_MOVING must wait it out and succeed.
     let h2 = schedLiveTimerNew(100_000_000u64, 0u64, cbAddr, 0u64)
     if (h2 == 0u64) { return 8i32 }
     g_movingNode = h2
@@ -757,7 +756,7 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     let _ = schedLiveTimerStop(h2)
     let _ = schedLiveTimerRelease(h2)
 
-    // Wave 15 FIND-4: a running periodic timer whose next deadline is already <= now must
+    // A running periodic timer whose next deadline is already <= now must
     // NOT head-of-line block another due timer in the same heap.
     g_holOtherFired = 0u64
     g_holProc = proc
@@ -776,9 +775,9 @@ func timerPeriodicStopAndResetMoving(): Int32 {
     return 0i32
 }
 
-// Regression test for EH/Signal F1 (dispatchSlot/returnFromTask redirect THR_OFF_PREEMPT_*
-// to active task TLD and schmon arms pollingWord) and F2 (cjtEffectiveGuard does not re-arm
-// while StackOverflowError is being constructed).
+// Regression test: dispatchSlot/returnFromTask redirect THR_OFF_PREEMPT_*
+// to active task TLD and schmon arms pollingWord, while cjtEffectiveGuard does not re-arm
+// while StackOverflowError is being constructed.
 @C
 func standalonePreemptAndGuardConstruct(): Int32 {
     let sch = testSchedule()
@@ -798,7 +797,7 @@ func standalonePreemptAndGuardConstruct(): Int32 {
     rawWriteU64(cjt + CJT_OFF_STK_GUARD, guard)
     rawWriteU64(cjt + CJT_SP, guard + 4096u64) // SP above guard (large-frame overflow)
 
-    // F2: Guard disarmed + EH_SLOT_OFF_INIT_RETURN active -> cjtEffectiveGuard stays 0.
+    // Guard disarmed + EH_SLOT_OFF_INIT_RETURN active -> cjtEffectiveGuard stays 0.
     rawWriteU64(task + UInt64(TLD_PROTECT_ADDR_OFFSET), 0u64)
     rawWriteU64(task + TASK_EH_INIT_RETURN, 0x12345678u64)
     if (cjtEffectiveGuard(cjt) != 0u64) { return 3i32 }
@@ -806,7 +805,7 @@ func standalonePreemptAndGuardConstruct(): Int32 {
     rawWriteU64(task + TASK_EH_INIT_RETURN, 0u64)
     if (cjtEffectiveGuard(cjt) != guard) { return 4i32 }
 
-    // F1: dispatchSlot redirects THR_OFF_PREEMPT_FLAG/REQ to task TLD; schmon writes task TLD.
+    // dispatchSlot redirects THR_OFF_PREEMPT_FLAG/REQ to task TLD; schmon writes task TLD.
     let _ = dispatchSlot(workerTls, cjt)
     if (rawReadU64(thr + THR_OFF_PREEMPT_FLAG) != task + UInt64(TLD_PREEMPT_FLAG_OFFSET)) { return 5i32 }
     if (rawReadU64(thr + THR_OFF_PREEMPT_REQ) != task + 48u64) { return 6i32 }
@@ -1110,11 +1109,11 @@ func widthControllerAndDisarm(): Int32 {
 // Expose the live dispatcher scan to the shared-table contention test.
 public func testTakePendingSignal(): Int32 { return takePendingSignal() }
 
-// Regression test for Wave 31 F4: schedLiveSetCJCommandLineArgs must retain retired
+// Regression test: schedLiveSetCJCommandLineArgs must retain retired
 // slabs until runtime teardown so lock-free schedLiveGetCommandLineArgs readers never
 // dereference an unmapped region after a concurrent replacement or clear.
 @C
-func wave31CmdArgsRetire(): Int32 {
+func cmdArgsRetainRetiredBuffers(): Int32 {
     let page = vmemCommitAnon(4096u64)
     if (page == 0u64) { return 1i32 }
     let s1 = page + 64u64
@@ -1156,22 +1155,22 @@ func wave31CmdArgsRetire(): Int32 {
 }
 
 // NUL-padded little-endian text.
-func w32Put(dst: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64): Unit {
+func cfgPut(dst: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64): Unit {
     rawWriteU64(dst, a); rawWriteU64(dst + 8u64, b); rawWriteU64(dst + 16u64, c); rawWriteU64(dst + 24u64, d)
 }
 
 // Applies one entry over the sentinels (3 processors, 512 KB) and checks the result.
-func w32Config(entry: UInt64, procNum: UInt32, stackKB: UInt64): Bool {
+func cfgApply(entry: UInt64, procNum: UInt32, stackKB: UInt64): Bool {
     g_rtProcNum = 3u32
     g_rtCoStackKB = 512u64
     schedApplyConfigV1(entry, 1u64)
     return g_rtProcNum == procNum && g_rtCoStackKB == stackKB
 }
 
-// Regression test for Wave 32 F1 (config keys matched on a five-byte prefix) and
-// F2 (decimal values wrapping past 2^64 into the accepted range).
+// Regression test: config keys must match full names rather than a five-byte prefix,
+// and decimal values wrapping past 2^64 must be rejected.
 @C
-func wave32ConfigKeysAndDecimal(): Int32 {
+func schedConfigKeysAndDecimalOverflow(): Int32 {
     let page = vmemCommitAnon(4096u64)
     if (page == 0u64) { return 1i32 }
     let entry = page
@@ -1185,57 +1184,57 @@ func wave32ConfigKeysAndDecimal(): Int32 {
     let savedCount = g_rtConfigCount
     var rc = 0i32
     // cjProfile=7
-    w32Put(key, 0x6c69666f72506a63u64, 0x0000000000000065u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 2i32 }
+    cfgPut(key, 0x6c69666f72506a63u64, 0x0000000000000065u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 2i32 }
     // cjProcessorNumX=7
-    w32Put(key, 0x7365636f72506a63u64, 0x00586d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 3i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00586d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 3i32 }
     // cjPro=7
-    w32Put(key, 0x0000006f72506a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 4i32 }
+    cfgPut(key, 0x0000006f72506a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 4i32 }
     // cjStatus=128
-    w32Put(key, 0x7375746174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 5i32 }
+    cfgPut(key, 0x7375746174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 5i32 }
     // cjSta=128
-    w32Put(key, 0x0000006174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 6i32 }
+    cfgPut(key, 0x0000006174536a63u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 6i32 }
     // cjProcessorNum=7
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 7u32, 512u64)) { rc = 7i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000000037u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 7u32, 512u64)) { rc = 7i32 }
     // cjStackSize=128
-    w32Put(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 128u64)) { rc = 8i32 }
+    cfgPut(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000000383231u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 128u64)) { rc = 8i32 }
     // cjProcessorNum=18446744073709551624
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000034323631u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 9i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000034323631u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 9i32 }
     // cjProcessorNum=92233720368547758088
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x3032373333323239u64, 0x3537373435383633u64, 0x0000000038383038u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 10i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x3032373333323239u64, 0x3537373435383633u64, 0x0000000038383038u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 10i32 }
     // cjStackSize=18446744073709551680
-    w32Put(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000030383631u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 11i32 }
+    cfgPut(key, 0x536b636174536a63u64, 0x0000000000657a69u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x3434373634343831u64, 0x3535393037333730u64, 0x0000000030383631u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 11i32 }
     // cjProcessorNum=00000000000000000008999
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x3030303030303030u64, 0x3030303030303030u64, 0x0039393938303030u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 12i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x3030303030303030u64, 0x3030303030303030u64, 0x0039393938303030u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 12i32 }
     // cjProcessorNum=1024
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000034323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 1024u32, 512u64)) { rc = 13i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000034323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 1024u32, 512u64)) { rc = 13i32 }
     // cjProcessorNum=1025
-    w32Put(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    w32Put(val, 0x0000000035323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
-    if (!w32Config(entry, 3u32, 512u64)) { rc = 14i32 }
+    cfgPut(key, 0x7365636f72506a63u64, 0x00006d754e726f73u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    cfgPut(val, 0x0000000035323031u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+    if (!cfgApply(entry, 3u32, 512u64)) { rc = 14i32 }
     g_rtProcNum = savedProc
     g_rtCoStackKB = savedStack
     g_rtConfigEntries = savedEntries
@@ -1244,38 +1243,38 @@ func wave32ConfigKeysAndDecimal(): Int32 {
     return rc
 }
 
-var g_w33Creates: UInt32 = 0u32
-var g_w33CreateState: UInt32 = 0xFFFF_FFFFu32
-var g_w33SecondStart: Int32 = -1i32
+var g_startRaceCreates: UInt32 = 0u32
+var g_startRaceCreateState: UInt32 = 0xFFFF_FFFFu32
+var g_startRaceSecondStart: Int32 = -1i32
 
 // Stands in for pthread_create: starts the scheduler again, as a concurrent starter
 // would between the two steps, then fails.
 @C
-func w33FailingCreate(_: UInt64, _: UInt64, sch: UInt64): UInt64 {
-    g_w33Creates += 1u32
-    if (g_w33Creates == 1u32) {
-        g_w33CreateState = rawReadU32(sch + SCH_OFF_STATE)
-        g_w33SecondStart = schedLiveScheduleStart()
+func startRaceFailingCreate(_: UInt64, _: UInt64, sch: UInt64): UInt64 {
+    g_startRaceCreates += 1u32
+    if (g_startRaceCreates == 1u32) {
+        g_startRaceCreateState = rawReadU32(sch + SCH_OFF_STATE)
+        g_startRaceSecondStart = schedLiveScheduleStart()
     }
     return 11u64
 }
 
-// Regression test for Wave 33 F4: INIT -> RUNNING is won before the monitor thread is
+// Regression test: INIT -> RUNNING is won before the monitor thread is
 // created, a second starter creates nothing, and a failed creation restores INIT.
 @C
-func wave33StartCasBeforeMonitor(): Int32 {
+func schedStartCasBeforeMonitor(): Int32 {
     let sch = testSchedule()
     if (sch == 0u64) { return 1i32 }
-    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = w33FailingCreate
+    let hook: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = startRaceFailingCreate
     g_createWorker = UInt64(CPointer<Unit>(hook).toUIntNative())
-    if (schedLiveScheduleStart() != ERRNO_SCHD_IS_RUNNING || g_w33Creates != 0u32) { return 2i32 }
+    if (schedLiveScheduleStart() != ERRNO_SCHD_IS_RUNNING || g_startRaceCreates != 0u32) { return 2i32 }
     rawWriteU32(sch + SCH_OFF_STATE, SCHD_STATE_INIT)
     if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED) { return 3i32 }
-    if (g_w33CreateState != SCHD_STATE_RUNNING) { return 4i32 }
-    if (g_w33SecondStart != ERRNO_SCHD_IS_RUNNING || g_w33Creates != 1u32) { return 5i32 }
+    if (g_startRaceCreateState != SCHD_STATE_RUNNING) { return 4i32 }
+    if (g_startRaceSecondStart != ERRNO_SCHD_IS_RUNNING || g_startRaceCreates != 1u32) { return 5i32 }
     if (rawReadU32(sch + SCH_OFF_STATE) != SCHD_STATE_INIT || rawReadU32(sch + SCH_IDLE_LOCK) != 0u32) { return 6i32 }
     // The restored state lets a later start try again.
-    if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED || g_w33Creates != 2u32) { return 7i32 }
+    if (schedLiveScheduleStart() != ERRNO_SCHD_INIT_FAILED || g_startRaceCreates != 2u32) { return 7i32 }
     return 0i32
 }
 
