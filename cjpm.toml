@@ -1,0 +1,9 @@
+[package]
+  cjc-version = "1.2.0"
+  name = "cjcj_runtime"
+  description = "Freestanding Cangjie runtime"
+  version = "1.0.0"
+  src-dir = "src/cjpm"
+  output-type = "static"
+  build = "build.cj"
+  links = "cangjie-runtime"

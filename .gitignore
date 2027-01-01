@@ -6,3 +6,5 @@
 target/
 build/
 __pycache__/
+build-script-cache/
+cjpm.lock
