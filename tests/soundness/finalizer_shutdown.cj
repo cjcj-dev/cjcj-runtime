@@ -31,7 +31,6 @@ main(): Int64 {
         if (active.load() && finalizing.load()) {
             if (unsafe { FiniCJRuntime() } == 0) { return 1 }
             gc(heavy: true)
-            println("PASS mn_shutdown")
             return 0
         }
         sleep(Duration.millisecond)

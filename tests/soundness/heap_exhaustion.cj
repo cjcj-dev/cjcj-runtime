@@ -1,6 +1,8 @@
 import std.runtime.*
 
-main(): Int64 {
+main(args: Array<String>): Int64 {
+    if (args.size > 0) { return if (getMaxHeapSize() == 6 * 1024 * 1024) { 0 } else { 3 } }
+    if (getMaxHeapSize() != 64 * 1024 * 1024) { return 4 }
     try {
         let bytes = Array<Byte>(Int64(getMaxHeapSize()) + 1, repeat: 1)
         println(bytes.size)

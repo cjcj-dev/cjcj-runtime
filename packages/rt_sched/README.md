@@ -28,7 +28,8 @@ The assembly build reads the `// asm:` offset markers in [`sched_layout.cj`](sch
 
 ## Running Tests
 
+From the repository root on Linux x86-64, with the [SDK environment](../../README.md#build) loaded:
+
 ```bash
-export CANGJIE_HOME=/path/to/cangjie-sdk
 bash packages/rt_sched/tests/run_tests.sh
 ```

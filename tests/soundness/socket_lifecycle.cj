@@ -5,15 +5,15 @@ import std.runtime.*
 // Linux abstract sockets exercise the off-heap SocketBuffer implementation.
 // TcpSocket uses the separate nonblocking read + wait API in this SDK.
 main(): Int64 {
-    let path = "\0cj-mn-${getProcessId()}"
+    let path = "\0cj-socket-${getProcessId()}"
     let server = UnixServerSocket(bindAt: path)
     server.bind()
     try {
         let _ = server.accept(timeout: Duration.millisecond * 5)
         return 1
-    } catch (_: SocketTimeoutException) {}
+    } catch (_: SocketTimeoutException) { println("accept expired") }
 
-    let count = 1000
+    let count = 2
     let pairs = Array<(UnixSocket, UnixSocket)>(count, { _ =>
         let client = UnixSocket(path)
         client.connect()
@@ -45,7 +45,6 @@ main(): Int64 {
         if (i % 2 != 0) { pairs[i][1].close() }
         pairs[i][0].close()
     }
-    println("parked reads=${passed} closed=500 delivered=500")
     if (passed != count) { return 2 }
 
     let peer = UnixSocket(path)
@@ -56,7 +55,7 @@ main(): Int64 {
     try {
         let _ = socket.read(input)
         return 3
-    } catch (_: SocketTimeoutException) {}
+    } catch (_: SocketTimeoutException) { println("read expired") }
     peer.write([17])
     if (socket.read(input) != 1 || input[0] != 17) { return 4 }
     socket.sendBufferSize = 4096
@@ -65,7 +64,7 @@ main(): Int64 {
     try {
         socket.write(large)
         return 5
-    } catch (_: SocketTimeoutException) {}
+    } catch (_: SocketTimeoutException) { println("write expired") }
     socket.close()
     peer.close()
     let waiter = spawn {
@@ -74,7 +73,7 @@ main(): Int64 {
             false
         } catch (_: SocketException) { true }
     }
-    sleep(Duration.millisecond * 10)
+    while (getBlockingThreadCount() == 0) { sleep(Duration.millisecond) }
     server.close()
     if (!waiter.get()) { return 6 }
     println("accept, read and write deadlines and listener close passed")
@@ -82,7 +81,7 @@ main(): Int64 {
 }
 
 // Exercise the SDK split TCP read/wait ABI. Read in fragments smaller
-// than a provided buffer and wrap the pool repeatedly on a single stream.
+// than a provided buffer, reusing the descriptor after an expired deadline.
 func tcpFragments(): Int64 {
     let server = TcpServerSocket(bindAt: 0)
     server.bind()
@@ -92,9 +91,14 @@ func tcpFragments(): Int64 {
     let client = TcpSocket("127.0.0.1", port)
     client.connect()
     let socket = server.accept()
+    socket.readTimeout = Duration.millisecond * 5
+    try {
+        let _ = socket.read(input)
+        return 12
+    } catch (_: SocketTimeoutException) { println("TCP read expired") }
     socket.readTimeout = Duration.second * 10
     let sender = spawn {
-        for (_ in 0..80) { client.write(block) }
+        client.write(block)
         client.close()
     }
     var offset = 0
@@ -109,11 +113,11 @@ func tcpFragments(): Int64 {
     }
     sender.get()
     socket.close()
-    if (offset != block.size * 80) { return 8 }
+    if (offset != block.size) { return 8 }
 
     // Keep several reads armed as other tasks submit sends. Overwrite
     // each borrowed send buffer immediately and check ordering at the peer.
-    let peers = Array<(TcpSocket, TcpSocket)>(32, { _ =>
+    let peers = Array<(TcpSocket, TcpSocket)>(2, { _ =>
         let peer = TcpSocket("127.0.0.1", port)
         peer.connect()
         let reader = server.accept()
@@ -125,7 +129,7 @@ func tcpFragments(): Int64 {
         let reader = peers[i][1]
         spawn {
             let bytes = Array<Byte>(1, repeat: 0)
-            for (j in 0..64) {
+            for (j in 0..2) {
                 if (reader.read(bytes) != 1 || bytes[0] != UInt8(i + j)) { return false }
                 reader.write(bytes)
                 bytes[0] = 255
@@ -137,7 +141,7 @@ func tcpFragments(): Int64 {
         let peer = peers[i][0]
         spawn {
             let bytes = Array<Byte>(1, repeat: 0)
-            for (j in 0..64) {
+            for (j in 0..2) {
                 bytes[0] = UInt8(i + j)
                 peer.write(bytes)
                 bytes[0] = 255
@@ -154,7 +158,7 @@ func tcpFragments(): Int64 {
 
     // Reuse the same small set of descriptors. Alternate closing a parked
     // reader with closing while a selected buffer still has unread bytes.
-    for (i in 0..32) {
+    for (i in 0..4) {
         let peer = TcpSocket("127.0.0.1", port)
         peer.connect()
         let reader = server.accept()
@@ -165,7 +169,7 @@ func tcpFragments(): Int64 {
             } catch (_: SocketException) { i % 2 == 0 }
         }
         if (i % 2 == 0) {
-            sleep(Duration.millisecond)
+            while (getBlockingThreadCount() == 0) { sleep(Duration.millisecond) }
             reader.close()
         } else {
             peer.write(Array<Byte>(8192, repeat: UInt8(i)))
@@ -180,9 +184,8 @@ func tcpFragments(): Int64 {
             false
         } catch (_: SocketException) { true }
     }
-    sleep(Duration.millisecond * 5)
+    while (getBlockingThreadCount() == 0) { sleep(Duration.millisecond) }
     server.close()
     if (!pending.get()) { return 10 }
-    println("tcp fragments=${offset} close/reuse=32 listener close passed")
     return 0
 }

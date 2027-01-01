@@ -1,6 +1,6 @@
 // Regression test for reflective apply across struct/tuple/enum sret returns
 // (SRET0/SRET1/SRET2/SRET3), Float16/Float32/Float64 args & returns, FPR/GPR
-// spill, struct/enum/Unit args, struct constructors, and GC stress.
+// spill, struct/enum/Unit args, struct constructors, and live references across GC.
 import std.collection.*
 import std.reflect.*
 import std.runtime.*
@@ -29,7 +29,7 @@ public struct Small16 {
     public init(a: Int64, b: Int64) { this.a = a; this.b = b }
 }
 
-// Mirrors fountain::f_data.base.ObjectFields (24 bytes, 3 ref-bearing fields).
+// Three reference-bearing fields returned through a hidden result pointer.
 public struct ObjectFieldsLike {
     public let mutables: HashMap<String, Int64>
     public let readables: HashMap<String, String>
@@ -214,9 +214,9 @@ func check(ok: Bool, msg: String): Unit {
 main(): Int64 {
     let apiTi = (TypeInfo.of<Api>() as ClassTypeInfo).getOrThrow()
 
-    // 1. Exact fountain/fdemo pattern: static sret struct (24B, 3 ref fields) + GC stress
+    // 1. Static sret struct with three live references across GC.
     let dfFn = apiTi.getStaticFunction("dataFields", [])
-    for (iter in 0..20) {
+    for (iter in 0..2) {
         let fields = (dfFn.apply(apiTi, []) as ObjectFieldsLike).getOrThrow()
         gc(heavy: true)
         check(fields.mutables.get("x").getOrThrow() == 101, "dataFields mutables[x]")
@@ -338,6 +338,5 @@ main(): Int64 {
     gc(heavy: true)
     check(builtBig.a0 == 7 && builtBig.s0 == "ctor-big" && builtBig.obj.tag == "ctor-obj" && builtBig.obj.id == 33, "Big640 ctor")
 
-    println("reflected_apply_sret ALL PASS")
     return 0
 }

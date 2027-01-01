@@ -18,7 +18,7 @@ OBJDUMP="${SDK_DIR}/third_party/llvm/bin/llvm-objdump"
 
 lib() { # name, then sources
     local name="$1"; shift
-    (cd "${B}" && "${CJC}" "$@" --import-path "${B}" --output-type=staticlib -o "${B}/lib${name}.a" -O2 -Woff all)
+    (cd "${B}" && "${CJC}" "$@" --import-path "${B}" --output-type=staticlib -o "${B}/lib${name}.a" -O2)
 }
 
 # build_engine <source dir> <output dir>: engine library plus test executable.
@@ -31,12 +31,12 @@ build_engine() {
         sed 's/^package rt_zgc_cycle$/package test_zgc_cycle/' "$src" > "$2/engine/${src##*/}"
     done
     (cd "$2"
-     "${CJC}" -p "$2/engine" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2 -Woff all
+     "${CJC}" -p "$2/engine" --import-path "${B}" --output-type=staticlib -o "$2/librt_zgc_cycle.a" -O2
      "${CJC}" "${B}/rt_zgc_cycle_test.cj" -L "${runtime_dir}" --import-path "$2" --import-path "${B}" \
          "$2/librt_zgc_cycle.a" "${B}/librt_sched.a" "${B}/librt_zgc.a" "${B}/librt_obj.a" \
          "${B}/librt_mem.a" "${B}/librt_sys.a" "${B}/librt_asm.a" "${B}/rt_asm_x86_64.o" "${B}/cpu_gate_x86_64.o" \
          --link-option=--exclude-libs=librt_zgc_cycle.a:librt_zgc.a:librt_sys.a:librt_obj.a:librt_mem.a:librt_asm.a:librt_sched.a \
-         -latomic -o "$2/rt_zgc_cycle_test" -O2 -Woff all)
+         -latomic -o "$2/rt_zgc_cycle_test" -O2)
 }
 
 echo "== dependencies"
@@ -71,7 +71,7 @@ package rt_zgc_cycle_probe
 public class Box { public var v: Int64 = 0 }
 public func leak(n: Int64): Box { let b = Box(); b.v = n + 1; return b }
 PROBE
-(cd "${B}/probe" && "${CJC}" -p "${B}/probe" --output-type=staticlib -o "${B}/probe/libprobe.a" -O2 -Woff all)
+(cd "${B}/probe" && "${CJC}" -p "${B}/probe" --output-type=staticlib -o "${B}/probe/libprobe.a" -O2)
 "${OBJDUMP}" -dr "${B}/probe/libprobe.a" > "${B}/probe.dis"
 if python3 "${PKG_DIR}/tests/audit.py" relocs "${B}/probe.dis" > "${B}/probe.log"; then
     echo "audit accepted an allocating probe"; exit 1

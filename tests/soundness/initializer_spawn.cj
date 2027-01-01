@@ -1,7 +1,6 @@
 import std.sync.*
 
-// Exercises spawning M:N CJThreads and Timer from a top-level package static
-// initializer (mirroring fountain::f_regex -> HeapCache<Regex> startup).
+// Tasks and timers must make progress before main starts.
 private let STATIC_INIT_SUM: Int64 = { =>
     let f1 = spawn { =>
         var acc: Int64 = 0
@@ -30,10 +29,5 @@ private let STATIC_INIT_SUM: Int64 = { =>
 }()
 
 main(): Int64 {
-    if (STATIC_INIT_SUM != 5093) {
-        println("FAIL mn_static_init_spawn: got ${STATIC_INIT_SUM}, want 5093")
-        return 1
-    }
-    println("PASS mn_static_init_spawn sum=${STATIC_INIT_SUM}")
-    return 0
+    return if (STATIC_INIT_SUM == 5093 && exclusiveScope { 42 } == 42) { 0 } else { 1 }
 }

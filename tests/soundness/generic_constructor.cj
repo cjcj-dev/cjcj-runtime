@@ -27,6 +27,12 @@ func construct<T>(item: T): Bool {
 
 main(): Int64 {
     if (!construct<String>("ok")) { return 1 }
-    println("generic constructor passed")
+    // Concrete specializations must not share the declaring TypeInfo.
+    let strings = (TypeInfo.of<InstanceCollection<String>>() as ClassTypeInfo).getOrThrow()
+    let ints = (TypeInfo.of<InstanceCollection<Int64>>() as ClassTypeInfo).getOrThrow()
+    let a = strings.getConstructor([TypeInfo.of<Int64>()])
+    let b = ints.getConstructor([TypeInfo.of<Int64>()])
+    if ((a.apply([3]) as InstanceCollection<String>).getOrThrow().requested != 3) { return 2 }
+    if ((b.apply([7]) as InstanceCollection<Int64>).getOrThrow().requested != 7) { return 3 }
     return 0
 }

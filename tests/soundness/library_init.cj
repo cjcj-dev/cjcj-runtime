@@ -9,11 +9,11 @@ main(): Int64 {
     unsafe {
         // A failed initializer must not escape to the caller, run twice,
         // or leave an exception pending for the next image.
-        let broken = LibC.mallocCString("libbroken.so")
-        if (LoadCJLibrary(broken) != 0) { return 5 }
-        if (InitCJLibrary(broken) == 0 || InitCJLibrary(broken) == 0) { return 6 }
-        if (UnloadCJLibrary(broken) != 0) { return 7 }
-        LibC.free(broken)
+        let failing = LibC.mallocCString("libthrowing_initializer.so")
+        if (LoadCJLibrary(failing) != 0) { return 5 }
+        if (InitCJLibrary(failing) == 0 || InitCJLibrary(failing) == 0) { return 6 }
+        if (UnloadCJLibrary(failing) != 0) { return 7 }
+        LibC.free(failing)
 
         let path = LibC.mallocCString("libcangjie-std-deriving.so")
         let symbol = LibC.mallocCString("macroCall_a_Derive_std_deriving")

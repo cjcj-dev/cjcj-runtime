@@ -19,6 +19,22 @@ func closeSocket(handle: UInt64): UInt64 {
     return UInt64(netSockClose(Int64(handle)))
 }
 
+// Short addresses must not expose bytes from a previous, longer payload.
+@C
+func rawAddressBoundsAndReuse(): Int32 {
+    var buf = VArray<UInt64, $496>(repeat: 42u64)
+    let src = unsafe { UInt64(CPointer<UInt64>(inout buf).toUIntNative()) }
+    if (netRawAddressCreate(src, 3969u32) != 0u64 || netRawAddressCreate(src, 0u32) != 0u64) { return 1 }
+    let full = netRawAddressCreate(src, 3968u32)
+    if (full == 0u64 || netRawAddressLenGet(full) != 3968u32 || rawReadU64(full) != full + 32u64 ||
+        rawReadU64(full + 3992u64) != 42u64) { return 2 }
+    let _ = netRawAddressDestroy(full)
+    let short = netRawAddressCreate(src, 8u32)
+    if (short == 0u64 || rawReadU64(short + 32u64) != 42u64 || rawReadU64(short + 40u64) != 0u64) { return 3 }
+    let _ = netRawAddressDestroy(short)
+    return 0
+}
+
 // Hold the same reference as a pending SEND. Once the first close is
 // draining, neither a second closer nor a fresh send may reach the OS.
 @C

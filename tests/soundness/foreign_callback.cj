@@ -35,6 +35,5 @@ main(): Int64 {
         }
         if (result != 1123u64 + 2u64 * UInt64(i)) { return 3 }
     }
-    println("PASS mn_foreign")
     return 0
 }

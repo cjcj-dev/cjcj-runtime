@@ -182,7 +182,7 @@ EOF
 # name, expected exit code, expected stdout
 check() {
     local name="$1" want_rc="$2" want="$3" rc=0
-    CANGJIE_HOME="$work/sdk" "$work/sdk/bin/cjc" --target=wasm32-js -Woff all "$name.cj" -o "$name.wasm"
+    CANGJIE_HOME="$work/sdk" "$work/sdk/bin/cjc" --target=wasm32-js "$name.cj" -o "$name.wasm"
     printf 'line one\n' | timeout 60 "$node_bin" host.mjs "$name.wasm" first > "$name.out" 2> "$name.err" || rc=$?
     if [[ "$rc" != "$want_rc" || "$(cat "$name.out")" != "$want" ]]; then
         echo "ERROR: $name exited with $rc" >&2

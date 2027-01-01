@@ -48,7 +48,6 @@ main(): Int64 {
     for (_ in 0..100) {
         let remaining = ThreadSnapshot.dumpAllThreads()
         if (remaining.size == 1 && matchesSnapshot(remaining[0], caller, "Running")) {
-            println("PASS mn_snapshot")
             return 0
         }
         sleep(Duration.millisecond)

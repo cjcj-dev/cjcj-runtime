@@ -2,21 +2,21 @@
 
 The runtime builds 13 freestanding native packages and a separate Wasm32 package from Cangjie, LLVM IR and target assembly.
 
-## Standalone build
+## Build
 
 Use a Cangjie SDK with `cjc --freestanding`, a host `std.core`, `cjc-frontend` with `globalAsm` support and matching LLVM tools including `llvm-dis`. Cross-linking also requires the target system libraries. Set `CJCJ_SYSROOT` to the target SDK root when the compiler driver does not already supply it.
 
 ```bash
-export CANGJIE_HOME=/path/to/cangjie-sdk
+source /path/to/cangjie-sdk/envsetup.sh
 cjpm build
 ```
 
 `cjpm build` runs [`build.cj`](build.cj), which compiles the packages in dependency order, lowers the assembly and links the runtime. cjpm releases that give build scripts an `OUT_DIR` collect the result there. Older releases leave it in `target/cjcj-runtime`. Linux targets optimize all packages together and need the LLVM tools and pass plugin of a cjcj SDK.
 
-The script also runs without cjpm.
+To install the libraries, modules and header at a known location:
 
 ```bash
-bash scripts/build_standalone.sh --build-dir build --install-prefix dist
+CJCJ_INSTALL_PREFIX="$PWD/dist" cjpm build
 ```
 
 `CMakeLists.txt` only forwards to `build.cj` for callers that have not moved to cjpm yet.
@@ -25,11 +25,7 @@ bash scripts/build_standalone.sh --build-dir build --install-prefix dist
 
 The standalone Linux runtime runs main and spawned tasks on a shared set of OS workers. It uses the process CPU count by default. Set `cjProcessorNum` to a positive worker limit (maximum 256). The monitor, GC driver and GC helpers are separate from this limit. Each managed worker owns one mutator and allocation buffer. Android, OHOS, Darwin and Windows keep their existing startup paths.
 
-Run the [scheduler and GC checks](tests/standalone/run_mn.sh) against a standalone installation with the compiler SDK on the path.
-
-```bash
-bash tests/standalone/run_mn.sh "dist/runtime/lib/linux_$(uname -m)_cjnative"
-```
+The [scheduler tests](packages/rt_sched/README.md) cover work stealing, handshakes and thread lifecycle. The [soundness suite](tests/soundness/run.sh) also exercises managed threads and GC against a freshly built runtime.
 
 ### Assembly and native IR
 
@@ -57,24 +53,11 @@ Link the runtime for thread and asynchronous I/O support. The thread and aio arc
 
 Use `CJCJ_TARGET_PLATFORM=wasm32-wasi` or `wasm32-js` and add `CJW_THREADS=ON` for shared memory. `build.cj` pairs `--wasm-threads` with `--cfg=cjw_threads=on` and includes the object from `packages/rt_wasm/asm/wasm_worker.cj` in the archive. Threaded applications require the threaded WASI libc, shared memory and a host spawn import (`wasi.thread-spawn` or `env.cjw_thread_spawn`). The compiler supports `wasm32-wasip2` and `wasm32-wasip3` with threads off.
 
-For hosted Wasm telemetry, build a matching SDK overlay from the SDK's
-`stdlib/libs/std/runtime` sources and one or more runtime build directories.
-Use a new output directory and keep the original SDK and builds in place.
+See [Wasm32 build and test commands](packages/rt_wasm/README.md#building--testing) for WASI and JavaScript.
 
-```bash
-scripts/prepare_wasm_sdk.py build/sdk /path/to/stdlib/libs/std/runtime build/wasi build/js
-export CANGJIE_HOME="$PWD/build/sdk"
-"$CANGJIE_HOME/bin/cjc" --target=wasm32-wasi --link-option=--max-memory=33554432 app.cj -o app.wasm
-```
-
-The overlay rebuilds both the `std.runtime` archive and its inlineable module
-so `getGCFreedSize()` uses the 64-bit `cjw_gc_freed_bytes` entry. The legacy
-`CJ_MCC_GetGCFreedSize` entry retains its 32-bit ABI. Recompile applications
-that inlined the legacy getter.
-
-Wasm exposes current memory size only. The overlay's linker forwards
+Wasm exposes current memory size only. For direct links, use
+[`scripts/wasm_link.sh`](scripts/wasm_link.sh) in place of `wasm-ld` to forward
 `--max-memory=<bytes>` to the runtime for defined and imported memories.
-Direct Wasm links can use `scripts/wasm_link.sh` in place of `wasm-ld`.
 Without a link-time limit the getter reports 65,535 pages, the largest
 whole-page byte count representable by a 32-bit `size_t`. For imported
 memory, pass the host's bound at link time.
@@ -83,12 +66,12 @@ memory, pass the host's bound at link time.
 
 ```bash
 bash tests/soundness/run.sh
-bash scripts/verify_all.sh --sdk "$CANGJIE_HOME"
+bash tests/xplat_l0_contract.sh
 ```
 
-The [soundness suite](tests/soundness/run.sh) checks runtime layouts, loader metadata, scheduling, synchronization and GC. Formal models and their runner live in `cjcj-formal`.
+The [soundness suite](tests/soundness/run.sh) checks runtime layouts, loader metadata, scheduling, synchronization, GC, reflection, symbol exports and static and shared linkage. Formal models and their runner live in `cjcj-formal`.
 
-[Full verification](scripts/verify_all.sh) installs the Linux runtime, checks exported symbols, links the three archives together and cross-compiles the other native targets. It builds WASI and JavaScript runtimes with threads off and on. Install Node.js and use an SDK with `wasm32-js` modules to run both test suites, including the check for zero WASI imports in JavaScript programs.
+The [cross-platform contract](tests/xplat_l0_contract.sh) checks the assembly ABI and compiles the low-level packages for Linux and Darwin on x86-64 and AArch64, and Windows on x86-64. [Windows checks](tests/soundness/run_windows.sh) inspect generated code on Linux. Pass a linked Windows installation prefix to also test DLL initialization with MinGW and Wine.
 
 ## Package layout
 

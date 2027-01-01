@@ -13,7 +13,7 @@
 | [`wasm_threads.cj`](./wasm_threads.cj) | Multi-threaded Wasm atomics (`memory.atomic.wait32`/`notify`), stop-the-world safepoints, monitor/mutex/condition primitives |
 | [`wasm_eh_reactor_jspi.cj`](./wasm_eh_reactor_jspi.cj) | Wasm exception handling, reactor lifecycle (`_initialize` / `cjw_reactor_call` / `cjw_reactor_dispose`), JSPI fiber suspension |
 | [`wasm_js_host.cj`](./wasm_js_host.cj) | JavaScript host shim implementing `__wasi_*` without importing `wasi_snapshot_preview1` |
-| [`wasm_wasip2.cj`](./wasm_wasip2.cj) / [`wasm_wasip3.cj`](./wasm_wasip3.cj) | WASI Preview 2 and Preview 3 host bindings |
+| [`wasm_wasip3.cj`](./wasm_wasip3.cj) | WASI Preview 3 asynchronous host bindings |
 | [`wasm_alloc_test.cj`](./wasm_alloc_test.cj) | Executable unit test suite covering allocator, root walk, GC, `WeakRef`, finalizers, `TypeInfo`, fibers, and threads |
 
 ## Wasm32 Binary ABI Mapping
@@ -35,17 +35,17 @@ Runtime functions in `rt_wasm` carry `@NoHeapAlloc`, `@NoStackGrow`, and `@Overf
 
 ## Building & Testing
 
+Run from the repository root with the [SDK environment](../../README.md#build) loaded. Use an SDK with the WASI sysroot and Wasm standard libraries, and Node.js for the JavaScript host.
+
 ```bash
-export CANGJIE_HOME=/path/to/cangjie-sdk
-
-# Build standalone Wasm32 WASI or JS runtime via build.cj
-CJCJ_TARGET_PLATFORM=wasm32-wasi bash scripts/build_script.sh
-CJCJ_TARGET_PLATFORM=wasm32-js bash scripts/build_script.sh
-
-# Run Wasm32 WASI and JS runtime tests
+CJCJ_TARGET_PLATFORM=wasm32-wasi cjpm build --target-dir target/wasi
 bash packages/rt_wasm/tests/run_wasm32_test.sh
-bash packages/rt_wasm/tests/run_wasm32_js_test.sh
+
+CJCJ_TARGET_PLATFORM=wasm32-js CJW_THREADS=OFF CJCJ_INSTALL_PREFIX="$PWD/target/js" cjpm build --target-dir target/js-build
+bash packages/rt_wasm/tests/run_wasm32_js_test.sh target/js
 ```
+
+To test shared memory, build `wasm32-js` again with `CJW_THREADS=ON` and separate install and target directories. Pass the threaded install directory as the second argument to the JavaScript runner.
 
 ## `wasm32-js` Host Layer
 

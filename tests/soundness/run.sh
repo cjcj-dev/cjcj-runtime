@@ -250,7 +250,7 @@ failed=0
 for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
     burstBoundary burstRollback batchFairness globalSplice freeSplice recvWindow zeroTimeoutReady spinnerWake \
-    threadStateAbi shutdownRace closeRace workerCap idleHandoff \
+    threadStateAbi shutdownRace closeRace rawAddressBoundsAndReuse workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
     handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock \
     dedupLockOrder shutdownPendingFutex sretRootRange fastMapCapacityOverflow outerExtSlotReuse \
@@ -397,10 +397,18 @@ fi
 # Live managed tests: reflected throws reach the caller, and OS signals reach
 # registered handlers. Each case is "name expected_status binary [argument]".
 live_path="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}"
-for name in reflect_throw signal_handler local_region; do
+"$sdk/bin/cjc" -O0 --output-type=dylib "$root/tests/soundness/throwing_initializer.cj" \
+    --output-dir "$build" -o libthrowing_initializer.so
+for name in reflect_throw signal_handler local_region reflected_apply_sret reflected_receiver \
+    generic_constructor reflected_fields library_init initializer_spawn thread_snapshot \
+    foreign_callback finalizer_shutdown c2n_stack_grow heap_exhaustion runtime_telemetry socket_lifecycle; do
     flags=(-O2)
-    # Optimized code puts these objects on the stack instead of in a region.
-    [[ $name != local_region ]] || flags=(-O0 --experimental --enable-local-mode)
+    case $name in
+        # Optimized code puts these objects on the stack instead of in a region.
+        local_region) flags=(-O0 --experimental --enable-local-mode) ;;
+        # Keep dynamic generic dispatch and allocation accounting observable.
+        generic_constructor|reflected_*|library_init|runtime_telemetry) flags=(-O0) ;;
+    esac
     "$sdk/bin/cjc" "$root/tests/soundness/$name.cj" "${flags[@]}" \
         -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
         --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
@@ -408,7 +416,16 @@ for name in reflect_throw signal_handler local_region; do
 done
 while read -r name want binary arg needle; do
     rc=0
-    LD_LIBRARY_PATH="$live_path" timeout 60 "$build/$binary" $arg >"$build/live.log" 2>&1 || rc=$?
+    settings=()
+    case $name in
+        libraryInit) settings=(LD_LIBRARY_PATH="$build:$live_path") ;;
+        threadSnapshot|finalizerShutdown) settings=(cjProcessorNum=4) ;;
+        runtimeTelemetry) settings=(cjProcessorNum=2 cjHeapSize=256MB) ;;
+        heapMinimum) settings=(cjHeapSize=2MB) ;;
+        heapExhaustion) settings=(cjHeapSize=64MB) ;;
+        c2nStackGuard) settings=(CJCJ_STACK_GUARD=1) ;;
+    esac
+    LD_LIBRARY_PATH="$live_path" timeout 60 env "${settings[@]}" "$build/$binary" $arg >"$build/live.log" 2>&1 || rc=$?
     # A fatal throw must name the method that raised it.
     if [[ $rc == "$want" ]] && { [[ -z $needle ]] || {
         grep -q "An exception has occurred:" "$build/live.log" && grep -q "at .*$needle" "$build/live.log"; }; }; then
@@ -427,6 +444,21 @@ signalHandlerThrows 134 signal_handler throws signalHandler
 nativeThreadThrows 134 signal_handler native escape
 localRegionTasks 0 local_region
 localRegionNativeThreads 0 local_region native
+reflectedApplySret 0 reflected_apply_sret
+reflectedReceiver 0 reflected_receiver
+genericConstructor 0 generic_constructor
+reflectedFields 0 reflected_fields
+libraryInit 0 library_init
+initializerSpawn 0 initializer_spawn
+threadSnapshot 0 thread_snapshot
+foreignCallback 0 foreign_callback
+finalizerShutdown 0 finalizer_shutdown
+c2nStackGrow 0 c2n_stack_grow
+c2nStackGuard 0 c2n_stack_grow
+heapMinimum 0 heap_exhaustion minimum
+heapExhaustion 0 heap_exhaustion
+runtimeTelemetry 0 runtime_telemetry
+socketLifecycle 0 socket_lifecycle
 CASES
 # libc signal functions and runtime handlers, with the runtime linked both ways.
 # A static program that defines a libc name calls itself forever.
