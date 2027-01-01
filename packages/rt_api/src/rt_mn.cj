@@ -10,7 +10,7 @@ import rt_obj.stateWordBitsTypeInfoAddr
 import rt_sync.{syncEnterSaferegion, syncLeaveSaferegion, syncSuspendSafe, syncReleaseCarrier}
 import rt_sched.{
     MN_DISPATCH, MN_RETURN, MN_ENTER_SAFE, MN_LEAVE_SAFE, MN_SUSPEND_SAFE,
-    MN_RESTORE_SAFE, MN_RUN_TASK, MN_POLL, MN_JOIN, MN_SELF, LWT_DATA_OFF_FN, LWT_DATA_OFF_OBJ,
+    MN_RESTORE_SAFE, MN_RUN_TASK, MN_POLL, MN_JOIN, MN_SELF, MN_RETAIN, MN_RELEASE, LWT_DATA_OFF_FN, LWT_DATA_OFF_OBJ,
     LWT_DATA_OFF_FUTURE_TI, LWT_DATA_BYTES, schedInstallWorkers, schedIsMonitor, schedDetachCarrier, schedLiveStackReversedSet,
     schedLiveSetActive, schedLiveScheduleAttrInitWithParams, schedLiveScheduleNew,
     schedLiveCJThreadNew, schedLiveScheduleStart, schedLiveSchdpollInit,
@@ -89,6 +89,8 @@ func rtWorkerHook(op: UInt64, arg: UInt64, base: UInt64): UInt64 {
         let id = 0u64
         return id
     }
+    if (op == MN_RETAIN) { return if (rtRetainRuntime()) { 1u64 } else { 0u64 } }
+    if (op == MN_RELEASE) { rtReleaseRuntime() }
     if (op == MN_ENTER_SAFE) { return syncEnterSaferegion() }
     if (op == MN_LEAVE_SAFE) { syncLeaveSaferegion(arg) }
     if (op == MN_SUSPEND_SAFE) { return syncSuspendSafe() }

@@ -4,8 +4,6 @@ import rt_mem.{rawReadU8, rawReadU32, rawReadU64, rawWriteU8, rawWriteU32, rawWr
 import rt_sys.{sysEventfd2, sysClose, EPOLLIN, KernelTimespec, sysNanosleep, vmemCommitAnon, vmemRelease}
 
 @FastNative
-foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
-@FastNative
 foreign func pthread_join(id: UInt64, result: CPointer<UInt64>): Int32
 
 var testTls = VArray<UInt64, $128>(repeat: 0u64)
@@ -648,6 +646,21 @@ func signalHandlerCapError(): Int32 {
         i = i + 1u32
     }
     if (schedLiveSignalHandlerCount(testSig) != 0u32) { return 5i32 }
+    return 0i32
+}
+
+// Regression test: the kernel refuses an action for SIGKILL. The registration
+// must report that and leave no handler behind.
+@C
+func signalActionRejected(): Int32 {
+    var sa = VArray<UInt64, $20>(repeat: 0u64)
+    let saAddr = UInt64(unsafe { CPointer<UInt64>(inout sa).toUIntNative() })
+    rawWriteU64(saAddr, 0x1000u64)
+    if (schedLiveSignalAddHandler(9i32, saAddr) == 0u64) { return 1i32 }
+    if (schedLiveSignalHandlerCount(9i32) != 0u32) { return 2i32 }
+    if (schedLiveSignalMarkSig(9i32) == 0u64) { return 3i32 }
+    // The failure above must not have marked the signal as installed.
+    if (schedLiveSignalAddHandler(9i32, saAddr) == 0u64) { return 4i32 }
     return 0i32
 }
 

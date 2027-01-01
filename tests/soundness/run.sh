@@ -260,7 +260,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     ehDemangleStackTraceFix pkgInitPurgeRevalidate \
     pkgInitCoordinatorRace pendingSignalRace failedLayoutPublication layoutRangeErrors \
     localRegionDeepNesting globalMarkWithoutMutator fallbackTlsZgcRoot \
-    waitqueueParkNoCjthread signalHandlerCapError \
+    waitqueueParkNoCjthread signalHandlerCapError signalActionRejected \
     localRegionFormalFixes loaderFormalDlopenUnloadFixes \
     zgcPromotedRemsetEpochAlias zgcHeapDumpAllocLock zgcWave16FormalFixes \
     zgcPreloadedStaleNullSelfHeal zgcWeakLoadBarrierMarkGoodHeal zgcMakeLoadGoodAarch64Routing \
@@ -388,6 +388,49 @@ if CJCJ_RT_LOCKDEP=strict \
 else
     rc=$?
     echo "FAIL lockdepGcReuse ($rc)"
+    failed=1
+fi
+# Live managed tests: reflected throws reach the caller, and OS signals reach
+# registered handlers. Each case is "name expected_status binary [argument]".
+live_path="$build/out/runtime/lib/linux_x86_64_cjnative:$sdk/runtime/lib/linux_x86_64_cjnative:${LD_LIBRARY_PATH:-}"
+for name in reflect_throw signal_handler; do
+    "$sdk/bin/cjc" "$root/tests/soundness/$name.cj" -O2 \
+        -L "$build/out/runtime/lib/linux_x86_64_cjnative" \
+        --link-options="-rpath=$build/out/runtime/lib/linux_x86_64_cjnative" \
+        --output-dir "$build" -o "$name"
+done
+while read -r name want binary arg; do
+    rc=0
+    LD_LIBRARY_PATH="$live_path" timeout 60 "$build/$binary" $arg >"$build/live.log" 2>&1 || rc=$?
+    # An uncaught reflected throw must name the method that raised it.
+    if [[ $rc == "$want" ]] && { [[ $name != reflectThrowUncaught ]] || grep -q "Target::word" "$build/live.log"; }; then
+        echo "PASS $name"
+    else
+        echo "FAIL $name ($rc, want $want)"
+        cat "$build/live.log"
+        failed=1
+    fi
+done <<'CASES'
+reflectThrowCaught 0 reflect_throw
+reflectThrowUncaught 1 reflect_throw uncaught
+signalHandlerRuns 0 signal_handler
+signalHandlerDeclined 143 signal_handler default
+CASES
+# The same through a signal sent by another process.
+LD_LIBRARY_PATH="$live_path" timeout 60 "$build/signal_handler" external >"$build/live.log" 2>&1 &
+waiter=$!
+for _ in $(seq 100); do
+    grep -q ready "$build/live.log" && break
+    sleep 0.1
+done
+pkill -INT -P "$waiter" || true
+rc=0
+wait "$waiter" || rc=$?
+if [[ $rc == 0 ]]; then
+    echo "PASS signalHandlerExternal"
+else
+    echo "FAIL signalHandlerExternal ($rc)"
+    cat "$build/live.log"
     failed=1
 fi
 exit "$failed"

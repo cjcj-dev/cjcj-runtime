@@ -1,16 +1,18 @@
 // Live Pure-Cangjie POSIX Signal Stack, Async-Signal-Safe Pending Queue,
-// Managed Signal Dispatcher & `sigaction`/`signal`/`sigprocmask` Interposition
+// Signal Dispatch Thread & `sigaction`/`signal`/`sigprocmask` Interposition
 // (`rt_sched/signal_live.cj`).
 //
 // - Pending signal counters + futex semaphore are 100% async-signal-safe (atomic
 //   CAS + Linux `SYS_futex(FUTEX_WAKE_PRIVATE)` — zero libc `sem_post`!).
 // - Synchronous faults (`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGABRT`/`SIGTRAP`)
 //   route immediately to the platform handler hook (`SignalManager::HandlePlatformSignal`).
-// - Asynchronous signals enqueue to the pure-Cangjie managed CJThread dispatcher.
+// - Asynchronous signals are queued for the runtime's native dispatch thread.
 
 package rt_sched
 
 import rt_asm.{asmCallFn3}
+@When[os == "macOS" || os == "iOS"]
+import rt_sys.sysThreadCreate
 @When[os == "macOS" || os == "iOS"]
 import rt_sys.{
     DARWIN_SIGBUS as SIG_BUS, DARWIN_SIGUSR2,
@@ -137,8 +139,6 @@ public var g_sigPending: SignalPendingBuf = SignalPendingBuf()
 public var g_sigSemWord: UInt32 = 0u32
 public var g_sigHandlerLock: UInt32 = 0u32
 public var g_sigSlotsPtr: UInt64 = 0u64
-public var g_sigDispatcherHandle: UInt64 = 0u64
-public var g_sigDispatcherExited: UInt32 = 0u32
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func ensureSigSlots(): UInt64 {
@@ -147,7 +147,7 @@ func ensureSigSlots(): UInt64 {
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
     ptr = g_sigSlotsPtr
     if (ptr == 0u64) {
-        // Reserve one trailing off-heap snapshot buffer for the single dispatcher CJThread.
+        // Reserve one trailing off-heap snapshot buffer for the single dispatch thread.
         ptr = schedCalloc(UInt64(SIG_NSIG) * SLOT_STRIDE + SIG_SNAP_BYTES)
         g_sigSlotsPtr = ptr
     }
@@ -286,13 +286,13 @@ func callChainedHandler(sig: Int32, siginfo: UInt64, uctx: UInt64): Bool {
     if ((flags & UInt32(SA_RESETHAND)) != 0u32) {
         rawWriteU64(actAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
     }
-    let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), maskAddr, prevAddr, 0u64)
+    sigOsSetMask(maskAddr, prevAddr)
     if ((flags & UInt32(SA_SIGINFO)) != 0u32) {
         let _ = asmCallFn3(handler, UInt64(sig), siginfo, uctx)
     } else {
         let _ = asmCallFn3(handler, UInt64(sig), 0u64, 0u64)
     }
-    let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), prevAddr, 0u64, 0u64)
+    sigOsSetMask(prevAddr, 0u64)
     return true
 }
 
@@ -301,7 +301,7 @@ func raiseDefaultAsSafe(sig: Int32): Unit {
     var dfl: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
     let dflAddr = UInt64(unsafe { CPointer<UInt8>(inout dfl).toUIntNative() })
     rawWriteU64(dflAddr + SIGACT_OFF_HANDLER, SIG_DFL_VAL)
-    let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), dflAddr, 0u64, 0u64)
+    let _ = sigOsAction(sig, dflAddr, 0u64)
     let _ = sysRaise(sig)
 }
 
@@ -334,21 +334,123 @@ func schedTrampSignalHandler(sig: Int32, siginfo: UInt64, uctx: UInt64): Unit {
 }
 
 // =============================================================================
-// 4. Managed Signal Dispatcher CJThread
+// 4. Signal dispatch thread and OS action
 // =============================================================================
 
+// `SCHED_HOOK_SIG_LIBC_*` has no provider on Linux, so the calls go to libc.
+// bionic lays out `struct sigaction` differently and stays on the hook.
+@When[os == "Linux" && env != "android"]
+foreign func sigaction(sig: Int32, act: CPointer<UInt8>, old: CPointer<UInt8>): Int32
+@When[os == "Linux" && env != "android"]
+foreign func pthread_sigmask(how: Int32, set: CPointer<UInt8>, old: CPointer<UInt8>): Int32
+@When[os == "Linux"]
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, start: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+
+@When[os == "Linux" && env != "android"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func blockForSignal(): Unit {
-    let entered = rtHook(SCHED_HOOK_SIG_ENTER_SAFE, 0u64, 0u64, 0u64, 0u64)
-    let _ = schedLiveWakeIdleBeforeBlock()
-    let _ = schedLiveSyscallEnter()
-    let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
-    let p = u64ToU32Ptr(semAddr)
-    while (!atomicTryDecrementU32(p, memLdU32(p, MEMORY_ORDER_ACQUIRE))) {
-        let _ = sysFutexWaitRelNanos(semAddr, 0u32, SIGNAL_WAIT_NS)
+func sigOsAction(sig: Int32, act: UInt64, old: UInt64): Bool {
+    return unsafe { sigaction(sig, u64ToU8Ptr(act), u64ToU8Ptr(old)) } == 0i32
+}
+@When[os != "Linux" || env == "android"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigOsAction(sig: Int32, act: UInt64, old: UInt64): Bool {
+    return rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), act, old, 0u64) == 0u64
+}
+
+@When[os == "Linux" && env != "android"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigOsSetMask(mask: UInt64, old: UInt64): Unit {
+    let _ = unsafe { pthread_sigmask(SIG_SETMASK, u64ToU8Ptr(mask), u64ToU8Ptr(old)) }
+}
+@When[os != "Linux" || env == "android"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func sigOsSetMask(mask: UInt64, old: UInt64): Unit {
+    let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), mask, old, 0u64)
+}
+
+// Install the runtime trampoline for `sig`; `old` receives the previous action.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func installSignalTrampoline(sig: Int32, old: UInt64): Bool {
+    var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
+    let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
+    fillSignalMask(newAddr + SIGACT_OFF_MASK)
+    let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
+    rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
+    rawWriteU32(newAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_SIGINFO | SA_ONSTACK))
+    return sigOsAction(sig, newAddr, old)
+}
+
+var g_sigThreadStarted: UInt32 = 0u32
+
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func spawnSignalThread(): Bool {
+    var id = 0u64
+    return unsafe { pthread_create(CPointer<UInt64>(inout id), 0u64, schedSignalThreadMain, 0u64) } == 0i32
+}
+@When[os == "macOS" || os == "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func spawnSignalThread(): Bool {
+    var id = 0u64
+    return sysThreadCreate(unsafe { CPointer<UInt64>(inout id) }, 2u64 * 1024u64 * 1024u64,
+        UInt64(CPointer<Unit>(schedSignalThreadMain).toUIntNative()), 0u64).isOk()
+}
+@When[os != "Linux" && os != "macOS" && os != "iOS"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func spawnSignalThread(): Bool { return true }
+
+// Start the dispatch thread and install the action for an unmarked slot.
+// The caller holds g_sigHandlerLock, which the trampoline never takes.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func markSignalLocked(sig: Int32, slot: UInt64): Bool {
+    if (rawReadU32(slot + SLOT_OFF_MARKED) != 0u32) { return true }
+    // The thread must exist first: the action swallows the default disposition.
+    if (g_sigThreadStarted == 0u32) {
+        if (!spawnSignalThread()) { return false }
+        g_sigThreadStarted = 1u32
     }
-    let _ = schedLiveSyscallExit()
-    let _ = rtHook(SCHED_HOOK_SIG_LEAVE_SAFE, entered, 0u64, 0u64, 0u64)
+    if (!installSignalTrampoline(sig, slot + SLOT_OFF_ORIG_ACT)) { return false }
+    rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
+    return true
+}
+
+// Native thread, unattached while idle, so it never delays a safepoint or
+// shutdown. Managed handlers attach through the N2C stub. It is not joined: a
+// handler may itself exit the process.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@C
+func schedSignalThreadMain(_: UInt64): UInt64 {
+    let semAddr = UInt64(unsafe { CPointer<UInt8>(inout g_sigSemWord).toUIntNative() })
+    while (true) {
+        let sig = takePendingSignal()
+        if (sig < 0i32) {
+            let p = u64ToU32Ptr(semAddr)
+            if (!atomicTryDecrementU32(p, memLdU32(p, MEMORY_ORDER_ACQUIRE))) {
+                let _ = sysFutexWaitRelNanos(semAddr, 0u32, SIGNAL_WAIT_NS)
+            }
+            continue
+        }
+        if (sig == SIG_NSIG) { continue }
+        // Hold the runtime across the handler. After shutdown only the default is left.
+        if (g_workerHook == 0u64) {
+            dispatchOneSignal(sig)
+        } else if (workerCall(MN_RETAIN, 0u64, 0u64) != 0u64) {
+            dispatchOneSignal(sig)
+            let _ = workerCall(MN_RELEASE, 0u64, 0u64)
+        } else {
+            defaultSignalAction(sig)
+        }
+    }
+    return 0u64
+}
+
+// Take the default action from the dispatch thread. Signals whose default does
+// not terminate the process must stay registered.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func defaultSignalAction(sig: Int32): Unit {
+    let _ = sysUnblockSignal(sig)
+    raiseDefaultAsSafe(sig)
+    let _ = installSignalTrampoline(sig, 0u64)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -372,32 +474,13 @@ func dispatchOneSignal(sig: Int32): Unit {
         let entry = snapAddr + UInt64(i) * CJ_SIGACT_SIZE
         let fnPtr = rawReadU64(entry + CJ_SIGACT_OFF_FN)
         if (fnPtr == 0u64) { break }
-        let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), entry + CJ_SIGACT_OFF_MASK, prevAddr, 0u64)
+        sigOsSetMask(entry + CJ_SIGACT_OFF_MASK, prevAddr)
         let handled = (asmCallFn3(fnPtr, UInt64(sig), 0u64, 0u64) & 0xFFu64) != 0u64
-        let _ = rtHook(SCHED_HOOK_SIG_LIBC_PROCMASK, UInt64(SIG_SETMASK), prevAddr, 0u64, 0u64)
+        sigOsSetMask(prevAddr, 0u64)
         if (handled) { return }
         i = i - 1i32
     }
-    raiseDefaultAsSafe(sig)
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-@C
-func schedTrampSignalDispatcher(arg: UInt64): UInt64 {
-    let _ = arg
-    while (true) {
-        var sig = takePendingSignal()
-        while (sig < 0i32) {
-            blockForSignal()
-            sig = takePendingSignal()
-        }
-        if (sig == SIG_NSIG) {
-            memStU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, 1u32, MEMORY_ORDER_RELEASE)
-            return 0u64
-        }
-        dispatchOneSignal(sig)
-    }
-    return 0u64
+    defaultSignalAction(sig)
 }
 
 // =============================================================================
@@ -405,54 +488,14 @@ func schedTrampSignalDispatcher(arg: UInt64): UInt64 {
 // =============================================================================
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveSignalStartDispatcher(): UInt64 {
-    let _ = ensureSigSlots()
-    memStU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, 0u32, MEMORY_ORDER_RELAXED)
-    let dispFn: CFunc<(UInt64) -> UInt64> = schedTrampSignalDispatcher
-    let h = rtHook(SCHED_HOOK_RUN_CJ_TASK, UInt64(CPointer<Unit>(dispFn).toUIntNative()), 0u64, 0u64, 0u64)
-    g_sigDispatcherHandle = h
-    return h
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveSignalStopDispatcher(): UInt64 {
-    let h = g_sigDispatcherHandle
-    if (h == 0u64) { return 0u64 }
-    notifyPendingSignal(SIG_NSIG)
-    if (schedLiveCJThreadHasLiveMutator()) {
-        while (memLdU32(unsafe { CPointer<UInt32>(inout g_sigDispatcherExited) }, MEMORY_ORDER_ACQUIRE) == 0u32) {
-            let _ = schedLiveResched()
-        }
-    }
-    var res: UInt64 = 0u64
-    let _ = rtHook(SCHED_HOOK_GET_TASK_RET, h, UInt64(unsafe { CPointer<UInt8>(inout res).toUIntNative() }), 0u64, 0u64)
-    g_sigDispatcherHandle = 0u64
-    return 0u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSignalMarkSig(sig: Int32): UInt64 {
     if (sig <= 0i32 || sig >= SIG_NSIG) { return 0u64 }
     let slots = ensureSigSlots()
-    if (slots == 0u64) { return 0u64 }
-    let slot = sigSlotAddr(slots, sig)
-    var needReg = false
+    if (slots == 0u64) { return 1u64 }
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
-    if (rawReadU32(slot + SLOT_OFF_MARKED) == 0u32) {
-        rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
-        needReg = true
-    }
+    let ok = markSignalLocked(sig, sigSlotAddr(slots, sig))
     spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
-    if (needReg) {
-        var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
-        let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
-        fillSignalMask(newAddr + SIGACT_OFF_MASK)
-        let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
-        rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
-        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_SIGINFO | SA_ONSTACK))
-        let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
-    }
-    return 0u64
+    return if (ok) { 0u64 } else { 1u64 }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -461,30 +504,16 @@ public func schedLiveSignalAddHandler(sig: Int32, saPtr: UInt64): UInt64 {
     let slots = ensureSigSlots()
     if (slots == 0u64) { return 1u64 }
     let slot = sigSlotAddr(slots, sig)
-    var needReg = false
     spinLockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
     let cnt = rawReadU32(slot + SLOT_OFF_COUNT)
-    if (cnt >= SIG_MAX_HANDLERS) {
-        spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
-        return 1u64
-    }
-    rawMemCopy(slot + SLOT_OFF_HANDLERS + UInt64(cnt) * CJ_SIGACT_SIZE, saPtr, CJ_SIGACT_SIZE)
-    rawWriteU32(slot + SLOT_OFF_COUNT, cnt + 1u32)
-    if (rawReadU32(slot + SLOT_OFF_MARKED) == 0u32) {
-        rawWriteU32(slot + SLOT_OFF_MARKED, 1u32)
-        needReg = true
+    // Publish the handler only once the OS action is in place.
+    let ok = cnt < SIG_MAX_HANDLERS && markSignalLocked(sig, slot)
+    if (ok) {
+        rawMemCopy(slot + SLOT_OFF_HANDLERS + UInt64(cnt) * CJ_SIGACT_SIZE, saPtr, CJ_SIGACT_SIZE)
+        rawWriteU32(slot + SLOT_OFF_COUNT, cnt + 1u32)
     }
     spinUnlockAddr(UInt64(unsafe { CPointer<UInt8>(inout g_sigHandlerLock).toUIntNative() }))
-    if (needReg) {
-        var newAct: VArray<UInt64, $20> = VArray<UInt64, $20>(repeat: 0u64)
-        let newAddr = UInt64(unsafe { CPointer<UInt8>(inout newAct).toUIntNative() })
-        fillSignalMask(newAddr + SIGACT_OFF_MASK)
-        let hFn: CFunc<(Int32, UInt64, UInt64) -> Unit> = schedTrampSignalHandler
-        rawWriteU64(newAddr + SIGACT_OFF_HANDLER, UInt64(CPointer<Unit>(hFn).toUIntNative()))
-        rawWriteU32(newAddr + SIGACT_OFF_FLAGS, UInt32(SA_RESTART | SA_SIGINFO | SA_ONSTACK))
-        let _ = rtHook(SCHED_HOOK_SIG_LIBC_ACTION, UInt64(sig), newAddr, slot + SLOT_OFF_ORIG_ACT, 0u64)
-    }
-    return 0u64
+    return if (ok) { 0u64 } else { 1u64 }
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
