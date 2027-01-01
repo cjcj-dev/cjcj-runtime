@@ -34,7 +34,7 @@ grep -Fq 'WIN_ERROR_TIMEOUT: Int32 = 1460i32' "$SYS_DIR/platform_windows.cj" || 
 grep -Fq 'VMEM_MAP_ANONYMOUS: Int32 = 0x1000i32' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin MAP_ANON constant R2G missing'
 
 # Linux syscall numbers must stay out of the Darwin and Windows PAL.
-if grep -lE 'SYS_NR_|sysSyscall[0-6]' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/platform_windows.cj; then
+if grep -lE 'SYS_NR_|sysSyscall[0-6]' "$SYS_DIR"/platform_darwin.cj "$SYS_DIR"/darwin_*.cj "$SYS_DIR"/platform_windows.cj; then
     fail 'Linux syscall number used in a non-Linux PAL file'
 fi
 
@@ -45,9 +45,9 @@ grep -Fq 'Entry RSP is 0 mod 16' "$ASM_DIR/asm/x86_64_win.cj" || fail 'Win64 tra
 grep -Fq 'WIN_INVALID_HANDLE_VALUE: UInt64 = 0xffffffffffffffffu64' "$SYS_DIR/platform_windows.cj" || fail 'Win64 INVALID_HANDLE_VALUE sentinel missing'
 grep -Fq 'CreateIoCompletionPort(WIN_INVALID_HANDLE_VALUE' "$SYS_DIR/platform_windows.cj" || fail 'Win64 IOCP INVALID_HANDLE_VALUE use missing'
 grep -Fq 'handle > WIN_MAX_SIGNED_HANDLE' "$SYS_DIR/platform_windows.cj" || fail 'Win64 IOCP handle bound missing'
-grep -Fq 'let kq = unsafe { kqueue() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kqueue result capture missing'
-grep -Fq 'return if (r == -1i32) { sysDarwinErrno() }' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin errno normalization missing'
-grep -Fq 'let r = unsafe { kevent(kq' "$SYS_DIR/platform_darwin.cj" || fail 'Darwin kevent result capture missing'
+grep -Fq 'let kq = unsafe { kqueue() }' "$SYS_DIR/darwin_poller.cj" || fail 'Darwin kqueue result capture missing'
+grep -Fq 'return if (r == -1i32) { sysDarwinErrno() }' "$SYS_DIR/darwin_poller.cj" || fail 'Darwin errno normalization missing'
+grep -Fq 'let r = unsafe { kevent(kq' "$SYS_DIR/darwin_poller.cj" || fail 'Darwin kevent result capture missing'
 darwin_x28_restore_line="$(grep -nF 'ldr x28,      [sp, #0xf0]' "$ASM_DIR/asm/aarch64.cj" | cut -d: -f1)"
 darwin_fp_restore_line="$(grep -nF 'ldp x29, x30, [sp, #0x00]' "$ASM_DIR/asm/aarch64.cj" | cut -d: -f1)"
 [[ -n "$darwin_x28_restore_line" && -n "$darwin_fp_restore_line" &&

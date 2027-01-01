@@ -1,5 +1,5 @@
 // Linked only by run_darwin_net_pal.sh. Exercises the actual Darwin rt_net PAL
-// (`net_pal_darwin.cj`, `net_pal.cj`, `sock_core.cj`) compiled for all 5 Apple
+// (`net_pal_darwin.cj`, `net_pal.cj`, `sock_*.cj`) compiled for all 5 Apple
 // targets against a recording libSystem boundary on Linux.
 package rt_net
 
