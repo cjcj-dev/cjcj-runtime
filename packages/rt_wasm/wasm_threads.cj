@@ -882,11 +882,16 @@ foreign func cjw_default_atomic_wait32(wordAddr: UInt32, expected: UInt32, ns: I
 @FastNative
 foreign func cjw_default_atomic_notify(wordAddr: UInt32, count: Int32): Int32
 
+// memory.atomic.wait32 and its hooks wait forever on any negative timeout. Int64.Max means forever here.
+@NoHeapAlloc @NoStackGrow @OverflowWrapping
+func atomicWaitTimeout(ns: Int64): Int64 {
+    return if (ns < 0i64 || ns == 0x7FFFFFFFFFFFFFFFi64) { -1i64 } else { ns }
+}
+
 @When[cjw_threads == "on"]
 @NoHeapAlloc @NoStackGrow @OverflowWrapping
 func defaultAtomicWait32(wordAddr: UInt32, expected: UInt32, ns: Int64): Int32 {
-    let timeout = if (ns < 0i64 || ns == 0x7FFFFFFFFFFFFFFFi64) { -1i64 } else { ns }
-    return unsafe { cjw_default_atomic_wait32(wordAddr, expected, timeout) }
+    return unsafe { cjw_default_atomic_wait32(wordAddr, expected, atomicWaitTimeout(ns)) }
 }
 
 @When[cjw_threads != "on"]
@@ -979,9 +984,8 @@ func dispatchTask(task: UInt32): Bool {
 @OverflowWrapping
 public func cjw_wait_word(wordAddr: UInt32, expected: UInt32, ns: Int64): Bool {
     if (g_hasAtomicWaitHook != 0u8) {
-        let timeout = if (ns < 0i64 || ns == 0x7FFFFFFFFFFFFFFFi64) { -1i64 } else { ns }
         let depth = unsafe { cjw_park_activity() }
-        let status = unsafe { g_atomicWaitHook(wordAddr, expected, timeout) }
+        let status = unsafe { g_atomicWaitHook(wordAddr, expected, atomicWaitTimeout(ns)) }
         unsafe { cjw_restore_activity(depth) }
         return status != 2i32
     }

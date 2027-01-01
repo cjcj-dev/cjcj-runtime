@@ -1383,8 +1383,12 @@ func testReenterMonitorAndMtWait(): Unit {
         g_waitSeenNs = 0i64
         cjw_set_atomic_wait_hooks(atomicWaitProbe, atomicNotifyProbe)
         let _ = cjw_wait_word(waitWord, 0u32, 0x7FFFFFFFFFFFFFFFi64)
-        g_hasAtomicWaitHook = 0u8
         check(g_waitSeenNs == -1i64, 103u32)
+        let _ = cjw_wait_word(waitWord, 0u32, -7i64)
+        check(g_waitSeenNs == -1i64, 103u32)
+        let _ = cjw_wait_word(waitWord, 0u32, 0x7FFFFFFFFFFFFFFEi64)
+        check(g_waitSeenNs == 0x7FFFFFFFFFFFFFFEi64, 103u32)
+        g_hasAtomicWaitHook = 0u8
 
         if (!WASM_THREADS) { return }
 
