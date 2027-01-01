@@ -579,6 +579,115 @@ func testJspiFiberPivotAndUnwind(): Unit {
     }
 }
 
+// T8c: a task drained while its parent is inside a fiber or a host suspension
+// runs on the parent's worker and must leave the parent's JSPI state in place.
+var g_nestedRuns: UInt32 = 0u32
+var g_nestedActive: UInt32 = 0u32
+var g_nestedExc: UInt32 = 0u32
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func nestedTask(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    g_nestedRuns += 1u32
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func nestedThrowingTask(_: CPointer<UInt8>, _: UInt32, _: UInt32): Unit {
+    g_nestedRuns += 1u32
+    unsafe { CJ_MCC_ThrowException(g_nestedExc) }
+}
+
+// Start a task and run it from the current frame, as cjw_wait_word does.
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func drainNested(task: CFunc<(CPointer<UInt8>, UInt32, UInt32) -> Unit>): Unit {
+    unsafe {
+        let _ = CJ_MCC_NewCJThreadNoReturn(UInt32(CPointer<Unit>(task).toUIntNative()), 0u32, 0u32, 0u32)
+        let _ = cjw_sched_drain_one()
+    }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiDrainImport(_: CPointer<Unit>): Unit {
+    drainNested(nestedTask)
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiDrainThrowImport(_: CPointer<Unit>): Unit {
+    drainNested(nestedThrowingTask)
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiDrainInFiberBody(fiber: UInt32, _: CPointer<Unit>): Unit {
+    g_jspiFiberAddr = fiber
+    drainNested(nestedTask)
+    g_nestedActive = unsafe { cjw_active_fiber() }
+    unsafe { cjw_jspi_fiber_call(fiber, jspiImportNormal, CPointer<Unit>()) }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiInvokeDrainThrowImport(data: CPointer<Unit>): Unit {
+    unsafe { cjw_jspi_fiber_call(UInt32(data.toUIntNative()), jspiDrainThrowImport, CPointer<Unit>()) }
+}
+
+@C
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func jspiCatchDrainThrowBody(fiber: UInt32, _: CPointer<Unit>): Unit {
+    let ok = unsafe { cjw_call_catching(jspiInvokeDrainThrowImport, CPointer<Unit>(wasmMemPtr(fiber))) }
+    g_jspiCaughtInFiberOk = if (!ok) { 1u32 } else { 0u32 }
+    g_jspiCaughtInFiberExc = unsafe { cjw_inflight_exception() }
+    unsafe { CJ_MCC_EndCatch() }
+}
+
+@NoHeapAlloc
+@NoStackGrow
+@OverflowWrapping
+func testJspiNestedTask(): Unit {
+    if (WASM_THREADS) { return }
+    unsafe {
+        let hostSp = cjw_wasm_sp()
+        g_nestedRuns = 0u32
+
+        // 1. Host suspension: another export drains a task before the import returns.
+        cjw_jspi_call(jspiDrainImport, CPointer<Unit>())
+        check(g_nestedRuns == 1u32 && cjw_wasm_sp() == hostSp, 104u32)
+
+        // 2. Fiber: wait for a task, then suspend the fiber.
+        cjw_jspi_entry(jspiDrainInFiberBody, CPointer<Unit>())
+        check(g_nestedRuns == 2u32 && g_nestedActive == g_jspiFiberAddr, 105u32)
+        check(cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 106u32)
+
+        // 3. The task throws through a fiber import. The fiber gets the exception.
+        let ti = makeTypeInfo(CJW_KIND_CLASS, 16u32, 0u32)
+        g_nestedExc = CJ_MCC_NewObject(ti, 16u32)
+        g_jspiCaughtInFiberOk = 0u32
+        g_jspiCaughtInFiberExc = 0u32
+        cjw_jspi_entry(jspiCatchDrainThrowBody, CPointer<Unit>())
+        check(g_nestedRuns == 3u32 && g_jspiCaughtInFiberOk == 1u32 && g_jspiCaughtInFiberExc == g_nestedExc, 107u32)
+        check(cjw_inflight_exception() == 0u32 && cjw_active_fiber() == 0u32 && cjw_wasm_sp() == hostSp, 108u32)
+    }
+}
+
 // T9: TypeInfo subtyping, PackageInit, Mutex/Future, Atomics, cabi_realloc, compiler-rt math
 @NoHeapAlloc
 @NoStackGrow
@@ -677,6 +786,7 @@ public func rt_wasm_run_all_tests(): Int32 {
         testGcShadowRootsAndExportHandles()
         testExceptions()
         testJspiFiberPivotAndUnwind()
+        testJspiNestedTask()
         testTypeInfoSyncAndMath()
         testTypeInfoSameTypeAndBounds()
         testP3DeadlineSaturation()

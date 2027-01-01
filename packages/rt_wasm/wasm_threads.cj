@@ -1364,7 +1364,10 @@ struct CjwTaskScope {
     var taskAddr: UInt32 = 0u32
     var parentDepth: UInt32 = 0u32
     var parentAddr: UInt32 = 0u32
-    var parentTop: UInt32 = 0u32
+    var parentTop: UInt32 = 0u32 // Offset 12 is published as the parent's root top.
+    var parentFiber: UInt32 = 0u32
+    var parentSuspension: UInt32 = 0u32
+    var parentSync: UInt32 = 0u32
 }
 
 @C
@@ -1391,11 +1394,17 @@ func finishTaskThunk(data: CPointer<Unit>, unwinding: Bool): Unit {
     if (unwinding && sc.parentAddr != 0u32 && tExc != 0u32) {
         wasmWriteU32(sc.parentAddr + CJW_CTX_IN_FLIGHT_EXC_OFF, tExc)
     }
+    let unwindExc = if (unwinding) { workerGet(WORKER_UNWIND_EXC) } else { 0u32 }
     unsafe {
         cjw_thread_detach()
         free(CPointer<Unit>(taskPtr))
     }
     if (sc.parentAddr != 0u32) {
+        // Detach cleared the worker's JSPI state, but it belongs to the parent frames.
+        workerSet(WORKER_ACTIVE_FIBER, sc.parentFiber)
+        workerSet(WORKER_HOST_SUSPENSION, sc.parentSuspension)
+        workerSet(WORKER_SYNC_FIBER, sc.parentSync)
+        workerSet(WORKER_UNWIND_EXC, unwindExc)
         workerSet(WORKER_CONTEXT, sc.parentAddr)
         workerSet(WORKER_ROOT, sc.parentTop)
         wasmWriteU32(sc.parentAddr + CJW_CTX_ROOT_TOP_OFF, unsafe { cjw_root_top_addr() })
@@ -1411,6 +1420,9 @@ func runTask(taskAddr: UInt32): Unit {
     scope.taskAddr = taskAddr
     scope.parentAddr = workerGet(WORKER_CONTEXT)
     scope.parentTop = workerGet(WORKER_ROOT)
+    scope.parentFiber = workerGet(WORKER_ACTIVE_FIBER)
+    scope.parentSuspension = workerGet(WORKER_HOST_SUSPENSION)
+    scope.parentSync = workerGet(WORKER_SYNC_FIBER)
     let curCtx = workerGet(WORKER_CONTEXT)
     if (curCtx != 0u32) {
         scope.parentDepth = unsafe { cjw_park_activity() }
