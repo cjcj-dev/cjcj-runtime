@@ -300,27 +300,6 @@ public func netSchdfdRegisterAndNetpollAdd(fd: Int32): Int32 {
     return registerEntry(fd, true)
 }
 
-// `CJ_SchdfdPdPut`
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netSchdfdPdPut(fd: Int32, pd: UInt64): Int32 {
-    let entry = getSchdfdEntry(fd, false)
-    let rc = schdfdPin(entry)
-    if (rc != 0i32) { return rc }
-    atomicStoreReleaseU64(netU64Ptr(entry + FD_OFF_PD), pd)
-    schdfdDropRef(entry)
-    return 0i32
-}
-
-// `CJ_SchdfdPdRemove`
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func netSchdfdPdRemove(fd: Int32): UInt64 {
-    let entry = getSchdfdEntry(fd, false)
-    if (schdfdPin(entry) != 0i32) { return 0u64 }
-    let pd = atomicExchangeU64(netU64Ptr(entry + FD_OFF_PD), 0u64)
-    schdfdDropRef(entry)
-    return pd
-}
-
 // The native SchdfdWakeall entry takes the descriptor record already
 // owned by its caller. WakeallFd below is the separate fd-based API.
 @C

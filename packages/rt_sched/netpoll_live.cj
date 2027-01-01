@@ -259,11 +259,6 @@ func ensureSchNetpoll(sch: UInt64): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveScheduleNetpollInit(): Int32 {
-    return 0i32
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveSchdpollInit(): UInt64 {
     let sch = tlsGetSchedule()
     if (sch != 0u64) { let _ = ensureSchNetpoll(sch) }
@@ -423,13 +418,6 @@ public func schedSocketPollWait(pd: UInt64, ev: Int32, timeoutMask: UInt64): Boo
     let parkFn: CFunc<(UInt64, UInt64) -> UInt64> = schedTrampPollWaitPark
     let _ = schedLiveCJThreadPark(UInt64(CPointer<Unit>(parkFn).toUIntNative()), 0u32, addr)
     return memCasU64(p, PD_READY, PD_NOWAIT) == PD_READY && (memLdU32(flags, MEMORY_ORDER_ACQUIRE) & bit) == 0u32
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveSchdpollReady(pd: UInt64, evType: Int32, ioReady: Bool): UInt64 {
-    if (pd == 0u64) { return 0u64 }
-    if (!ioReady) { return schedSocketPollCancel(pd, evType, true) }
-    return pollUnblock(pd, evType, true)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec

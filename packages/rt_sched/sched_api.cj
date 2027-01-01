@@ -414,20 +414,6 @@ public func schedLiveLogRegister(logFn: UInt64, enable: Bool, level: Int32): UIn
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveLogInfoWritable(): Bool {
-    return g_logLevel >= 1u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveLogWrite(level: Int32, errCode: UInt32, fileName: UInt64, line: UInt16, fmt: UInt64): UInt64 {
-    let _ = errCode; let _ = fileName; let _ = line; let _ = fmt
-    if (level == 4i32) {
-        let _ = rtHook(SCHED_HOOK_ABORT, 0u64, 0u64, 0u64, 0u64)
-    }
-    return 0u64
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveRegisterEventHandler(postTask: UInt64, higherPrio: UInt64): UInt64 {
     let mgr = ensureMgr()
     rawWriteU64(mgr + MGR_OFF_POST_TASK_FN, postTask)

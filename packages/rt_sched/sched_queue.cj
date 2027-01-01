@@ -44,13 +44,6 @@ func schGlobalQueuePushOne(sch: UInt64, cjt: UInt64): Int32 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-public func schedLiveScheduleGlobalWrite(listPtr: UInt64, num: UInt32): Int32 {
-    if (listPtr == 0u64 || num == 0u32) { return 0i32 }
-    injectRuns(listPtr, UInt64(num), 0u64)
-    return 0i32
-}
-
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func procGlobalRead(sch: UInt64, proc: UInt64, batch: Bool): UInt64 {
     if (memLdU64(u64ToU64Ptr(sch + SCH_OFF_RUNQ_NUM), MEMORY_ORDER_ACQUIRE) == 0u64) {
         return 0u64

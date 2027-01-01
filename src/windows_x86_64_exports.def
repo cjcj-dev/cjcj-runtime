@@ -438,13 +438,10 @@ EXPORTS
     ; Scheduler, socket, metadata and barrier ABI
     AddHandlerToSignalStack
     CJ_CJThreadGetHandle
-    CJ_CJThreadResched
     CJ_CJThreadStackGuardGet
     CJ_GGetTlsFunc DATA
     CJ_GPageSize DATA
     CJ_GScheduleManager DATA
-    CJ_LogInfoWritable
-    CJ_LogWrite
     CJ_MCC_AddSignalHandler
     CJ_MCC_AssignLocalGeneric
     CJ_MCC_GetAllocatedLocalObjectSize
@@ -456,47 +453,16 @@ EXPORTS
     CJ_MCC_RemoveSignalHandler
     CJ_MRT_EnterBlockingSyscall
     CJ_MRT_ExitBlockingSyscall
-    CJ_NetpollAdd
-    CJ_NetpollCreate
-    CJ_NetpollDel
-    CJ_NetpollExit
-    CJ_NetpollWait
-    CJ_ProcessorLocalWrite
-    CJ_ProcessorWake
     CJ_SchdfdDeregister
     CJ_SchdfdInit
-    CJ_SchdfdLock
-    CJ_SchdfdNetpollAdd
-    CJ_SchdfdPdPut
-    CJ_SchdfdPdRemove
     CJ_SchdfdRegister
     CJ_SchdfdRegisterAndNetpollAdd
-    CJ_SchdfdUnlock
     CJ_SchdfdWait
-    CJ_SchdfdWaitInlock
-    CJ_SchdfdWaitInlockTimeout
     CJ_SchdfdWaitTimeout
     CJ_SchdfdWakeAll
-    CJ_SchdpollAcquire
-    CJ_SchdpollAdd
-    CJ_SchdpollDel
-    CJ_SchdpollInit
-    CJ_SchdpollNotifyAdd
-    CJ_SchdpollNotifyDel
-    CJ_SchdpollReady
-    CJ_SchdpollWait
-    CJ_ScheduleGlobalWrite
-    CJ_ScheduleNetpollInit
     CJ_SchedulePreemptCheck
-    CJ_SemaAcquire
-    CJ_SemaDelete
-    CJ_SemaNew
-    CJ_SemaRelease
     CJ_SyscallEnter
     CJ_SyscallExit
-    CJ_TimerNew
-    CJ_TimerRelease
-    CJ_TimerTryStop
     RegisterArkVMInRuntime
     RemoveHandlerFromSignalStack
     _CGP6rt_netifHv
