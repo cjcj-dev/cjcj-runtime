@@ -11,6 +11,7 @@ cp "$root/tests/soundness/atomics_and_hooks.cj" "$build/src/packages/rt_asm/src/
 cp "$root/tests/soundness/scheduler.cj" "$build/src/packages/rt_sched/"
 cp "$root/tests/soundness/checks.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/lifecycle.cj" "$build/src/packages/rt_api/src/"
+cp "$root/tests/soundness/future_broadcast.cj" "$build/src/packages/rt_api/src/"
 cp "$root/tests/soundness/close.cj" "$build/src/packages/rt_net/src/"
 cp "$root/tests/soundness/demangle_checks.cj" "$build/src/packages/rt_eh/src/"
 cp "$root/tests/soundness/spinner.cj" "$build/src/packages/rt_sync/src/"
@@ -327,6 +328,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     nameCatalogOrder interfaceListGrowth \
     ehTableZgcRoot lsdaCleanupAndEncoding stackGuardPreemptPreserve \
     sockBufDoubleClose osAddrWaitTimeout semMultiPermit \
+    futureBroadcastNative futureBroadcastNativeActive futureBroadcastManaged futureBroadcastMixed \
     multiDsoPendingInit timBuildOwnerLogicalTid qualNameNoArenaLeak \
     stackGuardDeepRearm loaderSubPkgNoArenaLeak poisonPreservesCarrierContext \
     rtApplyOffHeapRootNode enumCtorConcurrentParse timGenericDescGrowth \

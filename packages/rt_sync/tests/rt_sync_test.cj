@@ -30,6 +30,7 @@ import rt_sys.{
     sysMunmap,
     sysMprotect,
     sysNanosleep,
+    sysSchedYield,
     VMEM_PROT_NONE,
     VMEM_PROT_RW,
     VMEM_MAP_PRIVATE,
@@ -199,33 +200,29 @@ func testFutureTimeoutAndNotifyAll(): Unit {
     check("FutureWait(10ms) timed out cleanly", !syncFutureIsComplete(fut))
     check("FutureWait(10ms) waited >= 5ms", elapsed >= 5_000_000u64)
 
-    // Spawn 3 waiters, then notifyAll from producer thread
-    let wokenAddr = fut + 256u64
-    rawWriteU64(wokenAddr, 0u64)
-    let mtx = fut + 512u64
-    let _ = syncMutexInit(mtx)
-
-    let waiters = ArrayList<Future<Unit>>()
+    // A timeout can also observe COMPLETE. Count only returns before the deadline.
+    let node = atomicLoadAcquireU64(syncAddrToU64Ptr(fut + CJ_FUTURE_OFF_WAIT_NATIVE))
+    let waiters = ArrayList<Future<Bool>>()
     var i: Int64 = 0
     while (i < 3) {
         waiters.add(spawn {
+            let start = syncMonotonicNanos()
             syncFutureWait(fut, 5_000_000_000)
-            if (syncFutureIsComplete(fut)) {
-                syncMutexLock(mtx)
-                rawWriteU64(wokenAddr, rawReadU64(wokenAddr) + 1u64)
-                syncMutexUnlock(mtx)
-            }
+            syncMonotonicNanos() - start < 5_000_000_000u64 && syncFutureIsComplete(fut)
         })
         i = i + 1
     }
-    syncSleepNanos(15_000_000) // 15ms so waiters park
+    let readyBy = syncMonotonicNanos() + 2_000_000_000u64
+    while (syncNodeBusyCount(node) != 3u32 && syncMonotonicNanos() < readyBy) {
+        sysSchedYield()
+    }
+    check("three concurrent future waiters", syncNodeBusyCount(node) == 3u32)
     syncFutureNotifyAll(fut)
     for (w in waiters) {
-        w.get()
+        check("future waiter notified before timeout", w.get())
     }
     check("FutureIsComplete == true after NotifyAll", syncFutureIsComplete(fut))
-    checkEqU64("all 3 future waiters woke", rawReadU64(wokenAddr), 3u64)
-
+    syncNodeFree(node)
     let _ = sysMunmap(fut, 4096u64)
 }
 

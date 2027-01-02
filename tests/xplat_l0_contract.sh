@@ -107,7 +107,7 @@ declare -a MATRIX=(
 
 for row in "${MATRIX[@]}"; do
     IFS='|' read -r name target asm <<< "$row"
-    out="$(mktemp -d "/tmp/cjcj-xplat-l0.${name}.XXXXXX")"
+    out="$(mktemp -d "${TMPDIR:-/tmp}/cjcj-xplat-l0.${name}.XXXXXX")"
     CANGJIE_HOME="${CANGJIE_HOME:?}" bash "$ROOT_DIR/scripts/build_script.sh" global-asm SOURCE="$ASM_DIR/asm/$asm" OUTPUT="$out/rt_asm.o" CLANG="$CLANG" \
         LAYOUT=ON PACKAGE_IR=ON ARCH="${target%%-*}" OS="${name%%-*}" TRIPLE="$target"
     "$NM" -gj --defined-only "$out/rt_asm.o" > "$out/symbols"
@@ -138,18 +138,14 @@ for row in "${MATRIX[@]}"; do
     if grep -E '^_?__(atomic_|aarch64_)' "$out/undefined"; then
         fail "$name requires external atomic support"
     fi
-    "$CJC" --freestanding --target="$target" -Woff unused -O2 \
-        -p "$ASM_DIR" --output-type=staticlib -o "$out/librt_asm.a"
-    "$CJC" --freestanding --target="$target" -Woff unused -O2 \
-        -p "$SYS_DIR" --import-path "$out" --output-type=staticlib -o "$out/librt_sys.a"
-    "$CJC" --freestanding --target="$target" -Woff unused -O2 \
-        -p "$ROOT_DIR/packages/rt_mem/src" --import-path "$out" \
-        --output-type=staticlib -o "$out/librt_mem.a"
-    "$CJC" --freestanding --target="$target" -Woff unused -O2 \
-        -p "$ROOT_DIR/packages/rt_obj" --import-path "$out" \
-        --output-type=staticlib -o "$out/librt_obj.a"
+    for pkg in rt_asm rt_sys rt_mem rt_obj rt_sched rt_sync; do
+        src="$ROOT_DIR/packages/$pkg"
+        if [[ -d "$src/src" ]]; then src="$src/src"; fi
+        "$CJC" --freestanding --target="$target" -Woff unused -O2 -j"${CJCJ_CJC_JOBS:-4}" \
+            -p "$src" --import-path "$out" --output-type=staticlib -o "$out/lib$pkg.a"
+    done
     rm -rf "$out"
-    printf 'XPLAT_L0 target=%s assembly=PASS rt_asm=PASS rt_sys=PASS rt_mem=PASS rt_obj=PASS\n' "$name"
+    printf 'XPLAT_L0 target=%s assembly=PASS rt_asm=PASS rt_sys=PASS rt_mem=PASS rt_obj=PASS rt_sched=PASS rt_sync=PASS\n' "$name"
 done
 
 printf 'XPLAT_L0_CONTRACT PASS targets=5 guards=PASS\n'
