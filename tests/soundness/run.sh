@@ -347,7 +347,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     widthControllerAndDisarm iouringUserDataAndDrain \
     syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs \
     enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap \
-    zgcArrayCopyBatchAndRemset zgcMarkStackReuseAndRingCount \
+    zgcArrayCopyBatchAndRemset zgcMarkStackReuseAndRingCount zgcArrayCopyUnalignedAndFallbackBounds \
     demanglePrefixNestedAndTimeoutSaturation cmdArgsRetainRetiredBuffers netSockStrToNetTypeNulBounds \
     loaderIsTupleTypeOfNullGuards zgcDynamicTenuringNoOverflow \
     schedConfigKeysAndDecimalOverflow prettyOrderPrefixBufferBounds darwinBroadcastSocketOption \

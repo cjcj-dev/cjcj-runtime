@@ -1954,3 +1954,126 @@ func zgcMarkStackReuseAndRingCount(): Int32 {
     if (zMarkPrefetchRingTake(ring) != 0u64) { return 28i32 }
     return 0i32
 }
+
+// Regression test:
+//  1. Unaligned zMccArrayCopyRef crossing a granule boundary must fall back
+//     cleanly instead of looping forever on toBoundary == 0.
+//  2. Fallback backward zMccArrayCopyStruct with truncated srcSize (both
+//     srcSize < stride and non-multiple srcSize = 2*stride + 8) must never
+//     read or overwrite past srcSize.
+@C
+@OverflowWrapping
+func zgcArrayCopyUnalignedAndFallbackBounds(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let meta = vmemCommitAnon(4096u64)
+    let plainBuf = vmemCommitAnon(4096u64)
+    if (meta == 0u64 || plainBuf == 0u64) { return 2i32 }
+
+    let objTi = meta
+    let refArrTi = meta + 256u64
+    let structTi = meta + 512u64
+    let structArrTi = meta + 768u64
+
+    zSt8(objTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(objTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    zSt8(refArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(refArrTi + UInt64(TI64_SUPER_OFFSET), objTi)
+    zSt32(refArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+
+    // 16-byte struct: word 0 = ref, word 1 = scalar.
+    zSt8(structTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_STRUCT)) & 0xFFu64)
+    zSt8(structTi + UInt64(TI64_FLAG_OFFSET), UInt64(TYPE_FLAG_HAS_REF_FIELD))
+    zSt32(structTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+    zSt(structTi + UInt64(TI64_GCTIB_OFFSET), GCTIB_INLINE_SIGN_BIT | 1u64)
+
+    zSt8(structArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(structArrTi + UInt64(TI64_SUPER_OFFSET), structTi)
+    zSt32(structArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 16u64)
+
+    let refA = zMccNewObject(objTi, 32u32)
+    let refB = zMccNewObject(objTi, 32u32)
+    let structArr = zMccNewArray(structArrTi, 4)
+    // Large ref array (> 1 granule = 2 MiB) guaranteed to span a granule boundary.
+    let granuleBytes = 1u64 << (zGranuleShift(h) & 63u64)
+    let nElems = Int64((granuleBytes >> 3u64) + 128u64)
+    let bigArr = zMccNewObjArray(refArrTi, nElems)
+    if (refA == 0u64 || refB == 0u64 || structArr == 0u64 || bigArr == 0u64) {
+        let _ = vmemRelease(plainBuf, 4096u64)
+        let _ = vmemRelease(meta, 4096u64)
+        return 3i32
+    }
+
+    let cfg = zColor(h)
+    let goodA = cfg.storeGood(ZAddress.make(refA)).raw
+    let goodB = cfg.storeGood(ZAddress.make(refB)).raw
+    var rc = 0i32
+
+    // 1. Unaligned zMccArrayCopyRef straddling a granule boundary (forward & backward).
+    let arrBase = bigArr + UInt64(ARRAY_HEADER_SIZE)
+    let base = zLd(h + ZH_HEAP_BASE)
+    let firstBoundary = base + zAlign((arrBase + 128u64) - base, granuleBytes)
+    let dstUnaligned = firstBoundary - 4u64
+    let srcUnaligned = firstBoundary - 68u64
+    zStRel(srcUnaligned, goodA)
+    zStRel(srcUnaligned + 8u64, goodB)
+    zStRel(dstUnaligned, 0u64)
+    zStRel(dstUnaligned + 8u64, 0u64)
+    let _ = zMccArrayCopyRef(bigArr, dstUnaligned, 16u64, bigArr, srcUnaligned, 16u64)
+    if (zLdAcq(dstUnaligned) != goodA || zLdAcq(dstUnaligned + 8u64) != goodB) {
+        rc = 10i32
+    }
+    if (rc == 0i32) {
+        // Overlapping backward unaligned copy crossing the granule boundary.
+        let srcBwd = firstBoundary - 12u64
+        zStRel(srcBwd, goodB)
+        zStRel(srcBwd + 8u64, goodA)
+        let _ = zMccArrayCopyRef(bigArr, dstUnaligned, 16u64, bigArr, srcBwd, 16u64)
+        if (zLdAcq(dstUnaligned) != goodB || zLdAcq(dstUnaligned + 8u64) != goodA) {
+            rc = 11i32
+        }
+    }
+
+    // 2. Fallback backward zMccArrayCopyStruct (plain->plain) with truncated srcSize.
+    if (rc == 0i32) {
+        let sentinel0: UInt64 = 0xCAFE_BABE_1234_5678u64
+        let sentinel1: UInt64 = 0xFEED_FACE_8765_4321u64
+        zSt(plainBuf + 0u64, refA)
+        zSt(plainBuf + 8u64, 0x1111u64)
+        zSt(plainBuf + 16u64, refB)
+        zSt(plainBuf + 24u64, 0x2222u64)
+        zSt(plainBuf + 32u64, refA)
+        zSt(plainBuf + 40u64, 0x3333u64)
+        zSt(plainBuf + 48u64, sentinel0)
+        zSt(plainBuf + 56u64, sentinel1)
+
+        // srcSize = 40 (2 * 16 + 8): must copy elements 1 and 0 only, never clobbering +48/+56.
+        let _ = zMccArrayCopyStruct(structArr, plainBuf + 16u64, 40u64, structArr, plainBuf, 40u64)
+        if (zLd(plainBuf + 48u64) != sentinel0 || zLd(plainBuf + 56u64) != sentinel1) {
+            rc = 21i32
+        } else if (zLd(plainBuf + 16u64) != refA || zLd(plainBuf + 24u64) != 0x1111u64 ||
+            zLd(plainBuf + 32u64) != refB || zLd(plainBuf + 40u64) != 0x2222u64) {
+            rc = 22i32
+        }
+    }
+
+    // 3. Fallback backward zMccArrayCopyStruct with srcSize < stride must be a no-op.
+    if (rc == 0i32) {
+        let guard0: UInt64 = 0xABCD_0001_0002_0003u64
+        let guard1: UInt64 = 0xDCBA_0004_0005_0006u64
+        zSt(plainBuf + 128u64, refA)
+        zSt(plainBuf + 136u64, 0x4444u64)
+        zSt(plainBuf + 136u64 + 8u64, guard0)
+        zSt(plainBuf + 136u64 + 16u64, guard1)
+        let _ = zMccArrayCopyStruct(structArr, plainBuf + 132u64, 8u64, structArr, plainBuf + 128u64, 8u64)
+        if (zLd(plainBuf + 144u64) != guard0 || zLd(plainBuf + 152u64) != guard1) {
+            rc = 23i32
+        }
+    }
+
+    let _ = vmemRelease(plainBuf, 4096u64)
+    let _ = vmemRelease(meta, 4096u64)
+    return rc
+}

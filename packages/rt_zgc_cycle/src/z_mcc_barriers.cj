@@ -1485,7 +1485,7 @@ public func zMccArrayCopyRef(dstObj: UInt64, dstField: UInt64, dstSize: UInt64,
     let isLocal = zIsLocalAddress(dstObj) || zIsLocalAddress(srcObj)
     // Classify both complete spans once. Aggregate heap bounds can include
     // gaps or a bootstrap arena, so use only the bound heap's own range.
-    if (!isLocal) {
+    if (!isLocal && ((dstField | srcField) & 7u64) == 0u64) {
         let h = zRuntimeBoundHeap()
         if (zRangeInBoundHeap(h, dstField, copyBytes) && zRangeInBoundHeap(h, srcField, copyBytes)) {
             if (backward) {
@@ -1651,7 +1651,8 @@ func zArrayCopyStructHeapInline(h: UInt64, dstField: UInt64, srcField: UInt64,
 
     // Backward overlapping inline-GCTIB struct loop (high-to-low per element and per slot).
     var lastOff: UInt64 = 0u64
-    while (lastOff + stride <= totalBytes - stride) {
+    let maxLast = totalBytes - stride
+    while (maxLast - lastOff >= stride) {
         lastOff = lastOff + stride
     }
     var off = lastOff
