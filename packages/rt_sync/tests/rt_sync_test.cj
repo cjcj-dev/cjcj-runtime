@@ -10,6 +10,8 @@ import rt_asm.{
     asmSyncHookCall
 }
 import rt_sync.*
+@When[os == "Linux"]
+import rt_sched.schedSetVdsoClock
 import rt_mem.{
     rawReadU64,
     rawWriteU64,
@@ -21,6 +23,9 @@ import rt_mem.{
     MEMORY_ORDER_ACQUIRE
 }
 import rt_sys.{
+    KernelTimespec,
+    SYS_CLOCK_MONOTONIC,
+    sysClockMonotonicNanos,
     sysMmap,
     sysMunmap,
     sysMprotect,
@@ -148,6 +153,35 @@ func testMutexReentrantAndContended(): Unit {
     check("mutex unlocked after stress", !syncMutexCheckStatus(mtx))
 
     let _ = sysMunmap(page, 4096u64)
+}
+
+@When[os == "Linux"]
+@C
+func fixedClock(id: Int32, ts: CPointer<KernelTimespec>): Int32 {
+    if (id != SYS_CLOCK_MONOTONIC) { return -1i32 }
+    unsafe { ts.write(KernelTimespec.fromNanos(12345678901u64)) }
+    return 0i32
+}
+
+@When[os == "Linux"]
+@C
+func unavailableClock(_: Int32, _: CPointer<KernelTimespec>): Int32 { return -1i32 }
+
+@When[os == "Linux"]
+func testSyncClock(): Unit {
+    let fixed: CFunc<(Int32, CPointer<KernelTimespec>) -> Int32> = fixedClock
+    let failed: CFunc<(Int32, CPointer<KernelTimespec>) -> Int32> = unavailableClock
+    let _ = schedSetVdsoClock(UInt64(CPointer<Unit>(fixed).toUIntNative()))
+    let now = syncMonotonicNanos()
+    let _ = schedSetVdsoClock(UInt64(CPointer<Unit>(failed).toUIntNative()))
+    var ts = KernelTimespec()
+    let ptr = unsafe { CPointer<KernelTimespec>(inout ts) }
+    let before = sysClockMonotonicNanos(ptr)
+    let fallback = syncMonotonicNanos()
+    let after = sysClockMonotonicNanos(ptr)
+    let _ = schedSetVdsoClock(0u64)
+    checkEqU64("sync deadlines use the scheduler clock", now, 12345678901u64)
+    check("sync clock failure falls back to monotonic time", before > 0u64 && before <= fallback && fallback <= after)
 }
 
 func testFutureTimeoutAndNotifyAll(): Unit {
@@ -882,6 +916,8 @@ func testSyncThreadObjectNanoTimeAndWqWrappers(): Unit {
 }
 
 main(): Int64 {
+    @When[os == "Linux"]
+    let _ = testSyncClock()
     testAsmSyncHookCallArgumentPassing()
     testMutexReentrantAndContended()
     testFutureTimeoutAndNotifyAll()

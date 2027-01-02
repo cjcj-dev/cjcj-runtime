@@ -12,6 +12,10 @@
 package rt_sync
 
 import rt_asm.cjTrap
+@When[os == "Linux"]
+import rt_sched.schedMonotonicNanos
+@When[os != "Linux"]
+import rt_sys.sysClockMonotonicNanos
 import rt_sched.{
     schedCarrierWait, schedOnWorker, schedLiveThreadId, schedLiveTimerSleep,
     schedLiveWaitqueuePark, schedLiveWaitqueueWakeOne, schedLiveWaitqueueWakeAll,
@@ -23,7 +27,6 @@ import rt_sys.{
     osAddrWaitTimed32,
     osAddrWakeOne32,
     osAddrWakeAll32,
-    sysClockMonotonicNanos,
     sysNanosleep,
     sysSchedYield,
     sysWrite,
@@ -148,7 +151,7 @@ func semAcquireImpl(node: UInt64, tid: UInt64, allowStarved: Bool): Unit {
             if (atomicLoadU32(semPtr, MEMORY_ORDER_SEQ_CST) == 0u32) {
                 let _ = parkOnSequence(semPtr, 0u32, 0)
             } else {
-                wakeSequence(semPtr, true)
+                wakeSequence(semPtr, true, true)
                 let _ = schedLiveTimerSleep(0)
             }
         }
@@ -164,7 +167,7 @@ func semAcquireImpl(node: UInt64, tid: UInt64, allowStarved: Bool): Unit {
         if (atomicLoadU32(semPtr, MEMORY_ORDER_ACQUIRE) == 0u32) {
             let _ = osAddrWait32(semPtr, 0u32, 0u64)
         } else {
-            wakeSequence(semPtr, true)
+            wakeSequence(semPtr, true, true)
             sysSchedYield()
         }
     }
@@ -188,7 +191,7 @@ func semRelease(node: UInt64): Unit {
     let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(semPtr, 1u32)
     if (atomicLoadU32(wPtr, MEMORY_ORDER_SEQ_CST) > 0u32) {
-        wakeSequence(semPtr, false)
+        wakeSequence(semPtr, false, true)
     }
 }
 
@@ -197,7 +200,14 @@ func semRelease(node: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: Int64): Bool {
     if (schedOnWorker()) { return parkOnSequence(uaddr, expected, timeoutNs) }
-    if (atomicLoadU32(uaddr, MEMORY_ORDER_SEQ_CST) != expected) { return true }
+    // Register before the final sequence check. A notifier that misses this
+    // increment has already advanced the sequence, so we cannot sleep on it.
+    let waiters = syncAddrToU32Ptr(UInt64(uaddr.toUIntNative()) + SYNC_NODE_OFF_WAITERS)
+    if (atomicFetchAddU32(waiters, 1u32) == !0u32) { cjTrap() }
+    if (atomicLoadU32(uaddr, MEMORY_ORDER_SEQ_CST) != expected) {
+        let _ = atomicFetchSubU32(waiters, 1u32)
+        return true
+    }
     let srTok = syncEnterSaferegion()
     if (g_nativeCarriers) { schedCarrierWait(true) }
     var ok = true
@@ -208,11 +218,19 @@ func futexWaitMaybeTimed(uaddr: CPointer<UInt32>, expected: UInt32, timeoutNs: I
         let rc = unsafe { osAddrWaitTimed32(uaddr, expected, CPointer<KernelTimespec>(inout ts)) }
         ok = rc != -SYS_ETIMEDOUT
     }
+    let _ = atomicFetchSubU32(waiters, 1u32)
     if (g_nativeCarriers) { schedCarrierWait(false) }
     syncLeaveSaferegion(srTok)
     return ok
 }
 
+@When[os == "Linux"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func syncMonotonicNanos(): UInt64 {
+    return UInt64(schedMonotonicNanos())
+}
+
+@When[os != "Linux"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func syncMonotonicNanos(): UInt64 {
     var ts = KernelTimespec()
@@ -602,7 +620,6 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
     atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32, MEMORY_ORDER_SEQ_CST)
     atomicFenceSeqCst()
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
-    let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     while (!syncFutureIsComplete(futureAddr)) {
@@ -617,9 +634,7 @@ public func syncFutureWait(futureAddr: UInt64, timeoutNs: Int64): Unit {
             let remU64 = deadline - now
             rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
         }
-        if (atomicFetchAddU32(wPtr, 1u32) == !0u32) { cjTrap() }
         let ok = futexWaitMaybeTimed(seqPtr, seq, rem)
-        let _ = atomicFetchSubU32(wPtr, 1u32)
         if (!ok && timeoutNs > 0 && syncMonotonicNanos() >= deadline) {
             break
         }
@@ -641,15 +656,7 @@ public func syncFutureNotifyAll(futureAddr: UInt64): Unit {
         return
     }
     let node = atomicLoadAcquireU64(syncAddrToU64Ptr(futureAddr + CJ_FUTURE_OFF_WAIT_NATIVE))
-    if (node != 0u64) {
-        let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
-        // Publish the new generation before checking sleepers. A late
-        // waiter checks it after registering and never sleeps on the old one.
-        let _ = atomicFetchAddU32(seqPtr, 1u32)
-        if (atomicLoadU32(syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS), MEMORY_ORDER_SEQ_CST) != 0u32) {
-            wakeSequence(seqPtr, true)
-        }
-    }
+    condNotifyNode(node, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -727,11 +734,9 @@ func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool
         return nanos < timeoutNs
     }
     let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
-    let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     let seqBefore = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
-    if (atomicFetchAddU32(wPtr, 1u32) == !0u32) { cjTrap() }
 
     // Release mutex completely before parking
     syncMutexUnlockCount(mutexAddr, savedCount)
@@ -760,8 +765,6 @@ func condWaitOnNode(mutexAddr: UInt64, waitNode: UInt64, timeoutNs: Int64): Bool
             break
         }
     }
-    let _ = atomicFetchSubU32(wPtr, 1u32)
-
     // Re-acquire mutex with original reentrant depth before returning
     syncMutexLockCount(mutexAddr, savedCount)
     let _ = atomicFetchSubU32(busyPtr, 1u32)
@@ -777,14 +780,11 @@ func condNotifyNode(waitNode: UInt64, wakeAll: Bool): Unit {
         return
     }
     let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
-    let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
     let _ = atomicFetchAddU32(seqPtr, 1u32)
-    if (atomicLoadU32(wPtr, MEMORY_ORDER_ACQUIRE) > 0u32) {
-        if (wakeAll) {
-            wakeSequence(seqPtr, true)
-        } else {
-            wakeSequence(seqPtr, false)
-        }
+    // Both kinds of waiter pin the node before sampling the generation.
+    if (atomicLoadU32(syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY), MEMORY_ORDER_SEQ_CST) != 0u32) {
+        let waiters = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
+        wakeSequence(seqPtr, wakeAll, atomicLoadU32(waiters, MEMORY_ORDER_SEQ_CST) != 0u32)
     }
 }
 
@@ -1032,7 +1032,6 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
     atomicStoreU32(syncAddrToU32Ptr(futureAddr + CJ_FUTURE_OFF_WQ_INIT), 1u32, MEMORY_ORDER_SEQ_CST)
     atomicFenceSeqCst()
     let seqPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_FUTEX)
-    let wPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(node + SYNC_NODE_OFF_BUSY)
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     while (true) {
@@ -1052,10 +1051,8 @@ public func syncFutureWaitSafe(futureHandleSlot: UInt64, timeoutNs: Int64): Unit
             let remU64 = deadline - now
             rem = if (remU64 > 0x7FFF_FFFF_FFFF_FFFFu64) { 0x7FFF_FFFF_FFFF_FFFFi64 } else { Int64(remU64) }
         }
-        if (atomicFetchAddU32(wPtr, 1u32) == !0u32) { cjTrap() }
         // Only off-heap `seqPtr` / scratch timespec are touched while in saferegion.
         let ok = futexWaitMaybeTimed(seqPtr, seq, rem)
-        let _ = atomicFetchSubU32(wPtr, 1u32)
         if (!ok && timeoutNs > 0 && syncMonotonicNanos() >= deadline) {
             break
         }
@@ -1098,11 +1095,9 @@ func condWaitResolved(
         return false
     }
     let seqPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_FUTEX)
-    let wPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_WAITERS)
     let busyPtr = syncAddrToU32Ptr(waitNode + SYNC_NODE_OFF_BUSY)
     if (atomicFetchAddU32(busyPtr, 1u32) == !0u32) { cjTrap() }
     let seqBefore = atomicLoadU32(seqPtr, MEMORY_ORDER_ACQUIRE)
-    if (atomicFetchAddU32(wPtr, 1u32) == !0u32) { cjTrap() }
 
     // Fully release mutex BEFORE entering saferegion.
     syncMutexUnlockCount(mutexAddrBefore, savedCount)
@@ -1133,8 +1128,6 @@ func condWaitResolved(
             break
         }
     }
-    let _ = atomicFetchSubU32(wPtr, 1u32)
-
     // Re-acquire mutex via live handle resolution (safe across multiple relocations!).
     mutexLockCountResolved(ownerHandleSlot, ownerFieldOffset, savedCount)
     let _ = atomicFetchSubU32(busyPtr, 1u32)
@@ -1240,7 +1233,7 @@ func parkOnSequence(word: CPointer<UInt32>, expected: UInt32, ns: Int64): Bool {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func wakeSequence(word: CPointer<UInt32>, all: Bool): Unit {
+func wakeSequence(word: CPointer<UInt32>, all: Bool, native: Bool): Unit {
     if (schedLiveIsActive()) {
         let queue = UInt64(word.toUIntNative()) + SYNC_NODE_OFF_TS
         if (all) {
@@ -1249,6 +1242,7 @@ func wakeSequence(word: CPointer<UInt32>, all: Bool): Unit {
             return
         }
     }
+    if (!native) { return }
     if (all) { let _ = osAddrWakeAll32(word) }
     else { let _ = osAddrWakeOne32(word) }
 }

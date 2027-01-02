@@ -2,7 +2,7 @@
 //
 // Each `SyncWaitNode` is cache-line aligned (64 bytes) to eliminate false sharing:
 //   +0   futexWord : UInt32  (semaphore count for Mutex, generation seq for CondVar/Future)
-//   +4   waiters   : UInt32  (active waiter count)
+//   +4   waiters   : UInt32  (semaphore waiters or native generation waiters)
 //   +8   next      : UInt64  (freelist link)
 //   +16  tsSec     : Int64   (KernelTimespec.tvSec for timed futex wait / nanosleep)
 //   +24  tsNsec    : Int64   (KernelTimespec.tvNsec)
