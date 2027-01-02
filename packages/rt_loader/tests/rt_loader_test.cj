@@ -1200,7 +1200,9 @@ func testFieldInfo(): Unit {
         (23u8, 1u8, 0x2000u32, 2u8, 0u32, true, false), (23u8, 0u8, 0x4000u32, 2u8, 0u32, true, false),
         (23u8, 0u8, 0x8000u32, 2u8, 0u32, true, true), (23u8, 0u8, 0x8000u32, 128u8, 0u32, true, false),
         (23u8, 0u8, 0x10000u32, 2u8, 0u32, true, true), (23u8, 1u8, 0x10000u32, 2u8, 0u32, false, false),
-        (132u8, 0u8, 0x10000u32, 2u8, 0u32, true, true), (23u8, 0u8, 0x10000u32, 2u8, 1u32, false, false)]
+        // Temporary enums use a reference receiver regardless of the template modifier.
+        (132u8, 0u8, 0x10000u32, 2u8, 0u32, true, false), (132u8, 0u8, 0x8000u32, 2u8, 0u32, true, false),
+        (23u8, 0u8, 0x10000u32, 2u8, 1u32, false, false)]
     for ((kind, generic, modifier, field0, unknown, known, value) in receivers) {
         rawWriteU8(ti + 8u64, kind)
         rawWriteU8(ti + 29u64, generic)
@@ -1810,6 +1812,8 @@ func testDynamicImageAndPackageLifecycle(): Unit {
     let _ = loaderSetRuntimeHook(LOADER_HOOK_ALLOC_ARRAY, 0u64)
     let _ = loaderSetRuntimeHook(LOADER_HOOK_DLOPEN, 0u64)
     let _ = loaderSetRuntimeHook(LOADER_HOOK_DLCLOSE, 0u64)
+    // The synthetic retained header shares this mapping with the other fixtures.
+    check("unregister retained fixture before unmapping", loaderUnregisterImage(hdrRet))
     let _ = sysMunmap(page, 65536u64)
 }
 

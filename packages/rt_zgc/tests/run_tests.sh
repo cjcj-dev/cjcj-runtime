@@ -40,10 +40,13 @@ echo "[5/6] Compiling Layer 2 production staticlib: rt_zgc (z_*.cj)..."
     "${ROOT_DIR}/packages/rt_zgc/src"/z_*.cj \
     -o "${BUILD_DIR}/librt_zgc.a"
 
-echo "[6/6] Compiling & running 17-test rt_zgc suite (incl. IntrusiveList + 4-thread hardware atomics)..."
-"${CJC}" --test -O2 -Woff unused \
+# The hosted test framework already imports rt_zgc through the SDK runtime.
+# Compile only the tests and link the production archive built above.
+echo "[6/6] Compiling & running rt_zgc suite (incl. IntrusiveList + 4-thread hardware atomics)..."
+"${CJC}" --test-only -O2 -Woff unused \
     --import-path "${BUILD_DIR}" \
     -p "${ROOT_DIR}/packages/rt_zgc/src" \
+    "${BUILD_DIR}/librt_zgc.a" \
     "${BUILD_DIR}/librt_mem.a" \
     "${BUILD_DIR}/librt_sys.a" \
     "${BUILD_DIR}/librt_asm.a" \

@@ -16,34 +16,6 @@ package rt_zgc_cycle
 import rt_mem.*
 import rt_zgc.{zU64ToU64Ptr, Z_POINTER_REMEMBERED_MASK}
 
-// -----------------------------------------------------------------------------
-// Package-local atomics. On x86_64 each one is a single inline instruction, so the
-// hot paths below stay leaf functions; other targets call the rt_mem primitives.
-// asm without `nomem` is a compiler barrier: on x86_64 a plain load is an acquire
-// load and a plain store is a release store.
-// -----------------------------------------------------------------------------
-@When[arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
-    var out = 0u64
-    unsafe { asm("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
-    return out
-}
-
-@When[arch != "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
-    return atomicLoadAcquireU64(ptr)
-}
-
 @When[arch == "x86_64"]
 @OverflowWrapping
 @NoHeapAlloc
@@ -64,44 +36,6 @@ func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
 @Frozen
 func zxExchangeU64(ptr: CPointer<UInt64>, value: UInt64): UInt64 {
     return atomicExchangeU64(ptr, value)
-}
-
-@When[arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
-    var old = expected
-    unsafe { asm("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
-    return old
-}
-
-@When[arch != "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
-    return atomicCasValU64(ptr, expected, desired)
-}
-
-// Sets `mask` and returns the previous word. No locked access when it is already set.
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
-    var old = zxLoadU64(ptr)
-    while ((old & mask) != mask) {
-        let seen = zxCasU64(ptr, old, old | mask)
-        if (seen == old) { return old }
-        old = seen
-    }
-    return old
 }
 
 // Atomically replaces bits under `mask` with `value` (`(value & !mask) == 0`).

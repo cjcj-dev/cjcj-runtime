@@ -16,7 +16,7 @@ import rt_sys.{vmemCommitAnon, vmemRelease, sysCarrierTid}
 import rt_sched.schedLiveCJThreadGetHandle
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease,
-    atomicFetchSubU64, atomicCasValU64, rawMemCopy, rawMemMove
+    atomicFetchSubU64, atomicCasValU64, zxLoadU64, rawMemCopy, rawMemMove
 }
 import rt_obj.{
     initObjectHeaderRelease, GCTibSlotStream,

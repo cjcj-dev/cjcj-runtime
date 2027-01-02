@@ -13,7 +13,7 @@ import rt_sys.{
 }
 import rt_mem.{
     SpinLock, spinLockInit, spinLockAcquire, spinLockRelease, atomicLoadAcquireU32, atomicStoreReleaseU32,
-    atomicCasValU64, FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock
+    atomicCasValU64, zxLoadU64, FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock
 }
 import rt_zgc.{
     zU64ToBytePtr, Z_GRANULE_SIZE, zGlobalsPublishMasks, zGlobalsPublishHeapRange, zGlobalsClearHeapRanges,

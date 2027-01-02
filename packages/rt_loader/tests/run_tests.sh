@@ -13,19 +13,18 @@ cd "$build"
 for obj in x86_64 cpu_gate_x86_64; do
     bash "$root/scripts/build_asm.sh" x86_64 "$obj" "$build/$obj.o" -DLAYOUT=ON
 done
+# The hosted driver needs hosted import metadata and assembly entry points.
+# Registration runs before managed startup, so the loader and its memory and
+# syscall paths must use the freestanding ABI, just as in the runtime.
+mkdir native
+native=(--freestanding --target=x86_64-unknown-linux-gnu --import-path native --output-type=staticlib -O2)
 for pkg in rt_asm rt_sys rt_mem; do
     "$sdk/bin/cjc" -p "$root/packages/$pkg/src" --import-path . --output-type=staticlib -O2 -o "lib$pkg.a"
+    "$sdk/bin/cjc" "${native[@]}" -p "$root/packages/$pkg/src" -o "native/lib$pkg.a"
 done
-
-# Generated on-load calls must reach the host registry before main. Give
-# the test copy a separate package name as in the GC cycle harness.
-mkdir engine
-cp "$root/packages/rt_loader/tests/cache_probe.cj" engine/
-for src in "$root"/packages/rt_loader/src/*.cj; do
-    sed 's/^package rt_loader$/package test_loader/' "$src" > "engine/${src##*/}"
-done
-sed 's/^import rt_loader\./import test_loader./' "$root/packages/rt_loader/tests/rt_loader_test.cj" > rt_loader_test.cj
-"$sdk/bin/cjc" -p engine --import-path . --output-type=staticlib -O2 -o libtest_loader.a
-"$sdk/bin/cjc" -O2 rt_loader_test.cj --import-path . libtest_loader.a librt_mem.a librt_sys.a librt_asm.a \
+"$sdk/bin/cjc" "${native[@]}" "$root"/packages/rt_loader/src/*.cj "$root/packages/rt_loader/tests/cache_probe.cj" \
+    -o librt_loader.a
+"$sdk/bin/cjc" -O2 "$root/packages/rt_loader/tests/rt_loader_test.cj" --import-path . \
+    librt_loader.a native/librt_mem.a native/librt_sys.a librt_asm.a \
     x86_64.o cpu_gate_x86_64.o --link-option=--exclude-libs=ALL -latomic -o rt_loader_test
 timeout 90 ./rt_loader_test

@@ -10,7 +10,7 @@ package rt_zgc_cycle
 import rt_sys.{vmemReserve, vmemCommitAnon, vmemRelease, sysMadvise, VMEM_MADV_HUGEPAGE}
 import rt_mem.{
     rawMemZero, IntrusiveList, FutexMutex, futexMutexInit, futexMutexLock, futexMutexUnlock,
-    atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64
+    atomicStoreReleaseU64, atomicFetchAddU64, atomicFetchSubU64, atomicCasValU64, zxLoadU64
 }
 import rt_zgc.{
     ZColorState, ZPageTable, ZForwardingTable, ZGranuleMap, zPageListInit, zU64ToU64Ptr,

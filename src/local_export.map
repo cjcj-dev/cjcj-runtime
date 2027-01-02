@@ -25,9 +25,15 @@ CANGJIE {
           # Keep the new scheduler and socket implementation details private.
           _CN6rt_net10fdDeadlineHm;
           _CN6rt_net10waitLockedHmiimm;
+          _CN6rt_net11SOCK_SENDTOE;
           _CN6rt_net11fdRemainingHm;
+          _CN6rt_net13SOCK_RECVFROME;
+          _CN6rt_net14transferLockedHiiibmjimmm;
           _CN6rt_net15schdfdWaitUntilHmiimm;
+          _CN6rt_net19sockTransferTimeoutHlimjimm;
           _CN6rt_net7recvNowHimji;
+          _CN6rt_net9SOCK_RECVE;
+          _CN6rt_net9SOCK_SENDE;
           _CN6rt_net9recvUntilHmimjim;
           _CN8rt_sched10BIND_BURSTE;
           _CN8rt_sched10ELECT_NEEDE;

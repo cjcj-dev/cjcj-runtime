@@ -19,7 +19,7 @@ package rt_zgc_cycle
 
 import rt_mem.{
     atomicCasValU64, atomicLoadAcquireU32, atomicFetchAddU32, atomicFetchSubU32,
-    atomicFenceSeqCst, rawMemCopy, rawMemMove
+    atomicFenceSeqCst, zxCasU64, rawMemCopy, rawMemMove
 }
 import rt_sys.{vmemCommitAnon, vmemRelease, osAddrWait32, osAddrWakeAll32}
 import rt_zgc.{

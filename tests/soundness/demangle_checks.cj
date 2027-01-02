@@ -1,8 +1,28 @@
 package rt_eh
 
-import rt_mem.{rawReadU64, rawWriteU64, rawMemZero}
+import rt_mem.{rawReadU8, rawReadU64, rawWriteU64, rawMemZero}
 
 var dmScratch = VArray<UInt64, $1024>(repeat: 0u64)
+
+@C
+func demangleArktsPackage(): Int32 {
+    var name: VArray<UInt8, $11> = [b'_', b'C', b'N', b'c', b's', b'3', b'f', b'o', b'o', b'H', b'v']
+    let pkg: VArray<UInt8, $17> = [
+        b's', b't', b'd', b'.', b'i', b'n', b't', b'e', b'r', b'o', b'p', b'.', b'a', b'r', b'k', b't', b's'
+    ]
+    var result = VArray<UInt64, $4>(repeat: 0u64)
+    let input = UInt64(unsafe { CPointer<UInt8>(inout name).toUIntNative() })
+    let scratch = UInt64(unsafe { CPointer<UInt64>(inout dmScratch).toUIntNative() })
+    let out = UInt64(unsafe { CPointer<UInt64>(inout result).toUIntNative() })
+    if (ehDemangle(input, 11u64, 0u64, scratch, 8192u64, out) != 1u64) { return 1i32 }
+    if (result[3] != 17u64) { return 2i32 }
+    var i = 0u64
+    while (i < result[3]) {
+        if (rawReadU8(result[2] + i) != pkg[Int64(i)]) { return 3i32 }
+        i += 1u64
+    }
+    return 0i32
+}
 
 // Parses the first `len` bytes of the NUL-padded little-endian text as a compressed path.
 // Returns the end of the parsed prefix, or `DM_NPOS` if a recorded span leaves the text.

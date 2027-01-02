@@ -451,6 +451,7 @@ func dmStdPkg(cx: UInt64, s: UInt64, idx: UInt64): UInt64 {
         case 79u64 => dmLit16(cx, 0x6874616d2e647473u64, 0x65766974616e2eu64, 15u64) /* "std.math.native" */
         case 80u64 => dmLit32(cx, 0x6874616d2e647473u64, 0x636972656d756e2eu64, 0x65766974616e2eu64, 0x0u64, 23u64) /* "std.math.numeric.native" */
         case 81u64 => dmLit16(cx, 0x636e6f632e647473u64, 0x746e65727275u64, 14u64) /* "std.concurrent" */
+        case 82u64 => dmLit32(cx, 0x65746e692e647473u64, 0x746b72612e706f72u64, 0x73u64, 0x0u64, 17u64) /* "std.interop.arkts" */
         case _ => 0u64
     }
 }

@@ -15,68 +15,7 @@ public func netSockSendtoTimeout(
     toAddrPtr: UInt64,
     timeoutNs: UInt64
 ): Int32 {
-    if (buf == 0u64 || toAddrPtr == 0u64 || rawReadU64(toAddrPtr) == 0u64) {
-        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
-        return -1i32
-    }
-    var netType: UInt32 = 0u32
-    var rawFd: Int32 = -1i32
-    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
-        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
-        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
-        return -1i32
-    }
-    if (netType == NET_TYPE_TCP) {
-        let _ = netSockErrnoSet(ERRNO_SOCK_NOT_REGISTERED)
-        return -1i32
-    }
-    let saPtr = rawReadU64(toAddrPtr)
-    let saLen = rawReadU32(toAddrPtr + 8u64)
-    let lk = netSchdfdLock(rawFd, SCHDFD_EV_WRITE)
-    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
-    let ddl = fdDeadline(timeoutNs)
-    while (true) {
-        @When[os == "Windows"]
-        let r = winTransfer(rawFd, IO_WRITE, buf, UInt64(len), flags, saPtr, UInt64(saLen), fdRemaining(ddl))
-        @When[os != "Windows"]
-        let r = netPalSendto(rawFd, buf, UInt64(len), flags, saPtr, saLen)
-        if (r.isOk()) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-            return r.valI32()
-        }
-        let e = r.errno()
-        if (e == SYS_EINTR) {
-            if (timeoutNs != SOCK_NO_TIMEOUT && fdRemaining(ddl) == 0u64) {
-                let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-                let _ = netSockErrnoSet(ERRNO_SOCK_TIMEOUT)
-                return -1i32
-            }
-            continue
-        }
-        if (e != SYS_EAGAIN) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-            let _ = netSockErrnoSet(e)
-            return -1i32
-        }
-        let rem = fdRemaining(ddl)
-        if (timeoutNs != SOCK_NO_TIMEOUT && rem == 0u64) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-            let _ = netSockErrnoSet(ERRNO_SOCK_TIMEOUT)
-            return -1i32
-        }
-        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
-            netSchdfdWaitInlock(rawFd, SCHDFD_EV_WRITE)
-        } else {
-            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_WRITE, rem)
-        }
-        if (wErr != 0i32) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-            let _ = netSockErrnoSet(mapWaitErr(wErr))
-            return -1i32
-        }
-    }
-    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_WRITE)
-    return -1i32
+    return sockTransferTimeout(sock, SOCK_SENDTO, buf, len, flags, toAddrPtr, timeoutNs)
 }
 
 // `CJ_MRT_SockSendto`
@@ -139,74 +78,7 @@ public func netSockRecvfromTimeout(
     fromAddrPtr: UInt64,
     timeoutNs: UInt64
 ): Int32 {
-    if (buf == 0u64 || len == 0u32) {
-        let _ = netSockErrnoSet(ERRNO_SOCK_ARG_INVALID)
-        return -1i32
-    }
-    var netType: UInt32 = 0u32
-    var rawFd: Int32 = -1i32
-    if (netSockHandleParse(sock, Int32(SOCK_HANDLE_CONNECTION),
-        UInt64(unsafe { CPointer<UInt8>(inout netType).toUIntNative() }),
-        UInt64(unsafe { CPointer<UInt8>(inout rawFd).toUIntNative() })) != 0i32) {
-        return -1i32
-    }
-    var dummyLen: UInt32 = 0u32
-    let saPtr = if (fromAddrPtr != 0u64 && rawReadU64(fromAddrPtr) != 0u64) {
-        rawReadU64(fromAddrPtr)
-    } else {
-        0u64
-    }
-    let saLenPtr = if (saPtr != 0u64) {
-        fromAddrPtr + 8u64
-    } else {
-        UInt64(unsafe { CPointer<UInt8>(inout dummyLen).toUIntNative() })
-    }
-
-    let lk = netSchdfdLock(rawFd, SCHDFD_EV_READ)
-    if (lk != 0i32) { let _ = netSockErrnoSet(lk); return -1i32 }
-    let ddl = fdDeadline(timeoutNs)
-    while (true) {
-        @When[os == "Windows"]
-        let r = winTransfer(rawFd, IO_READ, buf, UInt64(len), flags, saPtr, saLenPtr, fdRemaining(ddl))
-        @When[os != "Windows"]
-        let r = netPalRecvfrom(rawFd, buf, UInt64(len), flags, saPtr, saLenPtr)
-        if (r.isOk()) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-            return r.valI32()
-        }
-        let e = r.errno()
-        if (e == SYS_EINTR) {
-            if (timeoutNs != SOCK_NO_TIMEOUT && fdRemaining(ddl) == 0u64) {
-                let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-                let _ = netSockErrnoSet(ERRNO_SOCK_TIMEOUT)
-                return -1i32
-            }
-            continue
-        }
-        if (e != SYS_EAGAIN) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-            let _ = netSockErrnoSet(e)
-            return -1i32
-        }
-        let rem = fdRemaining(ddl)
-        if (timeoutNs != SOCK_NO_TIMEOUT && rem == 0u64) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-            let _ = netSockErrnoSet(ERRNO_SOCK_TIMEOUT)
-            return -1i32
-        }
-        let wErr = if (timeoutNs == SOCK_NO_TIMEOUT) {
-            netSchdfdWaitInlock(rawFd, SCHDFD_EV_READ)
-        } else {
-            netSchdfdWaitInlockTimeout(rawFd, SCHDFD_EV_READ, rem)
-        }
-        if (wErr != 0i32) {
-            let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-            let _ = netSockErrnoSet(mapWaitErr(wErr))
-            return -1i32
-        }
-    }
-    let _ = netSchdfdUnlock(rawFd, SCHDFD_EV_READ)
-    return -1i32
+    return sockTransferTimeout(sock, SOCK_RECVFROM, buf, len, flags, fromAddrPtr, timeoutNs)
 }
 
 // `CJ_SockRecvfrom`

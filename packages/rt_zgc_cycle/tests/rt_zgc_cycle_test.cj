@@ -971,7 +971,7 @@ func testBigObjects(): Unit {
     finish(h, m)
 }
 
-// Shared words of the stress test: [0] stop flag, [1] finished count, [2] damage, [3] operations.
+// Shared words: [0] stop flag, [1] finished count, [2] damage, [3] operations, [4] started count.
 const SLOTS: UInt64 = 4096u64
 
 func allocPolling(m: UInt64, t: Types, id: UInt64, shared: UInt64): UInt64 {
@@ -993,6 +993,7 @@ func damaged(h: UInt64, node: UInt64, id: UInt64): Bool {
 // Every node reachable through `a` from table entry i has id i; `b` leads to some entry j.
 func stressMutator(h: UInt64, m: UInt64, t: Types, shared: UInt64, seed: UInt64): Unit {
     zMutatorResume(m)
+    zAdd(shared + 32u64, 1u64)
     var rng = seed
     var ops: UInt64 = 0u64
     var bad: UInt64 = 0u64
@@ -1054,6 +1055,10 @@ func testStress(capacity: UInt64, tight: Bool): Unit {
         let seed = 0x9E3779B97F4Au64 + i * 7919u64
         spawn { => stressMutator(h, m, t, shared, seed) }
         i++
+    }
+    // A parked mutator counts as arrived even before its worker has started.
+    while (zLdAcq(shared + 32u64) != threads) {
+        let _ = sysSchedYield()
     }
     let d = ZDriver(h)
     var cycle = 0

@@ -319,6 +319,7 @@ failed=0
 for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     schedulerStorage retireProbe twoSearchers remoteRetry deadlineReset expiredDeadline \
     burstBoundary burstRollback batchFairness globalSplice freeSplice recvWindow zeroTimeoutReady spinnerWake \
+    streamTransferDeadline datagramTransferDeadline \
     threadStateAbi shutdownRace closeRace rawAddressBoundsAndReuse workerCap idleHandoff \
     boundCarriers detachedCompletion lostWakeup batchWakeLimit callbackReap \
     handleRecycle readRefRanges stripeFlush stripeRollover carrierPermits schedulerClock \
@@ -347,7 +348,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     demanglePrefixNestedAndTimeoutSaturation cmdArgsRetainRetiredBuffers netSockStrToNetTypeNulBounds \
     loaderIsTupleTypeOfNullGuards zgcDynamicTenuringNoOverflow \
     schedConfigKeysAndDecimalOverflow prettyOrderPrefixBufferBounds darwinBroadcastSocketOption \
-    demangleFileNumberAfterCount \
+    demangleFileNumberAfterCount demangleArktsPackage \
     loaderSymbolNameAllocFailure loaderPendingInitUnloadSafety prettyU64ExhaustedScratch parsePosNumberRejectsZero \
     schedStartCasBeforeMonitor zgcLocalWriteGenericFullSize darwinUnixPathTruncationCheck \
     lockdepAddressReuseTracking lockdepMovedMutexTracking lockdepRetireCleanup \

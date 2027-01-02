@@ -100,6 +100,55 @@ func recvWindow(): Int32 {
 }
 
 @C
+func streamTransferDeadline(): Int32 {
+    var fds = VArray<Int32, $2>(repeat: 0i32)
+    if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }
+    if (netSchdfdRegister(fds[0]) != 0i32 || netSchdfdRegister(fds[1]) != 0i32) { return 2 }
+    let reader = netSockHandleMake(UInt32(fds[0]), NET_TYPE_DOMAIN, SOCK_HANDLE_CONNECTION)
+    let writer = netSockHandleMake(UInt32(fds[1]), NET_TYPE_DOMAIN, SOCK_HANDLE_CONNECTION)
+    var byte = 42u8
+    let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+    if (netSockRecvTimeout(reader, buf, 1u32, NET_MSG_DONTWAIT, 0u64) != -1i32 ||
+        netSockErrnoGet() != ERRNO_SOCK_TIMEOUT) { return 3 }
+    if (netSockSendTimeout(writer, buf, 1u32, 0i32, 0u64) != 1i32) { return 4 }
+    byte = 0u8
+    if (netSockRecvTimeout(reader, buf, 1u32, NET_MSG_DONTWAIT, 0u64) != 1i32 || byte != 42u8) { return 5 }
+    if (netSockClose(writer) != 0i32) { return 6 }
+    return netSockClose(reader)
+}
+
+@C
+func datagramTransferDeadline(): Int32 {
+    let socket = netPalCreateSocket(NET_AF_UNIX, NET_SOCK_DGRAM, 0i32)
+    if (socket.isErr()) { return 1 }
+    let fd = socket.valI32()
+    if (netSchdfdRegister(fd) != 0i32) { return 2 }
+    let sock = netSockHandleMake(UInt32(fd), NET_TYPE_DOMAIN, SOCK_HANDLE_CONNECTION)
+    // Binding only the family asks Linux for a unique abstract socket address.
+    var addr = VArray<UInt64, $16>(repeat: 0u64)
+    addr[0] = UInt64(NET_AF_UNIX)
+    let sa = UInt64(unsafe { CPointer<UInt64>(inout addr).toUIntNative() })
+    var address: VArray<UInt64, $2> = [sa, 128u64]
+    let ptr = UInt64(unsafe { CPointer<UInt64>(inout address).toUIntNative() })
+    if (netPalBind(fd, sa, 2u32).isErr() || netPalGetSockName(fd, sa, ptr + 8u64).isErr()) { return 3 }
+    let size = address[1]
+    let bound = addr[0]
+    var byte = 42u8
+    let buf = UInt64(unsafe { CPointer<UInt8>(inout byte).toUIntNative() })
+    if (netSockRecvfromTimeout(sock, buf, 1u32, 0i32, 0u64, 1000000u64) != -1i32 ||
+        netSockErrnoGet() != ERRNO_SOCK_TIMEOUT) { return 4 }
+    if (netSockSendtoTimeout(sock, buf, 0u32, 0i32, ptr, 0u64) != 0i32) { return 5 }
+    if (netSockRecvfromTimeout(sock, buf, 1u32, 0i32, 0u64, 0u64) != 0i32) { return 6 }
+    if (netSockSendtoTimeout(sock, buf, 1u32, 0i32, ptr, 0u64) != 1i32) { return 7 }
+    byte = 0u8
+    addr[0] = 0u64
+    address[1] = 128u64
+    if (netSockRecvfromTimeout(sock, buf, 1u32, 0i32, ptr, 0u64) != 1i32 || byte != 42u8 ||
+        address[1] != size || addr[0] != bound) { return 8 }
+    return netSockClose(sock)
+}
+
+@C
 func zeroTimeoutReady(): Int32 {
     var fds = VArray<Int32, $2>(repeat: 0i32)
     if (unsafe { socketpair(NET_AF_UNIX, NET_SOCK_STREAM, 0i32, CPointer<Int32>(inout fds)) } != 0i32) { return 1 }

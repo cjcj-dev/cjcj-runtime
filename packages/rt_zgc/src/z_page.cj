@@ -33,66 +33,6 @@ import rt_mem.*
 @NoStackGrow
 @NoWriteBarrierRec
 @Frozen
-func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
-    var out = 0u64
-    unsafe { asm("mov {out}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }
-    return out
-}
-
-@When[arch != "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxLoadU64(ptr: CPointer<UInt64>): UInt64 {
-    return atomicLoadAcquireU64(ptr)
-}
-
-@When[arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
-    var old = expected
-    unsafe { asm("lock cmpxchg [{ptr}], {desired}", old = inout("rax") old, desired = in("reg") desired, ptr = in("reg") ptr, options(nostack)) }
-    return old
-}
-
-@When[arch != "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-func zxCasU64(ptr: CPointer<UInt64>, expected: UInt64, desired: UInt64): UInt64 {
-    return atomicCasValU64(ptr, expected, desired)
-}
-
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
-// Sets `mask` and returns the previous word. No locked access when it is already set.
-func zxSetBits(ptr: CPointer<UInt64>, mask: UInt64): UInt64 {
-    var old = zxLoadU64(ptr)
-    while ((old & mask) != mask) {
-        let seen = zxCasU64(ptr, old, old | mask)
-        if (seen == old) { return old }
-        old = seen
-    }
-    return old
-}
-
-@When[arch == "x86_64"]
-@OverflowWrapping
-@NoHeapAlloc
-@NoStackGrow
-@NoWriteBarrierRec
-@Frozen
 func zxLoadU32(ptr: CPointer<UInt32>): UInt32 {
     var out = 0u32
     unsafe { asm("mov {out:e}, [{ptr}]", out = out("reg") out, ptr = in("reg") ptr, options(nostack)) }

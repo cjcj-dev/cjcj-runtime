@@ -5,7 +5,8 @@ import rt_mem.{atomicLoadAcquireU32, atomicLoadAcquireU64, atomicStoreReleaseU32
 import rt_sys.{
     vmemCommitAnon, vmemRelease, KernelTimespec, sysNanosleep,
     osAddrWaitTimed32, SYS_ETIMEDOUT, sysSyscall2, sysRead, sysClose,
-    sysMmap, sysMemfdCreate, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS
+    sysMmap, sysMemfdCreate, VMEM_PROT_RW, VMEM_MAP_PRIVATE, VMEM_MAP_ANONYMOUS,
+    sysMadvise, VMEM_MADV_HUGEPAGE, VMEM_MAP_SHARED, VMEM_MAP_FIXED, VMEM_MAP_POPULATE
 }
 import rt_obj.{
     TI64_TYPE_OFFSET, TI64_INSTANCE_SIZE_OFFSET, TI64_SOURCE_GENERIC_OFFSET,
@@ -1613,13 +1614,17 @@ func zgcLocalWriteGenericFullSize(): Int32 {
     if (srcMap.isErr() || dstMap.isErr()) { return 3i32 }
     let src = srcMap.valU64()
     let dst = dstMap.valU64()
+    // Let the sparse source use huge zero pages and prefault the shared
+    // destination so the copy need not fault twice per 4 KiB.
+    let _ = sysMadvise(src, big, VMEM_MADV_HUGEPAGE)
+    let shared = VMEM_MAP_SHARED | VMEM_MAP_FIXED | VMEM_MAP_POPULATE
     zSt(meta + 1024u64, 0x7a6763u64) // "zgc"
     let fd = sysMemfdCreate(zU64ToBytePtr(meta + 1024u64), 0u32)
     // ftruncate = 77
     if (fd.isErr() || sysSyscall2(77i64, Int64(fd.valI32()), Int64(window)).isErr()) { return 4i32 }
     var off = 0u64
     while (off < big) {
-        if (sysMmap(dst + off, window, VMEM_PROT_RW, 0x11i32, fd.valI32(), 0u64).isErr()) { return 5i32 } // MAP_SHARED | MAP_FIXED
+        if (sysMmap(dst + off, window, VMEM_PROT_RW, shared, fd.valI32(), 0u64).isErr()) { return 5i32 }
         off += window
     }
 
