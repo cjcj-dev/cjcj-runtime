@@ -1,6 +1,6 @@
 // Comprehensive Single-Threaded & Multi-Threaded Test Suite for `rt_sync`
 // (`CJMutex`, `CJFuture`, `CJMonitor`, `CJWaitQueue`, `CJMultiConditionMonitor`, `syncSleepNanos`)
-// via Direct Pure-Cangjie ABI (zero `@C` wrappers, zero `foreign func`).
+// via the direct Cangjie ABI. Linux uses pthreads for independent Future waiters.
 
 package rt_sync_test
 
@@ -12,6 +12,8 @@ import rt_asm.{
 import rt_sync.*
 @When[os == "Linux"]
 import rt_sched.schedSetVdsoClock
+@When[os == "Linux"]
+import rt_sys.{FUTEX_REQUEUE_PRIVATE, SYS_NR_FUTEX, sysSyscall6}
 import rt_mem.{
     rawReadU64,
     rawWriteU64,
@@ -185,6 +187,82 @@ func testSyncClock(): Unit {
     check("sync clock failure falls back to monotonic time", before > 0u64 && before <= fallback && fallback <= after)
 }
 
+// A timeout can also observe COMPLETE. Count only returns before the deadline.
+func timedFutureWait(fut: UInt64): Bool {
+    let start = syncMonotonicNanos()
+    syncFutureWait(fut, 5_000_000_000)
+    return syncMonotonicNanos() - start < 5_000_000_000u64 && syncFutureIsComplete(fut)
+}
+
+@When[os == "Linux"]
+foreign func pthread_create(id: CPointer<UInt64>, attr: UInt64, fn: CFunc<(UInt64) -> UInt64>, arg: UInt64): Int32
+@When[os == "Linux"]
+foreign func pthread_join(id: UInt64, result: CPointer<UInt64>): Int32
+
+@When[os == "Linux"]
+@C
+func timedFutureThread(fut: UInt64): UInt64 {
+    let woke = timedFutureWait(fut)
+    syncReleaseCarrier()
+    return if (woke) { 1u64 } else { 0u64 }
+}
+
+@When[os == "Linux"]
+func requeueFutureWaiters(from: UInt64, to: UInt64): Int64 {
+    return sysSyscall6(SYS_NR_FUTEX, Int64(from), Int64(FUTEX_REQUEUE_PRIVATE), 0, 3, Int64(to), 0).raw
+}
+
+@When[os == "Linux"]
+func testFutureBroadcast(fut: UInt64, node: UInt64): Unit {
+    // The standalone sync instance blocks OS threads, including the only worker
+    // when cjProcessorNum=1. Keep all three waiters outside that pool.
+    var threads = VArray<UInt64, $3>(repeat: 0u64)
+    var started = 0i64
+    while (started < 3) {
+        let rc = unsafe { pthread_create(CPointer<UInt64>(inout threads) + started, 0u64, timedFutureThread, fut) }
+        if (rc != 0) { break }
+        started++
+    }
+
+    // A busy pin precedes the kernel wait. Move sleepers without waking them
+    // and require all three back on the generation word in a single snapshot.
+    let word = node + SYNC_NODE_OFF_FUTEX
+    let scratch = fut + CJ_FUTURE_MIN_BYTES
+    let readyBy = syncMonotonicNanos() + 2_000_000_000u64
+    var parked = 0i64
+    while (started == 3 && syncMonotonicNanos() < readyBy) {
+        if (requeueFutureWaiters(word, scratch) < 0) { break }
+        parked = requeueFutureWaiters(scratch, word)
+        if (parked == 3 || parked < 0) { break }
+        sysSchedYield()
+    }
+    syncFutureNotifyAll(fut)
+    check("three concurrent future waiters (started=${started}, parked=${parked})", parked == 3)
+    for (i in 0..started) {
+        var woke = 0u64
+        let rc = unsafe { pthread_join(threads[i], CPointer<UInt64>(inout woke)) }
+        if (rc != 0) { throw Exception("pthread_join failed: ${rc}") }
+        check("future waiter notified before timeout", woke == 1u64)
+    }
+}
+
+@When[os != "Linux"]
+func testFutureBroadcast(fut: UInt64, node: UInt64): Unit {
+    let waiters = ArrayList<Future<Bool>>()
+    for (_ in 0..3) {
+        waiters.add(spawn { timedFutureWait(fut) })
+    }
+    let readyBy = syncMonotonicNanos() + 2_000_000_000u64
+    while (syncNodeBusyCount(node) != 3u32 && syncMonotonicNanos() < readyBy) {
+        sysSchedYield()
+    }
+    check("three concurrent future waiters", syncNodeBusyCount(node) == 3u32)
+    syncFutureNotifyAll(fut)
+    for (w in waiters) {
+        check("future waiter notified before timeout", w.get())
+    }
+}
+
 func testFutureTimeoutAndNotifyAll(): Unit {
     let r = sysMmap(0u64, 4096u64, VMEM_PROT_RW, VMEM_MAP_PRIVATE | VMEM_MAP_ANONYMOUS, -1i32, 0u64)
     check("mmap future page", r.isOk())
@@ -200,27 +278,8 @@ func testFutureTimeoutAndNotifyAll(): Unit {
     check("FutureWait(10ms) timed out cleanly", !syncFutureIsComplete(fut))
     check("FutureWait(10ms) waited >= 5ms", elapsed >= 5_000_000u64)
 
-    // A timeout can also observe COMPLETE. Count only returns before the deadline.
     let node = atomicLoadAcquireU64(syncAddrToU64Ptr(fut + CJ_FUTURE_OFF_WAIT_NATIVE))
-    let waiters = ArrayList<Future<Bool>>()
-    var i: Int64 = 0
-    while (i < 3) {
-        waiters.add(spawn {
-            let start = syncMonotonicNanos()
-            syncFutureWait(fut, 5_000_000_000)
-            syncMonotonicNanos() - start < 5_000_000_000u64 && syncFutureIsComplete(fut)
-        })
-        i = i + 1
-    }
-    let readyBy = syncMonotonicNanos() + 2_000_000_000u64
-    while (syncNodeBusyCount(node) != 3u32 && syncMonotonicNanos() < readyBy) {
-        sysSchedYield()
-    }
-    check("three concurrent future waiters", syncNodeBusyCount(node) == 3u32)
-    syncFutureNotifyAll(fut)
-    for (w in waiters) {
-        check("future waiter notified before timeout", w.get())
-    }
+    testFutureBroadcast(fut, node)
     check("FutureIsComplete == true after NotifyAll", syncFutureIsComplete(fut))
     syncNodeFree(node)
     let _ = sysMunmap(fut, 4096u64)
