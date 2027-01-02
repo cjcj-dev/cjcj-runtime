@@ -961,7 +961,12 @@ public func zMarkTlsPush(
     let idx = Int64(stripeId)
     let curPtr = zU64ToMarkStackPtr(unsafe { slots.read(idx) })
     if (!curPtr.isNull() && !zMarkStackIsFull(curPtr)) {
-        return zMarkStackPush(curPtr, entry)
+        let wasEmpty = zMarkStackIsEmpty(curPtr)
+        let pushed = zMarkStackPush(curPtr, entry)
+        if (pushed && wasEmpty) {
+            unsafe { maskPtr.write(maskPtr.read() | (1u64 << (stripeId & 63u64))) }
+        }
+        return pushed
     }
 
     // Slow path: publish full previous chunk & allocate fresh chunk (zMarkStack.inline.hpp:109-125)
@@ -1001,14 +1006,18 @@ public func zMarkTlsPop(
     let maskPtr = CPointer<UInt64>(unsafe { baseBytes + Z_MARK_TLS_ACTIVE_MASK_OFFSET })
     let idx = Int64(stripeId)
     var curPtr = zU64ToMarkStackPtr(unsafe { slots.read(idx) })
-    if (curPtr.isNull()) {
+    if (curPtr.isNull() || zMarkStackIsEmpty(curPtr)) {
         if (stripesPtr.isNull()) {
             return (false, ZMarkStackEntry())
         }
-        curPtr = zMarkStripeSetSteal(stripesPtr, stripeId)
-        if (curPtr.isNull()) {
+        let stolen = zMarkStripeSetSteal(stripesPtr, stripeId)
+        if (stolen.isNull()) {
             return (false, ZMarkStackEntry())
         }
+        if (!curPtr.isNull()) {
+            zMarkStackDestroy(curPtr)
+        }
+        curPtr = stolen
         unsafe {
             slots.write(idx, zMarkStackPtrToU64(curPtr))
             maskPtr.write(maskPtr.read() | (1u64 << (stripeId & 63u64)))
@@ -1016,11 +1025,14 @@ public func zMarkTlsPop(
     }
     let (ok, entry) = zMarkStackPop(curPtr)
     if (zMarkStackIsEmpty(curPtr)) {
-        unsafe {
-            maskPtr.write(maskPtr.read() & (!(1u64 << (stripeId & 63u64))))
-            slots.write(idx, 0u64)
+        unsafe { maskPtr.write(maskPtr.read() & (!(1u64 << (stripeId & 63u64)))) }
+        // Retain one empty first-capacity chunk per stripe to avoid calloc/free
+        // churn when a stripe alternates between 0 and 1 queued entries.
+        // Release larger overflow chunks promptly to bound retained memory.
+        if (zMarkStackCapacity(curPtr) != Z_MARK_STACK_FIRST_CAPACITY) {
+            unsafe { slots.write(idx, 0u64) }
+            zMarkStackDestroy(curPtr)
         }
-        zMarkStackDestroy(curPtr)
     }
     return (ok, entry)
 }

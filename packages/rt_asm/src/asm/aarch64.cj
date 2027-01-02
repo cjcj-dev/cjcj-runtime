@@ -278,38 +278,6 @@ cj_safepoint_stub_entry:
     A64Raw cj_read_fp
     mov x0, x29
     ret
-    .ifdef .Llinux
-// One initial-exec TLS word per native thread, private to this runtime image.
-    .section .tbss,"awT",%nobits
-    .p2align 3
-    .globl  cj_carrier_tls_slot
-    .hidden cj_carrier_tls_slot
-    .type   cj_carrier_tls_slot, %tls_object
-cj_carrier_tls_slot:
-    .zero   8
-    .size   cj_carrier_tls_slot, 8
-    .text
-
-    .globl  cj_tls_get_carrier
-    .type   cj_tls_get_carrier, %function
-cj_tls_get_carrier:
-    adrp    x9, :gottprel:cj_carrier_tls_slot
-    ldr     x9, [x9, #:gottprel_lo12:cj_carrier_tls_slot]
-    mrs     x10, tpidr_el0
-    ldr     x0, [x10, x9]
-    ret
-    .size   cj_tls_get_carrier, .-cj_tls_get_carrier
-
-    .globl  cj_tls_set_carrier
-    .type   cj_tls_set_carrier, %function
-cj_tls_set_carrier:
-    adrp    x9, :gottprel:cj_carrier_tls_slot
-    ldr     x9, [x9, #:gottprel_lo12:cj_carrier_tls_slot]
-    mrs     x10, tpidr_el0
-    str     x0, [x10, x9]
-    ret
-    .size   cj_tls_set_carrier, .-cj_tls_set_carrier
-    .endif
 
     A64Raw cj_tls_base
     .ifdef .Ldarwin

@@ -220,3 +220,20 @@ define i64 @cj_api_hook_call(i64 %index, i64 %a, i64 %b, i64 %c, i64 %d) #0 {
 @start = private constant [0 x i8] zeroinitializer, section ".cjnative.start", align 16
 @end = private constant [0 x i8] zeroinitializer, section ".cjnative.end", align 16
 @llvm.compiler.used = appending global [2 x ptr] [ptr @start, ptr @end], section "llvm.metadata"
+
+;--- linux_tls
+; One initial-exec TLS word per native thread, private to this runtime image.
+; Defining the accessors in IR allows whole-runtime LTO to inline the thread
+; pointer load into hot scheduler, sync, and allocator paths while preserving
+; the ELF symbol and relocation model expected by assembly stubs.
+@cj_carrier_tls_slot = hidden thread_local(initialexec) global i64 0, align 8
+
+define i64 @cj_tls_get_carrier() {
+  %v = load i64, ptr @cj_carrier_tls_slot, align 8
+  ret i64 %v
+}
+
+define void @cj_tls_set_carrier(i64 %tls) {
+  store i64 %tls, ptr @cj_carrier_tls_slot, align 8
+  ret void
+}

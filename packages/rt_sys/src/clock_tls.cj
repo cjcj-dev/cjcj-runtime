@@ -133,7 +133,7 @@ public func sysNativeCarrierTls(): UInt64 {
 @When[os != "Linux" || env == "android" || env == "ohos"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @Frozen
-func sysNativeCarrierTls(): UInt64 { return 0u64 }
+public func sysNativeCarrierTls(): UInt64 { return 0u64 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 @Frozen

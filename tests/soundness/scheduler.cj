@@ -1321,3 +1321,44 @@ func pageSizeBounds(): Int32 {
     let offset = rawReadU64(cjt + CJT_OFF_STK_TOP) - rawReadU64(cjt + CJT_OFF_STK_RESV)
     return if (size != 0u64 && size % 65536u64 == 0u64 && offset % 65536u64 == 0u64) { 0i32 } else { 5i32 }
 }
+
+@FastNative
+foreign func cj_tls_set_carrier(tls: UInt64): Unit
+
+// Verifies schedGetTls reads the native Linux carrier TLS slot directly when
+// g_getTlsFunc matches g_nativeCarrierTlsFn, falls back to custom test hooks
+// when overridden, and clears g_nativeCarrierTlsFn on unregister.
+@C
+func schedNativeTlsFastPathAndOverride(): Int32 {
+    let sentinelTls: UInt64 = 0x1234_5678u64
+    let sentinelFn: UInt64 = 0xDEAD_BEEFu64
+    unsafe { cj_tls_set_carrier(sentinelTls) }
+    if (schedLiveGetTlsHookRegister(sentinelFn) != 0i32) {
+        unsafe { cj_tls_set_carrier(0u64) }
+        return 1i32
+    }
+    schedLiveSetNativeCarrierTlsFn(sentinelFn)
+    // Must read the initial-exec TLS slot directly without calling sentinelFn.
+    if (schedGetTls() != sentinelTls) {
+        let _ = schedLiveGetTlsHookRegister(0u64)
+        unsafe { cj_tls_set_carrier(0u64) }
+        return 2i32
+    }
+    // Overriding g_getTlsFunc to a custom getter must bypass the native fast path.
+    let get: CFunc<(UInt64, UInt64, UInt64) -> UInt64> = getTestTls
+    let customFn = UInt64(CPointer<Unit>(get).toUIntNative())
+    g_getTlsFunc = customFn
+    let customTls = schedGetTls()
+    if (customTls == 0u64 || customTls == sentinelTls) {
+        let _ = schedLiveGetTlsHookRegister(0u64)
+        unsafe { cj_tls_set_carrier(0u64) }
+        return 3i32
+    }
+    // Unregistering must clear both g_getTlsFunc and g_nativeCarrierTlsFn.
+    let _ = schedLiveGetTlsHookRegister(0u64)
+    unsafe { cj_tls_set_carrier(0u64) }
+    if (g_getTlsFunc != 0u64 || g_nativeCarrierTlsFn != 0u64) {
+        return 4i32
+    }
+    return 0i32
+}

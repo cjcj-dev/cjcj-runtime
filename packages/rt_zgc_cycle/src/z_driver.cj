@@ -27,7 +27,10 @@ package rt_zgc_cycle
 import rt_asm.cjTrap
 import rt_sys.{sysSchedYield}
 import rt_mem.{atomicFenceSeqCst, cpuPause}
-import rt_obj.{OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY, TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET, isRefTypeKind}
+import rt_obj.{
+    OBJECT_HEADER_SIZE, TYPE_KIND_WEAKREF_CLASS, TYPE_KIND_RAWARRAY,
+    TI64_GCTIB_OFFSET, TI64_SUPER_OFFSET, GCTIB_INLINE_SIGN_BIT, isRefTypeKind
+}
 import rt_zgc.{
     Z_PAGE_TYPE_SMALL, ZMarkStackEntry, ZMarkStripeSet, ZMarkThreadLocalStacks, zMarkTlsPush,
     zMarkTlsPop, zMarkTlsFlush, zMarkTlsIsEmpty, zMarkStripeSetIsEmpty, zMarkPrefetchRingSwap, zMarkPrefetchRingTake,
@@ -137,9 +140,16 @@ func zAwaitChange(word: UInt64, expected: UInt32): UInt32 {
     return v
 }
 
+const Z_CLAIM_GRANULE_BATCH: UInt64 = 8u64
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zClaimPage(h: UInt64): UInt64 {
     return atomicFetchAddU64(zU64ToU64Ptr(h + ZH_CURSOR), 1u64)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
+func zClaimPageBatch(h: UInt64): UInt64 {
+    return atomicFetchAddU64(zU64ToU64Ptr(h + ZH_CURSOR), Z_CLAIM_GRANULE_BATCH)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -353,6 +363,7 @@ func zCacheMark(h: UInt64, pair: UInt64, stats: CPointer<ZMarkStats>, d: UInt64,
         // Only driver and helper jobs pass non-null stats.
         let id = if (pair == h + ZH_DRIVER_TLS) { 0u64 } else { zLd(pair - ZW_TLS + ZW_ID) }
         local.base = h + ZH_MARK_CACHES + id * Z_MARK_CACHE_BYTES
+        unsafe { stats.write(local) }
     }
     let entry = local.base + (((d >> 7u64) & (Z_MARK_CACHE_SIZE - 1u64)) << 5u64)
     let page = zLd(entry)
@@ -406,7 +417,7 @@ func zMarkObject(h: UInt64, addr: UInt64, pair: UInt64, stats: CPointer<ZMarkSta
     }
     let off = zOffsetOf(h, addr)
     let liveMap = zLd(h + ZH_LIVE_MAP)
-    if (zBitTest(liveMap, off) || !zBitSet(liveMap, off)) {
+    if (!zBitSet(liveMap, off)) {
         return
     }
     let ti = zTypeInfoOf(addr)
@@ -578,23 +589,22 @@ func zFollowArray(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes
 // The shared ring issues prefetcht0 on x86. Supply its missing ARM hint here.
 @When[arch == "aarch64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zPrefetchMark(obj: UInt64, tib: UInt64): Unit {
-    unsafe { asm("prfm pldl1keep, [{a}]\nprfm pldl1keep, [{b}]", a = in("reg") obj, b = in("reg") tib, options(nostack)) }
+func zPrefetchMark(obj: UInt64): Unit {
+    unsafe { asm("prfm pldl1keep, [{a}]", a = in("reg") obj, options(nostack)) }
 }
 
 @When[arch != "aarch64"]
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zPrefetchMark(_: UInt64, _: UInt64): Unit {}
+func zPrefetchMark(_: UInt64): Unit {}
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
-func zFollowObject(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes: CPointer<ZMarkStripeSet>,
-    obj: UInt64, ti: UInt64): Unit {
+func zFollowObjectSlow(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes: CPointer<ZMarkStripeSet>,
+    obj: UInt64, ti: UInt64, weak: Bool): Unit {
     var it = ZSlotIter.forType(obj, ti)
     if (it.refArray) {
         zFollowArray(h, pair, counts, stripes, it.element, it.end)
         return
     }
-    let weak = zTypeKind(ti) == TYPE_KIND_WEAKREF_CLASS
     var slot = it.next()
     while (slot != 0u64) {
         if (!weak || slot != obj + UInt64(OBJECT_HEADER_SIZE)) {
@@ -602,6 +612,30 @@ func zFollowObject(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripe
         }
         slot = it.next()
     }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zFollowObject(h: UInt64, pair: UInt64, counts: CPointer<ZMarkStats>, stripes: CPointer<ZMarkStripeSet>,
+    obj: UInt64, ti: UInt64): Unit {
+    let kind = zTypeKind(ti)
+    if (kind != TYPE_KIND_RAWARRAY) {
+        if (!zTypeHasRefs(ti)) { return }
+        let gctib = zLd(ti + UInt64(TI64_GCTIB_OFFSET))
+        if ((gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
+            var bits = gctib & (!GCTIB_INLINE_SIGN_BIT)
+            if (kind == TYPE_KIND_WEAKREF_CLASS) {
+                bits = bits & (!1u64)
+            }
+            let content = obj + UInt64(OBJECT_HEADER_SIZE)
+            while (bits != 0u64) {
+                let bit = zxCtz(bits)
+                bits = bits & (bits - 1u64)
+                let _ = zMarkField(h, content + (bit << 3u64), pair, counts)
+            }
+            return
+        }
+    }
+    zFollowObjectSlow(h, pair, counts, stripes, obj, ti, kind == TYPE_KIND_WEAKREF_CLASS)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -628,13 +662,12 @@ func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
                 partials += 1u64
                 continue
             }
-            // Entries are already live. Carry TypeInfo in the ring's page
-            // word and prefetch its GCTIB instead of revisiting the bitmap.
+            // Prefetch the object header before enqueuing so cache-miss
+            // latency overlaps across the 16-entry ring. Read TypeInfo only
+            // when the object emerges from the ring.
             let addr = zAddressOf(h, entry.objectAddress())
-            let ti = zTypeInfoOf(addr)
-            let tib = ti + UInt64(TI64_GCTIB_OFFSET)
-            zPrefetchMark(addr, tib)
-            obj = zMarkPrefetchRingSwap(ring, addr, ti, tib)
+            zPrefetchMark(addr)
+            obj = zMarkPrefetchRingSwap(ring, addr, 0u64, 0u64)
             if (obj == 0u64) { continue }
         } else {
             obj = zMarkPrefetchRingTake(ring)
@@ -649,7 +682,7 @@ func zFollowWorker(h: UInt64, old: UInt64, pair: UInt64, id: UInt64): Unit {
             }
             missed = 0u64
         }
-        zFollowObject(h, pair, counts, stripes, obj, unsafe { ring.read(1) })
+        zFollowObject(h, pair, counts, stripes, obj, zTypeInfoOf(obj))
     }
     stats.flush()
     if (partials != 0u64) {
@@ -1003,23 +1036,29 @@ func zPauseRelocateStart(h: UInt64, old: UInt64): Unit {
 @NoWriteBarrierRec
 func zRemapYoungReferences(h: UInt64): Unit {
     let remset = zRemsetCurrentMap(h)
+    let limit = zLd(h + ZH_LIMIT)
     while (true) {
-        let index = zClaimPage(h)
-        if (index >= zLd(h + ZH_LIMIT)) { break }
-        let d = zPageStartingAt(h, index)
-        if (d == 0u64) {
-            continue
-        }
-        if (zLd8(d + ZP_REMAP) != 0u64 || (zIsOldPage(d) && zIsAllocatingPage(h, d))) {
-            zHealPageFields(h, d)
-            zSt8(d + ZP_REMAP, 0u64)
-        } else if (zIsOldPage(d)) {
-            let end = zLdAcq(d + ZP_TOP)
-            var off = zBitNext(remset, zLd(d + ZP_START), end)
-            while (off < end) {
-                let _ = zLoadBarrier(h, zAddressOf(h, off))
-                off = zBitNext(remset, off + 8u64, end)
+        let start = zClaimPageBatch(h)
+        if (start >= limit) { break }
+        let rem = limit - start
+        let stop = start + (if (rem < Z_CLAIM_GRANULE_BATCH) { rem } else { Z_CLAIM_GRANULE_BATCH })
+        var index = start
+        while (index < stop) {
+            let d = zPageStartingAt(h, index)
+            if (d != 0u64) {
+                if (zLd8(d + ZP_REMAP) != 0u64 || (zIsOldPage(d) && zIsAllocatingPage(h, d))) {
+                    zHealPageFields(h, d)
+                    zSt8(d + ZP_REMAP, 0u64)
+                } else if (zIsOldPage(d)) {
+                    let end = zLdAcq(d + ZP_TOP)
+                    var off = zBitNext(remset, zLd(d + ZP_START), end)
+                    while (off < end) {
+                        let _ = zLoadBarrier(h, zAddressOf(h, off))
+                        off = zBitNext(remset, off + 8u64, end)
+                    }
+                }
             }
+            index += 1u64
         }
     }
 }
@@ -1045,11 +1084,34 @@ func zHealPageFields(h: UInt64, d: UInt64): Unit {
         }
         let obj = zAddressOf(h, off)
         let ti = zTypeInfoOf(obj)
-        var it = ZSlotIter.forType(obj, ti)
-        var slot = it.next()
-        while (slot != 0u64) {
-            let _ = zLoadBarrier(h, slot)
-            slot = it.next()
+        let kind = zTypeKind(ti)
+        if (kind != TYPE_KIND_RAWARRAY) {
+            if (zTypeHasRefs(ti)) {
+                let gctib = zLd(ti + UInt64(TI64_GCTIB_OFFSET))
+                if ((gctib & GCTIB_INLINE_SIGN_BIT) != 0u64) {
+                    var bits = gctib & (!GCTIB_INLINE_SIGN_BIT)
+                    let content = obj + UInt64(OBJECT_HEADER_SIZE)
+                    while (bits != 0u64) {
+                        let bit = zxCtz(bits)
+                        bits = bits & (bits - 1u64)
+                        let _ = zLoadBarrier(h, content + (bit << 3u64))
+                    }
+                } else {
+                    var it = ZSlotIter.forType(obj, ti)
+                    var slot = it.next()
+                    while (slot != 0u64) {
+                        let _ = zLoadBarrier(h, slot)
+                        slot = it.next()
+                    }
+                }
+            }
+        } else {
+            var it = ZSlotIter.forType(obj, ti)
+            var slot = it.next()
+            while (slot != 0u64) {
+                let _ = zLoadBarrier(h, slot)
+                slot = it.next()
+            }
         }
         off = if (sparse) { zBitNext(live, off + 8u64, end) } else {
             off + zAlign(zObjectSizeForType(obj, ti), align)

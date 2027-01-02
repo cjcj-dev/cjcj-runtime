@@ -308,11 +308,18 @@ func zRemsetScan(h: UInt64): Unit {
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zRemsetWorker(h: UInt64, pair: UInt64): Unit {
     let previous = zRemsetPreviousMap(h)
+    let limit = zLd(h + ZH_LIMIT)
     while (true) {
-        let index = zClaimPage(h)
-        if (index >= zLd(h + ZH_LIMIT)) { break }
-        let d = zPageStartingAt(h, index)
-        if (zIsOldPage(d)) { zRemsetScanPage(h, d, previous, pair) }
+        let start = zClaimPageBatch(h)
+        if (start >= limit) { break }
+        let rem = limit - start
+        let stop = start + (if (rem < Z_CLAIM_GRANULE_BATCH) { rem } else { Z_CLAIM_GRANULE_BATCH })
+        var index = start
+        while (index < stop) {
+            let d = zPageStartingAt(h, index)
+            if (zIsOldPage(d)) { zRemsetScanPage(h, d, previous, pair) }
+            index += 1u64
+        }
     }
 }
 

@@ -1099,6 +1099,7 @@ public struct ZAllocBuffer {
 //   words 2..33: 16 slots of (object address, page); address 0 is an empty slot
 const Z_MARK_RING_SLOTS: Int64 = 2
 const Z_MARK_RING_CURSOR_MASK: UInt64 = 31u64
+const Z_MARK_RING_COUNT_SHIFT: UInt64 = 8u64
 
 @When[arch == "x86_64"]
 @OverflowWrapping
@@ -1127,16 +1128,23 @@ func zxPrefetch(address: UInt64): UInt64 {
 @NoStackGrow
 @NoWriteBarrierRec
 public func zMarkPrefetchRingSwap(ring: CPointer<UInt64>, address: UInt64, page: UInt64, bitmapWord: UInt64): UInt64 {
-    let _ = zxPrefetch(bitmapWord)
+    if (bitmapWord != 0u64) { let _ = zxPrefetch(bitmapWord) }
     let _ = zxPrefetch(address)
     unsafe {
-        let cursor = ring.read(0) & Z_MARK_RING_CURSOR_MASK
+        let meta = ring.read(0)
+        let cursor = meta & Z_MARK_RING_CURSOR_MASK
+        var count = meta >> Z_MARK_RING_COUNT_SHIFT
         let slot = ring + (Z_MARK_RING_SLOTS + Int64(cursor))
         let oldest = slot.read(0)
         ring.write(1, slot.read(1))
         slot.write(0, address)
         slot.write(1, page)
-        ring.write(0, (cursor + 2u64) & Z_MARK_RING_CURSOR_MASK)
+        if (oldest == 0u64 && address != 0u64) {
+            count = count + 1u64
+        } else if (oldest != 0u64 && address == 0u64 && count != 0u64) {
+            count = count - 1u64
+        }
+        ring.write(0, ((cursor + 2u64) & Z_MARK_RING_CURSOR_MASK) | (count << Z_MARK_RING_COUNT_SHIFT))
         return oldest
     }
 }
@@ -1148,7 +1156,12 @@ public func zMarkPrefetchRingSwap(ring: CPointer<UInt64>, address: UInt64, page:
 @NoWriteBarrierRec
 public func zMarkPrefetchRingTake(ring: CPointer<UInt64>): UInt64 {
     unsafe {
-        var cursor = ring.read(0) & Z_MARK_RING_CURSOR_MASK
+        let meta = ring.read(0)
+        let count = meta >> Z_MARK_RING_COUNT_SHIFT
+        if (count == 0u64) {
+            return 0u64
+        }
+        var cursor = meta & Z_MARK_RING_CURSOR_MASK
         var left = 16u64
         while (left != 0u64) {
             let slot = ring + (Z_MARK_RING_SLOTS + Int64(cursor))
@@ -1157,11 +1170,12 @@ public func zMarkPrefetchRingTake(ring: CPointer<UInt64>): UInt64 {
             if (address != 0u64) {
                 ring.write(1, slot.read(1))
                 slot.write(0, 0u64)
-                ring.write(0, cursor)
+                ring.write(0, cursor | ((count - 1u64) << Z_MARK_RING_COUNT_SHIFT))
                 return address
             }
             left = left - 1u64
         }
+        ring.write(0, cursor)
     }
     return 0u64
 }

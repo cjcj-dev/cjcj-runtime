@@ -107,6 +107,9 @@ public struct CJThreadKeysAbiBuf {
 // Exported via --defsym as CJ_GScheduleManager, CJ_GGetTlsFunc, CJ_GPageSize, etc.
 public var g_schedManagerAbi: SchedManagerAbiBuf = SchedManagerAbiBuf()
 public var g_getTlsFunc: UInt64 = 0u64
+// When non-zero and equal to `g_getTlsFunc`, `schedGetTls` reads the Linux
+// initial-exec carrier TLS slot directly instead of invoking `asmCallFn3`.
+var g_nativeCarrierTlsFn: UInt64 = 0u64
 // Literal initializers keep every non-zero global in `.data` under `--freestanding`
 // (non-literal `const` refs or expressions are lowered to pruned package init funcs and zeroed in `.bss`).
 // These page sizes are fallbacks. ensureMgr replaces them with the host's before any stack is allocated.

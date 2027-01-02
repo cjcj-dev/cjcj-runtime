@@ -20,6 +20,9 @@ import rt_sched.{
 }
 import rt_zgc.{
     zU64ToBytePtr, zMarkTlsIsEmpty, zMarkStripeSetPopulation,
+    zMarkStripeSetCreate, zMarkStripeSetDestroy, zMarkTlsCreate, zMarkTlsDestroy,
+    zMarkTlsPush, zMarkTlsPop, zMarkTlsFlush, ZMarkStackEntry, Z_MARK_STACK_FIRST_CAPACITY,
+    zMarkPrefetchRingSwap, zMarkPrefetchRingTake,
     zGlobalsClearHeapRanges, zGlobalsPublishHeapRange, Z_MAX_VIRTUAL_RESERVATIONS,
     zGlobalsIsHeapAddress, Z_POINTER_REMEMBERED_MASK, ZAddress, ZAddressUnsafe, ZPointer, ZOffset,
     ZColorState, ZForwarding, zU64ToU64Ptr, zU64ToForwardingPtr,
@@ -1650,5 +1653,304 @@ func zgcLocalWriteGenericFullSize(): Int32 {
     let _ = zMccWriteGeneric(0u64, dst, src, big + 16u64)
     if (zLd(dst + big + 8u64) != 0x5A5A_1234_5678_A5A5u64) { return 7i32 }
     if (zLd(dst + big + 16u64) != 0u64) { return 8i32 }
+    return 0i32
+}
+
+// Verifies batched 4x + tail zMccArrayCopyRef (young & old remset, raw-zero /
+// colorNull normalization, mid-batch stale color healing, forward & backward
+// overlap) and 24-byte mid-ref struct zMccArrayCopyStruct (forward, backward,
+// stale healing, and truncated trailing bytes).
+@C
+@OverflowWrapping
+func zgcArrayCopyBatchAndRemset(): Int32 {
+    let h = zRuntimeHeapInit(32u64 << 20u64, 128u64 << 20u64, 2u64)
+    if (h == 0u64) { return 1i32 }
+
+    let meta = vmemCommitAnon(4096u64)
+    if (meta == 0u64) { return 2i32 }
+
+    let objTi = meta
+    let refArrTi = meta + 256u64
+    let struct24Ti = meta + 512u64
+    let struct24ArrTi = meta + 768u64
+
+    zSt8(objTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_CLASS)) & 0xFFu64)
+    zSt32(objTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    zSt8(refArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(refArrTi + UInt64(TI64_SUPER_OFFSET), objTi)
+    zSt32(refArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 8u64)
+
+    // 24-byte struct: word 0 = scalar, word 1 = ref (bit 1), word 2 = scalar.
+    zSt8(struct24Ti + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_STRUCT)) & 0xFFu64)
+    zSt8(struct24Ti + UInt64(TI64_FLAG_OFFSET), UInt64(TYPE_FLAG_HAS_REF_FIELD))
+    zSt32(struct24Ti + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+    zSt(struct24Ti + UInt64(TI64_GCTIB_OFFSET), GCTIB_INLINE_SIGN_BIT | 2u64)
+
+    zSt8(struct24ArrTi + UInt64(TI64_TYPE_OFFSET), UInt64(Int64(TYPE_KIND_RAWARRAY)) & 0xFFu64)
+    zSt(struct24ArrTi + UInt64(TI64_SUPER_OFFSET), struct24Ti)
+    zSt32(struct24ArrTi + UInt64(TI64_INSTANCE_SIZE_OFFSET), 24u64)
+
+    let refA = zMccNewObject(objTi, 32u32)
+    let refB = zMccNewObject(objTi, 32u32)
+    let refC = zMccNewObject(objTi, 32u32)
+    let refSrc = zMccNewObjArray(refArrTi, 10)
+    let refDst = zMccNewObjArray(refArrTi, 10)
+    let sSrc = zMccNewArray(struct24ArrTi, 8)
+    let sDst = zMccNewArray(struct24ArrTi, 8)
+    if (refA == 0u64 || refB == 0u64 || refC == 0u64 ||
+        refSrc == 0u64 || refDst == 0u64 || sSrc == 0u64 || sDst == 0u64) {
+        let _ = vmemRelease(meta, 4096u64)
+        return 3i32
+    }
+
+    let cfg0 = zColor(h)
+    let goodA0 = cfg0.storeGood(ZAddress.make(refA)).raw
+    let goodB0 = cfg0.storeGood(ZAddress.make(refB)).raw
+    let goodC0 = cfg0.storeGood(ZAddress.make(refC)).raw
+    let null0 = cfg0.colorNull().raw
+    let rSrcBase = refSrc + UInt64(ARRAY_HEADER_SIZE)
+    let rDstBase = refDst + UInt64(ARRAY_HEADER_SIZE)
+
+    var rc = 0i32
+
+    // 1. 10-element ref copy (2 x 4-element batches + 2 tail) with raw zero & colorNull.
+    var i = 0u64
+    while (i < 10u64) {
+        let v = if (i == 2u64) { 0u64 } else if (i == 5u64) { null0 } else if ((i & 1u64) == 0u64) { goodA0 } else { goodB0 }
+        zStRel(rSrcBase + i * 8u64, v)
+        zStRel(rDstBase + i * 8u64, 0u64)
+        i += 1u64
+    }
+    let _ = zMccArrayCopyRef(refDst, rDstBase, 80u64, refSrc, rSrcBase, 80u64)
+    i = 0u64
+    while (i < 10u64 && rc == 0i32) {
+        let want = if (i == 2u64 || i == 5u64) { null0 } else if ((i & 1u64) == 0u64) { goodA0 } else { goodB0 }
+        if (zLdAcq(rDstBase + i * 8u64) != want) { rc = 10i32 + Int32(i) }
+        i += 1u64
+    }
+
+    // 2. Flip colors: stale elements in middle of batch must heal to cfg1.storeGood.
+    var cfg1 = cfg0
+    cfg1.flipYoungMarkStart()
+    zSetColor(h, cfg1)
+    let goodA1 = cfg1.storeGood(ZAddress.make(refA)).raw
+    let goodB1 = cfg1.storeGood(ZAddress.make(refB)).raw
+    let goodC1 = cfg1.storeGood(ZAddress.make(refC)).raw
+    let null1 = cfg1.colorNull().raw
+    zStRel(rSrcBase + 3u64 * 8u64, goodC0) // stale inside first 4x batch
+    zStRel(rSrcBase + 9u64 * 8u64, goodC0) // stale in tail
+    if (rc == 0i32) {
+        let _ = zMccArrayCopyRef(refDst, rDstBase, 80u64, refSrc, rSrcBase, 80u64)
+        if (zLdAcq(rDstBase + 0u64) != goodA1 || zLdAcq(rDstBase + 16u64) != null1 ||
+            zLdAcq(rDstBase + 24u64) != goodC1 || zLdAcq(rDstBase + 40u64) != null1 ||
+            zLdAcq(rDstBase + 72u64) != goodC1) {
+            rc = 25i32
+        }
+    }
+
+    // 3. Overlapping backward shift ([0..8) -> [2..10)) and forward shift ([2..10) -> [0..8)).
+    if (rc == 0i32) {
+        var j = 0u64
+        while (j < 10u64) {
+            let v = if ((j % 3u64) == 0u64) { goodA1 } else if ((j % 3u64) == 1u64) { goodB1 } else { goodC1 }
+            zStRel(rDstBase + j * 8u64, v)
+            j += 1u64
+        }
+        // Backward overlap: dst[2..10) <- dst[0..8)
+        let _ = zMccArrayCopyRef(refDst, rDstBase + 16u64, 64u64, refDst, rDstBase, 64u64)
+        j = 0u64
+        while (j < 8u64 && rc == 0i32) {
+            let want = if ((j % 3u64) == 0u64) { goodA1 } else if ((j % 3u64) == 1u64) { goodB1 } else { goodC1 }
+            if (zLdAcq(rDstBase + (j + 2u64) * 8u64) != want) { rc = 30i32 + Int32(j) }
+            j += 1u64
+        }
+        // Forward overlap: dst[0..8) <- dst[2..10)
+        if (rc == 0i32) {
+            let _ = zMccArrayCopyRef(refDst, rDstBase, 64u64, refDst, rDstBase + 16u64, 64u64)
+            j = 0u64
+            while (j < 8u64 && rc == 0i32) {
+                let want = if ((j % 3u64) == 0u64) { goodA1 } else if ((j % 3u64) == 1u64) { goodB1 } else { goodC1 }
+                if (zLdAcq(rDstBase + j * 8u64) != want) { rc = 40i32 + Int32(j) }
+                j += 1u64
+            }
+        }
+    }
+
+    // 4. Old-page destination:
+    //    (a) Slots holding raw zero (0u64) or previous-epoch store-bad pointers (goodB0)
+    //        must NOT take the fast skip path — they must trip the store barrier and
+    //        record remembered-set bits upon mutator buffer flush.
+    //    (b) Slots already holding current-epoch storeGood pointers (goodB1) take the
+    //        fast 4x store-good path without tripping the barrier.
+    if (rc == 0i32) {
+        let dstPage = zPageOf(h, refDst)
+        if (dstPage == 0u64) { rc = 50i32 }
+        else {
+            let savedGen = zLd8(dstPage + ZP_GEN)
+            let savedAge = zLd8(dstPage + ZP_AGE)
+            zSt8(dstPage + ZP_GEN, 1u64)
+            zSt8(dstPage + ZP_AGE, UInt64(Z_PAGE_AGE_OLD))
+            let rem = zRemsetCurrentMap(h)
+            let m = zRuntimeCurrentMutator(h)
+            if (m != 0u64) { zMutatorFlush(m) }
+            var k = 0u64
+            while (k < 8u64) {
+                zStRel(rSrcBase + k * 8u64, goodA1)
+                // First 4 slots: raw zero (must remember on old page!); next 4: stale goodB0.
+                zStRel(rDstBase + k * 8u64, if (k < 4u64) { 0u64 } else { goodB0 })
+                zBitClear(rem, zOffsetOf(h, rDstBase + k * 8u64))
+                k += 1u64
+            }
+            let _ = zMccArrayCopyRef(refDst, rDstBase, 64u64, refSrc, rSrcBase, 64u64)
+            if (m != 0u64) { zMutatorFlush(m) }
+            k = 0u64
+            while (k < 8u64 && rc == 0i32) {
+                if (zLdAcq(rDstBase + k * 8u64) != goodA1) { rc = 51i32 }
+                else if (!zBitTest(rem, zOffsetOf(h, rDstBase + k * 8u64))) { rc = 52i32 + Int32(k) }
+                k += 1u64
+            }
+            // (b) Fast 4x old-page copy when both src and dst hold current storeGood pointers.
+            if (rc == 0i32) {
+                k = 0u64
+                while (k < 8u64) {
+                    zStRel(rSrcBase + k * 8u64, goodB1)
+                    zStRel(rDstBase + k * 8u64, goodA1)
+                    k += 1u64
+                }
+                let _ = zMccArrayCopyRef(refDst, rDstBase, 64u64, refSrc, rSrcBase, 64u64)
+                k = 0u64
+                while (k < 8u64 && rc == 0i32) {
+                    if (zLdAcq(rDstBase + k * 8u64) != goodB1) { rc = 61i32 + Int32(k) }
+                    k += 1u64
+                }
+            }
+            // Restore page metadata & clear synthetic remset bits.
+            k = 0u64
+            while (k < 8u64) {
+                zBitClear(rem, zOffsetOf(h, rDstBase + k * 8u64))
+                k += 1u64
+            }
+            zSt8(dstPage + ZP_GEN, savedGen)
+            zSt8(dstPage + ZP_AGE, savedAge)
+        }
+    }
+
+    // 5. Specialized 24-byte mid-ref struct array (7 elements = 3x2 + 1 tail + truncated 8B guard).
+    if (rc == 0i32) {
+        let sSrcBase = sSrc + UInt64(ARRAY_HEADER_SIZE)
+        let sDstBase = sDst + UInt64(ARRAY_HEADER_SIZE)
+        var s = 0u64
+        while (s < 8u64) {
+            let off = s * 24u64
+            zSt(sSrcBase + off, 0x1000u64 + s)
+            zStRel(sSrcBase + off + 8u64, if (s == 3u64) { goodC0 } else if ((s & 1u64) == 0u64) { goodA1 } else { goodB1 })
+            zSt(sSrcBase + off + 16u64, 0x2000u64 + s)
+            zSt(sDstBase + off, 0xDEADu64)
+            zStRel(sDstBase + off + 8u64, 0u64)
+            zSt(sDstBase + off + 16u64, 0xBEEFu64)
+            s += 1u64
+        }
+        // Copy 7 full structs + 8 truncated bytes (176 bytes): 8th struct must remain untouched.
+        let _ = zMccArrayCopyStruct(sDst, sDstBase, 176u64, sSrc, sSrcBase, 176u64)
+        s = 0u64
+        while (s < 7u64 && rc == 0i32) {
+            let off = s * 24u64
+            let wantRef = if (s == 3u64) { goodC1 } else if ((s & 1u64) == 0u64) { goodA1 } else { goodB1 }
+            if (zLd(sDstBase + off) != 0x1000u64 + s ||
+                zLdAcq(sDstBase + off + 8u64) != wantRef ||
+                zLd(sDstBase + off + 16u64) != 0x2000u64 + s) {
+                rc = 70i32 + Int32(s)
+            }
+            s += 1u64
+        }
+        if (rc == 0i32 && (zLd(sDstBase + 7u64 * 24u64) != 0xDEADu64 ||
+            zLd(sDstBase + 7u64 * 24u64 + 16u64) != 0xBEEFu64)) {
+            rc = 79i32
+        }
+        // Overlapping backward shift on 24B structs ([0..5) -> [2..7)) with truncated tail (+8B).
+        if (rc == 0i32) {
+            let _ = zMccArrayCopyStruct(sDst, sDstBase + 48u64, 128u64, sDst, sDstBase, 128u64)
+            s = 0u64
+            while (s < 5u64 && rc == 0i32) {
+                let dstOff = (s + 2u64) * 24u64
+                let wantRef = if (s == 3u64) { goodC1 } else if ((s & 1u64) == 0u64) { goodA1 } else { goodB1 }
+                if (zLd(sDstBase + dstOff) != 0x1000u64 + s ||
+                    zLdAcq(sDstBase + dstOff + 8u64) != wantRef ||
+                    zLd(sDstBase + dstOff + 16u64) != 0x2000u64 + s) {
+                    rc = 80i32 + Int32(s)
+                }
+                s += 1u64
+            }
+        }
+    }
+
+    zSetColor(h, cfg0)
+    let _ = vmemRelease(meta, 4096u64)
+    return rc
+}
+
+// Verifies mark-stack empty first-capacity chunk retention in ZMarkThreadLocalStacks
+// and O(1) occupancy tracking in zMarkPrefetchRingSwap / zMarkPrefetchRingTake.
+@C
+@OverflowWrapping
+func zgcMarkStackReuseAndRingCount(): Int32 {
+    let stripes = zMarkStripeSetCreate(4u64)
+    let tls = zMarkTlsCreate(4u64)
+    if (stripes.isNull() || tls.isNull()) { return 1i32 }
+
+    let slots = CPointer<UInt64>(CPointer<UInt8>(tls))
+    let e1 = ZMarkStackEntry.forObject(0x100u64, true, true, true, false)
+    let e2 = ZMarkStackEntry.forObject(0x200u64, true, true, true, false)
+
+    // 1. Push 1 entry, pop it: TLS must report empty, flush must return false,
+    //    and the first-capacity chunk pointer must be retained and reused on next push.
+    if (!zMarkTlsPush(tls, stripes, 1u64, e1, false)) { return 2i32 }
+    let firstPtr = unsafe { slots.read(1) }
+    if (firstPtr == 0u64 || zMarkTlsIsEmpty(tls)) { return 3i32 }
+    let p1 = zMarkTlsPop(tls, stripes, 1u64)
+    if (!p1[0] || p1[1].objectAddress() != 0x100u64) { return 4i32 }
+    if (!zMarkTlsIsEmpty(tls)) { return 5i32 }
+    if (zMarkTlsFlush(tls, stripes)) { return 6i32 }
+    if (unsafe { slots.read(1) } != firstPtr) { return 7i32 }
+    if (!zMarkTlsPush(tls, stripes, 1u64, e2, false)) { return 8i32 }
+    if (unsafe { slots.read(1) } != firstPtr || zMarkTlsIsEmpty(tls)) { return 9i32 }
+    let p2 = zMarkTlsPop(tls, stripes, 1u64)
+    if (!p2[0] || p2[1].objectAddress() != 0x200u64 || !zMarkTlsIsEmpty(tls)) { return 10i32 }
+
+    // 2. Overflow to a regular-capacity chunk; emptying it must release it (slots[2] == 0).
+    var i = 0u64
+    while (i <= Z_MARK_STACK_FIRST_CAPACITY) {
+        let e = ZMarkStackEntry.forObject((i + 1u64) * 8u64, true, true, true, false)
+        if (!zMarkTlsPush(tls, stripes, 2u64, e, false)) { return 11i32 }
+        i += 1u64
+    }
+    let regPop = zMarkTlsPop(tls, stripes, 2u64)
+    if (!regPop[0] || regPop[1].objectAddress() != (Z_MARK_STACK_FIRST_CAPACITY + 1u64) * 8u64) { return 12i32 }
+    if (unsafe { slots.read(2) } != 0u64) { return 13i32 }
+
+    zMarkTlsDestroy(tls)
+    zMarkStripeSetDestroy(stripes)
+
+    // 3. Prefetch ring O(1) occupancy count across empty, fill-16, overflow-17, partial drain, and refill.
+    var ringBuf = VArray<UInt64, $34>(repeat: 0u64)
+    let ring = unsafe { CPointer<UInt64>(inout ringBuf) }
+    if (zMarkPrefetchRingTake(ring) != 0u64) { return 20i32 }
+    var r = 1u64
+    while (r <= 16u64) {
+        if (zMarkPrefetchRingSwap(ring, r * 16u64, r, 0u64) != 0u64) { return 21i32 }
+        r += 1u64
+    }
+    if (zMarkPrefetchRingSwap(ring, 17u64 * 16u64, 17u64, 0u64) != 16u64) { return 22i32 }
+    r = 2u64
+    while (r <= 17u64) {
+        if (zMarkPrefetchRingTake(ring) != r * 16u64) { return 23i32 }
+        r += 1u64
+    }
+    if (zMarkPrefetchRingTake(ring) != 0u64) { return 24i32 }
+    if ((unsafe { ring.read(0) } >> 8u64) != 0u64) { return 25i32 }
+    if (zMarkPrefetchRingSwap(ring, 0x900u64, 9u64, 0u64) != 0u64) { return 26i32 }
+    if (zMarkPrefetchRingTake(ring) != 0x900u64) { return 27i32 }
+    if (zMarkPrefetchRingTake(ring) != 0u64) { return 28i32 }
     return 0i32
 }

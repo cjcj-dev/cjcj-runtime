@@ -620,9 +620,10 @@ class GlobalAsm {
 
 // Select the native ABI from one LLVM source. As in LLVM split-file tests,
 // ;--- separates parts that belong to different link products.
-func nativeIrParts(root: String, kind: String): (String, String) {
+func nativeIrParts(root: String, kind: String, asmOs: String): (String, String) {
     let ir = readText("${root}/packages/rt_asm/src/ir/atomics_and_hooks.ll")
     let at = ir.indexOf(";--- bounds") ?? fail("missing native IR partitions in atomics_and_hooks.ll")
+    let tlsAt = ir.indexOf(";--- linux_tls") ?? fail("missing linux_tls partition in atomics_and_hooks.ll")
     var native = ir[0..at]
     if (kind == "darwin") {
         // Only Mach-O exports the storage. Pin its original __bss section since
@@ -633,7 +634,10 @@ func nativeIrParts(root: String, kind: String): (String, String) {
         let storage = native[start + "${name}internal ".size..end]
         native = "${native[0..start]}${name}${storage}, section \"__DATA,__bss\"${native[end..]}"
     }
-    return (native, ir[at..])
+    if (asmOs == "linux") {
+        native = "${native}\n${ir[tlsAt..]}"
+    }
+    return (native, ir[at..tlsAt])
 }
 
 // Packages in dependency order.
@@ -839,7 +843,7 @@ class RuntimeBuild {
             }
         }
 
-        var (nativeIr, boundsIr) = nativeIrParts(root, target.kind)
+        var (nativeIr, boundsIr) = nativeIrParts(root, target.kind, target.asmOs)
         nativeIr = nativeIr + lifecycleHooks() + typeInfoPlaceholders()
         let aliases = ArrayList<String>()
         if (target.kind == "elf") {
@@ -1418,7 +1422,7 @@ func lowerOne(arguments: Array<String>): Unit {
     }
     if (option("PACKAGE_IR") == "ON") {
         // Hosted package harnesses supply their own lifecycle and TypeInfo symbols.
-        unit.nativeIr = nativeIrParts(root, option("OS"))[0]
+        unit.nativeIr = nativeIrParts(root, option("OS"), option("OS"))[0]
     }
     let work = "${option("OUTPUT")}.asm"
     ensureDir(work)

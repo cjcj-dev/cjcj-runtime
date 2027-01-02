@@ -31,6 +31,26 @@ import rt_zgc.{
     zGlobalsIsHeapAddress, g_cjHeapRangeCount, g_cjHeapRangeStart, g_cjHeapRangeEnd, ZHeapRangeTable100
 }
 
+@Intrinsic
+func ptrAtomicLoad<T>(ptr: CPointer<T>, order: Int32): T where T <: CType
+@Intrinsic
+func ptrAtomicStore<T>(ptr: CPointer<T>, val: T, order: Int32): Unit where T <: CType
+
+const Z_BAR_ACQUIRE: Int32 = 2i32
+const Z_BAR_RELEASE: Int32 = 3i32
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zBarAcqLoad(addr: UInt64): UInt64 {
+    return unsafe { ptrAtomicLoad<UInt64>(zU64ToU64Ptr(addr), Z_BAR_ACQUIRE) }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zBarRelStore(addr: UInt64, val: UInt64): Unit {
+    unsafe { ptrAtomicStore<UInt64>(zU64ToU64Ptr(addr), val, Z_BAR_RELEASE) }
+}
+
 // =============================================================================
 // Target-Exact Global Struct Classification (`CompilerCalls.cpp:108-120`)
 // =============================================================================
@@ -1086,7 +1106,367 @@ public func zMccCopyStructField(_: UInt64, _: UInt64, _: UInt64, _: UInt64, _: U
 // =============================================================================
 // 4. ArrayCopy Barriers (`CJ_MCC_ArrayCopyRef`, `CJ_MCC_ArrayCopyStruct`,
 //                        `CJ_MCC_ArrayCopyGeneric`)
+//
+// HotSpot ZGC anchors:
+//   - reference/jdk/src/hotspot/share/gc/z/zBarrierSet.inline.hpp:329-410
+//   - reference/jdk/src/hotspot/cpu/x86/gc/z/zBarrierSetAssembler_x86.cpp:635-840
+//
+// Hoists heap range checks, color masks and per-granule generation lookups out
+// of element loops while preserving ZGC SATB, remembered-set, colored-null and
+// overlapping-direction invariants.
 // =============================================================================
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@Frozen
+func zRangeInBoundHeap(h: UInt64, addr: UInt64, bytes: UInt64): Bool {
+    if (h == 0u64) { return false }
+    let base = zLd(h + ZH_HEAP_BASE)
+    let vsize = zLd(h + ZH_VIRTUAL_SIZE)
+    return vsize >= bytes && (addr - base) <= (vsize - bytes)
+}
+
+// Single-slot heap-to-heap barriered copy with hoisted masks and cached destination generation.
+// Observes destination `prev` before overwriting to preserve SATB and old-gen remset invariants.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopySlotHeapSlow(h: UInt64, dstSlot: UInt64, srcSlot: UInt64, dstIsYoung: Bool,
+    loadBad: UInt64, storeBad: UInt64, storeGood: UInt64, colorNull: UInt64): Unit {
+    let raw = zBarAcqLoad(srcSlot)
+    let colored = if (raw >= 0x1_0000u64 && (raw & storeBad) == 0u64) {
+        raw
+    } else if (raw < 0x1_0000u64) {
+        colorNull
+    } else if ((raw & loadBad) == 0u64) {
+        (raw & !0xFFFFu64) | storeGood
+    } else {
+        let addr = zLoadBarrierSlow(h, srcSlot, raw)
+        if (addr == 0u64) { colorNull } else { (addr << Z_POINTER_FIXED_ADDRESS_SHIFT) | storeGood }
+    }
+    let prev = zBarAcqLoad(dstSlot)
+    if (prev == 0u64) {
+        if (!dstIsYoung) { zPreStoreSlow(h, 0u64, dstSlot, prev) }
+    } else if ((prev & storeBad) != 0u64) {
+        if (!dstIsYoung || prev >= 0x1_0000u64) {
+            zPreStoreSlow(h, 0u64, dstSlot, prev)
+        }
+    }
+    zBarRelStore(dstSlot, colored)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyRef4SlowFwd(h: UInt64, d: UInt64, s: UInt64, dstIsYoung: Bool,
+    loadBad: UInt64, storeBad: UInt64, storeGood: UInt64, colorNull: UInt64): Unit {
+    zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d + 8u64, s + 8u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d + 16u64, s + 16u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d + 24u64, s + 24u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyRef4SlowBwd(h: UInt64, d: UInt64, s: UInt64, dstIsYoung: Bool,
+    loadBad: UInt64, storeBad: UInt64, storeGood: UInt64, colorNull: UInt64): Unit {
+    zArrayCopySlotHeapSlow(h, d + 24u64, s + 24u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d + 16u64, s + 16u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d + 8u64, s + 8u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+}
+
+// Granule-chunked heap-to-heap reference arraycopy. Within each destination
+// granule, `dstIsYoung` is constant (safepoints cannot flip page ages mid-call).
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyRefHeapForward(h: UInt64, dstStart: UInt64, srcStart: UInt64, count: UInt64): Unit {
+    let base = zLd(h + ZH_HEAP_BASE)
+    let pageTable = zLd(h + ZH_PAGE_TABLE)
+    let shift = zGranuleShift(h) & 63u64
+    let granuleBytes = 1u64 << shift
+    let granuleMask = granuleBytes - 1u64
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    let storeGood = zLd(h + ZH_STORE_GOOD)
+    let colorNull = zLd(h + ZH_COLOR_NULL)
+
+    var d = dstStart
+    var s = srcStart
+    var rem = count
+    while (rem > 0u64) {
+        let off = d - base
+        let dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + ((off >> shift) << 3u64)))
+        let toBoundary = (granuleBytes - (off & granuleMask)) >> 3u64
+        var chunk = if (rem < toBoundary) { rem } else { toBoundary }
+        rem -= chunk
+
+        if (dstIsYoung) {
+            while (chunk >= 4u64) {
+                let r0 = zBarAcqLoad(s)
+                let r1 = zBarAcqLoad(s + 8u64)
+                let r2 = zBarAcqLoad(s + 16u64)
+                let r3 = zBarAcqLoad(s + 24u64)
+                let p0 = zBarAcqLoad(d)
+                let p1 = zBarAcqLoad(d + 8u64)
+                let p2 = zBarAcqLoad(d + 16u64)
+                let p3 = zBarAcqLoad(d + 24u64)
+                let rDiff = ((r0 ^ storeGood) | (r1 ^ storeGood) | (r2 ^ storeGood) | (r3 ^ storeGood)) & 0xFFFFu64
+                let pBad = (p0 | p1 | p2 | p3) & storeBad
+                let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64) | (r2 - 0x1_0000u64) | (r3 - 0x1_0000u64)
+                if ((rDiff | pBad | (under >> 63u64)) == 0u64) {
+                    zBarRelStore(d, r0)
+                    zBarRelStore(d + 8u64, r1)
+                    zBarRelStore(d + 16u64, r2)
+                    zBarRelStore(d + 24u64, r3)
+                } else {
+                    zArrayCopyRef4SlowFwd(h, d, s, true, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 32u64
+                s += 32u64
+                chunk -= 4u64
+            }
+        } else {
+            while (chunk >= 4u64) {
+                let r0 = zBarAcqLoad(s)
+                let r1 = zBarAcqLoad(s + 8u64)
+                let r2 = zBarAcqLoad(s + 16u64)
+                let r3 = zBarAcqLoad(s + 24u64)
+                let p0 = zBarAcqLoad(d)
+                let p1 = zBarAcqLoad(d + 8u64)
+                let p2 = zBarAcqLoad(d + 16u64)
+                let p3 = zBarAcqLoad(d + 24u64)
+                let cDiff = ((r0 ^ storeGood) | (r1 ^ storeGood) | (r2 ^ storeGood) | (r3 ^ storeGood) |
+                    (p0 ^ storeGood) | (p1 ^ storeGood) | (p2 ^ storeGood) | (p3 ^ storeGood)) & 0xFFFFu64
+                let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64) | (r2 - 0x1_0000u64) | (r3 - 0x1_0000u64)
+                if ((cDiff | (under >> 63u64)) == 0u64) {
+                    zBarRelStore(d, r0)
+                    zBarRelStore(d + 8u64, r1)
+                    zBarRelStore(d + 16u64, r2)
+                    zBarRelStore(d + 24u64, r3)
+                } else {
+                    zArrayCopyRef4SlowFwd(h, d, s, false, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 32u64
+                s += 32u64
+                chunk -= 4u64
+            }
+        }
+        while (chunk > 0u64) {
+            zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+            d += 8u64
+            s += 8u64
+            chunk -= 1u64
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyRefHeapBackward(h: UInt64, dstStart: UInt64, srcStart: UInt64, count: UInt64): Unit {
+    let base = zLd(h + ZH_HEAP_BASE)
+    let pageTable = zLd(h + ZH_PAGE_TABLE)
+    let shift = zGranuleShift(h) & 63u64
+    let granuleMask = (1u64 << shift) - 1u64
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    let storeGood = zLd(h + ZH_STORE_GOOD)
+    let colorNull = zLd(h + ZH_COLOR_NULL)
+    let canBatch4 = (dstStart - srcStart) >= 32u64
+
+    let copyBytes = count << 3u64
+    var d = dstStart + copyBytes
+    var s = srcStart + copyBytes
+    var rem = count
+    while (rem > 0u64) {
+        let lastOff = (d - 8u64) - base
+        let dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + ((lastOff >> shift) << 3u64)))
+        let inGranule = ((lastOff & granuleMask) >> 3u64) + 1u64
+        var chunk = if (rem < inGranule) { rem } else { inGranule }
+        rem -= chunk
+
+        if (canBatch4) {
+            if (dstIsYoung) {
+                while (chunk >= 4u64) {
+                    d -= 32u64
+                    s -= 32u64
+                    let r0 = zBarAcqLoad(s)
+                    let r1 = zBarAcqLoad(s + 8u64)
+                    let r2 = zBarAcqLoad(s + 16u64)
+                    let r3 = zBarAcqLoad(s + 24u64)
+                    let p0 = zBarAcqLoad(d)
+                    let p1 = zBarAcqLoad(d + 8u64)
+                    let p2 = zBarAcqLoad(d + 16u64)
+                    let p3 = zBarAcqLoad(d + 24u64)
+                    let rDiff = ((r0 ^ storeGood) | (r1 ^ storeGood) | (r2 ^ storeGood) | (r3 ^ storeGood)) & 0xFFFFu64
+                    let pBad = (p0 | p1 | p2 | p3) & storeBad
+                    let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64) | (r2 - 0x1_0000u64) | (r3 - 0x1_0000u64)
+                    if ((rDiff | pBad | (under >> 63u64)) == 0u64) {
+                        zBarRelStore(d + 24u64, r3)
+                        zBarRelStore(d + 16u64, r2)
+                        zBarRelStore(d + 8u64, r1)
+                        zBarRelStore(d, r0)
+                    } else {
+                        zArrayCopyRef4SlowBwd(h, d, s, true, loadBad, storeBad, storeGood, colorNull)
+                    }
+                    chunk -= 4u64
+                }
+            } else {
+                while (chunk >= 4u64) {
+                    d -= 32u64
+                    s -= 32u64
+                    let r0 = zBarAcqLoad(s)
+                    let r1 = zBarAcqLoad(s + 8u64)
+                    let r2 = zBarAcqLoad(s + 16u64)
+                    let r3 = zBarAcqLoad(s + 24u64)
+                    let p0 = zBarAcqLoad(d)
+                    let p1 = zBarAcqLoad(d + 8u64)
+                    let p2 = zBarAcqLoad(d + 16u64)
+                    let p3 = zBarAcqLoad(d + 24u64)
+                    let cDiff = ((r0 ^ storeGood) | (r1 ^ storeGood) | (r2 ^ storeGood) | (r3 ^ storeGood) |
+                        (p0 ^ storeGood) | (p1 ^ storeGood) | (p2 ^ storeGood) | (p3 ^ storeGood)) & 0xFFFFu64
+                    let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64) | (r2 - 0x1_0000u64) | (r3 - 0x1_0000u64)
+                    if ((cDiff | (under >> 63u64)) == 0u64) {
+                        zBarRelStore(d + 24u64, r3)
+                        zBarRelStore(d + 16u64, r2)
+                        zBarRelStore(d + 8u64, r1)
+                        zBarRelStore(d, r0)
+                    } else {
+                        zArrayCopyRef4SlowBwd(h, d, s, false, loadBad, storeBad, storeGood, colorNull)
+                    }
+                    chunk -= 4u64
+                }
+            }
+        }
+        while (chunk > 0u64) {
+            d -= 8u64
+            s -= 8u64
+            zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+            chunk -= 1u64
+        }
+    }
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyStruct24MidSlow(h: UInt64, d: UInt64, s: UInt64, dstIsYoung: Bool,
+    loadBad: UInt64, storeBad: UInt64, storeGood: UInt64, colorNull: UInt64): Unit {
+    let w0 = zLd(s)
+    let w2 = zLd(s + 16u64)
+    zArrayCopySlotHeapSlow(h, d + 8u64, s + 8u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+    zSt(d, w0)
+    zSt(d + 16u64, w2)
+}
+
+// Fast 24-byte `{word, ref, word}` struct-array forward copy with hoisted
+// granule generation lookup and zero stack spills on the fast path.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyStruct24MidForward(h: UInt64, dstField: UInt64, srcField: UInt64, totalBytes: UInt64): Unit {
+    let base = zLd(h + ZH_HEAP_BASE)
+    let pageTable = zLd(h + ZH_PAGE_TABLE)
+    let shift = zGranuleShift(h) & 63u64
+    let granuleBytes = 1u64 << shift
+    let granuleMask = granuleBytes - 1u64
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    let storeGood = zLd(h + ZH_STORE_GOOD)
+    let colorNull = zLd(h + ZH_COLOR_NULL)
+
+    var d = dstField
+    var s = srcField
+    var rem = totalBytes
+    while (rem >= 24u64) {
+        let refOff = (d + 8u64) - base
+        let dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + ((refOff >> shift) << 3u64)))
+        let toBoundary = granuleBytes - (refOff & granuleMask)
+        var end = if (rem < toBoundary) { d + rem } else { d + toBoundary }
+        if (end < d + 24u64) {
+            // Single element straddling a granule boundary.
+            zArrayCopyStruct24MidSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+            d += 24u64
+            s += 24u64
+            rem -= 24u64
+            continue
+        }
+        let dStart = d
+        if (dstIsYoung) {
+            while (d + 48u64 <= end) {
+                let r0 = zBarAcqLoad(s + 8u64)
+                let p0 = zBarAcqLoad(d + 8u64)
+                let r1 = zBarAcqLoad(s + 32u64)
+                let p1 = zBarAcqLoad(d + 32u64)
+                let rDiff = ((r0 ^ storeGood) | (r1 ^ storeGood)) & 0xFFFFu64
+                let pBad = (p0 | p1) & storeBad
+                let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64)
+                if ((rDiff | pBad | (under >> 63u64)) == 0u64) {
+                    let a0 = zLd(s)
+                    let a2 = zLd(s + 16u64)
+                    let b0 = zLd(s + 24u64)
+                    let b2 = zLd(s + 40u64)
+                    zSt(d, a0)
+                    zBarRelStore(d + 8u64, r0)
+                    zSt(d + 16u64, a2)
+                    zSt(d + 24u64, b0)
+                    zBarRelStore(d + 32u64, r1)
+                    zSt(d + 40u64, b2)
+                } else {
+                    zArrayCopyStruct24MidSlow(h, d, s, true, loadBad, storeBad, storeGood, colorNull)
+                    zArrayCopyStruct24MidSlow(h, d + 24u64, s + 24u64, true, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 48u64
+                s += 48u64
+            }
+            while (d + 24u64 <= end) {
+                let r0 = zBarAcqLoad(s + 8u64)
+                let p0 = zBarAcqLoad(d + 8u64)
+                if ((((r0 ^ storeGood) & 0xFFFFu64) | (p0 & storeBad) | ((r0 - 0x1_0000u64) >> 63u64)) == 0u64) {
+                    let a0 = zLd(s)
+                    let a2 = zLd(s + 16u64)
+                    zSt(d, a0)
+                    zBarRelStore(d + 8u64, r0)
+                    zSt(d + 16u64, a2)
+                } else {
+                    zArrayCopyStruct24MidSlow(h, d, s, true, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 24u64
+                s += 24u64
+            }
+        } else {
+            while (d + 48u64 <= end) {
+                let r0 = zBarAcqLoad(s + 8u64)
+                let p0 = zBarAcqLoad(d + 8u64)
+                let r1 = zBarAcqLoad(s + 32u64)
+                let p1 = zBarAcqLoad(d + 32u64)
+                let cDiff = ((r0 ^ storeGood) | (r1 ^ storeGood) | (p0 ^ storeGood) | (p1 ^ storeGood)) & 0xFFFFu64
+                let under = (r0 - 0x1_0000u64) | (r1 - 0x1_0000u64)
+                if ((cDiff | (under >> 63u64)) == 0u64) {
+                    let a0 = zLd(s)
+                    let a2 = zLd(s + 16u64)
+                    let b0 = zLd(s + 24u64)
+                    let b2 = zLd(s + 40u64)
+                    zSt(d, a0)
+                    zBarRelStore(d + 8u64, r0)
+                    zSt(d + 16u64, a2)
+                    zSt(d + 24u64, b0)
+                    zBarRelStore(d + 32u64, r1)
+                    zSt(d + 40u64, b2)
+                } else {
+                    zArrayCopyStruct24MidSlow(h, d, s, false, loadBad, storeBad, storeGood, colorNull)
+                    zArrayCopyStruct24MidSlow(h, d + 24u64, s + 24u64, false, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 48u64
+                s += 48u64
+            }
+            while (d + 24u64 <= end) {
+                let r0 = zBarAcqLoad(s + 8u64)
+                let p0 = zBarAcqLoad(d + 8u64)
+                if (((((r0 ^ storeGood) | (p0 ^ storeGood)) & 0xFFFFu64) | ((r0 - 0x1_0000u64) >> 63u64)) == 0u64) {
+                    let a0 = zLd(s)
+                    let a2 = zLd(s + 16u64)
+                    zSt(d, a0)
+                    zBarRelStore(d + 8u64, r0)
+                    zSt(d + 16u64, a2)
+                } else {
+                    zArrayCopyStruct24MidSlow(h, d, s, false, loadBad, storeBad, storeGood, colorNull)
+                }
+                d += 24u64
+                s += 24u64
+            }
+        }
+        rem -= (d - dStart)
+    }
+}
 
 // CJ_MCC_ArrayCopyRef(dstObj, dstField, dstSize, srcObj, srcField, srcSize) -> void (returns 0u64)
 @OverflowWrapping
@@ -1102,31 +1482,26 @@ public func zMccArrayCopyRef(dstObj: UInt64, dstField: UInt64, dstSize: UInt64,
     }
     let copyBytes = count << 3u64
     let backward = dstField > srcField && (dstField - srcField) < copyBytes
+    let isLocal = zIsLocalAddress(dstObj) || zIsLocalAddress(srcObj)
     // Classify both complete spans once. Aggregate heap bounds can include
     // gaps or a bootstrap arena, so use only the bound heap's own range.
-    let h = zRuntimeBoundHeap()
-    if (h != 0u64) {
-        let base = zLd(h + ZH_HEAP_BASE)
-        let size = zLd(h + ZH_VIRTUAL_SIZE)
-        if (copyBytes <= size && dstField - base <= size - copyBytes && srcField - base <= size - copyBytes) {
-            let step = if (backward) { 0u64 - 8u64 } else { 8u64 }
-            var off = if (backward) { copyBytes - 8u64 } else { 0u64 }
-            while (off < copyBytes) {
-                let value = zResolveLoad(h, srcField + off, zLdAcq(srcField + off))
-                zPreStore(h, 0u64, dstField + off)
-                zStoreColored(h, dstField + off, value)
-                off += step
+    if (!isLocal) {
+        let h = zRuntimeBoundHeap()
+        if (zRangeInBoundHeap(h, dstField, copyBytes) && zRangeInBoundHeap(h, srcField, copyBytes)) {
+            if (backward) {
+                zArrayCopyRefHeapBackward(h, dstField, srcField, count)
+            } else {
+                zArrayCopyRefHeapForward(h, dstField, srcField, count)
             }
             return 0u64
         }
     }
-    return zCopyRefArrayGeneral(dstObj, dstField, srcObj, srcField, count, backward)
+    return zCopyRefArrayGeneral(dstObj, dstField, srcObj, srcField, count, backward, isLocal)
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func zCopyRefArrayGeneral(dstObj: UInt64, dstField: UInt64, srcObj: UInt64, srcField: UInt64,
-    count: UInt64, backward: Bool): UInt64 {
-    let isLocal = zIsLocalAddress(dstObj) || zIsLocalAddress(srcObj)
+    count: UInt64, backward: Bool, isLocal: Bool): UInt64 {
     var i: UInt64 = 0u64
     while (i < count) {
         let idx = if (backward) { count - 1u64 - i } else { i }
@@ -1140,6 +1515,171 @@ func zCopyRefArrayGeneral(dstObj: UInt64, dstField: UInt64, srcObj: UInt64, srcF
         i = i + 1u64
     }
     return 0u64
+}
+
+// Specialized heap-to-heap struct-array copy with hoisted masks, hoisted inline
+// GCTIB bitmap and cached per-granule generation lookup.
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zArrayCopyStructHeapInline(h: UInt64, dstField: UInt64, srcField: UInt64,
+    totalBytes: UInt64, stride: UInt64, bits: UInt64, backward: Bool): Unit {
+    if (!backward && stride == 24u64 && bits == 2u64) {
+        zArrayCopyStruct24MidForward(h, dstField, srcField, totalBytes)
+        return
+    }
+    let base = zLd(h + ZH_HEAP_BASE)
+    let pageTable = zLd(h + ZH_PAGE_TABLE)
+    let shift = zGranuleShift(h) & 63u64
+    let loadBad = zLd(h + ZH_LOAD_BAD)
+    let storeBad = zLd(h + ZH_STORE_BAD)
+    let storeGood = zLd(h + ZH_STORE_GOOD)
+    let colorNull = zLd(h + ZH_COLOR_NULL)
+
+    var cachedGranule = Z_NO_OFFSET
+    var dstIsYoung = false
+
+    // Fast path for the dominant 16B aligned inline struct layouts when copying forward.
+    if (!backward) {
+        if (stride == 16u64 && bits == 1u64) {
+            // {ref, word} layout (16 bytes, ref at +0).
+            var off = 0u64
+            while (off + 16u64 <= totalBytes) {
+                let d = dstField + off
+                let s = srcField + off
+                let g = (d - base) >> shift
+                if (g != cachedGranule) {
+                    cachedGranule = g
+                    dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g << 3u64)))
+                }
+                let r = zBarAcqLoad(s)
+                let p = zBarAcqLoad(d)
+                let fast = if (dstIsYoung) {
+                    (((r ^ storeGood) & 0xFFFFu64) | (p & storeBad) | ((r - 0x1_0000u64) >> 63u64)) == 0u64
+                } else {
+                    ((((r ^ storeGood) | (p ^ storeGood)) & 0xFFFFu64) | ((r - 0x1_0000u64) >> 63u64)) == 0u64
+                }
+                if (fast) {
+                    let w1 = zLd(s + 8u64)
+                    zBarRelStore(d, r)
+                    zSt(d + 8u64, w1)
+                } else {
+                    let w1 = zLd(s + 8u64)
+                    zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+                    zSt(d + 8u64, w1)
+                }
+                off += 16u64
+            }
+            return
+        }
+        if (stride == 16u64 && bits == 2u64) {
+            // {word, ref} layout (16 bytes, ref at +8).
+            var off = 0u64
+            while (off + 16u64 <= totalBytes) {
+                let d = dstField + off
+                let s = srcField + off
+                let g = (d + 8u64 - base) >> shift
+                if (g != cachedGranule) {
+                    cachedGranule = g
+                    dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g << 3u64)))
+                }
+                let r = zBarAcqLoad(s + 8u64)
+                let p = zBarAcqLoad(d + 8u64)
+                let fast = if (dstIsYoung) {
+                    (((r ^ storeGood) & 0xFFFFu64) | (p & storeBad) | ((r - 0x1_0000u64) >> 63u64)) == 0u64
+                } else {
+                    ((((r ^ storeGood) | (p ^ storeGood)) & 0xFFFFu64) | ((r - 0x1_0000u64) >> 63u64)) == 0u64
+                }
+                if (fast) {
+                    let w0 = zLd(s)
+                    zSt(d, w0)
+                    zBarRelStore(d + 8u64, r)
+                } else {
+                    let w0 = zLd(s)
+                    zArrayCopySlotHeapSlow(h, d + 8u64, s + 8u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+                    zSt(d, w0)
+                }
+                off += 16u64
+            }
+            return
+        }
+        if (stride == 16u64 && bits == 3u64) {
+            // {ref, ref} layout (16 bytes, refs at +0 and +8).
+            var off = 0u64
+            while (off + 16u64 <= totalBytes) {
+                let d = dstField + off
+                let s = srcField + off
+                let g = (d - base) >> shift
+                if (g != cachedGranule) {
+                    cachedGranule = g
+                    dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g << 3u64)))
+                }
+                zArrayCopySlotHeapSlow(h, d, s, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+                let g2 = (d + 8u64 - base) >> shift
+                if (g2 != cachedGranule) {
+                    cachedGranule = g2
+                    dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g2 << 3u64)))
+                }
+                zArrayCopySlotHeapSlow(h, d + 8u64, s + 8u64, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+                off += 16u64
+            }
+            return
+        }
+        // General forward inline-GCTIB struct loop.
+        var off = 0u64
+        while (off + stride <= totalBytes) {
+            let d = dstField + off
+            let s = srcField + off
+            var mask = bits
+            var cursor = 0u64
+            while (mask != 0u64) {
+                let slotOff = zxCtz(mask) << 3u64
+                if (slotOff > cursor) { zCopyForwardGap(d + cursor, s + cursor, slotOff - cursor) }
+                let slot = d + slotOff
+                let g = (slot - base) >> shift
+                if (g != cachedGranule) {
+                    cachedGranule = g
+                    dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g << 3u64)))
+                }
+                zArrayCopySlotHeapSlow(h, slot, s + slotOff, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+                cursor = slotOff + 8u64
+                mask = mask & (mask - 1u64)
+            }
+            if (cursor < stride) { zCopyForwardGap(d + cursor, s + cursor, stride - cursor) }
+            off += stride
+        }
+        return
+    }
+
+    // Backward overlapping inline-GCTIB struct loop (high-to-low per element and per slot).
+    var lastOff: UInt64 = 0u64
+    while (lastOff + stride <= totalBytes - stride) {
+        lastOff = lastOff + stride
+    }
+    var off = lastOff
+    let maxIdx = if (stride < 504u64) { stride >> 3u64 } else { 63u64 }
+    while (true) {
+        let d = dstField + off
+        let s = srcField + off
+        var cursor = stride
+        var index = maxIdx
+        while (index != 0u64) {
+            index -= 1u64
+            if ((bits & (1u64 << (index & 63u64))) == 0u64) { continue }
+            let slotOff = index << 3u64
+            let end = slotOff + 8u64
+            if (end < cursor) { zRawMemMove(d + end, s + end, cursor - end) }
+            let slot = d + slotOff
+            let g = (slot - base) >> shift
+            if (g != cachedGranule) {
+                cachedGranule = g
+                dstIsYoung = zIsYoungPage(zBarAcqLoad(pageTable + (g << 3u64)))
+            }
+            zArrayCopySlotHeapSlow(h, slot, s + slotOff, dstIsYoung, loadBad, storeBad, storeGood, colorNull)
+            cursor = slotOff
+        }
+        if (cursor != 0u64) { zRawMemMove(d, s, cursor) }
+        if (off < stride) { break }
+        off -= stride
+    }
 }
 
 // CJ_MCC_ArrayCopyStruct(dstObj, dstField, dstSize, srcObj, srcField, srcSize) -> void (returns 0u64)
@@ -1174,6 +1714,21 @@ public func zMccArrayCopyStruct(dstObj: UInt64, dstField: UInt64, dstSize: UInt6
         return 0u64
     }
     let backward = dstField > srcField && (dstField - srcField) < srcSize
+    if (dstHeap && srcHeap && !dstLocal && !srcLocal && (gctib & GCTIB_INLINE_SIGN_BIT) != 0u64 &&
+        ((dstField | srcField | stride) & 7u64) == 0u64 && srcSize >= stride) {
+        let h = zRuntimeBoundHeap()
+        if (zRangeInBoundHeap(h, dstField, srcSize) && zRangeInBoundHeap(h, srcField, srcSize)) {
+            let endWords = stride >> 3u64
+            var bits = gctib & !GCTIB_INLINE_SIGN_BIT
+            if (endWords < 63u64) { bits &= (1u64 << (endWords & 63u64)) - 1u64 }
+            if (bits == 0u64) {
+                zRawMemMove(dstField, srcField, srcSize)
+                return 0u64
+            }
+            zArrayCopyStructHeapInline(h, dstField, srcField, srcSize, stride, bits, backward)
+            return 0u64
+        }
+    }
     let dstKind = if (dstHeap) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = if (srcHeap) { ZVK_HEAP } else { ZVK_PLAIN }
     if (backward) {

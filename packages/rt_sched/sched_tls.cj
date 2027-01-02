@@ -3,7 +3,7 @@
 package rt_sched
 
 import rt_asm.asmCallFn3
-import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysCarrierTid}
+import rt_sys.{vmemCommitAnon, vmemRelease, sysGetTid, sysCarrierTls, sysCarrierTid, sysNativeCarrierTls}
 import rt_mem.{
     rawReadU32,
     rawWriteU32,
@@ -25,6 +25,9 @@ import rt_mem.{
 func schedGetTls(): UInt64 {
     let fnPtr = g_getTlsFunc
     if (fnPtr != 0u64) {
+        if (fnPtr == g_nativeCarrierTlsFn) {
+            return sysNativeCarrierTls()
+        }
         return asmCallFn3(fnPtr, 0u64, 0u64, 0u64)
     }
     return rtHook(SCHED_HOOK_GET_TLS, 0u64, 0u64, 0u64, 0u64)

@@ -1049,13 +1049,22 @@ func zRelocateWorker(h: UInt64, young: Bool, id: UInt64): Unit {
     } else { 0u64 }
     let cfg = zColor(h)
     let table = zLd(h + (if (young) { ZH_YOUNG_FWD } else { ZH_OLD_FWD }))
+    let limit = zLd(h + ZH_LIMIT)
+    let shift = zGranuleShift(h) & 63u64
     while (true) {
-        let index = zClaimPage(h)
-        if (index >= zLd(h + ZH_LIMIT)) { break }
-        let pos = zLdAcq(table + index * 8u64)
-        if (pos == 0u64 || zLd(pos) != (index << (zGranuleShift(h) & 63u64)) ||
-            zLdAcq(pos + UInt64(Z_FWD_DONE_OFFSET)) != 0u64) { continue }
-        zRelocatePage(h, pos, unsafe { zU64ToForwardingPtr(pos).read() }, cfg, targets)
+        let start = zClaimPageBatch(h)
+        if (start >= limit) { break }
+        let rem = limit - start
+        let stop = start + (if (rem < Z_CLAIM_GRANULE_BATCH) { rem } else { Z_CLAIM_GRANULE_BATCH })
+        var index = start
+        while (index < stop) {
+            let pos = zLdAcq(table + index * 8u64)
+            if (pos != 0u64 && zLd(pos) == (index << shift) &&
+                zLdAcq(pos + UInt64(Z_FWD_DONE_OFFSET)) == 0u64) {
+                zRelocatePage(h, pos, unsafe { zU64ToForwardingPtr(pos).read() }, cfg, targets)
+            }
+            index += 1u64
+        }
     }
 }
 

@@ -347,6 +347,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     widthControllerAndDisarm iouringUserDataAndDrain \
     syncLockdepCycleCheck iouringBatchedSubmitAndDrain iouringPerPShardsAndFixedBufs \
     enumKind2TagUnsigned zgcArrayCopyStructBarriers zgcArrayCopyGenericDispatch zgcCopySmallFastOverlap \
+    zgcArrayCopyBatchAndRemset zgcMarkStackReuseAndRingCount \
     demanglePrefixNestedAndTimeoutSaturation cmdArgsRetainRetiredBuffers netSockStrToNetTypeNulBounds \
     loaderIsTupleTypeOfNullGuards zgcDynamicTenuringNoOverflow \
     schedConfigKeysAndDecimalOverflow prettyOrderPrefixBufferBounds darwinBroadcastSocketOption \
@@ -356,6 +357,7 @@ for name in heapLayout threadLayout schedulerLayout atomicsAndHooks \
     lockdepAddressReuseTracking lockdepMovedMutexTracking lockdepRetireCleanup \
     iouringAcceptRearm iouringDrainSingleRecycle \
     exclusiveCreateFailure fdManagerCreateFailure recursiveLockCreate hostPageSize pageSizeBounds \
+    schedNativeTlsFastPathAndOverride \
     libraryNameAllocFailure futureNodeAllocFailure \
     monitorNodeAllocFailure hookNodeAllocFailure taskLocalPublishFailureRecycle; do
     "$sdk/third_party/llvm/bin/clang" -fuse-ld=lld -Wl,--defsym=main="$name" \

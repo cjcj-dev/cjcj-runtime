@@ -20,7 +20,7 @@ import rt_mem.{
     atomicFetchSubU64 as memSubU64
 }
 
-@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec @Frozen
 public func schedLiveThreadId(): UInt64 {
     let cjt = tlsGetCJThread()
     if (cjt == 0u64) { return 0u64 }
@@ -244,9 +244,15 @@ public func schedLiveMicros(): UInt64 {
 }
 
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+public func schedLiveSetNativeCarrierTlsFn(fnPtr: UInt64): Unit {
+    g_nativeCarrierTlsFn = fnPtr
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 public func schedLiveGetTlsHookRegister(fnPtr: UInt64): Int32 {
     if (fnPtr != 0u64 && g_getTlsFunc != 0u64) { return ERRNO_SCHD_HOOK_REGISTED }
     g_getTlsFunc = fnPtr
+    if (fnPtr == 0u64) { g_nativeCarrierTlsFn = 0u64 }
     return 0i32
 }
 

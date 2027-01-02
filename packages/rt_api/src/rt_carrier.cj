@@ -23,7 +23,7 @@ import rt_eh.{ehDetachCarrier, ehReArmStackGuard}
 import rt_loader.{loaderVisitStaticRootsAddr, loaderSetRuntimeHook, LOADER_HOOK_UNREGISTER_ROOTS}
 import rt_obj.{rtObjHasWrappedEnv}
 import rt_sched.{
-    schedLiveSchdpollWait, schedLiveGetTlsHookRegister,
+    schedLiveSchdpollWait, schedLiveGetTlsHookRegister, schedLiveSetNativeCarrierTlsFn,
     schedAttachCarrier, schedDetachCarrier, schedLiveCJThreadGetArg, LWT_DATA_OFF_THREAD_OBJ,
     schedLiveMccNewCJThread, schedLiveMccNewCJThreadNoReturn, TLS_DISARMED_POLL_WORD,
     schedOnWorker, schedLivePreemptResched, PREEMPT_DO_FLAG
@@ -147,11 +147,24 @@ func rtSetCarrier(tls: UInt64): Bool {
     return unsafe { pthread_setspecific(g_carrierKey, tls) } == 0i32
 }
 
+@When[os == "Linux" && env != "android" && env != "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtPublishNativeCarrierTls(fnPtr: UInt64): Unit {
+    schedLiveSetNativeCarrierTlsFn(fnPtr)
+}
+
+@When[os != "Linux" || env == "android" || env == "ohos"]
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func rtPublishNativeCarrierTls(_: UInt64): Unit {}
+
 @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
 func rtRollbackCarrierInstall(refHook: Bool, tlsHook: Bool, carrierSet: Bool): Unit {
     // Only steps after key creation and through saferegion registration can fail.
     if (carrierSet) { let _ = rtSetCarrier(0u64) }
-    if (tlsHook) { let _ = schedLiveGetTlsHookRegister(0u64) }
+    if (tlsHook) {
+        rtPublishNativeCarrierTls(0u64)
+        let _ = schedLiveGetTlsHookRegister(0u64)
+    }
     if (refHook) { syncClearRefResolveHook() }
     atomicStoreReleaseU32(unsafe { CPointer<UInt32>(inout g_carrierInstalled) }, 0u32)
     let _ = unsafe { pthread_key_delete(g_carrierKey) }
@@ -172,10 +185,12 @@ func rtInstallCarrier(tls: UInt64): Bool {
     }
     refHook = true
     let getter: CFunc<() -> UInt64> = rtCarrierTls
-    if (schedLiveGetTlsHookRegister(UInt64(CPointer<Unit>(getter).toUIntNative())) != 0i32) {
+    let getterAddr = UInt64(CPointer<Unit>(getter).toUIntNative())
+    if (schedLiveGetTlsHookRegister(getterAddr) != 0i32) {
         rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
         return false
     }
+    rtPublishNativeCarrierTls(getterAddr)
     tlsHook = true
     if (!rtSetCarrier(tls)) {
         rtRollbackCarrierInstall(refHook, tlsHook, carrierSet)
@@ -565,6 +580,7 @@ func rtUninstallCarrier(): Unit {
     let _ = loaderSetRuntimeHook(LOADER_HOOK_UNREGISTER_ROOTS, 0u64)
     syncClearRefResolveHook()
     syncClearSaferegionHooks()
+    rtPublishNativeCarrierTls(0u64)
     let _ = schedLiveGetTlsHookRegister(0u64)
     let _ = rtSetCarrier(0u64)
     let _ = unsafe { pthread_key_delete(g_carrierKey) }

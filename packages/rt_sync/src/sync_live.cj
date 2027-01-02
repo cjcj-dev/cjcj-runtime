@@ -153,6 +153,7 @@ func syncLiveMutexFullyUnlockCb(mutex: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func liveThreadId(): UInt64 {
     if (schedLiveIsActive()) {
         return schedLiveThreadId()
@@ -274,6 +275,7 @@ func liveWaiters(node: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func liveLoad64(addr: UInt64): UInt64 {
     return atomicLoadAcquireU64(syncAddrToU64Ptr(addr))
 }
@@ -282,6 +284,7 @@ func liveLoad64(addr: UInt64): UInt64 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func liveStore64(addr: UInt64, value: UInt64): Unit {
     atomicStoreReleaseU64(syncAddrToU64Ptr(addr), value)
 }
@@ -321,6 +324,7 @@ public func syncLiveMutexInit(mutex: UInt64): Int32 {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func liveMutexTake(mutex: UInt64, owner: UInt64, count: UInt64): Unit {
     rawWriteU64(mutex + LM_COUNT, count)
     liveStore64(mutex + LM_OWNER, owner)
@@ -432,6 +436,7 @@ func liveMutexLockSlow(mutexAddr: UInt64, count: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
 func liveMutexLock(mutex: UInt64, count: UInt64, knownOwner: UInt64): Bool {
     if (atomicCasValU64(syncAddrToU64Ptr(mutex + LM_STATE), 0u64, LIVE_LOCKED) == 0u64) {
         var owner = knownOwner
@@ -515,18 +520,8 @@ public func syncLiveMutexCheckStatus(mutex: UInt64): Bool {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
-func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
-    let held = rawReadU64(mutex + LM_COUNT)
-    rawWriteU64(mutex + LM_COUNT, held - count)
-    if (held > count) {
-        return
-    }
-    if (syncLockdepEnabled()) { syncLockdepOnRelease(liveThreadId(), liveLoad64(mutex + LM_WAIT_NATIVE)) }
-    liveStore64(mutex + LM_OWNER, LIVE_NO_OWNER)
-    var cur = atomicFetchSubU64(syncAddrToU64Ptr(mutex + LM_STATE), LIVE_LOCKED) - LIVE_LOCKED
-    if (cur == 0u64) {
-        return
-    }
+func liveMutexUnlockWake(mutex: UInt64, initial: UInt64): Unit {
+    var cur = initial
     if ((cur & LIVE_STARVING) != 0u64) {
         liveSemRelease(liveLoad64(mutex + LM_WAIT_NATIVE))
         return
@@ -546,9 +541,39 @@ func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
 @NoHeapAlloc
 @NoStackGrow
 @NoWriteBarrierRec
+@Frozen
+func liveMutexUnlock(mutex: UInt64, count: UInt64): Unit {
+    let held = rawReadU64(mutex + LM_COUNT)
+    rawWriteU64(mutex + LM_COUNT, held - count)
+    if (held > count) {
+        return
+    }
+    if (syncLockdepEnabled()) { syncLockdepOnRelease(liveThreadId(), liveLoad64(mutex + LM_WAIT_NATIVE)) }
+    liveStore64(mutex + LM_OWNER, LIVE_NO_OWNER)
+    let cur = atomicFetchSubU64(syncAddrToU64Ptr(mutex + LM_STATE), LIVE_LOCKED) - LIVE_LOCKED
+    if (cur == 0u64) {
+        return
+    }
+    liveMutexUnlockWake(mutex, cur)
+}
+
+@OverflowWrapping
+@NoHeapAlloc
+@NoStackGrow
+@NoWriteBarrierRec
 public func syncLiveMutexUnlock(mutex: UInt64): UInt64 {
     if (g_nativeCarriers) {
         syncMutexUnlock(mutex)
+        return 0u64
+    }
+    let held = rawReadU64(mutex + LM_COUNT)
+    if (held == 1u64 && !syncLockdepEnabled()) {
+        rawWriteU64(mutex + LM_COUNT, 0u64)
+        liveStore64(mutex + LM_OWNER, LIVE_NO_OWNER)
+        let cur = atomicFetchSubU64(syncAddrToU64Ptr(mutex + LM_STATE), LIVE_LOCKED) - LIVE_LOCKED
+        if (cur != 0u64) {
+            liveMutexUnlockWake(mutex, cur)
+        }
         return 0u64
     }
     liveMutexUnlock(mutex, 1u64)
