@@ -1289,6 +1289,14 @@ func zgcArrayCopyStructBarriers(): Int32 {
         if (rc == 0i32 && (zLd(plainBuf + 16u64) != refC || zLd(plainBuf + 24u64) != 0x2222_0002u64)) { rc = 13i32 }
     }
 
+    // A partial final element must not extend a right shift past its byte span.
+    if (rc == 0i32) {
+        zSt(dstBase + 56u64, 0xCAFEu64)
+        let _ = zMccArrayCopyStruct(dstArr, dstBase + 32u64, 24u64, dstArr, dstBase + 16u64, 24u64)
+        if (zLdAcq(dstBase + 32u64) != goodA2 || zLd(dstBase + 40u64) != 0x1111_0001u64) { rc = 15i32 }
+        if (zLd(dstBase + 56u64) != 0xCAFEu64) { rc = 16i32 }
+    }
+
     // 5. Fallback path when gctib == 0 must safely copy raw bytes via zRawMemMove.
     if (rc == 0i32) {
         zSt(structTi + UInt64(TI64_GCTIB_OFFSET), 0u64)

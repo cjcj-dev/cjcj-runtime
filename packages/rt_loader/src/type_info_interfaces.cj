@@ -50,7 +50,12 @@ func timEnumInterfacesImpl(ti: UInt64, wantIdx: UInt32): UInt64 {
         return if (wantIdx == 0xFFFF_FFFFu32) { UInt64(found) } else { 0u64 }
     }
 
+    // Borrow one cache line for the common case. Larger lists still grow
+    // off-stack, including when an extension callback re-enters the loader.
+    var scratch = VArray<UInt64, $8>(repeat: 0u64)
     var seen = TimBoundList()
+    seen.data = UInt64(unsafe { CPointer<UInt64>(inout scratch).toUIntNative() })
+    seen.bytes = UInt64(scratch.size) * 8u64
     var cur = ti
     var hops = 0u64
     while (cur != 0u64 && hops < 65536u64 && !seen.failed) {
@@ -74,11 +79,12 @@ struct TimBoundList {
     var data = 0u64
     var count = 0u64
     var bytes = 0u64
+    var mapped = false
     var failed = false
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
     func release(): Unit {
-        if (data != 0u64) { let _ = sysMunmap(data, bytes) }
+        if (mapped) { let _ = sysMunmap(data, bytes) }
     }
 
     @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
@@ -93,7 +99,7 @@ struct TimBoundList {
             i += 1u64
         }
         if (count * 8u64 == bytes) {
-            let size = if (bytes == 0u64) { 4096u64 } else { bytes * 2u64 }
+            let size = if (mapped) { bytes * 2u64 } else { 4096u64 }
             let buf = anonMap(size)
             if (buf == 0u64) { failed = true; return }
             if (data != 0u64) {
@@ -102,6 +108,7 @@ struct TimBoundList {
             }
             data = buf
             bytes = size
+            mapped = true
         }
         rawWriteU64(data + count * 8u64, ti)
         count += 1u64

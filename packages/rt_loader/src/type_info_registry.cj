@@ -302,7 +302,7 @@ func timRetireGenerics(mgr: UInt64): Unit {
             while (j < n) {
                 let ptr = list + j * CAT_BYTES + CAT_OFF_PTR
                 if (rawReadU64(ptr) == ti) {
-                    atomicStoreReleaseU64(timU64Ptr(ptr), 0u64)
+                    timCatalogRemove(list, TIM_MAX_STATIC_TIS, j)
                     break
                 }
                 j += 1u64
@@ -352,8 +352,7 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
             timMarkDependents(mgr, ti, false)
             if (rawReadU64(mgr + TIM_OFF_ANY_TI) == ti) { rawWriteU64(mgr + TIM_OFF_ANY_TI, 0u64) }
             if (rawReadU64(mgr + TIM_OFF_OBJ_TI) == ti) { rawWriteU64(mgr + TIM_OFF_OBJ_TI, 0u64) }
-            rawWriteU64(e + CAT_OFF_HDR, 0u64)
-            atomicStoreReleaseU64(timU64Ptr(e + CAT_OFF_PTR), 0u64)
+            timCatalogRemove(tiList, TIM_MAX_STATIC_TIS, i)
         }
         i = i + 1u64
     }
@@ -364,8 +363,7 @@ public func loaderPurgeImageMetadata(hdr: UInt64): UInt64 {
         let e = ttList + i * CAT_BYTES
         if (rawReadU64(e + CAT_OFF_HDR) == hdr) {
             timMarkDependents(mgr, rawReadU64(e + CAT_OFF_PTR), true)
-            rawWriteU64(e + CAT_OFF_HDR, 0u64)
-            atomicStoreReleaseU64(timU64Ptr(e + CAT_OFF_PTR), 0u64)
+            timCatalogRemove(ttList, TIM_MAX_TTS, i)
         }
         i = i + 1u64
     }

@@ -106,6 +106,17 @@ const OEXT_SLAB_HDR_BYTES: UInt64 = 32u64
 const CAT_OFF_HDR: UInt64 = 0u64
 const CAT_OFF_PTR: UInt64 = 8u64
 const CAT_BYTES: UInt64 = 16u64
+// Each catalog is followed by one UInt32 link per slot, the hash directory
+// and the writer's first free index. Links use zero for end of list.
+const CAT_LINK_BYTES: UInt64 = 4u64
+// One head per cache line of links keeps sparse catalogs from faulting in
+// a large directory. Chains are not capped at the average occupancy.
+const CAT_LINKS_PER_LINE: UInt64 = 64u64 / CAT_LINK_BYTES
+
+@Frozen @OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func timCatalogFreeOffset(cap: UInt64): UInt64 {
+    return cap * CAT_BYTES + (cap + cap / CAT_LINKS_PER_LINE) * CAT_LINK_BYTES
+}
 
 // Fast-map `Entry` size (`type_info_fast_map.cj`: 56B).
 const TIM_FAST_ENTRY_BYTES: UInt64 = 56u64
@@ -190,8 +201,8 @@ func timManager(): UInt64 {
         return cur
     }
     let fastSlotsBytes = TIM_FAST_MAP_CAP * 8u64
-    let tisBytes = TIM_MAX_STATIC_TIS * CAT_BYTES
-    let ttsBytes = TIM_MAX_TTS * CAT_BYTES
+    let tisBytes = timCatalogFreeOffset(TIM_MAX_STATIC_TIS) + 8u64
+    let ttsBytes = timCatalogFreeOffset(TIM_MAX_TTS) + 8u64
     let totalBytes = TIM_HDR_BYTES + fastSlotsBytes + tisBytes + ttsBytes
     let mem = anonMap(totalBytes)
     if (mem == 0u64) {
@@ -399,32 +410,7 @@ func timRecordTiLocked(mgr: UInt64, hdr: UInt64, ti: UInt64): Unit {
     if (rawReadU64(mgr + TIM_OFF_OBJ_TI) == 0u64 && tiIsObject(ti)) {
         rawWriteU64(mgr + TIM_OFF_OBJ_TI, ti)
     }
-    let list = rawReadU64(mgr + TIM_OFF_TI_LIST)
-    let count = rawReadU64(mgr + TIM_OFF_TI_COUNT)
-    var i = 0u64
-    var freeIdx = TIM_MAX_STATIC_TIS
-    while (i < count) {
-        let e = list + i * CAT_BYTES
-        let p = rawReadU64(e + CAT_OFF_PTR)
-        if (p == ti) {
-            return
-        }
-        if (p == 0u64 && freeIdx == TIM_MAX_STATIC_TIS) {
-            freeIdx = i
-        }
-        i = i + 1u64
-    }
-    var idx = freeIdx
-    if (idx == TIM_MAX_STATIC_TIS) {
-        if (count >= TIM_MAX_STATIC_TIS) { // BOUNDED_CACHE_OK: 262144-slot name catalog; exact lookups fall back to loaderFindRecordByName
-            return
-        }
-        idx = count
-    }
-    let dst = list + idx * CAT_BYTES
-    rawWriteU64(dst + CAT_OFF_HDR, hdr)
-    atomicStoreReleaseU64(timU64Ptr(dst + CAT_OFF_PTR), ti)
-    if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_TI_COUNT), count + 1u64) }
+    timCatalogInsert(rawReadU64(mgr + TIM_OFF_TI_LIST), TIM_MAX_STATIC_TIS, mgr + TIM_OFF_TI_COUNT, hdr, ti)
 }
 
 @OverflowWrapping
@@ -436,30 +422,5 @@ func timRecordTtLocked(mgr: UInt64, hdr: UInt64, tt: UInt64): Unit {
         return
     }
     let _ = timGetOrAssignTtUuid(mgr, tt)
-    let list = rawReadU64(mgr + TIM_OFF_TT_LIST)
-    let count = rawReadU64(mgr + TIM_OFF_TT_COUNT)
-    var i = 0u64
-    var freeIdx = TIM_MAX_TTS
-    while (i < count) {
-        let e = list + i * CAT_BYTES
-        let p = rawReadU64(e + CAT_OFF_PTR)
-        if (p == tt) {
-            return
-        }
-        if (p == 0u64 && freeIdx == TIM_MAX_TTS) {
-            freeIdx = i
-        }
-        i = i + 1u64
-    }
-    var idx = freeIdx
-    if (idx == TIM_MAX_TTS) {
-        if (count >= TIM_MAX_TTS) { // BOUNDED_CACHE_OK: 16384-slot template catalog; exact lookups fall back to loaderFindRecordByName
-            return
-        }
-        idx = count
-    }
-    let dst = list + idx * CAT_BYTES
-    rawWriteU64(dst + CAT_OFF_HDR, hdr)
-    atomicStoreReleaseU64(timU64Ptr(dst + CAT_OFF_PTR), tt)
-    if (idx == count) { atomicStoreReleaseU64(timU64Ptr(mgr + TIM_OFF_TT_COUNT), count + 1u64) }
+    timCatalogInsert(rawReadU64(mgr + TIM_OFF_TT_LIST), TIM_MAX_TTS, mgr + TIM_OFF_TT_COUNT, hdr, tt)
 }

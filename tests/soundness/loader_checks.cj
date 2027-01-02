@@ -56,6 +56,77 @@ func outerExtSlotReuse(): Int32 {
     return 0i32
 }
 
+@C
+func nameCatalogOrder(): Int32 {
+    let page = vmemCommitAnon(4096u64)
+    if (page == 0u64) { return 1i32 }
+    let name = page + 3073u64
+    let other = name + 16u64
+    rawWriteU64(name - 1u64, 0x0064726F63655200u64) // unaligned "Record"
+    rawWriteU64(other - 1u64, 0x0000726568744F00u64) // "Other"
+    var hdr = page
+    while (hdr < page + 2048u64) {
+        rawWriteU32(hdr + CJ_HDR_OFF_MAGIC, CJ_METADATA_MAGIC)
+        rawWriteU32(hdr + CJ_HDR_OFF_VERSION, CJ_METADATA_VERSION_V2)
+        let tables = hdr + CJ_HDR_OFF_TABLES
+        let ti = hdr + 640u64
+        let tt = hdr + 768u64
+        rawWriteU64(ti + TI_OFF_NAME, name)
+        rawWriteU64(tt + TT_OFF_NAME, name)
+        let types = tables + UInt64(CJ_TABLE_TYPE_INFO) * CJ_TABLE_RANGE_BYTES
+        let templates = tables + UInt64(CJ_TABLE_TYPE_TEMPLATE) * CJ_TABLE_RANGE_BYTES
+        rawWriteU64(types, ti)
+        rawWriteU64(types + 8u64, ti + TYPE_INFO_BYTES)
+        rawWriteU64(templates, tt)
+        rawWriteU64(templates + 8u64, tt + TYPE_TEMPLATE_BYTES)
+        if (loaderIndexImageMetadata(hdr) != 2u64) { return 2i32 }
+        hdr += 1024u64
+    }
+    let first = page + 640u64
+    let second = first + 1024u64
+    if (loaderGetTypeByMangledName(name) != first || loaderGetTypeTemplate(name) != page + 768u64) { return 3i32 }
+    let _ = loaderPurgeImageMetadata(page)
+    if (loaderGetTypeByMangledName(name) != second || loaderGetTypeTemplate(name) != page + 1792u64) { return 4i32 }
+    // Reuse the first slot with a new type name but the original template name.
+    rawWriteU64(first + TI_OFF_NAME, other)
+    let _ = loaderIndexImageMetadata(page)
+    if (loaderGetTypeByMangledName(other) != first || loaderGetTypeByMangledName(name) != second) { return 5i32 }
+    if (loaderGetTypeTemplate(name) != page + 768u64) { return 6i32 }
+    let _ = loaderPurgeImageMetadata(page + 1024u64)
+    let _ = loaderPurgeImageMetadata(page)
+    if (loaderGetTypeByMangledName(other) != 0u64 || loaderGetTypeTemplate(name) != 0u64) { return 7i32 }
+    let _ = vmemRelease(page, 4096u64)
+    return 0i32
+}
+
+@C
+func interfaceListGrowth(): Int32 {
+    let ti = vmemCommitAnon(4096u64)
+    if (ti == 0u64) { return 1i32 }
+    let entries = ti + 128u64
+    let interfaces = ti + 1536u64
+    rawWriteU8(ti + TI_OFF_TYPE, 128u8)
+    rawWriteU64(ti + TI_OFF_VEXT, entries)
+    var i = 0u64
+    while (i < 17u64) {
+        let ed = ti + 320u64 + i * 64u64
+        let itf = interfaces + i * 128u64
+        rawWriteU8(itf + TI_OFF_TYPE, 129u8)
+        rawWriteU64(entries + i * 8u64, ed)
+        rawWriteU8(ed + ED_OFF_INTERFACE_TYPE_INFO_FLAG, 1u8)
+        rawWriteU64(ed + ED_OFF_TARGET, ti)
+        rawWriteU64(ed + ED_OFF_INTERFACE_TYPE_INFO, itf)
+        i += 1u64
+    }
+    rawWriteU64(entries + 17u64 * 8u64, rawReadU64(entries))
+    if (loaderGetNumOfInterface(ti) != 17u32) { return 2i32 }
+    if (loaderGetInterface(ti, 0u32) != interfaces) { return 3i32 }
+    if (loaderGetInterface(ti, 16u32) != interfaces + 2048u64) { return 4i32 }
+    if (loaderGetInterface(ti, 17u32) != 0u64) { return 5i32 }
+    let _ = vmemRelease(ti, 4096u64)
+    return 0i32
+}
+
 var g_multiDsoOrder: UInt64 = 0u64
 
 @C

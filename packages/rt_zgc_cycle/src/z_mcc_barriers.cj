@@ -1102,6 +1102,30 @@ public func zMccArrayCopyRef(dstObj: UInt64, dstField: UInt64, dstSize: UInt64,
     }
     let copyBytes = count << 3u64
     let backward = dstField > srcField && (dstField - srcField) < copyBytes
+    // Classify both complete spans once. Aggregate heap bounds can include
+    // gaps or a bootstrap arena, so use only the bound heap's own range.
+    let h = zRuntimeBoundHeap()
+    if (h != 0u64) {
+        let base = zLd(h + ZH_HEAP_BASE)
+        let size = zLd(h + ZH_VIRTUAL_SIZE)
+        if (copyBytes <= size && dstField - base <= size - copyBytes && srcField - base <= size - copyBytes) {
+            let step = if (backward) { 0u64 - 8u64 } else { 8u64 }
+            var off = if (backward) { copyBytes - 8u64 } else { 0u64 }
+            while (off < copyBytes) {
+                let value = zResolveLoad(h, srcField + off, zLdAcq(srcField + off))
+                zPreStore(h, 0u64, dstField + off)
+                zStoreColored(h, dstField + off, value)
+                off += step
+            }
+            return 0u64
+        }
+    }
+    return zCopyRefArrayGeneral(dstObj, dstField, srcObj, srcField, count, backward)
+}
+
+@OverflowWrapping @NoHeapAlloc @NoStackGrow @NoWriteBarrierRec
+func zCopyRefArrayGeneral(dstObj: UInt64, dstField: UInt64, srcObj: UInt64, srcField: UInt64,
+    count: UInt64, backward: Bool): UInt64 {
     let isLocal = zIsLocalAddress(dstObj) || zIsLocalAddress(srcObj)
     var i: UInt64 = 0u64
     while (i < count) {
@@ -1149,27 +1173,19 @@ public func zMccArrayCopyStruct(dstObj: UInt64, dstField: UInt64, dstSize: UInt6
         zRawMemMove(dstField, srcField, srcSize)
         return 0u64
     }
-    // Iterate elements without division by stepping `off += stride`.
     let backward = dstField > srcField && (dstField - srcField) < srcSize
     let dstKind = if (dstHeap) { ZVK_HEAP } else { ZVK_PLAIN }
     let srcKind = if (srcHeap) { ZVK_HEAP } else { ZVK_PLAIN }
     if (backward) {
-        // Find last element start offset <= srcSize - stride.
-        var lastOff: UInt64 = 0u64
-        while (lastOff + stride < srcSize) {
-            lastOff = lastOff + stride
-        }
-        var off = lastOff
-        while (true) {
+        // Match the forward path: only complete elements belong to the copy.
+        var off = srcSize - srcSize % stride
+        while (off != 0u64) {
+            off -= stride
             if (dstLocal || srcLocal) {
                 zCopyMaybeLocalStructImpl(dstObj, dstField + off, stride, srcObj, srcField + off, stride, gctib)
             } else {
                 zCopyRefs(dstField + off, dstKind, srcField + off, srcKind, stride, gctib)
             }
-            if (off < stride) {
-                break
-            }
-            off = off - stride
         }
         return 0u64
     }
